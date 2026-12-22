@@ -246,6 +246,49 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
     return lines
 
 
+def assert_golden_lines_match(
+    existing_lines: List[str],
+    expected_lines: List[str],
+    *,
+    atol: float = 1e-4,
+) -> float:
+    """Compare golden parity fixture lines with exact structural/input matching and numeric float tolerance.
+
+    PyTorch CPU BLAS/SIMD backends (e.g. AVX-512 vs AVX2/NEON) can differ by ~1e-6 on fp32 reductions,
+    so `OUT*` numeric payloads are compared with `atol` while all headers, shapes, and inputs must match exactly.
+    """
+    assert len(existing_lines) == len(expected_lines), (
+        f"Golden fixture line count mismatch: {len(existing_lines)} != {len(expected_lines)}"
+    )
+    max_diff = 0.0
+    for idx, (got_line, exp_line) in enumerate(zip(existing_lines, expected_lines), start=1):
+        if got_line == exp_line:
+            continue
+        got_parts = got_line.split()
+        exp_parts = exp_line.split()
+        assert got_parts and exp_parts and got_parts[0] == exp_parts[0], (
+            f"Golden fixture mismatch at line {idx}: {got_line[:80]!r} != {exp_line[:80]!r}"
+        )
+        tag = got_parts[0]
+        if tag.startswith("OUT"):
+            assert len(got_parts) == len(exp_parts), (
+                f"Golden fixture value count mismatch at line {idx} ({tag}): "
+                f"{len(got_parts) - 1} != {len(exp_parts) - 1}"
+            )
+            got_arr = np.asarray([float(x) for x in got_parts[1:]], dtype=np.float64)
+            exp_arr = np.asarray([float(x) for x in exp_parts[1:]], dtype=np.float64)
+            diff = float(np.max(np.abs(got_arr - exp_arr))) if got_arr.size else 0.0
+            max_diff = max(max_diff, diff)
+            assert diff <= atol, (
+                f"Golden fixture numeric drift at line {idx} ({tag}): max_abs={diff:.3e} > {atol:.1e}"
+            )
+        else:
+            raise AssertionError(
+                f"Golden fixture structural/input mismatch at line {idx}: {got_line[:120]!r} != {exp_line[:120]!r}"
+            )
+    return max_diff
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="Verify existing fixture matches PyTorch output")
@@ -257,9 +300,12 @@ def main() -> None:
     payload = "\n".join(lines) + "\n"
 
     if args.check:
-        existing = fixture_path.read_text()
-        assert existing == payload, "Golden parity fixture is out of sync with PyTorch!"
-        print(f"Verified {fixture_path} matches PyTorch half().float() outputs.")
+        existing_lines = fixture_path.read_text().splitlines()
+        max_diff = assert_golden_lines_match(existing_lines, lines, atol=1e-4)
+        print(
+            f"Verified {fixture_path} matches PyTorch half().float() outputs "
+            f"(max_abs_diff={max_diff:.3e} <= 1e-4)."
+        )
     else:
         fixture_path.parent.mkdir(parents=True, exist_ok=True)
         fixture_path.write_text(payload)

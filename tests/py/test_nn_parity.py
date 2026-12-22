@@ -8,8 +8,9 @@ import gen_nn_parity  # noqa: E402
 def test_pytorch_models_match_golden_fixture():
     repo_root = Path(__file__).resolve().parent.parent.parent
     fixture_path = repo_root / "tests" / "fixtures" / "nn_parity_golden.txt"
-    expected = "\n".join(gen_nn_parity.generate_golden_lines(repo_root)) + "\n"
-    assert fixture_path.read_text() == expected
+    expected_lines = gen_nn_parity.generate_golden_lines(repo_root)
+    existing_lines = fixture_path.read_text().splitlines()
+    gen_nn_parity.assert_golden_lines_match(existing_lines, expected_lines, atol=1e-4)
 
 
 def test_cflw_weights_all_f16_and_finite():
