@@ -18,6 +18,7 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#output-formats">Output Formats</a> ·
   <a href="#cli-reference">CLI Reference</a> ·
+  <a href="docs/manuscript/confluence_manuscript.pdf">Preprint PDF</a> ·
   <a href="#manuscript-and-reproducibility">Manuscript &amp; Reproducibility</a>
 </p>
 
@@ -241,7 +242,7 @@ All coordinate outputs are sorted deterministically and formatted as standard 1-
 
 ## Manuscript and Reproducibility
 
-- **Manuscript:** Full methodology, ablation analyses, cross-species evaluation, and lncRNA benchmarks are documented in [`docs/manuscript/confluence_manuscript.md`](docs/manuscript/confluence_manuscript.md) with publication figures in [`docs/manuscript/figures/`](docs/manuscript/figures/) and [`bench/reports/`](bench/reports/).
+- **Manuscript:** Full methodology, ablation analyses, cross-species evaluation, and lncRNA benchmarks are available as a typeset [**Preprint PDF**](docs/manuscript/confluence_manuscript.pdf) and Markdown source ([`docs/manuscript/confluence_manuscript.md`](docs/manuscript/confluence_manuscript.md); rebuilt via [`docs/manuscript/build_pdf.py`](docs/manuscript/build_pdf.py)), with publication figures in [`docs/manuscript/figures/`](docs/manuscript/figures/) and [`bench/reports/`](bench/reports/).
 - **Repository Layout:**
   - [`src/`](src/) — Pure-Rust assembler core (`io`, `calibrate`, `sketch`, `boundary`, `graph`, `flow`, `nn`, `score`, `output`)
   - [`weights/`](weights/) — Embedded fp16 `CFLW` v1 weight archives (`boundary_net.bin`, `path_scorer_net.bin`) and binary format docs
