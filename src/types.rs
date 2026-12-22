@@ -1,0 +1,722 @@
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// Global Architectural Constants
+// ---------------------------------------------------------------------------
+
+pub const TILE_SIZE: u32 = 2_000_000;
+pub const MAX_PHASING_SPAN_EXONS: usize = 6;
+pub const BEAM_WIDTH: usize = 16;
+pub const NUM_BOUNDARY_CHANNELS: usize = 16;
+pub const PATH_TOKEN_DIM: usize = 12;
+pub const PATH_GLOBAL_DIM: usize = 29;
+pub const COARSE_BIN_SIZE: u32 = 10;
+pub const FINE_HALF_WINDOW: u32 = 256;
+pub const FINE_WINDOW_LEN: usize = 513;
+pub const BOUNDARY_BRIDGE_MARGIN: u32 = 10;
+pub const BOUNDARY_PEAK_THRESHOLD: f32 = 0.15;
+pub const MAX_LOCUS_PATHS_CAP: usize = 512;
+
+// ---------------------------------------------------------------------------
+// Core Enumerations
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Strand {
+    Plus,
+    Minus,
+    Unstranded,
+}
+
+impl Strand {
+    #[inline]
+    pub fn to_gtf_char(self) -> char {
+        match self {
+            Strand::Plus => '+',
+            Strand::Minus => '-',
+            Strand::Unstranded => '.',
+        }
+    }
+
+    #[inline]
+    pub fn flip(self) -> Self {
+        match self {
+            Strand::Plus => Strand::Minus,
+            Strand::Minus => Strand::Plus,
+            Strand::Unstranded => Strand::Unstranded,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StrandMode {
+    Rf,
+    Fr,
+    Unstranded,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RawOrient {
+    R1Fwd = 0,
+    R1Rev = 1,
+    R2Fwd = 2,
+    R2Rev = 3,
+}
+
+impl RawOrient {
+    #[inline]
+    pub fn as_index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(RawOrient::R1Fwd),
+            1 => Some(RawOrient::R1Rev),
+            2 => Some(RawOrient::R2Fwd),
+            3 => Some(RawOrient::R2Rev),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn resolve_strand(self, mode: StrandMode) -> Strand {
+        match mode {
+            StrandMode::Unstranded => Strand::Unstranded,
+            StrandMode::Rf => match self {
+                RawOrient::R1Fwd | RawOrient::R2Rev => Strand::Minus,
+                RawOrient::R1Rev | RawOrient::R2Fwd => Strand::Plus,
+            },
+            StrandMode::Fr => match self {
+                RawOrient::R1Fwd | RawOrient::R2Rev => Strand::Plus,
+                RawOrient::R1Rev | RawOrient::R2Fwd => Strand::Minus,
+            },
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NascentPolarity {
+    Sense,
+    AntisenseR1,
+    PairedTrack,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NascentResolution {
+    SingleNt3Prime,
+    FragmentBody,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum NascentState {
+    Background = 0,
+    PauseInitiation = 1,
+    ElongatingBody = 2,
+    UnstableDivergentTu = 3,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TuClass {
+    DivergentPrompt,
+    BidirectionalErna,
+    UnidirectionalErna,
+    AntisenseTu,
+    IntergenicTu,
+    NascentTu,
+}
+
+impl TuClass {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TuClass::DivergentPrompt => "divergent_prompt",
+            TuClass::BidirectionalErna => "bidirectional_erna",
+            TuClass::UnidirectionalErna => "unidirectional_erna",
+            TuClass::AntisenseTu => "antisense_tu",
+            TuClass::IntergenicTu => "intergenic_tu",
+            TuClass::NascentTu => "nascent_tu",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TssSupport {
+    NascentPause,
+    NascentDivergent,
+    RnaOnly,
+}
+
+impl TssSupport {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TssSupport::NascentPause => "nascent_pause",
+            TssSupport::NascentDivergent => "nascent_divergent",
+            TssSupport::RnaOnly => "rna_only",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input Descriptors
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RnaInputSpec {
+    pub sample_name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NascentInputKind {
+    Bam(PathBuf),
+    Cram(PathBuf),
+    PairedTracks { plus: PathBuf, minus: PathBuf },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NascentInputSpec {
+    pub sample_name: String,
+    pub kind: NascentInputKind,
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Chromosome Registry
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ChromRegistry {
+    pub chroms: Vec<(String, u32)>,
+    pub name_to_id: HashMap<String, usize>,
+}
+
+impl ChromRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_insert(&mut self, name: &str, len: u32) -> usize {
+        if let Some(&id) = self.name_to_id.get(name) {
+            if len > self.chroms[id].1 {
+                self.chroms[id].1 = len;
+            }
+            id
+        } else {
+            let id = self.chroms.len();
+            self.chroms.push((name.to_string(), len));
+            self.name_to_id.insert(name.to_string(), id);
+            id
+        }
+    }
+
+    #[inline]
+    pub fn get_id(&self, name: &str) -> Option<usize> {
+        self.name_to_id.get(name).copied()
+    }
+
+    #[inline]
+    pub fn name(&self, chrom_id: usize) -> Option<&str> {
+        self.chroms.get(chrom_id).map(|(n, _)| n.as_str())
+    }
+
+    #[inline]
+    pub fn len_of(&self, chrom_id: usize) -> Option<u32> {
+        self.chroms.get(chrom_id).map(|(_, l)| *l)
+    }
+
+    #[inline]
+    pub fn num_chroms(&self) -> usize {
+        self.chroms.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alignment & Junction Primitives (0-based half-open [start, end))
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlignedRead {
+    pub chrom_id: usize,
+    pub start: u32,
+    pub end: u32,
+    pub blocks: SmallVec<[(u32, u32); 4]>,
+    pub introns: SmallVec<[(u32, u32); 3]>,
+    pub left_overhangs: SmallVec<[u16; 3]>,
+    pub right_overhangs: SmallVec<[u16; 3]>,
+    pub raw_orient: RawOrient,
+    pub is_paired: bool,
+    pub is_proper_pair: bool,
+    pub mate_chrom_id: Option<usize>,
+    pub mate_start: Option<u32>,
+    pub tlen: i32,
+    pub mapq: u8,
+    pub nh: u16,
+    pub is_secondary: bool,
+    pub xs_strand: Option<Strand>,
+    pub mismatches: u16,
+}
+
+impl AlignedRead {
+    #[inline]
+    pub fn weight(&self) -> f32 {
+        1.0 / (self.nh.max(1) as f32)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct JunctionKey {
+    pub donor: u32,
+    pub acceptor: u32,
+    pub strand: Strand,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RawJunctionKey {
+    pub donor: u32,
+    pub acceptor: u32,
+    pub xs_strand: Option<Strand>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JunctionStats {
+    pub unique_cnt: f32,
+    pub multi_wt: f32,
+    pub orient_counts: [f32; 4],
+    pub max_left_overhang: u16,
+    pub max_right_overhang: u16,
+    pub overhang_hist: [u16; 8],
+    pub mismatch_sum: f32,
+    pub read_count: u32,
+}
+
+impl JunctionStats {
+    #[inline]
+    pub fn total_weight(&self) -> f32 {
+        self.unique_cnt + self.multi_wt
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.unique_cnt += other.unique_cnt;
+        self.multi_wt += other.multi_wt;
+        for i in 0..4 {
+            self.orient_counts[i] += other.orient_counts[i];
+        }
+        self.max_left_overhang = self.max_left_overhang.max(other.max_left_overhang);
+        self.max_right_overhang = self.max_right_overhang.max(other.max_right_overhang);
+        for i in 0..8 {
+            self.overhang_hist[i] = self.overhang_hist[i].saturating_add(other.overhang_hist[i]);
+        }
+        self.mismatch_sum += other.mismatch_sum;
+        self.read_count = self.read_count.saturating_add(other.read_count);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1 Self-Calibration Contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JunctionErrorModel {
+    pub fpr_by_overhang: [f32; 16],
+    pub mismatch_odds_slope: f32,
+}
+
+impl Default for JunctionErrorModel {
+    fn default() -> Self {
+        Self {
+            fpr_by_overhang: [0.01; 16],
+            mismatch_odds_slope: 0.5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RnaCalibration {
+    pub sample_name: String,
+    pub strand_mode: StrandMode,
+    pub is_paired_end: bool,
+    pub insert_median: f32,
+    pub insert_mad: f32,
+    pub insert_p99: f32,
+    pub mu_bg: f32,
+    pub alpha_bg: f32,
+    pub pre_mrna_ratio: f32,
+    pub junction_error_model: JunctionErrorModel,
+    pub norm_factor: f32,
+    pub mapped_bp: f64,
+}
+
+impl Default for RnaCalibration {
+    fn default() -> Self {
+        Self {
+            sample_name: String::new(),
+            strand_mode: StrandMode::Unstranded,
+            is_paired_end: false,
+            insert_median: 200.0,
+            insert_mad: 50.0,
+            insert_p99: 400.0,
+            mu_bg: 0.05,
+            alpha_bg: 1.0,
+            pre_mrna_ratio: 0.02,
+            junction_error_model: JunctionErrorModel::default(),
+            norm_factor: 1.0,
+            mapped_bp: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NascentCalibration {
+    pub sample_name: String,
+    pub polarity: NascentPolarity,
+    pub resolution: NascentResolution,
+    pub noise_floor: f32,
+    pub active_uq_norm: f32,
+    pub total_signal: f64,
+}
+
+impl Default for NascentCalibration {
+    fn default() -> Self {
+        Self {
+            sample_name: String::new(),
+            polarity: NascentPolarity::Sense,
+            resolution: NascentResolution::FragmentBody,
+            noise_floor: 0.01,
+            active_uq_norm: 1.0,
+            total_signal: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SampleAffinityMatrix {
+    pub num_rna: usize,
+    pub num_nascent: usize,
+    pub affinity: Vec<Vec<f32>>,
+    pub matched: Vec<Vec<bool>>,
+    pub beta_nasc: Vec<Vec<f32>>,
+    pub null_p99: f32,
+}
+
+impl SampleAffinityMatrix {
+    pub fn new(num_rna: usize, num_nascent: usize) -> Self {
+        Self {
+            num_rna,
+            num_nascent,
+            affinity: vec![vec![0.0; num_nascent]; num_rna],
+            matched: vec![vec![false; num_nascent]; num_rna],
+            beta_nasc: vec![vec![0.0; num_nascent]; num_rna],
+            null_p99: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn is_matched(&self, rna_idx: usize, nasc_idx: usize) -> bool {
+        self.matched
+            .get(rna_idx)
+            .and_then(|row| row.get(nasc_idx))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn matched_tracks(&self, rna_idx: usize) -> Vec<usize> {
+        match self.matched.get(rna_idx) {
+            Some(row) => row
+                .iter()
+                .enumerate()
+                .filter_map(|(m, &ok)| if ok { Some(m) } else { None })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CohortCalibration {
+    pub rna: Vec<RnaCalibration>,
+    pub nascent: Vec<NascentCalibration>,
+    pub affinity: SampleAffinityMatrix,
+}
+
+impl CohortCalibration {
+    #[inline]
+    pub fn num_rna(&self) -> usize {
+        self.rna.len()
+    }
+
+    #[inline]
+    pub fn num_nascent(&self) -> usize {
+        self.nascent.len()
+    }
+
+    /// Returns true iff at least one RNA sample `s` with expression > 2 * mu_bg_s
+    /// at the locus has a matched nascent track `m` with locus signal > noise_floor_m
+    /// (or when N == 0, if any nascent track has signal > noise_floor_m).
+    pub fn has_nascent_locus(&self, rna_locus_cov: &[f32], nasc_locus_signal: &[f32]) -> bool {
+        if self.nascent.is_empty() {
+            return false;
+        }
+        if self.rna.is_empty() {
+            return self
+                .nascent
+                .iter()
+                .enumerate()
+                .any(|(m, nc)| nasc_locus_signal.get(m).copied().unwrap_or(0.0) > nc.noise_floor);
+        }
+        for (s, rc) in self.rna.iter().enumerate() {
+            let cov = rna_locus_cov.get(s).copied().unwrap_or(0.0);
+            if cov > 2.0 * rc.mu_bg {
+                for (m, nc) in self.nascent.iter().enumerate() {
+                    if self.affinity.is_matched(s, m)
+                        && nasc_locus_signal.get(m).copied().unwrap_or(0.0) > nc.noise_floor
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Tile Sketches & Cross-Tile Merging Contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SampleTileSketch {
+    /// 4 orientation-raw RLE coverage intervals `[start, end, depth)` indexed by `RawOrient as usize`.
+    pub cov_rle: [Vec<(u32, u32, f32)>; 4],
+    /// Aggregated sorted 5'-end read counts `(pos, raw_orient, count)`.
+    pub starts_5p: Vec<(u32, RawOrient, f32)>,
+    /// Aggregated sorted 3'-end read counts `(pos, raw_orient, count)`.
+    pub ends_3p: Vec<(u32, RawOrient, f32)>,
+    /// Deterministically sorted raw splice junctions.
+    pub junctions: Vec<(RawJunctionKey, JunctionStats)>,
+    /// Phased multi-junction / mate-pair subpaths: `(junction_indices_in_tile, count)`.
+    pub phased_subpaths: Vec<(SmallVec<[u32; 4]>, u32)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NascentTileSketch {
+    /// 1-bp active islands for raw plus/minus 5', 3', and body signals.
+    pub plus_5p_1bp: Vec<(u32, f32)>,
+    pub minus_5p_1bp: Vec<(u32, f32)>,
+    pub plus_3p_1bp: Vec<(u32, f32)>,
+    pub minus_3p_1bp: Vec<(u32, f32)>,
+    pub plus_body_1bp: Vec<(u32, f32)>,
+    pub minus_body_1bp: Vec<(u32, f32)>,
+    /// 10-bp background/summary bins `(bin_start, mean_or_sum_signal)`.
+    pub plus_5p_10bp: Vec<(u32, f32)>,
+    pub minus_5p_10bp: Vec<(u32, f32)>,
+    pub plus_3p_10bp: Vec<(u32, f32)>,
+    pub minus_3p_10bp: Vec<(u32, f32)>,
+    pub plus_body_10bp: Vec<(u32, f32)>,
+    pub minus_body_10bp: Vec<(u32, f32)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TileSketch {
+    pub chrom_id: usize,
+    pub tile_idx: u32,
+    pub start: u32,
+    pub end: u32,
+    pub rna_samples: Vec<SampleTileSketch>,
+    pub nascent_samples: Vec<NascentTileSketch>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CrossTileBridge {
+    pub chrom_id: usize,
+    pub boundary_pos: u32,
+    pub has_spanning_junction: bool,
+    pub has_boundary_cov: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TileGroup {
+    pub chrom_id: usize,
+    pub start: u32,
+    pub end: u32,
+    pub tile_indices: Vec<u32>,
+    pub rna_samples: Vec<SampleTileSketch>,
+    pub nascent_samples: Vec<NascentTileSketch>,
+}
+
+// ---------------------------------------------------------------------------
+// BoundaryNet, Gene Splitter, & Nascent TU Contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryStrandPreds {
+    pub strand: Strand,
+    pub start: u32,
+    pub end: u32,
+    pub bin_size: u32,
+    pub p_tss_coarse: Vec<f32>,
+    pub p_tes_coarse: Vec<f32>,
+    pub p_ttz_coarse: Vec<f32>,
+    pub p_split_coarse: Vec<f32>,
+    pub state_probs_coarse: Vec<[f32; 4]>,
+    pub refined_tss: Vec<(u32, f32)>,
+    pub refined_tes: Vec<(u32, f32)>,
+    pub refined_split: Vec<(u32, f32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NascentTu {
+    pub chrom_id: usize,
+    pub start: u32,
+    pub end: u32,
+    pub strand: Strand,
+    pub tu_class: TuClass,
+    pub nascent_rate: f32,
+    pub pause_index: f32,
+    pub ttz_end: Option<u32>,
+    pub conf: f32,
+    pub paired_gene_id: Option<String>,
+    pub per_sample_rate: Vec<f32>,
+    pub per_sample_prob: Vec<f32>,
+    pub samples_active: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryOutput {
+    pub plus: Option<BoundaryStrandPreds>,
+    pub minus: Option<BoundaryStrandPreds>,
+    pub nascent_tus: Vec<NascentTu>,
+    pub split_points_plus: Vec<u32>,
+    pub split_points_minus: Vec<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// Guide Annotation, Cohort Splice Graph, Flow, & Scorer Contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideTranscript {
+    pub chrom_id: usize,
+    pub start: u32,
+    pub end: u32,
+    pub strand: Strand,
+    pub reference_id: String,
+    pub ref_gene_name: String,
+    pub exons: Vec<(u32, u32)>,
+    pub introns: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExonNode {
+    pub id: usize,
+    pub start: u32,
+    pub end: u32,
+    pub is_tss_candidate: bool,
+    pub is_tes_candidate: bool,
+    pub p_tss: f32,
+    pub p_tes: f32,
+    pub cov_per_sample: Vec<f32>,
+    pub cov_cv_per_sample: Vec<f32>,
+    pub adj_intron_cov_per_sample: Vec<f32>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EdgeKind {
+    Contiguous,
+    Splice,
+    RetainedIntron,
+    SourceToExon,
+    ExonToSink,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub id: usize,
+    pub from: usize,
+    pub to: usize,
+    pub kind: EdgeKind,
+    pub cov_per_sample: Vec<f32>,
+    pub eff_len: f32,
+    pub overhang_entropy: f32,
+    pub junc_canonical_logodds: f32,
+    pub junc_active_sample_frac: f32,
+    pub junc_support: f32,
+    pub junc_phasing_ratio: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhasedSubpath {
+    pub edge_seq: SmallVec<[usize; 6]>,
+    pub counts_per_sample: Vec<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpliceGraph {
+    pub chrom_id: usize,
+    pub start: u32,
+    pub end: u32,
+    pub strand: Strand,
+    pub source_node: usize,
+    pub sink_node: usize,
+    pub exons: Vec<ExonNode>,
+    pub edges: Vec<GraphEdge>,
+    pub phased_subpaths: Vec<PhasedSubpath>,
+    pub guide_transcripts: Vec<GuideTranscript>,
+    pub has_nascent_locus: bool,
+    pub locus_bg_per_sample: Vec<f32>,
+    pub nascent_rate_locus: f32,
+    pub pause_index_locus: f32,
+    pub ttz_end_locus: Option<u32>,
+    pub tss_pause_dist_locus: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CandidateTranscript {
+    pub chrom_id: usize,
+    pub start: u32,
+    pub end: u32,
+    pub strand: Strand,
+    pub exons: Vec<(u32, u32)>,
+    pub introns: Vec<(u32, u32)>,
+    pub weights_per_sample: Vec<f32>,
+    pub present_prob_per_sample: Vec<f32>,
+    pub samples_active: usize,
+    pub delta_mdl_on_removal: f32,
+    pub p_tss: f32,
+    pub p_tes: f32,
+    pub alt_tss: Vec<u32>,
+    pub alt_tes: Vec<u32>,
+    pub is_guide_seeded: bool,
+    pub reference_id: Option<String>,
+    pub ref_gene_name: Option<String>,
+    pub nascent_matched: bool,
+    pub nascent_rate: f32,
+    pub pause_index: f32,
+    pub ttz_end: Option<u32>,
+    pub tss_support: TssSupport,
+    pub nascent_tss: Option<u32>,
+    pub token_features: Vec<[f32; PATH_TOKEN_DIM]>,
+    pub global_features: [f32; PATH_GLOBAL_DIM],
+    pub locus_bg_ratio: f32,
+    pub cov_mean: f32,
+    pub fpkm: f32,
+    pub tpm_mean: f32,
+    pub tpm_per_sample: Vec<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScoredTranscript {
+    pub candidate: CandidateTranscript,
+    pub raw_logit: f32,
+    pub adj_logit: f32,
+    pub conf: f32,
+    pub passed_cutoff: bool,
+    pub gene_id: String,
+    pub transcript_id: String,
+}

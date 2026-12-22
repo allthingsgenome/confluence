@@ -1,0 +1,1110 @@
+"""Exact Python mirrors of BoundaryNet 16-ch features, PathScorerNet (12+29) features,
+and strict anti-leakage chromosome/cell-line splits matching src/boundary/features.rs and src/score/features.rs.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Anti-Leakage Splits
+# ---------------------------------------------------------------------------
+
+TRAIN_CHROMS = frozenset(
+    {f"chr{i}" for i in range(2, 8)}
+    | {"chr9", "chr11"}
+    | {f"chr{i}" for i in range(13, 23)}
+)
+VAL_CHROMS = frozenset({"chr8", "chr12"})
+TEST_CHROMS = frozenset({"chr1", "chr10", "chrX"})
+EXCLUDED_SPECIES_CHROMS = frozenset({"chr2L", "chr2R", "chr3L", "chr3R"})
+EXCLUDED_CELL_LINES = frozenset(
+    {
+        "GM12878",
+        "HepG2",
+        "MCF-7",
+        "IMR-90",
+        "H1-hESC",
+        "SK-N-SH",
+        "heart",
+        "liver",
+        "frontal_cortex",
+        "brain_cortex",
+    }
+)
+EXCLUDED_SOURCE_TOKENS = frozenset({"hetero_panel", "mouse", "drosophila"})
+
+ANTI_LEAKAGE_SPLITS = {
+    "train_chroms": TRAIN_CHROMS,
+    "val_chroms": VAL_CHROMS,
+    "test_chroms": TEST_CHROMS,
+    "excluded_species_chroms": EXCLUDED_SPECIES_CHROMS,
+    "excluded_cell_lines": EXCLUDED_CELL_LINES,
+}
+
+# Constants matching src/types.rs & src/boundary/features.rs & src/score/features.rs
+NUM_BOUNDARY_CHANNELS = 16
+COARSE_BIN_SIZE = 10
+FINE_HALF_WINDOW = 256
+FINE_WINDOW_LEN = 513
+PAUSE_NEAR_BP = 100
+PAUSE_FAR_BP = 2000
+TERM_HALF_BP = 1000
+CONTRAST_EPS = 0.05
+
+PATH_TOKEN_DIM = 12
+PATH_GLOBAL_BASE_DIM = 22
+PATH_GLOBAL_DIM = 29
+INTRON_CONTRAST_EPS = 0.05
+MAX_TTZ_DOWNSTREAM_DIST = 100_000
+MAX_TSS_PAUSE_DIST = 1000.0
+TOTAL_RNA_PRE_MRNA_MIN = 0.08
+TTZ_CLEAVAGE_SUPPORT_DIST_BP = 500
+
+TOP_POLYA_VARIANTS = (
+    "TATAAA",
+    "AGTAAA",
+    "AAGAAA",
+    "AATATA",
+    "AATACA",
+    "CATAAA",
+    "GATAAA",
+    "AATGAA",
+    "TTTAAA",
+    "ACTAAA",
+    "AATAGA",
+)
+
+_COMPLEMENT = str.maketrans("ACGTacgt", "TGCAtgca")
+
+
+def normalize_chrom_name(chrom: str) -> str:
+    c = chrom.strip()
+    if not c.startswith("chr"):
+        if c in {str(i) for i in range(1, 23)} | {"X", "Y", "M", "MT", "2L", "2R", "3L", "3R"}:
+            return f"chr{c}"
+    return c
+
+
+def assert_not_test_chrom(chrom: str, context: str = "shard") -> str:
+    """Hard assertion refusing held-out test chromosomes & excluded species contigs in train/val shards."""
+    norm = normalize_chrom_name(chrom)
+    if norm in TEST_CHROMS:
+        raise AssertionError(
+            f"ANTI-LEAKAGE VIOLATION: refused test chromosome '{chrom}' ('{norm}') in {context}"
+        )
+    if norm in EXCLUDED_SPECIES_CHROMS:
+        raise AssertionError(
+            f"ANTI-LEAKAGE VIOLATION: refused non-human species chromosome '{chrom}' ('{norm}') in {context}"
+        )
+    return norm
+
+
+def classify_chrom_split(chrom: str, *, allow_synthetic_prefix: bool = False) -> Optional[str]:
+    """Return 'train', 'val', or raise on TEST_CHROMS / species contigs. Returns None for unmapped contigs."""
+    norm = assert_not_test_chrom(chrom, context="classify_chrom_split")
+    if norm in TRAIN_CHROMS:
+        return "train"
+    if norm in VAL_CHROMS:
+        return "val"
+    if allow_synthetic_prefix and norm.startswith("sim_"):
+        # Deterministic split for synthetic contigs if explicitly enabled
+        return "val" if norm.endswith("_val") else "train"
+    return None
+
+
+def _compact_token(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def assert_allowed_cell_line(cell_line: Optional[str], context: str = "train/val") -> None:
+    if not cell_line:
+        return
+    key = cell_line.strip().lower()
+    compact = _compact_token(cell_line)
+    for excl_canon in EXCLUDED_CELL_LINES:
+        excl_low = excl_canon.lower()
+        excl_compact = _compact_token(excl_canon)
+        if excl_low in key or (excl_compact and excl_compact in compact):
+            raise AssertionError(
+                f"ANTI-LEAKAGE VIOLATION: excluded cell line '{excl_canon}' ('{cell_line}') in {context}"
+            )
+    for tok in EXCLUDED_SOURCE_TOKENS:
+        if tok in key or _compact_token(tok) in compact:
+            raise AssertionError(
+                f"ANTI-LEAKAGE VIOLATION: excluded benchmark cohort '{tok}' ('{cell_line}') in {context}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# BoundaryNet 16-Channel Features (mirrors src/boundary/features.rs)
+# ---------------------------------------------------------------------------
+
+
+def reverse_features_time_axis(feats: np.ndarray) -> np.ndarray:
+    """Reverse spatial/time axis of `[16, L]` so Minus strand enters BoundaryNet 5'->3'."""
+    if feats.ndim != 2 or feats.shape[0] != NUM_BOUNDARY_CHANNELS:
+        raise ValueError(f"Expected shape (16, L), got {feats.shape}")
+    if feats.shape[1] == 0:
+        return feats.copy()
+    return np.ascontiguousarray(feats[:, ::-1], dtype=np.float32)
+
+
+def compute_nascent_contrasts(
+    ext_mean_norm: np.ndarray,
+    offset: int,
+    length: int,
+    bp_per_step: int,
+    strand: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact mirror of `compute_nascent_contrasts` in src/boundary/features.rs."""
+    ext = np.asarray(ext_mean_norm, dtype=np.float64)
+    ext_len = int(ext.shape[0])
+    if length == 0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+
+    is_minus = strand in ("-", "Minus", "minus")
+    ordered = ext[::-1] if is_minus else ext
+    pref = np.empty(ext_len + 1, dtype=np.float64)
+    pref[0] = 0.0
+    np.cumsum(ordered, out=pref[1:])
+
+    w_100 = max(1, PAUSE_NEAR_BP // bp_per_step)
+    w_2000 = max(2, PAUSE_FAR_BP // bp_per_step)
+    w_1000 = max(1, TERM_HALF_BP // bp_per_step)
+
+    def mean_win(a: int, b: int) -> float:
+        width = float(b - a)
+        if width <= 0.0:
+            return 0.0
+        ca = max(0, min(ext_len, a))
+        cb = max(0, min(ext_len, b))
+        if cb <= ca:
+            return 0.0
+        return float(pref[cb] - pref[ca]) / width
+
+    pause_out = np.zeros(length, dtype=np.float32)
+    term_out = np.zeros(length, dtype=np.float32)
+    for i in range(length):
+        x = (ext_len - 1 - (offset + i)) if is_minus else (offset + i)
+        near_m = mean_win(x, x + w_100)
+        far_m = mean_win(x + w_100, x + w_2000)
+        pause_out[i] = np.float32(math.log((near_m + CONTRAST_EPS) / (far_m + CONTRAST_EPS)))
+
+        up_m = mean_win(x - w_1000, x)
+        dn_m = mean_win(x, x + w_1000)
+        term_out[i] = np.float32(math.log((up_m + CONTRAST_EPS) / (dn_m + CONTRAST_EPS)))
+
+    return pause_out, term_out
+
+
+def extract_boundary_coarse_features(
+    *,
+    n_bins: int,
+    strand: str,
+    rna_sense_cov_bins: Optional[np.ndarray] = None,  # [N, n_bins] bin-mean raw cov
+    rna_anti_cov_bins: Optional[np.ndarray] = None,   # [N, n_bins] bin-mean raw cov
+    rna_starts_5p_bins: Optional[np.ndarray] = None,  # [N, n_bins] bin-sum raw counts
+    rna_ends_3p_bins: Optional[np.ndarray] = None,    # [N, n_bins] bin-sum raw counts
+    rna_donors_bins: Optional[np.ndarray] = None,     # [N, n_bins] bin-sum raw weights
+    rna_acceptors_bins: Optional[np.ndarray] = None,  # [N, n_bins] bin-sum raw weights
+    rna_norms: Optional[Sequence[float]] = None,      # [N]
+    rna_mu_bgs: Optional[Sequence[float]] = None,     # [N]
+    nasc_sense_ext_bins: Optional[np.ndarray] = None, # [M, ext_bins]
+    nasc_anti_bins: Optional[np.ndarray] = None,      # [M, n_bins]
+    nasc_ext_offset: int = 0,
+    nasc_norms: Optional[Sequence[float]] = None,     # [M]
+    has_nascent: bool = False,
+    is_single_nt_proseq: bool = False,
+    canonical_5p_to_3p: bool = False,
+) -> np.ndarray:
+    """Compute exact 16-channel coarse 10-bp BoundaryNet features `[16, n_bins]`.
+
+    If `canonical_5p_to_3p=True` and `strand == '-'`, reverses the time axis at the end
+    to match the canonical 5'->3' orientation fed into `BoundaryNet`.
+    """
+    if n_bins == 0:
+        return np.zeros((NUM_BOUNDARY_CHANNELS, 0), dtype=np.float32)
+
+    feats = np.zeros((NUM_BOUNDARY_CHANNELS, n_bins), dtype=np.float32)
+
+    # RNA channels 0..7 + 13
+    n_rna = 0 if rna_sense_cov_bins is None else int(rna_sense_cov_bins.shape[0])
+    if n_rna > 0:
+        norms = np.asarray(
+            [max(1.0, float(v)) for v in (rna_norms if rna_norms is not None else [1.0] * n_rna)],
+            dtype=np.float64,
+        )[:, None]
+        mu_bgs = np.asarray(
+            [max(0.0, float(v)) for v in (rna_mu_bgs if rna_mu_bgs is not None else [0.05] * n_rna)],
+            dtype=np.float64,
+        )[:, None]
+
+        sense = np.asarray(rna_sense_cov_bins, dtype=np.float64)
+        anti = (
+            np.asarray(rna_anti_cov_bins, dtype=np.float64)
+            if rna_anti_cov_bins is not None
+            else np.zeros_like(sense)
+        )
+        s5p = (
+            np.asarray(rna_starts_5p_bins, dtype=np.float64)
+            if rna_starts_5p_bins is not None
+            else np.zeros_like(sense)
+        )
+        e3p = (
+            np.asarray(rna_ends_3p_bins, dtype=np.float64)
+            if rna_ends_3p_bins is not None
+            else np.zeros_like(sense)
+        )
+        don = (
+            np.asarray(rna_donors_bins, dtype=np.float64)
+            if rna_donors_bins is not None
+            else np.zeros_like(sense)
+        )
+        acc = (
+            np.asarray(rna_acceptors_bins, dtype=np.float64)
+            if rna_acceptors_bins is not None
+            else np.zeros_like(sense)
+        )
+
+        norm_sense = sense / norms
+        active_thresh = np.maximum(2.0 * mu_bgs, 0.5)
+
+        feats[0] = np.log1p(np.mean(norm_sense, axis=0)).astype(np.float32)
+        feats[1] = np.log1p(np.max(norm_sense, axis=0)).astype(np.float32)
+        feats[2] = np.log1p(np.mean(anti / norms, axis=0)).astype(np.float32)
+        feats[3] = np.log1p(np.mean(s5p / norms, axis=0)).astype(np.float32)
+        feats[4] = np.log1p(np.mean(e3p / norms, axis=0)).astype(np.float32)
+        feats[5] = np.log1p(np.mean(don / norms, axis=0)).astype(np.float32)
+        feats[6] = np.log1p(np.mean(acc / norms, axis=0)).astype(np.float32)
+        feats[7] = np.mean(sense > active_thresh, axis=0).astype(np.float32)
+        feats[13] = 1.0
+
+    # Nascent channels 8..12 + 14..15
+    n_nasc = 0 if nasc_sense_ext_bins is None else int(nasc_sense_ext_bins.shape[0])
+    if has_nascent and n_nasc > 0:
+        nnorms = np.asarray(
+            [max(1e-3, float(v)) for v in (nasc_norms if nasc_norms is not None else [1.0] * n_nasc)],
+            dtype=np.float64,
+        )[:, None]
+        nsense_ext = np.asarray(nasc_sense_ext_bins, dtype=np.float64) / nnorms
+        mean_sense_ext = np.mean(nsense_ext, axis=0)
+        win_sense = nsense_ext[:, nasc_ext_offset : nasc_ext_offset + n_bins]
+        nanti = (
+            np.asarray(nasc_anti_bins, dtype=np.float64) / nnorms
+            if nasc_anti_bins is not None
+            else np.zeros((n_nasc, n_bins), dtype=np.float64)
+        )
+
+        pause_c, term_c = compute_nascent_contrasts(
+            mean_sense_ext, nasc_ext_offset, n_bins, COARSE_BIN_SIZE, strand
+        )
+
+        feats[8] = np.log1p(mean_sense_ext[nasc_ext_offset : nasc_ext_offset + n_bins]).astype(np.float32)
+        feats[9] = np.log1p(np.max(win_sense, axis=0)).astype(np.float32)
+        feats[10] = np.log1p(np.mean(nanti, axis=0)).astype(np.float32)
+        feats[11] = pause_c
+        feats[12] = term_c
+        feats[14] = 1.0
+        feats[15] = 1.0 if is_single_nt_proseq else 0.0
+
+    if canonical_5p_to_3p and strand in ("-", "Minus", "minus"):
+        return reverse_features_time_axis(feats)
+    return feats
+
+
+def extract_boundary_fine_features(
+    *,
+    win_len: int = FINE_WINDOW_LEN,
+    strand: str,
+    rna_sense_cov_1bp: Optional[np.ndarray] = None,  # [N, win_len]
+    rna_anti_cov_1bp: Optional[np.ndarray] = None,   # [N, win_len]
+    rna_starts_5p_1bp: Optional[np.ndarray] = None,  # [N, win_len]
+    rna_ends_3p_1bp: Optional[np.ndarray] = None,    # [N, win_len]
+    rna_donors_1bp: Optional[np.ndarray] = None,     # [N, win_len]
+    rna_acceptors_1bp: Optional[np.ndarray] = None,  # [N, win_len]
+    rna_norms: Optional[Sequence[float]] = None,
+    rna_mu_bgs: Optional[Sequence[float]] = None,
+    nasc_sense_ext_1bp: Optional[np.ndarray] = None, # [M, ext_len]
+    nasc_anti_1bp: Optional[np.ndarray] = None,      # [M, win_len]
+    nasc_ext_offset: int = 0,
+    nasc_norms: Optional[Sequence[float]] = None,
+    has_nascent: bool = False,
+    is_single_nt_proseq: bool = False,
+    canonical_5p_to_3p: bool = False,
+) -> np.ndarray:
+    """Compute exact 16-channel fine 1-bp BoundaryNet features `[16, 513]`."""
+    feats = np.zeros((NUM_BOUNDARY_CHANNELS, win_len), dtype=np.float32)
+
+    n_rna = 0 if rna_sense_cov_1bp is None else int(rna_sense_cov_1bp.shape[0])
+    if n_rna > 0:
+        norms = np.asarray(
+            [max(1.0, float(v)) for v in (rna_norms if rna_norms is not None else [1.0] * n_rna)],
+            dtype=np.float64,
+        )[:, None]
+        mu_bgs = np.asarray(
+            [max(0.0, float(v)) for v in (rna_mu_bgs if rna_mu_bgs is not None else [0.05] * n_rna)],
+            dtype=np.float64,
+        )[:, None]
+
+        sense = np.asarray(rna_sense_cov_1bp, dtype=np.float64)
+        anti = (
+            np.asarray(rna_anti_cov_1bp, dtype=np.float64)
+            if rna_anti_cov_1bp is not None
+            else np.zeros_like(sense)
+        )
+        s5p = (
+            np.asarray(rna_starts_5p_1bp, dtype=np.float64)
+            if rna_starts_5p_1bp is not None
+            else np.zeros_like(sense)
+        )
+        e3p = (
+            np.asarray(rna_ends_3p_1bp, dtype=np.float64)
+            if rna_ends_3p_1bp is not None
+            else np.zeros_like(sense)
+        )
+        don = (
+            np.asarray(rna_donors_1bp, dtype=np.float64)
+            if rna_donors_1bp is not None
+            else np.zeros_like(sense)
+        )
+        acc = (
+            np.asarray(rna_acceptors_1bp, dtype=np.float64)
+            if rna_acceptors_1bp is not None
+            else np.zeros_like(sense)
+        )
+
+        norm_sense = sense / norms
+        active_thresh = np.maximum(2.0 * mu_bgs, 0.5)
+
+        feats[0] = np.log1p(np.mean(norm_sense, axis=0)).astype(np.float32)
+        feats[1] = np.log1p(np.max(norm_sense, axis=0)).astype(np.float32)
+        feats[2] = np.log1p(np.mean(anti / norms, axis=0)).astype(np.float32)
+        feats[3] = np.log1p(np.mean(s5p / norms, axis=0)).astype(np.float32)
+        feats[4] = np.log1p(np.mean(e3p / norms, axis=0)).astype(np.float32)
+        feats[5] = np.log1p(np.mean(don / norms, axis=0)).astype(np.float32)
+        feats[6] = np.log1p(np.mean(acc / norms, axis=0)).astype(np.float32)
+        feats[7] = np.mean(sense > active_thresh, axis=0).astype(np.float32)
+        feats[13] = 1.0
+
+    n_nasc = 0 if nasc_sense_ext_1bp is None else int(nasc_sense_ext_1bp.shape[0])
+    if has_nascent and n_nasc > 0:
+        nnorms = np.asarray(
+            [max(1e-3, float(v)) for v in (nasc_norms if nasc_norms is not None else [1.0] * n_nasc)],
+            dtype=np.float64,
+        )[:, None]
+        nsense_ext = np.asarray(nasc_sense_ext_1bp, dtype=np.float64) / nnorms
+        mean_sense_ext = np.mean(nsense_ext, axis=0)
+        win_sense = nsense_ext[:, nasc_ext_offset : nasc_ext_offset + win_len]
+        nanti = (
+            np.asarray(nasc_anti_1bp, dtype=np.float64) / nnorms
+            if nasc_anti_1bp is not None
+            else np.zeros((n_nasc, win_len), dtype=np.float64)
+        )
+
+        pause_c, term_c = compute_nascent_contrasts(
+            mean_sense_ext, nasc_ext_offset, win_len, 1, strand
+        )
+
+        feats[8] = np.log1p(mean_sense_ext[nasc_ext_offset : nasc_ext_offset + win_len]).astype(np.float32)
+        feats[9] = np.log1p(np.max(win_sense, axis=0)).astype(np.float32)
+        feats[10] = np.log1p(np.mean(nanti, axis=0)).astype(np.float32)
+        feats[11] = pause_c
+        feats[12] = term_c
+        feats[14] = 1.0
+        feats[15] = 1.0 if is_single_nt_proseq else 0.0
+
+    if canonical_5p_to_3p and strand in ("-", "Minus", "minus"):
+        return reverse_features_time_axis(feats)
+    return feats
+
+
+# ---------------------------------------------------------------------------
+# FASTA Priors & PathScorerNet 12 + 29 Features (mirrors src/score/features.rs)
+# ---------------------------------------------------------------------------
+
+
+def _revcomp(seq: str) -> str:
+    return seq.translate(_COMPLEMENT)[::-1]
+
+
+def _score_dinuc_pair(d: str, a: str) -> float:
+    pair = (d, a)
+    if pair == ("GT", "AG"):
+        return 2.5
+    if pair == ("GC", "AG"):
+        return 1.0
+    if pair == ("AT", "AC"):
+        return 0.5
+    return -3.5
+
+
+def fasta_splice_dinuc_logodds(
+    seq_provider, chrom: str, donor: int, acceptor: int, strand: str
+) -> float:
+    if seq_provider is None or acceptor < donor + 4:
+        return 0.0
+    left = seq_provider(chrom, donor, donor + 2)
+    right = seq_provider(chrom, acceptor - 2, acceptor)
+    if not left or not right or len(left) != 2 or len(right) != 2:
+        return 0.0
+    left_u = left.upper()
+    right_u = right.upper()
+    if any(b not in "ACGT" for b in left_u + right_u):
+        return 0.0
+
+    if strand in ("+", "Plus", "plus"):
+        return _score_dinuc_pair(left_u, right_u)
+    if strand in ("-", "Minus", "minus"):
+        d = _revcomp(right_u)
+        a = _revcomp(left_u)
+        return _score_dinuc_pair(d, a)
+    p_plus = _score_dinuc_pair(left_u, right_u)
+    p_minus = _score_dinuc_pair(_revcomp(right_u), _revcomp(left_u))
+    return max(p_plus, p_minus)
+
+
+def fasta_polya_logodds(
+    seq_provider, chrom: str, start: int, end: int, strand: str
+) -> float:
+    if seq_provider is None:
+        return 0.0
+    if strand in ("+", "Plus", "plus"):
+        ws = max(0, end - 40)
+        we = max(0, end - 10)
+        if we <= ws + 5:
+            return 0.0
+        sense = seq_provider(chrom, ws, we)
+    elif strand in ("-", "Minus", "minus"):
+        ws = start + 10
+        we = start + 40
+        if we <= ws + 5:
+            return 0.0
+        raw = seq_provider(chrom, ws, we)
+        sense = _revcomp(raw) if raw else ""
+    else:
+        return 0.0
+
+    if not sense or len(sense) < 6:
+        return 0.0
+    sense = sense.upper()
+    best = 0.0
+    for i in range(len(sense) - 5):
+        hexamer = sense[i : i + 6]
+        if hexamer == "AATAAA":
+            return 2.2
+        if hexamer == "ATTAAA":
+            best = max(best, 1.6)
+        elif hexamer in TOP_POLYA_VARIANTS:
+            best = max(best, 0.8)
+    return best
+
+
+def fasta_atract_penalty(
+    seq_provider,
+    chrom: str,
+    start: int,
+    end: int,
+    strand: str,
+    polya_logodds: float,
+    suppress_atract: bool = False,
+) -> float:
+    if seq_provider is None or polya_logodds > 0.0 or suppress_atract:
+        return 0.0
+    if strand in ("+", "Plus", "plus"):
+        sense = seq_provider(chrom, end, end + 25)
+    elif strand in ("-", "Minus", "minus"):
+        ws = max(0, start - 25)
+        we = start
+        if we <= ws:
+            return 0.0
+        raw = seq_provider(chrom, ws, we)
+        sense = _revcomp(raw) if raw else ""
+    else:
+        return 0.0
+
+    if not sense:
+        return 0.0
+    sense = sense.upper()
+    for i in range(max(0, len(sense) - 7)):
+        if sense[i : i + 8].count("A") >= 6:
+            return -4.0
+    for i in range(max(0, len(sense) - 17)):
+        if sense[i : i + 18].count("A") >= 12:
+            return -4.0
+    return 0.0
+
+
+def pearson_corr(a: Sequence[float], b: Sequence[float]) -> float:
+    n = len(a)
+    if n < 2 or len(b) != n:
+        return 1.0
+    va = np.asarray(a, dtype=np.float64)
+    vb = np.asarray(b, dtype=np.float64)
+    da = va - np.mean(va)
+    db = vb - np.mean(vb)
+    da2 = float(np.sum(da * da))
+    db2 = float(np.sum(db * db))
+    if da2 <= 1e-12 and db2 <= 1e-12:
+        return 1.0
+    if da2 <= 1e-12 or db2 <= 1e-12:
+        return 0.0
+    r = float(np.sum(da * db)) / math.sqrt(da2 * db2)
+    return float(max(-1.0, min(1.0, r)))
+
+
+def gini_coefficient(vals: Sequence[float]) -> float:
+    n = len(vals)
+    if n <= 1:
+        return 0.0
+    s = np.sort(np.maximum(0.0, np.asarray(vals, dtype=np.float64)))
+    total = float(np.sum(s))
+    if total <= 1e-12:
+        return 0.0
+    idx = np.arange(1, n + 1, dtype=np.float64)
+    weighted = float(np.sum((2.0 * idx - float(n) - 1.0) * s))
+    return float(max(0.0, min(1.0, weighted / (float(n) * total))))
+
+
+def _has_total_rna_support(
+    n_rna: int,
+    weights_per_sample: Sequence[float],
+    present_prob_per_sample: Sequence[float],
+    rna_norms: Sequence[float],
+    rna_pre_mrna_ratios: Optional[Sequence[float]],
+) -> bool:
+    if n_rna == 0 or rna_pre_mrna_ratios is None or len(rna_pre_mrna_ratios) == 0:
+        return False
+    has_prob_active = any(
+        (float(present_prob_per_sample[s]) if s < len(present_prob_per_sample) else 0.0) >= 0.5
+        for s in range(n_rna)
+    )
+    total_norm = 0.0
+    all_norm = 0.0
+    for s in range(n_rna):
+        w = float(weights_per_sample[s]) if s < len(weights_per_sample) else 0.0
+        p = float(present_prob_per_sample[s]) if s < len(present_prob_per_sample) else 0.0
+        use_sample = (p >= 0.5) if has_prob_active else (w > 0.0)
+        if not use_sample or not np.isfinite(w) or w <= 0.0:
+            continue
+        norm = max(float(rna_norms[s]) if s < len(rna_norms) else 1.0, 1e-3)
+        nw = w / norm
+        all_norm += nw
+        ratio = float(rna_pre_mrna_ratios[s]) if s < len(rna_pre_mrna_ratios) else 0.0
+        if ratio >= TOTAL_RNA_PRE_MRNA_MIN:
+            total_norm += nw
+    if all_norm > 0.0:
+        return total_norm >= 0.5 * all_norm
+    return all(
+        (float(rna_pre_mrna_ratios[s]) if s < len(rna_pre_mrna_ratios) else 0.0)
+        >= TOTAL_RNA_PRE_MRNA_MIN
+        for s in range(n_rna)
+    )
+
+
+def _has_ttz_cleavage_support(
+    has_nascent_locus: bool,
+    nascent_matched: Optional[bool],
+    ttz_end: Optional[int],
+    tx_start: int,
+    tx_end: int,
+    strand: str,
+) -> bool:
+    if not (bool(has_nascent_locus) or bool(nascent_matched)) or ttz_end is None:
+        return False
+    ttz = int(ttz_end)
+    if strand in ("+", "Plus", "plus"):
+        return tx_end <= ttz <= tx_end + TTZ_CLEAVAGE_SUPPORT_DIST_BP
+    if strand in ("-", "Minus", "minus"):
+        return ttz <= tx_start and (tx_start - ttz) <= TTZ_CLEAVAGE_SUPPORT_DIST_BP
+    return False
+
+
+def extract_path_scorer_features(
+    *,
+    chrom: str,
+    strand: str,
+    exons: Sequence[Tuple[int, int]],
+    exon_cov: np.ndarray,                 # [K, N]
+    exon_cov_cv: np.ndarray,              # [K, N]
+    exon_adj_intron_cov: np.ndarray,      # [K, N]
+    junc_supports: Sequence[float],       # [K-1]
+    junc_overhang_entropies: Sequence[float], # [K-1]
+    junc_phasing_ratios: Sequence[float], # [K-1]
+    junc_active_sample_fracs: Sequence[float], # [K-1]
+    weights_per_sample: Sequence[float],  # [N]
+    present_prob_per_sample: Sequence[float], # [N]
+    tpm_per_sample: Optional[Sequence[float]], # [N]
+    rna_norms: Sequence[float],           # [N]
+    locus_bg_per_sample: Sequence[float], # [N]
+    delta_mdl_on_removal: float,
+    p_tss: float,
+    p_tes: float,
+    has_nascent_locus: bool,
+    nascent_rate: float = 0.0,
+    pause_index: float = 0.0,
+    ttz_end: Optional[int] = None,
+    locus_end: Optional[int] = None,
+    locus_start: Optional[int] = None,
+    tss_pause_dist: Optional[float] = None,
+    is_guide_seeded: bool = False,
+    seq_provider=None,
+    junc_canonical_logodds_override: Optional[Sequence[float]] = None,
+    polya_logodds_override: Optional[float] = None,
+    atract_penalty_override: Optional[float] = None,
+    has_fasta_override: Optional[bool] = None,
+    rna_pre_mrna_ratios: Optional[Sequence[float]] = None,
+    nascent_matched: Optional[bool] = None,
+    rna_mu_bgs: Optional[Sequence[float]] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact Python mirror of src/score/features.rs::populate_path_features.
+
+    Returns `(tokens [K, 12], global_feats [29])` as `float32`.
+    """
+    k = len(exons)
+    n_rna = len(rna_norms)
+    if k == 0:
+        return np.zeros((0, PATH_TOKEN_DIM), dtype=np.float32), np.zeros(
+            PATH_GLOBAL_DIM, dtype=np.float32
+        )
+
+    tx_start = exons[0][0]
+    tx_end = exons[-1][1]
+    norms = [max(1.0, float(v)) for v in rna_norms]
+
+    active_samples = [
+        s for s in range(n_rna) if (present_prob_per_sample[s] if s < len(present_prob_per_sample) else 0.0) >= 0.5
+    ]
+    if not active_samples:
+        active_samples = [
+            s for s in range(n_rna) if (weights_per_sample[s] if s < len(weights_per_sample) else 0.0) > 0.0
+        ]
+
+    tokens = np.zeros((k, PATH_TOKEN_DIM), dtype=np.float32)
+    mean_active_norm_exon_covs: List[float] = []
+    phased_junc_count = 0
+
+    has_fasta = bool(seq_provider is not None) if has_fasta_override is None else bool(has_fasta_override)
+
+    for ei in range(k):
+        es, ee = exons[ei]
+        exon_len = float(max(0, ee - es))
+
+        if not active_samples or n_rna == 0:
+            mean_norm_cov = 0.0
+            mean_cv = 0.0
+            mean_contrast = 0.0
+        else:
+            m = float(len(active_samples))
+            sum_norm_cov = 0.0
+            sum_cv = 0.0
+            sum_contrast = 0.0
+            for s in active_samples:
+                ns = norms[s]
+                ncov = max(0.0, float(exon_cov[ei, s])) / ns
+                sum_norm_cov += ncov
+                sum_cv += max(0.0, float(exon_cov_cv[ei, s])) if exon_len > 1.0 else 0.0
+                bg_raw = float(locus_bg_per_sample[s]) if k == 1 else max(0.0, float(exon_adj_intron_cov[ei, s]))
+                norm_bg = max(0.0, bg_raw) / ns
+                if rna_mu_bgs is not None and s < len(rna_mu_bgs):
+                    mu_bg = max(0.0, float(rna_mu_bgs[s]))
+                    eps = max(0.005, min(0.05, (2.0 * mu_bg) / max(1.0, ns)))
+                else:
+                    eps = INTRON_CONTRAST_EPS
+                sum_contrast += ncov / (norm_bg + eps)
+            mean_norm_cov = sum_norm_cov / m
+            mean_cv = sum_cv / m
+            mean_contrast = sum_contrast / m
+
+        mean_active_norm_exon_covs.append(mean_norm_cov)
+
+        is_first = 1.0 if ei == 0 else 0.0
+        is_last = 1.0 if ei + 1 == k else 0.0
+        has_next = 1.0 if ei + 1 < k else 0.0
+
+        if ei + 1 < k:
+            donor = exons[ei][1]
+            acceptor = exons[ei + 1][0]
+            sup = math.log1p(max(0.0, float(junc_supports[ei])))
+            ent = max(0.0, float(junc_overhang_entropies[ei]))
+            phase = max(0.0, min(1.0, float(junc_phasing_ratios[ei])))
+            act_frac = max(0.0, min(1.0, float(junc_active_sample_fracs[ei])))
+            if phase > 0.0:
+                phased_junc_count += 1
+            if junc_canonical_logodds_override is not None:
+                canon_lo = float(junc_canonical_logodds_override[ei])
+            elif seq_provider is not None:
+                canon_lo = fasta_splice_dinuc_logodds(seq_provider, chrom, donor, acceptor, strand)
+            else:
+                canon_lo = 0.0
+        else:
+            sup = ent = canon_lo = phase = act_frac = 0.0
+
+        tokens[ei, 0] = math.log1p(exon_len)
+        tokens[ei, 1] = math.log1p(max(0.0, mean_norm_cov))
+        tokens[ei, 2] = 0.0 if exon_len <= 1.0 else mean_cv
+        tokens[ei, 3] = math.log1p(max(0.0, mean_contrast))
+        tokens[ei, 4] = is_first
+        tokens[ei, 5] = is_last
+        tokens[ei, 6] = has_next
+        tokens[ei, 7] = sup
+        tokens[ei, 8] = ent
+        tokens[ei, 9] = canon_lo
+        tokens[ei, 10] = phase
+        tokens[ei, 11] = act_frac
+
+    g = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
+
+    # 0 & 1: max & second_max sample TPM
+    if tpm_per_sample is not None and len(tpm_per_sample) > 0:
+        tpm_vals = sorted([max(0.0, float(x)) for x in tpm_per_sample if math.isfinite(x)], reverse=True)
+    elif len(weights_per_sample) > 0:
+        tpm_vals = sorted(
+            [(max(0.0, float(weights_per_sample[s])) / norms[s]) * 100.0 for s in range(n_rna)],
+            reverse=True,
+        )
+    else:
+        tpm_vals = []
+
+    max_tpm = tpm_vals[0] if len(tpm_vals) >= 1 else 0.0
+    second_tpm = tpm_vals[1] if len(tpm_vals) >= 2 else 0.0
+    g[0] = math.log1p(max(0.0, max_tpm))
+    g[1] = math.log1p(max(0.0, second_tpm)) if n_rna > 1 else 0.0
+
+    # 2: active_sample_frac
+    prob_active_cnt = sum(
+        1 for s in range(n_rna) if (present_prob_per_sample[s] if s < len(present_prob_per_sample) else 0.0) >= 0.5
+    )
+    g[2] = (prob_active_cnt / float(n_rna)) if n_rna > 0 else 0.0
+
+    # 3: max_single_sample_evidence
+    max_single_ev = 0.0
+    for s in range(n_rna):
+        w_s = max(0.0, float(weights_per_sample[s])) if s < len(weights_per_sample) else 0.0
+        p_s = max(0.0, min(1.0, float(present_prob_per_sample[s]))) if s < len(present_prob_per_sample) else 0.0
+        ev = math.log1p(w_s / norms[s]) * p_s
+        if ev > max_single_ev:
+            max_single_ev = ev
+    g[3] = max_single_ev
+
+    # 4: log1p(median_active_cov)
+    if active_samples:
+        act_covs = [max(0.0, float(weights_per_sample[s])) / norms[s] for s in active_samples]
+        med_cov = float(np.median(act_covs))
+    else:
+        med_cov = 0.0
+    g[4] = math.log1p(max(0.0, med_cov))
+
+    # 5: cross_sample_exon_pearson
+    if k < 2 or len(active_samples) < 2:
+        g[5] = 1.0
+    else:
+        profiles = [
+            [max(0.0, float(exon_cov[ei, s])) / norms[s] for ei in range(k)]
+            for s in active_samples
+        ]
+        sum_r = 0.0
+        pairs = 0
+        for a in range(len(profiles)):
+            for b in range(a + 1, len(profiles)):
+                sum_r += pearson_corr(profiles[a], profiles[b])
+                pairs += 1
+        g[5] = (sum_r / pairs) if pairs > 0 else 1.0
+
+    # 6: log1p(norm_delta_mdl_per_exon)
+    g[6] = math.log1p(max(0.0, -float(delta_mdl_on_removal)) / float(k)) if math.isfinite(delta_mdl_on_removal) else 0.0
+
+    # 7: phased_junc_frac (1.0 if single-exon, 0.5 neutral for 2-exon)
+    if k <= 1:
+        g[7] = 1.0
+    elif k == 2:
+        g[7] = 0.5
+    else:
+        g[7] = float(phased_junc_count) / float(k - 1)
+
+    # 8: exon_cov_gini
+    g[8] = 0.0 if k <= 1 else gini_coefficient(mean_active_norm_exon_covs)
+
+    # 9 & 10: p_tss & p_tes
+    g[9] = max(0.0, min(1.0, float(p_tss))) if math.isfinite(p_tss) else 0.0
+    g[10] = max(0.0, min(1.0, float(p_tes))) if math.isfinite(p_tes) else 0.0
+
+    # 11 & 12: fasta_polya_logodds & fasta_atract_penalty
+    if polya_logodds_override is not None:
+        polya_lo = float(polya_logodds_override)
+    elif seq_provider is not None:
+        polya_lo = fasta_polya_logodds(seq_provider, chrom, tx_start, tx_end, strand)
+    else:
+        polya_lo = 0.0
+
+    suppress_atract = _has_total_rna_support(
+        n_rna, weights_per_sample, present_prob_per_sample, rna_norms, rna_pre_mrna_ratios
+    ) or _has_ttz_cleavage_support(
+        has_nascent_locus, nascent_matched, ttz_end, tx_start, tx_end, strand
+    )
+
+    if atract_penalty_override is not None:
+        atract_pen = float(atract_penalty_override)
+    elif seq_provider is not None:
+        atract_pen = fasta_atract_penalty(
+            seq_provider,
+            chrom,
+            tx_start,
+            tx_end,
+            strand,
+            polya_lo,
+            suppress_atract=suppress_atract,
+        )
+    else:
+        atract_pen = 0.0
+
+    g[11] = polya_lo
+    g[12] = atract_pen
+
+    # 13..17: nascent locus features
+    if has_nascent_locus:
+        g[13] = math.log1p(max(0.0, float(nascent_rate)))
+        g[14] = math.log1p(max(0.0, float(pause_index)))
+        if ttz_end is not None:
+            l_start = tx_start if locus_start is None else locus_start
+            l_end = tx_end if locus_end is None else locus_end
+            if strand in ("+", "Plus", "plus"):
+                ttz_ok = tx_end <= ttz_end <= max(l_end, tx_end) + MAX_TTZ_DOWNSTREAM_DIST
+            elif strand in ("-", "Minus", "minus"):
+                ttz_ok = ttz_end <= tx_start and (tx_start - ttz_end) <= max(0, tx_start - l_start) + MAX_TTZ_DOWNSTREAM_DIST
+            else:
+                ttz_ok = False
+        else:
+            ttz_ok = False
+        g[15] = 1.0 if ttz_ok else 0.0
+        if tss_pause_dist is not None and math.isfinite(tss_pause_dist) and 0.0 <= tss_pause_dist <= MAX_TSS_PAUSE_DIST:
+            g[16] = math.log1p(min(MAX_TSS_PAUSE_DIST, float(tss_pause_dist)))
+        else:
+            g[16] = 0.0
+        g[17] = 1.0
+    else:
+        g[13:18] = 0.0
+
+    # 18..21: modality & metadata indicators
+    g[18] = 1.0 if has_fasta else 0.0
+    g[19] = 1.0 if k <= 1 else 0.0
+    g[20] = 1.0 if n_rna > 1 else 0.0
+    g[21] = 1.0 if is_guide_seeded else 0.0
+
+    # 22..28: default singleton (M=1) sibling-relative locus context features
+    # (overwritten across multi-candidate loci by `populate_locus_relative_features`)
+    cov_proxy = max(0.0, math.expm1(float(g[4])))
+    g[22] = 0.0
+    g[23] = cov_proxy / max(1e-3, cov_proxy)
+    g[24] = 1.0
+    g[25] = 0.0
+    g[26] = 0.0
+    g[27] = 0.0
+    g[28] = math.log1p(1.0)
+
+    return tokens, g
+
+
+def partition_loci_sweepline(
+    candidates: Sequence[Dict[str, Any]],
+) -> Tuple[List[int], List[List[int]]]:
+    """Deterministically group candidates into connected overlapping `(chrom, strand, [start, end))` loci.
+
+    Returns `(locus_id_per_cand, groups)` where `groups[lid]` lists candidate indices in `candidates`.
+    """
+    n = len(candidates)
+    if n == 0:
+        return [], []
+
+    by_cs: Dict[Tuple[str, str], List[int]] = {}
+    for idx, c in enumerate(candidates):
+        by_cs.setdefault((str(c["chrom"]), str(c["strand"])), []).append(idx)
+
+    raw_groups: List[Tuple[Tuple[str, str, int, int], List[int]]] = []
+    for (chrom, strand), idxs in sorted(by_cs.items()):
+        idxs_sorted = sorted(
+            idxs,
+            key=lambda i: (
+                int(candidates[i]["start"]),
+                int(candidates[i]["end"]),
+                tuple(tuple(ex) for ex in candidates[i]["exons"]),
+                i,
+            ),
+        )
+        cur_group: List[int] = []
+        cur_start = 0
+        cur_end = -1
+        for i in idxs_sorted:
+            cs = int(candidates[i]["start"])
+            ce = max(cs + 1, int(candidates[i]["end"]))
+            if not cur_group:
+                cur_group = [i]
+                cur_start = cs
+                cur_end = ce
+            elif cs < cur_end:
+                cur_group.append(i)
+                if ce > cur_end:
+                    cur_end = ce
+            else:
+                raw_groups.append(((chrom, strand, cur_start, cur_end), cur_group))
+                cur_group = [i]
+                cur_start = cs
+                cur_end = ce
+        if cur_group:
+            raw_groups.append(((chrom, strand, cur_start, cur_end), cur_group))
+
+    raw_groups.sort(key=lambda item: item[0])
+    locus_ids = [0] * n
+    groups: List[List[int]] = []
+    for lid, (_key, grp) in enumerate(raw_groups):
+        groups.append(grp)
+        for idx in grp:
+            locus_ids[idx] = lid
+    return locus_ids, groups
+
+
+def is_contiguous_intron_subchain(
+    short_introns: Sequence[Tuple[int, int]],
+    long_introns: Sequence[Tuple[int, int]],
+) -> bool:
+    """Return True iff `short_introns` is a strict contiguous slice of `long_introns`."""
+    ls = len(short_introns)
+    ll = len(long_introns)
+    if ls == 0 or ls >= ll:
+        return False
+    for off in range(ll - ls + 1):
+        match = True
+        for j in range(ls):
+            if (
+                int(long_introns[off + j][0]) != int(short_introns[j][0])
+                or int(long_introns[off + j][1]) != int(short_introns[j][1])
+            ):
+                match = False
+                break
+        if match:
+            return True
+    return False
+
+
+def populate_locus_relative_features(
+    locus_items: Sequence[Dict[str, Any]],
+) -> None:
+    """Populate `global_feats[22..28]` in-place for all candidates sharing a locus.
+
+    Pure function of `g[0..21]` and candidate `exons` / `introns` (zero external inputs).
+    Each item in `locus_items` must contain `"global_feats"` (len 29) and `"exons"`.
+    """
+    m = len(locus_items)
+    if m == 0:
+        return
+
+    exons_list: List[List[Tuple[int, int]]] = []
+    introns_list: List[List[Tuple[int, int]]] = []
+    tpm_vals: List[float] = []
+    cov_vals: List[float] = []
+    abs_dmdl_vals: List[float] = []
+
+    for item in locus_items:
+        gf = item["global_feats"]
+        ex = [(int(s), int(e)) for s, e in item["exons"]]
+        exons_list.append(ex)
+        intr = item.get("introns")
+        if intr is None:
+            intr = [(ex[i][1], ex[i + 1][0]) for i in range(max(0, len(ex) - 1))]
+        else:
+            intr = [(int(s), int(e)) for s, e in intr]
+        introns_list.append(intr)
+
+        k_i = max(1, len(ex))
+        g0 = max(0.0, float(gf[0]))
+        g4 = max(0.0, float(gf[4]))
+        g6 = max(0.0, float(gf[6]))
+        tpm_vals.append(math.expm1(g0))
+        cov_vals.append(math.expm1(g4))
+        abs_dmdl_vals.append(math.expm1(g6) * float(k_i))
+
+    # Deterministic descending rank maximizing (max_sample_tpm, cov_proxy, -abs_delta_mdl, -pos)
+    order = sorted(
+        range(m),
+        key=lambda i: (tpm_vals[i], cov_vals[i], -abs_dmdl_vals[i], -i),
+        reverse=True,
+    )
+    rank_of = [0] * m
+    for r, idx in enumerate(order):
+        rank_of[idx] = r
+
+    top_idx = order[0]
+    top_g0 = float(locus_items[top_idx]["global_feats"][0])
+    top_introns = introns_list[top_idx]
+    top_intron_set = set(top_introns)
+    max_cov = max(cov_vals) if cov_vals else 0.0
+    cov_denom = max(1e-3, max_cov)
+    rank_denom = float(max(1, m - 1))
+    log_m = math.log1p(float(m))
+
+    for i in range(m):
+        gf = locus_items[i]["global_feats"]
+        if gf.shape[0] < PATH_GLOBAL_DIM:
+            raise ValueError(f"Expected global_feats dim >= {PATH_GLOBAL_DIM}, got {gf.shape}")
+        cov_i = cov_vals[i]
+        introns_i = introns_list[i]
+        exons_i = exons_list[i]
+
+        # g[22]: relative log1p(TPM) vs top locus candidate
+        gf[22] = float(gf[0]) - top_g0
+        # g[23]: coverage ratio relative to locus max
+        gf[23] = cov_i / cov_denom
+
+        # g[24]: intron Jaccard with top locus candidate
+        if len(introns_i) == 0 and len(top_introns) == 0:
+            jacc = 1.0
+        elif len(introns_i) == 0 or len(top_introns) == 0:
+            jacc = 0.0
+        else:
+            set_i = set(introns_i)
+            inter = len(set_i & top_intron_set)
+            union = len(set_i | top_intron_set)
+            jacc = float(inter) / float(max(1, union))
+        gf[24] = jacc
+
+        # g[25]: strict subchain of higher-coverage (>=1.5x) sibling
+        # g[26]: strict superchain of higher-coverage (>=1.5x) sibling
+        is_sub = 0.0
+        is_sup = 0.0
+        thresh = 1.5 * cov_i
+        has_strong_bounds_i = float(gf[9]) >= 0.40 and float(gf[10]) >= 0.40
+        for j in range(m):
+            if j == i or cov_vals[j] < thresh or cov_vals[j] <= 0.0:
+                continue
+            introns_j = introns_list[j]
+            if len(introns_i) == 0 and len(introns_j) > 0 and exons_i:
+                es0, ee0 = exons_i[0][0], exons_i[-1][1]
+                overlapped = [
+                    (je_s, je_e)
+                    for je_s, je_e in exons_list[j]
+                    if je_s < ee0 and es0 < je_e
+                ]
+                if overlapped:
+                    distinct_endpoints_with_bounds = has_strong_bounds_i and all(
+                        es0 + 50 <= je_s and ee0 >= je_e + 50
+                        for je_s, je_e in overlapped
+                    )
+                    if not distinct_endpoints_with_bounds:
+                        is_sub = 1.0
+            elif is_contiguous_intron_subchain(introns_i, introns_j):
+                is_sub = 1.0
+            if is_contiguous_intron_subchain(introns_j, introns_i):
+                is_sup = 1.0
+            if is_sub > 0.5 and is_sup > 0.5:
+                break
+        gf[25] = is_sub
+        gf[26] = is_sup
+
+        # g[27]: normalized rank in locus (0.0 = top)
+        gf[27] = float(rank_of[i]) / rank_denom
+        # g[28]: log1p(num_cands_in_locus)
+        gf[28] = log_m

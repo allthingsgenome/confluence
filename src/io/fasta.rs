@@ -1,0 +1,357 @@
+use anyhow::{bail, Context, Result};
+use noodles::core::Region;
+use noodles::fasta::{self, fai};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use crate::types::ChromRegistry;
+
+/// Thread-safe indexed FASTA sequence store (`-f/--fasta`) with lock-free per-contig caching.
+pub struct FastaStore {
+    path: PathBuf,
+    index: fai::Index,
+    fai_records: Vec<(String, u32)>,
+    name_to_fai: HashMap<String, usize>,
+    slots: Vec<OnceLock<Option<Arc<Vec<u8>>>>>,
+    indexed_reader: Mutex<fasta::io::IndexedReader<fasta::io::BufReader<File>>>,
+    lazy_repository: Mutex<Option<fasta::Repository>>,
+    bound_once: OnceLock<Vec<Option<usize>>>,
+    use_fallback: AtomicBool,
+    fallback_id_to_fai: RwLock<Vec<Option<usize>>>,
+}
+
+impl FastaStore {
+    /// Open a FASTA file, verifying that `<fa>.fai` exists and failing fast if missing.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if !path.exists() {
+            bail!("FASTA file does not exist: '{}'", path.display());
+        }
+
+        let fai_path = build_fai_path(&path);
+        if !fai_path.exists() {
+            bail!(
+                "FASTA index '{}' is missing. Please index with `samtools faidx {}`.",
+                fai_path.display(),
+                path.display()
+            );
+        }
+
+        let index = fai::fs::read(&fai_path)
+            .with_context(|| format!("Failed to read FASTA index '{}'", fai_path.display()))?;
+
+        let fai_records: Vec<(String, u32)> = index
+            .as_ref()
+            .iter()
+            .map(|r| {
+                let name = String::from_utf8_lossy(r.name()).into_owned();
+                let len = u32::try_from(r.length()).unwrap_or(u32::MAX);
+                (name, len)
+            })
+            .collect();
+
+        let mut name_to_fai = HashMap::with_capacity(fai_records.len());
+        for (idx, (name, _)) in fai_records.iter().enumerate() {
+            name_to_fai.insert(name.clone(), idx);
+        }
+
+        let slots = (0..fai_records.len()).map(|_| OnceLock::new()).collect();
+        let default_map: Vec<Option<usize>> = (0..fai_records.len()).map(Some).collect();
+
+        let indexed_reader = fasta::io::indexed_reader::Builder::default()
+            .set_index(index.clone())
+            .build_from_path(&path)
+            .with_context(|| format!("Failed to open indexed FASTA '{}'", path.display()))?;
+
+        Ok(Self {
+            path,
+            index,
+            fai_records,
+            name_to_fai,
+            slots,
+            indexed_reader: Mutex::new(indexed_reader),
+            lazy_repository: Mutex::new(None),
+            bound_once: OnceLock::new(),
+            use_fallback: AtomicBool::new(false),
+            fallback_id_to_fai: RwLock::new(default_map),
+        })
+    }
+
+    /// Open a FASTA file and bind its `chrom_id` lookup table to `chrom_registry`.
+    pub fn open_with_registry(
+        path: impl AsRef<Path>,
+        chrom_registry: &ChromRegistry,
+    ) -> Result<Self> {
+        let store = Self::open(path)?;
+        store.bind_registry(chrom_registry);
+        Ok(store)
+    }
+
+    /// Update the `chrom_id -> fai_idx` mapping from a `ChromRegistry`.
+    /// Idempotent when called repeatedly with a matching (or prefix-matching) `ChromRegistry`,
+    /// preserving the lock-free `OnceLock` fast path across Pass-2 worker threads.
+    pub fn bind_registry(&self, chrom_registry: &ChromRegistry) {
+        let mapping: Vec<Option<usize>> = chrom_registry
+            .chroms
+            .iter()
+            .map(|(n, _)| self.name_to_fai.get(n).copied())
+            .collect();
+
+        if let Some(existing) = self.bound_once.get() {
+            if *existing == mapping
+                || (mapping.len() > existing.len()
+                    && mapping[..existing.len()] == existing[..]
+                    && mapping[existing.len()..].iter().all(|x| x.is_none()))
+            {
+                return;
+            }
+            let mut guard = self.fallback_id_to_fai.write().unwrap();
+            *guard = mapping;
+            self.use_fallback.store(true, Ordering::Release);
+            return;
+        }
+
+        {
+            let mut guard = self.fallback_id_to_fai.write().unwrap();
+            *guard = mapping.clone();
+        }
+        if self.bound_once.set(mapping).is_err() {
+            if let Some(existing) = self.bound_once.get() {
+                let guard = self.fallback_id_to_fai.read().unwrap();
+                if *guard == *existing {
+                    return;
+                }
+            }
+            self.use_fallback.store(true, Ordering::Release);
+        }
+    }
+
+    /// Path to the FASTA file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Contig `(name, length)` pairs from the `.fai` index.
+    pub fn fai_records(&self) -> &[(String, u32)] {
+        &self.fai_records
+    }
+
+    /// Return a `noodles::fasta::Repository` suitable for CRAM decoding.
+    pub fn fasta_repository(&self) -> fasta::Repository {
+        let mut guard = self.lazy_repository.lock().unwrap();
+        if let Some(repo) = guard.as_ref() {
+            return repo.clone();
+        }
+        let repo = match fasta::io::indexed_reader::Builder::default()
+            .set_index(self.index.clone())
+            .build_from_path(&self.path)
+        {
+            Ok(r) => fasta::Repository::new(fasta::repository::adapters::IndexedReader::new(r)),
+            Err(_) => fasta::Repository::default(),
+        };
+        *guard = Some(repo.clone());
+        repo
+    }
+
+    /// Borrow an uppercase ASCII subsequence `[start, end)` by canonical `chrom_id`
+    /// without allocating or cloning an `Arc`.
+    #[inline]
+    pub fn with_seq<R>(
+        &self,
+        chrom_id: usize,
+        start: u32,
+        end: u32,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        if start >= end {
+            return None;
+        }
+        let fai_idx = self.fai_idx_for_chrom(chrom_id)?;
+        let seq = self.load_slot(fai_idx)?;
+        let s = start as usize;
+        if s >= seq.len() {
+            return None;
+        }
+        let e = (end as usize).min(seq.len());
+        if s >= e {
+            return None;
+        }
+        Some(f(&seq[s..e]))
+    }
+
+    /// Return a shared `Arc<Vec<u8>>` for the full uppercase contig sequence by canonical `chrom_id`.
+    pub fn get_contig_arc(&self, chrom_id: usize) -> Option<Arc<Vec<u8>>> {
+        let fai_idx = self.fai_idx_for_chrom(chrom_id)?;
+        self.load_slot_arc(fai_idx).map(Arc::clone)
+    }
+
+    /// Return a shared `Arc<Vec<u8>>` for the full uppercase contig sequence by contig name.
+    pub fn get_contig_arc_by_name(&self, chrom_name: &str) -> Option<Arc<Vec<u8>>> {
+        let fai_idx = *self.name_to_fai.get(chrom_name)?;
+        self.load_slot_arc(fai_idx).map(Arc::clone)
+    }
+
+    /// Retrieve an uppercase ASCII subsequence `[start, end)` by canonical `chrom_id`.
+    #[inline]
+    pub fn get_seq(&self, chrom_id: usize, start: u32, end: u32) -> Option<Vec<u8>> {
+        self.with_seq(chrom_id, start, end, |s| s.to_vec())
+    }
+
+    /// Retrieve an uppercase ASCII subsequence `[start, end)` using an explicit `ChromRegistry`.
+    pub fn get_seq_with_registry(
+        &self,
+        chrom_registry: &ChromRegistry,
+        chrom_id: usize,
+        start: u32,
+        end: u32,
+    ) -> Option<Vec<u8>> {
+        let name = chrom_registry.name(chrom_id)?;
+        self.get_seq_by_name(name, start, end)
+    }
+
+    /// Retrieve an uppercase ASCII subsequence `[start, end)` by contig name.
+    pub fn get_seq_by_name(&self, chrom_name: &str, start: u32, end: u32) -> Option<Vec<u8>> {
+        if start >= end {
+            return None;
+        }
+        let fai_idx = *self.name_to_fai.get(chrom_name)?;
+        let seq = self.load_slot(fai_idx)?;
+        let s = start as usize;
+        if s >= seq.len() {
+            return None;
+        }
+        let e = (end as usize).min(seq.len());
+        if s >= e {
+            return None;
+        }
+        Some(seq[s..e].to_vec())
+    }
+
+    #[inline]
+    fn fai_idx_for_chrom(&self, chrom_id: usize) -> Option<usize> {
+        if !self.use_fallback.load(Ordering::Acquire) {
+            if let Some(map) = self.bound_once.get() {
+                return map.get(chrom_id).copied().flatten();
+            }
+        }
+        let guard = self.fallback_id_to_fai.read().unwrap();
+        guard.get(chrom_id).copied().flatten()
+    }
+
+    #[inline]
+    fn load_slot_arc(&self, fai_idx: usize) -> Option<&Arc<Vec<u8>>> {
+        let slot = self.slots.get(fai_idx)?;
+        let opt_arc = slot.get_or_init(|| {
+            let chrom_name = self.fai_records[fai_idx].0.as_str();
+            let region = Region::new(chrom_name.as_bytes(), ..);
+            let mut reader = self.indexed_reader.lock().unwrap();
+            let record = reader.query(&region).ok()?;
+            let mut upper = record.sequence().as_ref().to_vec();
+            upper.make_ascii_uppercase();
+            Some(Arc::new(upper))
+        });
+        opt_arc.as_ref()
+    }
+
+    #[inline]
+    fn load_slot(&self, fai_idx: usize) -> Option<&[u8]> {
+        self.load_slot_arc(fai_idx).map(|arc| arc.as_slice())
+    }
+}
+
+fn build_fai_path(src: &Path) -> PathBuf {
+    let mut os: OsString = src.as_os_str().to_os_string();
+    os.push(OsStr::new(".fai"));
+    PathBuf::from(os)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn make_test_fasta(dir: &TempDir) -> PathBuf {
+        let fa = dir.path().join("test.fa");
+        let fai = dir.path().join("test.fa.fai");
+        let c1 = b"acgtAATAAAgt";
+        let c2 = b"ccggTTATTAtt";
+        {
+            let mut f = File::create(&fa).unwrap();
+            writeln!(f, ">chrA").unwrap();
+            f.write_all(c1).unwrap();
+            writeln!(f).unwrap();
+            writeln!(f, ">chrB").unwrap();
+            f.write_all(c2).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = File::create(&fai).unwrap();
+            writeln!(f, "chrA\t{}\t6\t{}\t{}", c1.len(), c1.len(), c1.len() + 1).unwrap();
+            writeln!(
+                f,
+                "chrB\t{}\t{}\t{}\t{}",
+                c2.len(),
+                6 + c1.len() + 1 + 6,
+                c2.len(),
+                c2.len() + 1
+            )
+            .unwrap();
+        }
+        fa
+    }
+
+    #[test]
+    fn lock_free_fasta_store_with_seq_and_reordered_registry() {
+        let dir = TempDir::new().unwrap();
+        let fa = make_test_fasta(&dir);
+
+        let mut reg = ChromRegistry::new();
+        let id_b = reg.get_or_insert("chrB", 12);
+        let id_missing = reg.get_or_insert("chrMissing", 100);
+        let id_a = reg.get_or_insert("chrA", 12);
+
+        let store = FastaStore::open_with_registry(&fa, &reg).unwrap();
+        // Calling bind_registry a second time with the same registry must remain lock-free.
+        store.bind_registry(&reg);
+        assert!(!store.use_fallback.load(Ordering::Acquire));
+        assert_eq!(store.get_seq(id_a, 0, 12), Some(b"ACGTAATAAAGT".to_vec()));
+        assert_eq!(store.get_seq(id_a, 4, 20), Some(b"AATAAAGT".to_vec()));
+        assert_eq!(store.get_seq(id_a, 5, 5), None);
+        assert_eq!(store.get_seq(id_a, 12, 15), None);
+        assert_eq!(store.get_seq(id_missing, 0, 5), None);
+        assert_eq!(
+            store.with_seq(id_b, 4, 10, |s| s.to_vec()),
+            Some(b"TTATTA".to_vec())
+        );
+        assert_eq!(
+            store.get_contig_arc(id_b).map(|a| a.as_ref().clone()),
+            Some(b"CCGGTTATTATT".to_vec())
+        );
+        assert_eq!(store.get_seq_by_name("chrA", 0, 4), Some(b"ACGT".to_vec()));
+
+        // Concurrent multi-thread queries across contigs
+        let store = Arc::new(store);
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let st = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        if t % 2 == 0 {
+                            assert_eq!(st.with_seq(id_a, 4, 10, |s| s == b"AATAAA"), Some(true));
+                        } else {
+                            assert_eq!(st.with_seq(id_b, 4, 10, |s| s == b"TTATTA"), Some(true));
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+}

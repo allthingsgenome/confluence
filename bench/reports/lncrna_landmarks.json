@@ -1,0 +1,291 @@
+[
+  {
+    "id": "MALAT1_hepg2",
+    "label": "MALAT1 (1-ex)\nHepG2",
+    "cohort": "hepg2_full",
+    "ref_exonic_bp": 10434,
+    "Confluence": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 7372,
+      "max_span_bp": 7372,
+      "exons": 1
+    },
+    "StringTie3 (Best)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 6900,
+      "max_span_bp": 6900,
+      "exons": 1
+    },
+    "StringTie3 (Default)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 6900,
+      "max_span_bp": 6900,
+      "exons": 1
+    },
+    "StringTie3 (Total)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 6900,
+      "max_span_bp": 6900,
+      "exons": 1
+    },
+    "Scallop2": {
+      "found": false,
+      "n_tx": 0,
+      "max_exonic_bp": 0,
+      "max_span_bp": 0,
+      "exons": 0
+    },
+    "PsiCLASS": {
+      "found": false,
+      "n_tx": 0,
+      "max_exonic_bp": 0,
+      "max_span_bp": 0,
+      "exons": 0
+    },
+    "Aletsch": {
+      "found": true,
+      "n_tx": 10,
+      "max_exonic_bp": 1651,
+      "max_span_bp": 1651,
+      "exons": 1
+    },
+    "pct_Confluence": 70.65363235576001,
+    "pct_StringTie3": 66.12995974698103,
+    "pct_Scallop2": 0.0,
+    "pct_PsiCLASS": 0.0
+  },
+  {
+    "id": "NORAD_hepg2",
+    "label": "NORAD (1-ex)\nHepG2",
+    "cohort": "hepg2_full",
+    "ref_exonic_bp": 5401,
+    "Confluence": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 5327,
+      "max_span_bp": 5327,
+      "exons": 1
+    },
+    "StringTie3 (Best)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 5328,
+      "max_span_bp": 5328,
+      "exons": 1
+    },
+    "StringTie3 (Default)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 5328,
+      "max_span_bp": 5328,
+      "exons": 1
+    },
+    "StringTie3 (Total)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 5328,
+      "max_span_bp": 5328,
+      "exons": 1
+    },
+    "Scallop2": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 5328,
+      "max_span_bp": 5328,
+      "exons": 1
+    },
+    "PsiCLASS": {
+      "found": false,
+      "n_tx": 0,
+      "max_exonic_bp": 0,
+      "max_span_bp": 0,
+      "exons": 0
+    },
+    "Aletsch": {
+      "found": true,
+      "n_tx": 2,
+      "max_exonic_bp": 4097,
+      "max_span_bp": 4097,
+      "exons": 1
+    },
+    "pct_Confluence": 98.62988335493426,
+    "pct_StringTie3": 98.64839844473245,
+    "pct_Scallop2": 98.64839844473245,
+    "pct_PsiCLASS": 0.0
+  },
+  {
+    "id": "NEAT1_hepg2",
+    "label": "NEAT1_2 (22.7 kb)\nHepG2",
+    "cohort": "hepg2_full",
+    "ref_exonic_bp": 22743,
+    "Confluence": {
+      "found": true,
+      "n_tx": 3,
+      "max_exonic_bp": 22252,
+      "max_span_bp": 22615,
+      "exons": 3
+    },
+    "StringTie3 (Best)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 22569,
+      "max_span_bp": 22609,
+      "exons": 2
+    },
+    "StringTie3 (Default)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 22569,
+      "max_span_bp": 22609,
+      "exons": 2
+    },
+    "StringTie3 (Total)": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 22569,
+      "max_span_bp": 22609,
+      "exons": 2
+    },
+    "Scallop2": {
+      "found": true,
+      "n_tx": 3,
+      "max_exonic_bp": 3710,
+      "max_span_bp": 3710,
+      "exons": 1
+    },
+    "PsiCLASS": {
+      "found": true,
+      "n_tx": 1,
+      "max_exonic_bp": 14562,
+      "max_span_bp": 22246,
+      "exons": 3
+    },
+    "Aletsch": {
+      "found": true,
+      "n_tx": 16,
+      "max_exonic_bp": 2114,
+      "max_span_bp": 2114,
+      "exons": 1
+    },
+    "pct_Confluence": 97.84109396297762,
+    "pct_StringTie3": 99.23492942883524,
+    "pct_Scallop2": 16.312711603570328,
+    "pct_PsiCLASS": 64.02849228333993
+  },
+  {
+    "id": "XIST_hetero",
+    "label": "XIST (19.2 kb)\nHetero Panel",
+    "cohort": "hetero_panel_n12",
+    "ref_exonic_bp": 19245,
+    "Confluence": {
+      "found": true,
+      "n_tx": 9,
+      "max_exonic_bp": 19023,
+      "max_span_bp": 32039,
+      "exons": 5
+    },
+    "StringTie3 (Best)": {
+      "found": true,
+      "n_tx": 11,
+      "max_exonic_bp": 19364,
+      "max_span_bp": 32075,
+      "exons": 7
+    },
+    "StringTie3 (Default)": {
+      "found": true,
+      "n_tx": 11,
+      "max_exonic_bp": 19364,
+      "max_span_bp": 32075,
+      "exons": 7
+    },
+    "StringTie3 (Total)": {
+      "found": true,
+      "n_tx": 9,
+      "max_exonic_bp": 19252,
+      "max_span_bp": 32075,
+      "exons": 6
+    },
+    "Scallop2": null,
+    "PsiCLASS": {
+      "found": true,
+      "n_tx": 5,
+      "max_exonic_bp": 8894,
+      "max_span_bp": 21717,
+      "exons": 6
+    },
+    "Aletsch": {
+      "found": true,
+      "n_tx": 42,
+      "max_exonic_bp": 19203,
+      "max_span_bp": 32082,
+      "exons": 7
+    },
+    "pct_Confluence": 98.846453624318,
+    "pct_StringTie3": 100.0,
+    "pct_Scallop2": null,
+    "pct_PsiCLASS": 46.21460119511561
+  },
+  {
+    "id": "XIST_pure_total",
+    "label": "XIST (19.2 kb)\nPure Total RNA",
+    "cohort": "pure_total_rna_test_chrs",
+    "ref_exonic_bp": 19245,
+    "Confluence": {
+      "found": true,
+      "n_tx": 4,
+      "max_exonic_bp": 17177,
+      "max_span_bp": 30000,
+      "exons": 6
+    },
+    "StringTie3 (Best)": {
+      "found": true,
+      "n_tx": 4,
+      "max_exonic_bp": 12187,
+      "max_span_bp": 25010,
+      "exons": 6
+    },
+    "StringTie3 (Default)": {
+      "found": true,
+      "n_tx": 4,
+      "max_exonic_bp": 12187,
+      "max_span_bp": 25010,
+      "exons": 6
+    },
+    "StringTie3 (Total)": {
+      "found": true,
+      "n_tx": 3,
+      "max_exonic_bp": 12187,
+      "max_span_bp": 25010,
+      "exons": 6
+    },
+    "Scallop2": {
+      "found": false,
+      "n_tx": 0,
+      "max_exonic_bp": 0,
+      "max_span_bp": 0,
+      "exons": 0
+    },
+    "PsiCLASS": {
+      "found": true,
+      "n_tx": 2,
+      "max_exonic_bp": 10555,
+      "max_span_bp": 23378,
+      "exons": 6
+    },
+    "Aletsch": {
+      "found": true,
+      "n_tx": 6,
+      "max_exonic_bp": 410,
+      "max_span_bp": 410,
+      "exons": 1
+    },
+    "pct_Confluence": 89.25435177968303,
+    "pct_StringTie3": 63.32553910106521,
+    "pct_Scallop2": 0.0,
+    "pct_PsiCLASS": 54.845414393348925
+  }
+]

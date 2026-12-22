@@ -1,0 +1,338 @@
+{
+  "schema_version": 1,
+  "description": "Superset public data acquisition manifest (ENCODE/GEO references, accessions, and anti-leakage chromosome splits) for Confluence; exact evaluated cohort subsets are listed in docs/manuscript/confluence_manuscript.md",
+  "splits": {
+    "human_train_chrs": [
+      "chr2", "chr3", "chr4", "chr5", "chr6", "chr7", "chr9", "chr11",
+      "chr13", "chr14", "chr15", "chr16", "chr17", "chr18", "chr19", "chr20", "chr21", "chr22"
+    ],
+    "human_val_chrs": ["chr8", "chr12"],
+    "human_test_chrs": ["chr1", "chr10", "chrX"],
+    "heldout_human_cell_lines": ["GM12878", "HepG2", "MCF-7", "IMR-90", "H1-hESC", "SK-N-SH", "heart", "liver", "frontal_cortex", "brain"],
+    "zero_shot_species": ["mouse_mesc", "drosophila_s2"]
+  },
+  "references": {
+    "grch38": {
+      "species": "Homo sapiens",
+      "assembly": "GRCh38",
+      "genome_fasta_gz": "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_46/GRCh38.primary_assembly.genome.fa.gz",
+      "annotation_gtf_gz": "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_46/gencode.v46.annotation.gtf.gz",
+      "polyasite_bed_gz": "https://polyasite.unibas.ch/download/atlas/2.0/GRCh38.96/atlas.clusters.2.0.GRCh38.96.bed.gz",
+      "polyasite_chr_prefix": true
+    },
+    "grcm39": {
+      "species": "Mus musculus",
+      "assembly": "GRCm39",
+      "genome_fasta_gz": "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_mouse/release_M33/GRCm39.primary_assembly.genome.fa.gz",
+      "annotation_gtf_gz": "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_mouse/release_M33/gencode.vM33.annotation.gtf.gz",
+      "polyasite_bed_gz": "https://polyasite.unibas.ch/download/atlas/2.0/GRCm38.96/atlas.clusters.2.0.GRCm38.96.bed.gz",
+      "polyasite_chr_prefix": true
+    },
+    "dm6": {
+      "species": "Drosophila melanogaster",
+      "assembly": "dm6",
+      "genome_fasta_gz": "https://hgdownload.soe.ucsc.edu/goldenPath/dm6/bigZips/dm6.fa.gz",
+      "annotation_gtf_gz": "https://hgdownload.soe.ucsc.edu/goldenPath/dm6/bigZips/genes/dm6.ensGene.gtf.gz"
+    }
+  },
+  "human_cohorts": {
+    "hct116": {
+      "cell_line": "HCT116",
+      "role": "train_val_test_chr",
+      "experiments": {
+        "rna_total": ["ENCSR034DEZ"],
+        "rna_polya": ["ENCSR000CWM"],
+        "proseq": ["ENCSR163WLJ", "ENCSR929NJH", "ENCSR351QUY"],
+        "procap": ["ENCSR966RLG"],
+        "pacbio": ["ENCSR388RWE"]
+      }
+    },
+    "a549": {
+      "cell_line": "A549",
+      "role": "train_val_test_chr",
+      "experiments": {
+        "rna_polya": ["ENCSR525HSH"],
+        "rna_total": ["ENCSR719GYP"],
+        "proseq": ["ENCSR244HDV", "ENCSR988BZM", "ENCSR989CPK"],
+        "procap": ["ENCSR219IHS"],
+        "cage": ["ENCSR000CKC"]
+      }
+    },
+    "k562": {
+      "cell_line": "K562",
+      "role": "train_val_test_chr",
+      "experiments": {
+        "rna_polya": ["ENCSR594NJP"],
+        "rna_total": ["ENCSR115PIZ"],
+        "procap": ["ENCSR220XSM"],
+        "cage": ["ENCSR000CJN"],
+        "pacbio": ["ENCSR917JIA"]
+      },
+      "geo_nascent": [
+        {
+          "gse": "GSE60454",
+          "gsm": "GSM1480325",
+          "assay": "groseq",
+          "title": "K562 GRO-seq"
+        }
+      ]
+    },
+    "testis": {
+      "cell_line": "testis",
+      "role": "train_val_test_chr",
+      "prefer_latest_annotation": true,
+      "description": "Adult human testis stranded rRNA-depleted total RNA-seq (2 donors) and polyA+ RNA-seq + PRO-cap TSS peaks",
+      "experiments": {
+        "rna_total": ["ENCSR344MQK", "ENCSR029KNZ"],
+        "rna_polya": ["ENCSR693GGB"],
+        "procap": ["ENCSR679CMZ"]
+      },
+      "verified_files": {
+        "rna_total": [
+          {"experiment": "ENCSR344MQK", "file_accession": "ENCFF620AGE", "genome_annotation": "V29", "md5sum": "9ced6acc7a681d4330e67d8f436e7499", "file_size": 12095679537},
+          {"experiment": "ENCSR029KNZ", "file_accession": "ENCFF254YHN", "genome_annotation": "V29", "md5sum": "6f0830a3e0a38769b8590436e0d32d11", "file_size": 13479164354}
+        ],
+        "rna_polya": [
+          {"experiment": "ENCSR693GGB", "file_accession": "ENCFF160LHN", "genome_annotation": "V29", "md5sum": "d0aed8678fc8a1f30b196930d1d97d3f", "file_size": 4240229050},
+          {"experiment": "ENCSR693GGB", "file_accession": "ENCFF315IEJ", "genome_annotation": "V29", "md5sum": "4a46c765cbe0c010aead04d0ea9b29fb", "file_size": 5426619428}
+        ],
+        "procap": [
+          {"experiment": "ENCSR679CMZ", "file_accession": "ENCFF569TXP", "output_type": "bidirectional peaks", "md5sum": "00411f0fbecf8c0aa26fb4fe5f18fbe7"},
+          {"experiment": "ENCSR679CMZ", "file_accession": "ENCFF408XKR", "output_type": "unidirectional peaks", "md5sum": "10f58c3c41b2b1ac8107794c16f580a1"},
+          {"experiment": "ENCSR679CMZ", "file_accession": "ENCFF447USZ", "output_type": "divergent peaks", "md5sum": "531ac7ecae022308d805a13fc97872ef"}
+        ]
+      }
+    },
+    "gm12878": {
+      "cell_line": "GM12878",
+      "role": "heldout_cell_line",
+      "experiments": {
+        "rna_polya": ["ENCSR000COQ"],
+        "rna_total": ["ENCSR820PHH"],
+        "cage": ["ENCSR000CKA"],
+        "grocap": ["ENCSR521SWL"],
+        "pacbio": ["ENCSR368UNC"]
+      },
+      "geo_nascent": [
+        {
+          "gse": "GSE60454",
+          "gsm": "GSM1480326",
+          "assay": "groseq",
+          "title": "GM12878 GRO-seq"
+        }
+      ]
+    },
+    "hepg2": {
+      "cell_line": "HepG2",
+      "role": "heldout_cell_line_rna_only",
+      "experiments": {
+        "rna_polya": ["ENCSR019MXZ"],
+        "rna_total": ["ENCSR245ATJ"],
+        "cage": ["ENCSR000CJL"],
+        "pacbio": ["ENCSR724HQB"]
+      }
+    },
+    "hetero_panel": {
+      "cell_line": "ENCODE_Heterogeneous_Panel",
+      "role": "heldout_heterogeneous_cohort_n8_to_16",
+      "description": "Heterogeneous N=8-16 cell-line and primary-tissue panel with partial GM12878 nascent coverage",
+      "members": [
+        {
+          "name": "GM12878",
+          "rna_polya": ["ENCSR000COQ"],
+          "rna_total": ["ENCSR820PHH"],
+          "pacbio": ["ENCSR368UNC"],
+          "cage": ["ENCSR000CKA"],
+          "geo_nascent": [{"gse": "GSE60454", "gsm": "GSM1480326", "assay": "groseq"}]
+        },
+        {
+          "name": "HepG2",
+          "rna_polya": ["ENCSR019MXZ"],
+          "rna_total": ["ENCSR245ATJ"],
+          "pacbio": ["ENCSR724HQB"],
+          "cage": ["ENCSR000CJL"]
+        },
+        {
+          "name": "MCF-7",
+          "rna_polya": ["ENCSR000CWQ"],
+          "rna_total": ["ENCSR355JZC"],
+          "pacbio": ["ENCSR810XLL"]
+        },
+        {
+          "name": "IMR-90",
+          "rna_polya": ["ENCSR000CTP"],
+          "rna_total": ["ENCSR797RXV"],
+          "pacbio": ["ENCSR113MEY"]
+        },
+        {
+          "name": "H1-hESC",
+          "rna_polya": ["ENCSR670WQY"],
+          "rna_total": ["ENCSR712GOC"],
+          "pacbio": ["ENCSR049AYR"]
+        },
+        {
+          "name": "SK-N-SH",
+          "rna_polya": ["ENCSR000CTR"],
+          "cage": ["ENCSR000CLC"]
+        },
+        {
+          "name": "heart",
+          "rna_polya": ["ENCSR047LLJ"],
+          "rna_total": ["ENCSR000AHH"],
+          "pacbio": ["ENCSR746FEO"]
+        },
+        {
+          "name": "liver",
+          "rna_polya": ["ENCSR714KDG"],
+          "rna_total": ["ENCSR000AEU"]
+        },
+        {
+          "name": "brain_cortex",
+          "rna_polya": ["ENCSR274JRR"],
+          "rna_total": ["ENCSR000AEY"],
+          "pacbio": ["ENCSR307SHM"]
+        }
+      ]
+    }
+  },
+  "seqout_datasets": {
+    "mouse_mesc": {
+      "species": "Mus musculus",
+      "reference": "grcm39",
+      "role": "zero_shot_unseen_species",
+      "rna": [
+        {
+          "gse": "GSE206440",
+          "srp": "SRP382620",
+          "gsms": ["GSM6253671", "GSM6253672", "GSM6253673"],
+          "description": "Wild-type mouse ESC RNA-seq replicates (WT_Rep1..3)"
+        }
+      ],
+      "nascent": [
+        {
+          "gse": "GSE282181",
+          "srp": "SRP545948",
+          "gsms": ["GSM8637622", "GSM8637623"],
+          "assay": "proseq",
+          "description": "Wild-type control DMSO mESC PRO-seq (rep1..2)"
+        },
+        {
+          "gse": "GSE99747",
+          "srp": "SRP108750",
+          "gsms": ["GSM2651156", "GSM2651157", "GSM2651158", "GSM2651159"],
+          "assay": "groseq",
+          "description": "Wild-type serum and 2i mESC GRO-seq"
+        }
+      ]
+    },
+    "drosophila_s2": {
+      "species": "Drosophila melanogaster",
+      "reference": "dm6",
+      "role": "zero_shot_unseen_species",
+      "rna": [
+        {
+          "gse": "GSE149337",
+          "srp": "SRP258384",
+          "gsms": ["GSM4498292", "GSM4498293"],
+          "description": "Control LacZ-RNAi Drosophila S2 RNA-seq (Rep1..2)"
+        }
+      ],
+      "nascent": [
+        {
+          "gse": "GSE149332",
+          "srp": "SRP258377",
+          "gsms": ["GSM4498066", "GSM4498067"],
+          "assay": "proseq",
+          "description": "Control LacZ-RNAi Drosophila S2 PRO-seq (Rep1..2)"
+        }
+      ]
+    },
+    "human_geo_groseq": {
+      "species": "Homo sapiens",
+      "reference": "grch38",
+      "role": "human_groseq_complement",
+      "rna": [],
+      "nascent": [
+        {
+          "gse": "GSE60454",
+          "srp": "SRP045538",
+          "gsms": ["GSM1480325", "GSM1480326"],
+          "assay": "groseq",
+          "description": "K562 and GM12878 GRO-seq"
+        }
+      ]
+    }
+  },
+  "eval_cohorts": {
+    "brain_cortex_test_chrs": {
+      "role": "heldout_tissue_test_chrs",
+      "description": "Zero-shot held-out primary brain_cortex (polyA+ + total RNA-seq, no published PacBio GTF on ENCODE) evaluated on chr1,chr10,chrX against GENCODE v46",
+      "chrs": ["chr1", "chr10", "chrX"],
+      "rna": [
+        "bench/data/encode/hetero_panel/brain_cortex/rna_polya/ENCSR274JRR/ENCFF685IGY.bam",
+        "bench/data/encode/hetero_panel/brain_cortex/rna_total/ENCSR000AEY/ENCFF029BEL.bam"
+      ],
+      "experiments": {
+        "rna_polya": [{"experiment": "ENCSR274JRR", "file_accession": "ENCFF685IGY"}],
+        "rna_total": [{"experiment": "ENCSR000AEY", "file_accession": "ENCFF029BEL"}]
+      },
+      "ref_gtf": "bench/data/references/grch38/gencode.v46.annotation.gtf",
+      "pacbio_gtf": null,
+      "polya_bed": "bench/data/references/grch38/atlas.clusters.2.0.GRCh38.96.chr.bed.gz",
+      "tss_bed": null
+    },
+    "pure_total_rna_test_chrs": {
+      "role": "heldout_pure_total_rna_test_chrs",
+      "description": "Zero-shot pure rRNA-depleted total-RNA cohort (N=3: GM12878 + HepG2 + brain_cortex, zero polyA+) evaluated on chr1,chr10,chrX against GENCODE v46 + deduplicated GM12878/HepG2 PacBio union GTF",
+      "chrs": ["chr1", "chr10", "chrX"],
+      "rna": [
+        "bench/data/encode/hetero_panel/GM12878/rna_total/ENCSR820PHH/ENCFF800HIP.bam",
+        "bench/data/encode/hetero_panel/HepG2/rna_total/ENCSR245ATJ/ENCFF660EXG.bam",
+        "bench/data/encode/hetero_panel/brain_cortex/rna_total/ENCSR000AEY/ENCFF029BEL.bam"
+      ],
+      "experiments": {
+        "rna_total": [
+          {"member": "GM12878", "experiment": "ENCSR820PHH", "file_accession": "ENCFF800HIP"},
+          {"member": "HepG2", "experiment": "ENCSR245ATJ", "file_accession": "ENCFF660EXG"},
+          {"member": "brain_cortex", "experiment": "ENCSR000AEY", "file_accession": "ENCFF029BEL"}
+        ]
+      },
+      "ref_gtf": "bench/data/references/grch38/gencode.v46.annotation.gtf",
+      "pacbio_gtf": "bench/results/pure_total_rna_test_chrs/_truth/pacbio_union.gtf",
+      "pacbio_sources": [
+        "bench/data/encode/hetero_panel/GM12878/pacbio/ENCSR368UNC/ENCFF045QMA.gtf.gz",
+        "bench/data/encode/hetero_panel/GM12878/pacbio/ENCSR368UNC/ENCFF245IDR.gtf.gz",
+        "bench/data/encode/hetero_panel/GM12878/pacbio/ENCSR368UNC/ENCFF957IFS.gtf.gz",
+        "bench/data/encode/hetero_panel/HepG2/pacbio/ENCSR724HQB/ENCFF231EVD.gtf.gz",
+        "bench/data/encode/hetero_panel/HepG2/pacbio/ENCSR724HQB/ENCFF382WAU.gtf.gz"
+      ],
+      "polya_bed": "bench/data/references/grch38/atlas.clusters.2.0.GRCh38.96.chr.bed.gz",
+      "tss_bed": null
+    },
+    "testis_test_chrs": {
+      "role": "heldout_test_chrs",
+      "description": "Adult human testis stranded rRNA-depleted total RNA-seq + polyA+ RNA-seq (chr1,chr10,chrX held-out test split; chr2-9,11-22 in train_val_slices/testis)",
+      "chrs": ["chr1", "chr10", "chrX"],
+      "rna": [
+        "bench/data/encode/testis/test_chrs/ENCFF620AGE.chr1_chr10_chrX.bam",
+        "bench/data/encode/testis/test_chrs/ENCFF254YHN.chr1_chr10_chrX.bam",
+        "bench/data/encode/testis/test_chrs/ENCFF160LHN.chr1_chr10_chrX.bam",
+        "bench/data/encode/testis/test_chrs/ENCFF315IEJ.chr1_chr10_chrX.bam"
+      ],
+      "experiments": {
+        "rna_total": [
+          {"experiment": "ENCSR344MQK", "file_accession": "ENCFF620AGE", "md5sum": "9ced6acc7a681d4330e67d8f436e7499"},
+          {"experiment": "ENCSR029KNZ", "file_accession": "ENCFF254YHN", "md5sum": "6f0830a3e0a38769b8590436e0d32d11"}
+        ],
+        "rna_polya": [
+          {"experiment": "ENCSR693GGB", "file_accession": "ENCFF160LHN", "md5sum": "d0aed8678fc8a1f30b196930d1d97d3f"},
+          {"experiment": "ENCSR693GGB", "file_accession": "ENCFF315IEJ", "md5sum": "4a46c765cbe0c010aead04d0ea9b29fb"}
+        ]
+      },
+      "ref_gtf": "bench/data/references/grch38/gencode.v46.annotation.gtf",
+      "pacbio_gtf": null,
+      "polya_bed": "bench/data/references/grch38/atlas.clusters.2.0.GRCh38.96.chr.bed.gz",
+      "tss_bed": "bench/results/testis_test_chrs/_truth/testis_procap.chr1_chr10_chrX.bed"
+    }
+  }
+}

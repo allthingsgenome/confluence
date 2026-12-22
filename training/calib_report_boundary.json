@@ -1,0 +1,90 @@
+{
+  "val_chroms": [
+    "chr12",
+    "chr8"
+  ],
+  "weights": {
+    "boundary_net": {
+      "path": "weights/boundary_net.bin",
+      "tensors": 83,
+      "bytes": 97101
+    }
+  },
+  "boundary_val_uncalibrated": {
+    "val_loss": 2.118025625993808,
+    "val_coarse_loss": 1.4233082046111425,
+    "val_fine_loss": 1.3894348427653314,
+    "val_peak_f1": 0.3072182678068122,
+    "val_state_acc": 0.8865467611795249
+  },
+  "boundary_head_bias_calibration": {
+    "coarse.head_tss": {
+      "delta_b": -0.5749999999999997,
+      "pre_f1": 0.3542591636551368,
+      "post_f1": 0.34056271981242675,
+      "pre_prec": 0.43981540828098964,
+      "post_prec": 0.5290475323256237,
+      "post_rec": 0.2511020831532544
+    },
+    "coarse.head_tes": {
+      "delta_b": -0.7749999999999999,
+      "pre_f1": 0.25070543784972976,
+      "post_f1": 0.18600953895071543,
+      "pre_prec": 0.3512463146609488,
+      "post_prec": 0.5232198142414861,
+      "post_rec": 0.11311073101807094
+    },
+    "coarse.head_ttz": {
+      "delta_b": -0.44999999999999973,
+      "pre_f1": 0.24178756044689012,
+      "post_f1": 0.24249321544252822,
+      "pre_prec": 0.4588607594936709,
+      "post_prec": 0.5349555813055233,
+      "post_rec": 0.1567806203305411
+    },
+    "coarse.head_split": {
+      "delta_b": -0.5249999999999999,
+      "pre_f1": 0.47763074984247006,
+      "post_f1": 0.49491525423728816,
+      "pre_prec": 0.5278551532033426,
+      "post_prec": 0.6023102310231023,
+      "post_rec": 0.42002301495972383
+    },
+    "fine.head[tss]": {
+      "delta_b": -0.6749999999999998,
+      "pre_f1": 0.2591518165492471,
+      "post_f1": 0.1901723371427077,
+      "pre_prec": 0.339117859725235,
+      "post_prec": 0.5248267898383372,
+      "post_rec": 0.11612532336878413
+    },
+    "fine.head[tes]": {
+      "delta_b": -0.5499999999999998,
+      "pre_f1": 0.1612610418649959,
+      "post_f1": 0.12973161553988388,
+      "pre_prec": 0.36584630838774485,
+      "post_prec": 0.5296032553407934,
+      "post_rec": 0.07391946384960527
+    },
+    "fine.head[split]": {
+      "delta_b": -1.7,
+      "pre_f1": 0.2607801114444921,
+      "post_f1": 0.1950517083387878,
+      "pre_prec": 0.2833985466741196,
+      "post_prec": 0.5555555555555556,
+      "post_rec": 0.11829152111781518
+    }
+  },
+  "boundary_val_fp16": {
+    "val_loss": 2.142043192933003,
+    "val_coarse_loss": 1.4331667403380075,
+    "val_fine_loss": 1.417752905189991,
+    "val_peak_f1": 0.2744603388470028,
+    "val_state_acc": 0.8865565634811053
+  },
+  "parity": {
+    "boundary_coarse_cflw_roundtrip_max_abs": 0.0,
+    "boundary_fine_cflw_roundtrip_max_abs": 0.0,
+    "boundary_fp32_vs_fp16_max_abs": 0.009084701538085938
+  }
+}

@@ -1,0 +1,1972 @@
+//! 16-channel coarse (10-bp) and fine (1-bp) BoundaryNet feature extraction.
+
+use crate::io::FastaStore;
+use crate::types::{
+    CohortCalibration, JunctionKey, JunctionStats, NascentResolution, Strand, StrandMode,
+    TileGroup, COARSE_BIN_SIZE, FINE_HALF_WINDOW, FINE_WINDOW_LEN, NUM_BOUNDARY_CHANNELS,
+};
+use std::borrow::Cow;
+
+const PAUSE_NEAR_BP: usize = 100;
+const PAUSE_FAR_BP: usize = 2000;
+const TERM_HALF_BP: usize = 1000;
+const CONTRAST_EPS: f64 = 0.05;
+const ACTIVE_REGION_PAD_BP: u32 = 1000;
+const NASC_NEIGHBOR_MAX_DIST_BP: u32 = 200;
+
+/// Reusable scratch buffers for allocation-free coarse and fine feature extraction.
+#[derive(Default)]
+pub struct FeatureScratch {
+    bin_widths: Vec<u32>,
+    sum_sense_cov: Vec<f64>,
+    max_sense_cov: Vec<f64>,
+    sum_anti_cov: Vec<f64>,
+    sum_5p: Vec<f64>,
+    sum_3p: Vec<f64>,
+    sum_don: Vec<f64>,
+    sum_acc: Vec<f64>,
+    active_cnt: Vec<u32>,
+    tmp_cov: Vec<f64>,
+    tmp_anti: Vec<f64>,
+    tmp_ev: Vec<f64>,
+    sum_sense_ext: Vec<f64>,
+    max_sense_nasc: Vec<f64>,
+    sum_anti_nasc: Vec<f64>,
+    tmp_ext: Vec<f64>,
+    tmp_anti_nasc: Vec<f64>,
+    mean_sense_ext: Vec<f64>,
+    pref: Vec<f64>,
+    pause_c: Vec<f32>,
+    term_c: Vec<f32>,
+    rna_cov_loc: Vec<f32>,
+    nasc_sig_loc: Vec<f32>,
+    seen_nasc: Vec<bool>,
+    matched_nasc: Vec<usize>,
+}
+
+/// Pre-extracted cluster-level 1-bp RNA channels (`0..8`) and pre-sliced nascent slices
+/// for overlapping fine windows in `[cluster_s_i, cluster_e_i)`.
+#[derive(Default)]
+pub struct ClusterFineCache<'a> {
+    rna_start_i: i64,
+    rna_end_i: i64,
+    rna_ch: Vec<f32>,
+    any_nasc_in_rna_span: bool,
+    rna_cov_slices: Vec<&'a [(u32, u32, f32)]>,
+    nasc_sense_10bp_slices: Vec<&'a [(u32, f32)]>,
+    nasc_anti_10bp_slices: Vec<&'a [(u32, f32)]>,
+    nasc_sense_1bp_slices: Vec<Cow<'a, [(u32, f32)]>>,
+    nasc_anti_1bp_slices: Vec<Cow<'a, [(u32, f32)]>>,
+}
+
+/// Pre-projected per-strand signals for a `TileGroup` so repeated coarse and fine
+/// feature extractions avoid redundant RLE / read-end / junction projections.
+pub struct BoundaryFeatureExtractor<'a> {
+    tg: &'a TileGroup,
+    calib: &'a CohortCalibration,
+    strand: Strand,
+    n_rna: usize,
+    n_nasc: usize,
+    rna_sense_cov: Vec<Vec<(u32, u32, f32)>>,
+    rna_anti_cov: Vec<Vec<(u32, u32, f32)>>,
+    rna_starts_5p: Vec<Vec<(u32, f32)>>,
+    rna_ends_3p: Vec<Vec<(u32, f32)>>,
+    rna_donors: Vec<Vec<(u32, f32)>>,
+    rna_acceptors: Vec<Vec<(u32, f32)>>,
+    nasc_sense_10bp: Vec<Vec<(u32, f32)>>,
+    nasc_anti_10bp: Vec<Vec<(u32, f32)>>,
+}
+
+impl<'a> BoundaryFeatureExtractor<'a> {
+    /// Constructs a cached feature extractor for `(tg, strand, calib)`.
+    pub fn new(tg: &'a TileGroup, strand: Strand, calib: &'a CohortCalibration) -> Self {
+        let n_rna = calib.num_rna();
+        let n_nasc = calib.num_nascent();
+
+        let mut rna_sense_cov = Vec::with_capacity(n_rna);
+        let mut rna_anti_cov = Vec::with_capacity(n_rna);
+        let mut rna_starts_5p = Vec::with_capacity(n_rna);
+        let mut rna_ends_3p = Vec::with_capacity(n_rna);
+        let mut rna_donors = Vec::with_capacity(n_rna);
+        let mut rna_acceptors = Vec::with_capacity(n_rna);
+
+        for s in 0..n_rna {
+            let mode = calib
+                .rna
+                .get(s)
+                .map(|c| c.strand_mode)
+                .unwrap_or(StrandMode::Unstranded);
+            let (sc, ac) = tg.rna_sense_antisense_cov(s, strand, calib);
+            rna_sense_cov.push(sc);
+            rna_anti_cov.push(ac);
+            rna_starts_5p.push(tg.rna_resolved_starts_5p(s, strand, calib));
+            rna_ends_3p.push(tg.rna_resolved_ends_3p(s, strand, calib));
+
+            let juncs = tg.rna_resolved_junctions(s, calib);
+            let (don, acc) = project_junction_endpoints(&juncs, strand, mode);
+            rna_donors.push(don);
+            rna_acceptors.push(acc);
+        }
+
+        let opp_strand = strand.flip();
+        let mut nasc_sense_10bp = Vec::with_capacity(n_nasc);
+        let mut nasc_anti_10bp = Vec::with_capacity(n_nasc);
+
+        for m in 0..n_nasc {
+            nasc_sense_10bp.push(tg.nascent_active_10bp(m, strand, calib));
+            nasc_anti_10bp.push(tg.nascent_active_10bp(m, opp_strand, calib));
+        }
+
+        Self {
+            tg,
+            calib,
+            strand,
+            n_rna,
+            n_nasc,
+            rna_sense_cov,
+            rna_anti_cov,
+            rna_starts_5p,
+            rna_ends_3p,
+            rna_donors,
+            rna_acceptors,
+            nasc_sense_10bp,
+            nasc_anti_10bp,
+        }
+    }
+
+    #[inline]
+    pub fn strand(&self) -> Strand {
+        self.strand
+    }
+
+    #[inline]
+    pub fn tile_group(&self) -> &'a TileGroup {
+        self.tg
+    }
+
+    /// Returns `true` when `[start, end)` is dominated by total-RNA (random-hexamer) libraries
+    /// rather than polyA-selected libraries: always `true` for pure total-RNA cohorts, `false`
+    /// for pure polyA+ cohorts, and `total_norm_cov >= 0.5 * all_norm_cov` in mixed cohorts.
+    pub fn is_total_rna_dominated(&self, start: u32, end: u32, min_pre_mrna_ratio: f32) -> bool {
+        if self.n_rna == 0 || self.calib.rna.is_empty() {
+            return false;
+        }
+        let n_cmp = self.n_rna.min(self.calib.rna.len());
+        let mut any_total = false;
+        let mut all_total = true;
+        for rna in &self.calib.rna[..n_cmp] {
+            if rna.pre_mrna_ratio >= min_pre_mrna_ratio {
+                any_total = true;
+            } else {
+                all_total = false;
+            }
+        }
+        if !any_total {
+            return false;
+        }
+        if all_total || end <= start {
+            return all_total;
+        }
+        let mut total_norm = 0.0_f64;
+        let mut all_norm = 0.0_f64;
+        for s in 0..n_cmp {
+            let sum = sum_rle_in_range(&self.rna_sense_cov[s], start, end);
+            if sum <= 0.0 {
+                continue;
+            }
+            let norm = (self.calib.rna[s].norm_factor as f64).max(1e-3);
+            let nw = sum / norm;
+            all_norm += nw;
+            if self.calib.rna[s].pre_mrna_ratio >= min_pre_mrna_ratio {
+                total_norm += nw;
+            }
+        }
+        all_norm > 0.0 && total_norm >= 0.5 * all_norm
+    }
+
+    /// Computes per-sample mean RNA coverage and per-track mean nascent signal over `[start, end)`
+    /// and resolves `(has_nascent_locus, matched_nascent_tracks)`.
+    pub fn resolve_nascent_locus_tracks(&self, start: u32, end: u32) -> (bool, Vec<usize>) {
+        if self.n_nasc == 0 || end <= start {
+            return (false, Vec::new());
+        }
+
+        let span = (end - start) as f64;
+        let mut rna_cov = Vec::with_capacity(self.n_rna);
+        for rle in &self.rna_sense_cov {
+            let sum = sum_rle_in_range(rle, start, end);
+            rna_cov.push((sum / span) as f32);
+        }
+
+        let mut nasc_sig = Vec::with_capacity(self.n_nasc);
+        let n_bins = (end - start).div_ceil(COARSE_BIN_SIZE).max(1) as f64;
+        for bins in &self.nasc_sense_10bp {
+            let sum = sum_10bp_bins_in_range(bins, start, end);
+            nasc_sig.push((sum / n_bins) as f32);
+        }
+
+        let mut seen = Vec::new();
+        let mut matched = Vec::new();
+        let has_nasc = self.resolve_nascent_tracks_from_signals(
+            &rna_cov,
+            |m| {
+                let nc = &self.calib.nascent[m];
+                nasc_sig[m] > nc.noise_floor
+                    || has_local_nascent_cluster(&self.nasc_sense_10bp[m], start, end, nc)
+            },
+            &mut seen,
+            &mut matched,
+        );
+        (has_nasc, matched)
+    }
+
+    fn resolve_nascent_tracks_from_signals(
+        &self,
+        rna_cov: &[f32],
+        track_has_signal: impl Fn(usize) -> bool,
+        seen: &mut Vec<bool>,
+        matched: &mut Vec<usize>,
+    ) -> bool {
+        matched.clear();
+        if self.n_nasc == 0 {
+            return false;
+        }
+
+        if self.n_rna == 0 {
+            if (0..self.n_nasc).any(&track_has_signal) {
+                for m in 0..self.n_nasc {
+                    matched.push(m);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        let any_rna_active = self
+            .calib
+            .rna
+            .iter()
+            .enumerate()
+            .any(|(s, rc)| rna_cov.get(s).copied().unwrap_or(0.0) > 2.0 * rc.mu_bg);
+
+        if !any_rna_active {
+            // Pure nascent-only region on this strand (e.g. divergent PROMPT, eRNA, antisense TU):
+            // do not require sense-strand RNA activity; enable tracks with active nascent signal.
+            for m in 0..self.n_nasc {
+                if track_has_signal(m) {
+                    matched.push(m);
+                }
+            }
+            return !matched.is_empty();
+        }
+
+        // Sense-strand RNA is active: enforce partial-nascent sample-affinity matching so
+        // unmatched cell-type RNA loci keep nascent channels gated off.
+        seen.resize(self.n_nasc, false);
+        seen[..self.n_nasc].fill(false);
+        for (s, rc) in self.calib.rna.iter().enumerate() {
+            if rna_cov.get(s).copied().unwrap_or(0.0) > 2.0 * rc.mu_bg {
+                for (m, slot) in seen.iter_mut().enumerate().take(self.n_nasc) {
+                    if !*slot && self.calib.affinity.is_matched(s, m) && track_has_signal(m) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        for (m, &ok) in seen[..self.n_nasc].iter().enumerate() {
+            if ok {
+                matched.push(m);
+            }
+        }
+        !matched.is_empty()
+    }
+
+    /// Finds active padded `[start, end)` sub-regions within `[tg.start, tg.end)` so silent
+    /// intergenic deserts are skipped while retaining `±1 kb` flanking context.
+    pub fn find_active_regions(&self) -> Vec<(u32, u32)> {
+        let tg_start = self.tg.start;
+        let tg_end = self.tg.end;
+        if tg_start >= tg_end {
+            return Vec::new();
+        }
+
+        let mut padded: Vec<(u32, u32)> = Vec::new();
+
+        // Coalesces consecutive overlapping padded intervals within each sorted slice on-the-fly
+        // so millions of dense reads/points never materialize a huge temporary Vec.
+        let pad_span = |a: u32, b: u32| -> Option<(u32, u32)> {
+            let ps = a.saturating_sub(ACTIVE_REGION_PAD_BP).max(tg_start);
+            let pe = b.saturating_add(ACTIVE_REGION_PAD_BP).min(tg_end);
+            let aligned_s = ((ps / COARSE_BIN_SIZE) * COARSE_BIN_SIZE).max(tg_start);
+            let aligned_e = (pe.div_ceil(COARSE_BIN_SIZE) * COARSE_BIN_SIZE).min(tg_end);
+            if aligned_s < aligned_e {
+                Some((aligned_s, aligned_e))
+            } else {
+                None
+            }
+        };
+
+        let push_sorted = |out: &mut Vec<(u32, u32)>, slice_start_idx: usize, s: u32, e: u32| {
+            if out.len() > slice_start_idx {
+                let last = out.last_mut().unwrap();
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    return;
+                }
+            }
+            out.push((s, e));
+        };
+
+        for s in 0..self.n_rna {
+            let mu_bg = self.calib.rna.get(s).map(|c| c.mu_bg).unwrap_or(0.05);
+            let cov_thresh = (1.5 * mu_bg).max(0.25);
+
+            let idx0 = padded.len();
+            for &(a, b, w) in &self.rna_sense_cov[s] {
+                if w >= cov_thresh && a < b {
+                    if let Some((ps, pe)) = pad_span(a, b) {
+                        push_sorted(&mut padded, idx0, ps, pe);
+                    }
+                }
+            }
+            let idx0 = padded.len();
+            for &(a, b, w) in &self.rna_anti_cov[s] {
+                if w >= cov_thresh && a < b {
+                    if let Some((ps, pe)) = pad_span(a, b) {
+                        push_sorted(&mut padded, idx0, ps, pe);
+                    }
+                }
+            }
+            let idx0 = padded.len();
+            for &(p, w) in &self.rna_starts_5p[s] {
+                if w >= 1.0 {
+                    if let Some((ps, pe)) = pad_span(p, p.saturating_add(1)) {
+                        push_sorted(&mut padded, idx0, ps, pe);
+                    }
+                }
+            }
+            let idx0 = padded.len();
+            for &(p, w) in &self.rna_ends_3p[s] {
+                if w >= 1.0 {
+                    if let Some((ps, pe)) = pad_span(p, p.saturating_add(1)) {
+                        push_sorted(&mut padded, idx0, ps, pe);
+                    }
+                }
+            }
+            let idx0 = padded.len();
+            for &(p, w) in &self.rna_donors[s] {
+                if w >= 1.0 {
+                    if let Some((ps, pe)) = pad_span(p, p.saturating_add(1)) {
+                        push_sorted(&mut padded, idx0, ps, pe);
+                    }
+                }
+            }
+            let idx0 = padded.len();
+            for &(p, w) in &self.rna_acceptors[s] {
+                if w >= 1.0 {
+                    if let Some((ps, pe)) = pad_span(p, p.saturating_add(1)) {
+                        push_sorted(&mut padded, idx0, ps, pe);
+                    }
+                }
+            }
+        }
+
+        for m in 0..self.n_nasc {
+            let (nf, uq, res) = self
+                .calib
+                .nascent
+                .get(m)
+                .map(|c| (c.noise_floor, c.active_uq_norm, c.resolution))
+                .unwrap_or((0.01, 1.0, NascentResolution::SingleNt3Prime));
+            let strong_thresh = (2.0 * nf).max(0.25 * uq);
+            let nasc_thresh = match res {
+                NascentResolution::FragmentBody => (2.0 * nf).max(0.16 * uq).max(0.5),
+                NascentResolution::SingleNt3Prime => strong_thresh,
+            };
+
+            let push_nasc_bins = |bins: &[(u32, f32)], out: &mut Vec<(u32, u32)>| {
+                let idx0 = out.len();
+                for (i, &(b, v)) in bins.iter().enumerate() {
+                    if v <= 0.0 {
+                        continue;
+                    }
+                    let keep = match res {
+                        NascentResolution::SingleNt3Prime => {
+                            v >= nasc_thresh
+                                || (i > 0
+                                    && bins[i - 1].1 > 0.0
+                                    && b.saturating_sub(bins[i - 1].0) <= NASC_NEIGHBOR_MAX_DIST_BP)
+                                || (i + 1 < bins.len()
+                                    && bins[i + 1].1 > 0.0
+                                    && bins[i + 1].0.saturating_sub(b) <= NASC_NEIGHBOR_MAX_DIST_BP)
+                        }
+                        NascentResolution::FragmentBody => {
+                            if v >= strong_thresh {
+                                true
+                            } else if v >= nasc_thresh {
+                                let has_left = bins[..i]
+                                    .iter()
+                                    .rev()
+                                    .take_while(|&&(jb, _)| {
+                                        b.saturating_sub(jb) <= NASC_NEIGHBOR_MAX_DIST_BP
+                                    })
+                                    .any(|&(_, jv)| jv >= nasc_thresh);
+                                let has_right = bins[i + 1..]
+                                    .iter()
+                                    .take_while(|&&(jb, _)| {
+                                        jb.saturating_sub(b) <= NASC_NEIGHBOR_MAX_DIST_BP
+                                    })
+                                    .any(|&(_, jv)| jv >= nasc_thresh);
+                                has_left || has_right
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if keep {
+                        if let Some((ps, pe)) = pad_span(b, b.saturating_add(COARSE_BIN_SIZE)) {
+                            push_sorted(out, idx0, ps, pe);
+                        }
+                    }
+                }
+            };
+
+            push_nasc_bins(&self.nasc_sense_10bp[m], &mut padded);
+            push_nasc_bins(&self.nasc_anti_10bp[m], &mut padded);
+        }
+
+        if padded.is_empty() {
+            return Vec::new();
+        }
+
+        padded.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(padded.len());
+        for (s, e) in padded {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
+    }
+
+    /// Extracts coarse 10-bp features `[16, n_bins]` in genomic bin order over `[reg_start, reg_end)`.
+    pub fn extract_coarse(&self, reg_start: u32, reg_end: u32) -> Vec<f32> {
+        let (has_nasc, matched) = self.resolve_nascent_locus_tracks(reg_start, reg_end);
+        self.extract_coarse_with_nascent_override(reg_start, reg_end, has_nasc, &matched)
+    }
+
+    /// Extracts coarse 10-bp features `[16, n_bins]` with explicit nascent gating & track indices
+    /// (useful for exact parity verification in `training/` and `tests/`).
+    pub fn extract_coarse_with_nascent_override(
+        &self,
+        reg_start: u32,
+        reg_end: u32,
+        has_nascent: bool,
+        matched_tracks: &[usize],
+    ) -> Vec<f32> {
+        let mut scratch = FeatureScratch::default();
+        let mut feats = Vec::new();
+        self.extract_coarse_with_nascent_override_into(
+            reg_start,
+            reg_end,
+            has_nascent,
+            matched_tracks,
+            &mut scratch,
+            &mut feats,
+        );
+        feats
+    }
+
+    /// Allocation-reusing variant of `extract_coarse_with_nascent_override`.
+    pub fn extract_coarse_with_nascent_override_into(
+        &self,
+        reg_start: u32,
+        reg_end: u32,
+        has_nascent: bool,
+        matched_tracks: &[usize],
+        scratch: &mut FeatureScratch,
+        feats: &mut Vec<f32>,
+    ) {
+        if reg_start >= reg_end {
+            feats.clear();
+            return;
+        }
+        let n_bins = (reg_end - reg_start).div_ceil(COARSE_BIN_SIZE) as usize;
+        feats.resize(NUM_BOUNDARY_CHANNELS * n_bins, 0.0);
+        feats.fill(0.0);
+
+        scratch.bin_widths.resize(n_bins, 0);
+        for (b, w) in scratch.bin_widths[..n_bins].iter_mut().enumerate() {
+            let bs = reg_start + (b as u32) * COARSE_BIN_SIZE;
+            let be = (bs + COARSE_BIN_SIZE).min(reg_end);
+            *w = be - bs;
+        }
+
+        // RNA channels 1..=8 and 14
+        if self.n_rna > 0 {
+            scratch.sum_sense_cov.resize(n_bins, 0.0);
+            scratch.sum_sense_cov[..n_bins].fill(0.0);
+            scratch.max_sense_cov.resize(n_bins, 0.0);
+            scratch.max_sense_cov[..n_bins].fill(0.0);
+            scratch.sum_anti_cov.resize(n_bins, 0.0);
+            scratch.sum_anti_cov[..n_bins].fill(0.0);
+            scratch.sum_5p.resize(n_bins, 0.0);
+            scratch.sum_5p[..n_bins].fill(0.0);
+            scratch.sum_3p.resize(n_bins, 0.0);
+            scratch.sum_3p[..n_bins].fill(0.0);
+            scratch.sum_don.resize(n_bins, 0.0);
+            scratch.sum_don[..n_bins].fill(0.0);
+            scratch.sum_acc.resize(n_bins, 0.0);
+            scratch.sum_acc[..n_bins].fill(0.0);
+            scratch.active_cnt.resize(n_bins, 0);
+            scratch.active_cnt[..n_bins].fill(0);
+
+            scratch.tmp_cov.resize(n_bins, 0.0);
+            scratch.tmp_anti.resize(n_bins, 0.0);
+            scratch.tmp_ev.resize(n_bins, 0.0);
+
+            let sum_sense_cov = &mut scratch.sum_sense_cov[..n_bins];
+            let max_sense_cov = &mut scratch.max_sense_cov[..n_bins];
+            let sum_anti_cov = &mut scratch.sum_anti_cov[..n_bins];
+            let sum_5p = &mut scratch.sum_5p[..n_bins];
+            let sum_3p = &mut scratch.sum_3p[..n_bins];
+            let sum_don = &mut scratch.sum_don[..n_bins];
+            let sum_acc = &mut scratch.sum_acc[..n_bins];
+            let active_cnt = &mut scratch.active_cnt[..n_bins];
+            let tmp_cov = &mut scratch.tmp_cov[..n_bins];
+            let tmp_anti = &mut scratch.tmp_anti[..n_bins];
+            let tmp_ev = &mut scratch.tmp_ev[..n_bins];
+
+            let n_rna_f = self.n_rna as f64;
+            for s in 0..self.n_rna {
+                let rc = &self.calib.rna[s];
+                let norm_s = rc.norm_factor.max(1.0) as f64;
+                let active_thresh = (2.0 * (rc.mu_bg as f64)).max(0.5);
+
+                tmp_cov.fill(0.0);
+                accumulate_rle_bin_means(&self.rna_sense_cov[s], reg_start, reg_end, tmp_cov);
+
+                tmp_anti.fill(0.0);
+                accumulate_rle_bin_means(&self.rna_anti_cov[s], reg_start, reg_end, tmp_anti);
+
+                for b in 0..n_bins {
+                    let c = tmp_cov[b];
+                    if c > active_thresh {
+                        active_cnt[b] += 1;
+                    }
+                    let cn = c / norm_s;
+                    sum_sense_cov[b] += cn;
+                    if cn > max_sense_cov[b] {
+                        max_sense_cov[b] = cn;
+                    }
+                    sum_anti_cov[b] += tmp_anti[b] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                accumulate_point_bin_sums(&self.rna_starts_5p[s], reg_start, reg_end, tmp_ev);
+                for b in 0..n_bins {
+                    sum_5p[b] += tmp_ev[b] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                accumulate_point_bin_sums(&self.rna_ends_3p[s], reg_start, reg_end, tmp_ev);
+                for b in 0..n_bins {
+                    sum_3p[b] += tmp_ev[b] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                accumulate_point_bin_sums(&self.rna_donors[s], reg_start, reg_end, tmp_ev);
+                for b in 0..n_bins {
+                    sum_don[b] += tmp_ev[b] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                accumulate_point_bin_sums(&self.rna_acceptors[s], reg_start, reg_end, tmp_ev);
+                for b in 0..n_bins {
+                    sum_acc[b] += tmp_ev[b] / norm_s;
+                }
+            }
+
+            for b in 0..n_bins {
+                feats[b] = (sum_sense_cov[b] / n_rna_f).ln_1p() as f32;
+                feats[n_bins + b] = max_sense_cov[b].ln_1p() as f32;
+                feats[2 * n_bins + b] = (sum_anti_cov[b] / n_rna_f).ln_1p() as f32;
+                feats[3 * n_bins + b] = (sum_5p[b] / n_rna_f).ln_1p() as f32;
+                feats[4 * n_bins + b] = (sum_3p[b] / n_rna_f).ln_1p() as f32;
+                feats[5 * n_bins + b] = (sum_don[b] / n_rna_f).ln_1p() as f32;
+                feats[6 * n_bins + b] = (sum_acc[b] / n_rna_f).ln_1p() as f32;
+                feats[7 * n_bins + b] = (active_cnt[b] as f32) / (self.n_rna as f32);
+                feats[13 * n_bins + b] = 1.0;
+            }
+        }
+
+        // Nascent channels 9..=13, 15, 16
+        if has_nascent && !matched_tracks.is_empty() {
+            let tg_start = self.tg.start;
+            let tg_end = self.tg.end;
+            // Extend contrast context by ±2000 bp within [tg_start, tg_end)
+            let pad_left_bp = (TERM_HALF_BP as u32).max(PAUSE_FAR_BP as u32);
+            let pad_right_bp = PAUSE_FAR_BP as u32;
+            let ctx_start_raw = reg_start.saturating_sub(pad_left_bp).max(tg_start);
+            let ctx_start = reg_start.saturating_sub(
+                (reg_start - ctx_start_raw).div_ceil(COARSE_BIN_SIZE) * COARSE_BIN_SIZE,
+            );
+            let left_bins = ((reg_start - ctx_start) / COARSE_BIN_SIZE) as usize;
+            let ctx_end = reg_end.saturating_add(pad_right_bp).min(tg_end);
+            let right_bins = if ctx_end > reg_end {
+                (ctx_end - reg_end).div_ceil(COARSE_BIN_SIZE) as usize
+            } else {
+                0
+            };
+            let ext_bins = left_bins + n_bins + right_bins;
+            let ext_start = reg_start - (left_bins as u32) * COARSE_BIN_SIZE;
+            let ext_end = ext_start + (ext_bins as u32) * COARSE_BIN_SIZE;
+
+            scratch.sum_sense_ext.resize(ext_bins, 0.0);
+            scratch.sum_sense_ext[..ext_bins].fill(0.0);
+            scratch.max_sense_nasc.resize(n_bins, 0.0);
+            scratch.max_sense_nasc[..n_bins].fill(0.0);
+            scratch.sum_anti_nasc.resize(n_bins, 0.0);
+            scratch.sum_anti_nasc[..n_bins].fill(0.0);
+
+            scratch.tmp_ext.resize(ext_bins, 0.0);
+            scratch.tmp_anti_nasc.resize(n_bins, 0.0);
+            scratch.mean_sense_ext.resize(ext_bins, 0.0);
+
+            let sum_sense_ext = &mut scratch.sum_sense_ext[..ext_bins];
+            let max_sense = &mut scratch.max_sense_nasc[..n_bins];
+            let sum_anti = &mut scratch.sum_anti_nasc[..n_bins];
+            let tmp_ext = &mut scratch.tmp_ext[..ext_bins];
+            let tmp_anti = &mut scratch.tmp_anti_nasc[..n_bins];
+            let mean_sense_ext = &mut scratch.mean_sense_ext[..ext_bins];
+
+            let mut any_single_nt = false;
+            let m_f = matched_tracks.len() as f64;
+
+            for &m in matched_tracks {
+                let nc = &self.calib.nascent[m];
+                if nc.resolution == NascentResolution::SingleNt3Prime {
+                    any_single_nt = true;
+                }
+                let norm_m = nc.active_uq_norm.max(1e-3) as f64;
+
+                tmp_ext.fill(0.0);
+                accumulate_10bp_bins(&self.nasc_sense_10bp[m], ext_start, ext_end, tmp_ext);
+                for i in 0..ext_bins {
+                    sum_sense_ext[i] += tmp_ext[i] / norm_m;
+                }
+                for b in 0..n_bins {
+                    let vn = tmp_ext[left_bins + b] / norm_m;
+                    if vn > max_sense[b] {
+                        max_sense[b] = vn;
+                    }
+                }
+
+                tmp_anti.fill(0.0);
+                accumulate_10bp_bins(&self.nasc_anti_10bp[m], reg_start, reg_end, tmp_anti);
+                for b in 0..n_bins {
+                    sum_anti[b] += tmp_anti[b] / norm_m;
+                }
+            }
+
+            for i in 0..ext_bins {
+                mean_sense_ext[i] = sum_sense_ext[i] / m_f;
+            }
+
+            compute_nascent_contrasts_into(
+                mean_sense_ext,
+                left_bins,
+                n_bins,
+                COARSE_BIN_SIZE as usize,
+                self.strand,
+                &mut scratch.pref,
+                &mut scratch.pause_c,
+                &mut scratch.term_c,
+            );
+
+            let single_nt_flag = if any_single_nt { 1.0_f32 } else { 0.0_f32 };
+            for b in 0..n_bins {
+                feats[8 * n_bins + b] = mean_sense_ext[left_bins + b].ln_1p() as f32;
+                feats[9 * n_bins + b] = max_sense[b].ln_1p() as f32;
+                feats[10 * n_bins + b] = (sum_anti[b] / m_f).ln_1p() as f32;
+                feats[11 * n_bins + b] = scratch.pause_c[b];
+                feats[12 * n_bins + b] = scratch.term_c[b];
+                feats[14 * n_bins + b] = 1.0;
+                feats[15 * n_bins + b] = single_nt_flag;
+            }
+        }
+    }
+
+    /// Pre-extracts cluster-wide 1-bp RNA channels (`0..8`) and nascent cluster slices
+    /// covering `[rna_start_i, rna_end_i)` (clamped inside `[tg.start, tg.end)`) so
+    /// overlapping fine windows avoid repeated RLE binary searches, allocations, and `ln_1p`.
+    pub fn prepare_cluster_fine_cache<'b>(
+        &'a self,
+        rna_start_i: i64,
+        rna_end_i: i64,
+        scratch: &mut FeatureScratch,
+        cache: &'b mut ClusterFineCache<'a>,
+    ) {
+        let tg_s_i = self.tg.start as i64;
+        let tg_e_i = self.tg.end as i64;
+        let cs_i = rna_start_i.max(tg_s_i);
+        let ce_i = rna_end_i.min(tg_e_i);
+        cache.rna_start_i = cs_i;
+        cache.rna_end_i = ce_i;
+        cache.rna_cov_slices.clear();
+        cache.nasc_sense_10bp_slices.clear();
+        cache.nasc_anti_10bp_slices.clear();
+        cache.nasc_sense_1bp_slices.clear();
+        cache.nasc_anti_1bp_slices.clear();
+        cache.any_nasc_in_rna_span = false;
+
+        if cs_i >= ce_i {
+            cache.rna_ch.clear();
+            return;
+        }
+        let cs = cs_i as u32;
+        let ce = ce_i as u32;
+        let len = (ce - cs) as usize;
+
+        if self.n_rna > 0 {
+            cache.rna_ch.resize(8 * len, 0.0);
+
+            scratch.sum_sense_cov.resize(len, 0.0);
+            scratch.sum_sense_cov[..len].fill(0.0);
+            scratch.max_sense_cov.resize(len, 0.0);
+            scratch.max_sense_cov[..len].fill(0.0);
+            scratch.sum_anti_cov.resize(len, 0.0);
+            scratch.sum_anti_cov[..len].fill(0.0);
+            scratch.sum_5p.resize(len, 0.0);
+            scratch.sum_5p[..len].fill(0.0);
+            scratch.sum_3p.resize(len, 0.0);
+            scratch.sum_3p[..len].fill(0.0);
+            scratch.sum_don.resize(len, 0.0);
+            scratch.sum_don[..len].fill(0.0);
+            scratch.sum_acc.resize(len, 0.0);
+            scratch.sum_acc[..len].fill(0.0);
+            scratch.active_cnt.resize(len, 0);
+            scratch.active_cnt[..len].fill(0);
+
+            scratch.tmp_cov.resize(len, 0.0);
+            scratch.tmp_anti.resize(len, 0.0);
+            scratch.tmp_ev.resize(len, 0.0);
+
+            let sum_sense_cov = &mut scratch.sum_sense_cov[..len];
+            let max_sense_cov = &mut scratch.max_sense_cov[..len];
+            let sum_anti_cov = &mut scratch.sum_anti_cov[..len];
+            let sum_5p = &mut scratch.sum_5p[..len];
+            let sum_3p = &mut scratch.sum_3p[..len];
+            let sum_don = &mut scratch.sum_don[..len];
+            let sum_acc = &mut scratch.sum_acc[..len];
+            let active_cnt = &mut scratch.active_cnt[..len];
+            let tmp_cov = &mut scratch.tmp_cov[..len];
+            let tmp_anti = &mut scratch.tmp_anti[..len];
+            let tmp_ev = &mut scratch.tmp_ev[..len];
+
+            let n_rna_f = self.n_rna as f64;
+            for s in 0..self.n_rna {
+                let rc = &self.calib.rna[s];
+                let norm_s = rc.norm_factor.max(1.0) as f64;
+                let active_thresh = (2.0 * (rc.mu_bg as f64)).max(0.5);
+
+                let rle_s = slice_rle(&self.rna_sense_cov[s], cs, ce);
+                cache.rna_cov_slices.push(rle_s);
+
+                tmp_cov.fill(0.0);
+                fill_rle_1bp(rle_s, cs_i, cs, ce, tmp_cov);
+                tmp_anti.fill(0.0);
+                fill_rle_1bp(&self.rna_anti_cov[s], cs_i, cs, ce, tmp_anti);
+
+                for i in 0..len {
+                    let c = tmp_cov[i];
+                    if c > active_thresh {
+                        active_cnt[i] += 1;
+                    }
+                    let cn = c / norm_s;
+                    sum_sense_cov[i] += cn;
+                    if cn > max_sense_cov[i] {
+                        max_sense_cov[i] = cn;
+                    }
+                    sum_anti_cov[i] += tmp_anti[i] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                fill_points_1bp(&self.rna_starts_5p[s], cs_i, cs, ce, tmp_ev);
+                for i in 0..len {
+                    sum_5p[i] += tmp_ev[i] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                fill_points_1bp(&self.rna_ends_3p[s], cs_i, cs, ce, tmp_ev);
+                for i in 0..len {
+                    sum_3p[i] += tmp_ev[i] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                fill_points_1bp(&self.rna_donors[s], cs_i, cs, ce, tmp_ev);
+                for i in 0..len {
+                    sum_don[i] += tmp_ev[i] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                fill_points_1bp(&self.rna_acceptors[s], cs_i, cs, ce, tmp_ev);
+                for i in 0..len {
+                    sum_acc[i] += tmp_ev[i] / norm_s;
+                }
+            }
+
+            for i in 0..len {
+                cache.rna_ch[i] = (sum_sense_cov[i] / n_rna_f).ln_1p() as f32;
+                cache.rna_ch[len + i] = max_sense_cov[i].ln_1p() as f32;
+                cache.rna_ch[2 * len + i] = (sum_anti_cov[i] / n_rna_f).ln_1p() as f32;
+                cache.rna_ch[3 * len + i] = (sum_5p[i] / n_rna_f).ln_1p() as f32;
+                cache.rna_ch[4 * len + i] = (sum_3p[i] / n_rna_f).ln_1p() as f32;
+                cache.rna_ch[5 * len + i] = (sum_don[i] / n_rna_f).ln_1p() as f32;
+                cache.rna_ch[6 * len + i] = (sum_acc[i] / n_rna_f).ln_1p() as f32;
+                cache.rna_ch[7 * len + i] = (active_cnt[i] as f32) / (self.n_rna as f32);
+            }
+        } else {
+            cache.rna_ch.clear();
+        }
+
+        if self.n_nasc > 0 {
+            let ext_cs = (cs_i - (PAUSE_FAR_BP as i64)).max(tg_s_i) as u32;
+            let ext_ce = (ce_i + (PAUSE_FAR_BP as i64)).min(tg_e_i) as u32;
+            let opp_strand = self.strand.flip();
+            for m in 0..self.n_nasc {
+                let s10 = slice_10bp_bins(&self.nasc_sense_10bp[m], ext_cs, ext_ce);
+                let a10 = slice_10bp_bins(&self.nasc_anti_10bp[m], cs, ce);
+                if !cache.any_nasc_in_rna_span && !slice_10bp_bins(s10, cs, ce).is_empty() {
+                    cache.any_nasc_in_rna_span = true;
+                }
+                cache.nasc_sense_10bp_slices.push(s10);
+                cache.nasc_anti_10bp_slices.push(a10);
+
+                let s1: Cow<'a, [(u32, f32)]> =
+                    match self.tg.nascent_active_1bp_slice(m, self.strand, self.calib) {
+                        Some(sl) => Cow::Borrowed(slice_points(sl, ext_cs, ext_ce)),
+                        None => Cow::Owned(self.tg.nascent_active_1bp(m, self.strand, self.calib)),
+                    };
+                let a1: Cow<'a, [(u32, f32)]> =
+                    match self.tg.nascent_active_1bp_slice(m, opp_strand, self.calib) {
+                        Some(sl) => Cow::Borrowed(slice_points(sl, cs, ce)),
+                        None => Cow::Owned(self.tg.nascent_active_1bp(m, opp_strand, self.calib)),
+                    };
+                cache.nasc_sense_1bp_slices.push(s1);
+                cache.nasc_anti_1bp_slices.push(a1);
+            }
+        }
+    }
+
+    /// Extracts 1-bp fine window features `[16, 513]` into `feats` using pre-extracted
+    /// `ClusterFineCache` and reusable `FeatureScratch` (zero heap allocations).
+    pub fn extract_fine_window_from_cluster_into(
+        &self,
+        center_pos: u32,
+        cache: &ClusterFineCache<'a>,
+        scratch: &mut FeatureScratch,
+        feats: &mut Vec<f32>,
+    ) {
+        let len = FINE_WINDOW_LEN;
+        feats.resize(NUM_BOUNDARY_CHANNELS * len, 0.0);
+        feats.fill(0.0);
+
+        let win_start_i = (center_pos as i64) - (FINE_HALF_WINDOW as i64);
+        let win_end_i = win_start_i + (len as i64);
+        let tg_s_i = self.tg.start as i64;
+        let tg_e_i = self.tg.end as i64;
+
+        let active_s_i = win_start_i.max(tg_s_i);
+        let active_e_i = win_end_i.min(tg_e_i);
+        let has_overlap = active_s_i < active_e_i;
+
+        if self.n_rna > 0 {
+            feats[13 * len..14 * len].fill(1.0);
+            if has_overlap {
+                let cluster_len = (cache.rna_end_i - cache.rna_start_i) as usize;
+                let src_off = (active_s_i - cache.rna_start_i) as usize;
+                let dst_off = (active_s_i - win_start_i) as usize;
+                let copy_len = (active_e_i - active_s_i) as usize;
+                for ch in 0..8 {
+                    feats[ch * len + dst_off..ch * len + dst_off + copy_len].copy_from_slice(
+                        &cache.rna_ch
+                            [ch * cluster_len + src_off..ch * cluster_len + src_off + copy_len],
+                    );
+                }
+            }
+        }
+
+        if has_overlap && cache.any_nasc_in_rna_span {
+            let act_s = active_s_i as u32;
+            let act_e = active_e_i as u32;
+            let has_nascent = self.resolve_nascent_locus_tracks_from_slices(
+                act_s,
+                act_e,
+                &cache.rna_cov_slices,
+                &cache.nasc_sense_10bp_slices,
+                scratch,
+            );
+            if has_nascent && !scratch.matched_nasc.is_empty() {
+                let pad = PAUSE_FAR_BP as i64;
+                let ext_start_i = win_start_i - pad;
+                let ext_end_i = win_end_i + pad;
+                let ext_len = (ext_end_i - ext_start_i) as usize;
+                let left_pad = (win_start_i - ext_start_i) as usize;
+                let ext_act_s = ext_start_i.max(tg_s_i) as u32;
+                let ext_act_e = ext_end_i.min(tg_e_i) as u32;
+
+                scratch.sum_sense_ext.resize(ext_len, 0.0);
+                scratch.sum_sense_ext[..ext_len].fill(0.0);
+                scratch.max_sense_nasc.resize(len, 0.0);
+                scratch.max_sense_nasc[..len].fill(0.0);
+                scratch.sum_anti_nasc.resize(len, 0.0);
+                scratch.sum_anti_nasc[..len].fill(0.0);
+                scratch.tmp_ext.resize(ext_len, 0.0);
+                scratch.tmp_anti_nasc.resize(len, 0.0);
+                scratch.mean_sense_ext.resize(ext_len, 0.0);
+
+                let sum_sense_ext = &mut scratch.sum_sense_ext[..ext_len];
+                let max_sense = &mut scratch.max_sense_nasc[..len];
+                let sum_anti = &mut scratch.sum_anti_nasc[..len];
+                let tmp_ext = &mut scratch.tmp_ext[..ext_len];
+                let tmp_anti = &mut scratch.tmp_anti_nasc[..len];
+                let mean_sense_ext = &mut scratch.mean_sense_ext[..ext_len];
+
+                let mut any_single_nt = false;
+                let m_f = scratch.matched_nasc.len() as f64;
+
+                for &m in &scratch.matched_nasc {
+                    let nc = &self.calib.nascent[m];
+                    if nc.resolution == NascentResolution::SingleNt3Prime {
+                        any_single_nt = true;
+                    }
+                    let norm_m = nc.active_uq_norm.max(1e-3) as f64;
+
+                    tmp_ext.fill(0.0);
+                    if ext_act_s < ext_act_e {
+                        fill_nascent_1bp_with_10bp_fallback(
+                            &cache.nasc_sense_1bp_slices[m],
+                            cache.nasc_sense_10bp_slices[m],
+                            ext_start_i,
+                            ext_act_s,
+                            ext_act_e,
+                            tmp_ext,
+                        );
+                    }
+                    for i in 0..ext_len {
+                        sum_sense_ext[i] += tmp_ext[i] / norm_m;
+                    }
+                    for i in 0..len {
+                        let vn = tmp_ext[left_pad + i] / norm_m;
+                        if vn > max_sense[i] {
+                            max_sense[i] = vn;
+                        }
+                    }
+
+                    tmp_anti.fill(0.0);
+                    fill_nascent_1bp_with_10bp_fallback(
+                        &cache.nasc_anti_1bp_slices[m],
+                        cache.nasc_anti_10bp_slices[m],
+                        win_start_i,
+                        act_s,
+                        act_e,
+                        tmp_anti,
+                    );
+                    for i in 0..len {
+                        sum_anti[i] += tmp_anti[i] / norm_m;
+                    }
+                }
+
+                for i in 0..ext_len {
+                    mean_sense_ext[i] = sum_sense_ext[i] / m_f;
+                }
+
+                compute_nascent_contrasts_into(
+                    mean_sense_ext,
+                    left_pad,
+                    len,
+                    1,
+                    self.strand,
+                    &mut scratch.pref,
+                    &mut scratch.pause_c,
+                    &mut scratch.term_c,
+                );
+
+                let single_nt_flag = if any_single_nt { 1.0_f32 } else { 0.0_f32 };
+                for i in 0..len {
+                    feats[8 * len + i] = mean_sense_ext[left_pad + i].ln_1p() as f32;
+                    feats[9 * len + i] = max_sense[i].ln_1p() as f32;
+                    feats[10 * len + i] = (sum_anti[i] / m_f).ln_1p() as f32;
+                    feats[11 * len + i] = scratch.pause_c[i];
+                    feats[12 * len + i] = scratch.term_c[i];
+                    feats[14 * len + i] = 1.0;
+                    feats[15 * len + i] = single_nt_flag;
+                }
+            }
+        }
+    }
+
+    fn resolve_nascent_locus_tracks_from_slices(
+        &self,
+        start: u32,
+        end: u32,
+        rna_cov_slices: &[&[(u32, u32, f32)]],
+        nasc_sense_10bp_slices: &[&[(u32, f32)]],
+        scratch: &mut FeatureScratch,
+    ) -> bool {
+        if self.n_nasc == 0 || end <= start {
+            scratch.matched_nasc.clear();
+            return false;
+        }
+        let span = (end - start) as f64;
+        scratch.rna_cov_loc.clear();
+        for &rle in rna_cov_slices {
+            let sum = sum_rle_in_range(rle, start, end);
+            scratch.rna_cov_loc.push((sum / span) as f32);
+        }
+
+        scratch.nasc_sig_loc.clear();
+        let n_bins = (end - start).div_ceil(COARSE_BIN_SIZE).max(1) as f64;
+        for &bins in nasc_sense_10bp_slices {
+            let sum = sum_10bp_bins_in_range(bins, start, end);
+            scratch.nasc_sig_loc.push((sum / n_bins) as f32);
+        }
+
+        self.resolve_nascent_tracks_from_signals(
+            &scratch.rna_cov_loc,
+            |m| {
+                let nc = &self.calib.nascent[m];
+                scratch.nasc_sig_loc[m] > nc.noise_floor
+                    || has_local_nascent_cluster(nasc_sense_10bp_slices[m], start, end, nc)
+            },
+            &mut scratch.seen_nasc,
+            &mut scratch.matched_nasc,
+        )
+    }
+
+    /// Extracts 1-bp fine window features `[16, 513]` centered at `center_pos`.
+    pub fn extract_fine_window(&self, center_pos: u32) -> Vec<f32> {
+        let win_start_i = (center_pos as i64) - (FINE_HALF_WINDOW as i64);
+        let win_end_i = win_start_i + (FINE_WINDOW_LEN as i64);
+        let q_start = win_start_i.max(self.tg.start as i64) as u32;
+        let q_end = win_end_i.min(self.tg.end as i64).max(0) as u32;
+        let (has_nasc, matched) = if q_start < q_end {
+            self.resolve_nascent_locus_tracks(q_start, q_end)
+        } else {
+            (false, Vec::new())
+        };
+        self.extract_fine_window_with_nascent_override(center_pos, has_nasc, &matched)
+    }
+
+    /// Extracts 1-bp fine window features `[16, 513]` with explicit nascent gating.
+    pub fn extract_fine_window_with_nascent_override(
+        &self,
+        center_pos: u32,
+        has_nascent: bool,
+        matched_tracks: &[usize],
+    ) -> Vec<f32> {
+        let len = FINE_WINDOW_LEN;
+        let mut feats = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * len];
+
+        let win_start_i = (center_pos as i64) - (FINE_HALF_WINDOW as i64);
+        let win_end_i = win_start_i + (len as i64);
+        let tg_s_i = self.tg.start as i64;
+        let tg_e_i = self.tg.end as i64;
+
+        let active_s_i = win_start_i.max(tg_s_i);
+        let active_e_i = win_end_i.min(tg_e_i);
+        let has_overlap = active_s_i < active_e_i;
+
+        if self.n_rna > 0 && has_overlap {
+            let active_s = active_s_i as u32;
+            let active_e = active_e_i as u32;
+
+            let mut sum_sense_cov = vec![0.0_f64; len];
+            let mut max_sense_cov = vec![0.0_f64; len];
+            let mut sum_anti_cov = vec![0.0_f64; len];
+            let mut sum_5p = vec![0.0_f64; len];
+            let mut sum_3p = vec![0.0_f64; len];
+            let mut sum_don = vec![0.0_f64; len];
+            let mut sum_acc = vec![0.0_f64; len];
+            let mut active_cnt = vec![0_u32; len];
+
+            let mut tmp_cov = vec![0.0_f64; len];
+            let mut tmp_anti = vec![0.0_f64; len];
+            let mut tmp_ev = vec![0.0_f64; len];
+
+            let n_rna_f = self.n_rna as f64;
+            for s in 0..self.n_rna {
+                let rc = &self.calib.rna[s];
+                let norm_s = rc.norm_factor.max(1.0) as f64;
+                let active_thresh = (2.0 * (rc.mu_bg as f64)).max(0.5);
+
+                tmp_cov.fill(0.0);
+                fill_rle_1bp(
+                    &self.rna_sense_cov[s],
+                    win_start_i,
+                    active_s,
+                    active_e,
+                    &mut tmp_cov,
+                );
+                tmp_anti.fill(0.0);
+                fill_rle_1bp(
+                    &self.rna_anti_cov[s],
+                    win_start_i,
+                    active_s,
+                    active_e,
+                    &mut tmp_anti,
+                );
+
+                for i in 0..len {
+                    let c = tmp_cov[i];
+                    if c > active_thresh {
+                        active_cnt[i] += 1;
+                    }
+                    let cn = c / norm_s;
+                    sum_sense_cov[i] += cn;
+                    if cn > max_sense_cov[i] {
+                        max_sense_cov[i] = cn;
+                    }
+                    sum_anti_cov[i] += tmp_anti[i] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                fill_points_1bp(
+                    &self.rna_starts_5p[s],
+                    win_start_i,
+                    active_s,
+                    active_e,
+                    &mut tmp_ev,
+                );
+                for i in 0..len {
+                    sum_5p[i] += tmp_ev[i] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                fill_points_1bp(
+                    &self.rna_ends_3p[s],
+                    win_start_i,
+                    active_s,
+                    active_e,
+                    &mut tmp_ev,
+                );
+                for i in 0..len {
+                    sum_3p[i] += tmp_ev[i] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                fill_points_1bp(
+                    &self.rna_donors[s],
+                    win_start_i,
+                    active_s,
+                    active_e,
+                    &mut tmp_ev,
+                );
+                for i in 0..len {
+                    sum_don[i] += tmp_ev[i] / norm_s;
+                }
+
+                tmp_ev.fill(0.0);
+                fill_points_1bp(
+                    &self.rna_acceptors[s],
+                    win_start_i,
+                    active_s,
+                    active_e,
+                    &mut tmp_ev,
+                );
+                for i in 0..len {
+                    sum_acc[i] += tmp_ev[i] / norm_s;
+                }
+            }
+
+            for i in 0..len {
+                feats[i] = (sum_sense_cov[i] / n_rna_f).ln_1p() as f32;
+                feats[len + i] = max_sense_cov[i].ln_1p() as f32;
+                feats[2 * len + i] = (sum_anti_cov[i] / n_rna_f).ln_1p() as f32;
+                feats[3 * len + i] = (sum_5p[i] / n_rna_f).ln_1p() as f32;
+                feats[4 * len + i] = (sum_3p[i] / n_rna_f).ln_1p() as f32;
+                feats[5 * len + i] = (sum_don[i] / n_rna_f).ln_1p() as f32;
+                feats[6 * len + i] = (sum_acc[i] / n_rna_f).ln_1p() as f32;
+                feats[7 * len + i] = (active_cnt[i] as f32) / (self.n_rna as f32);
+                feats[13 * len + i] = 1.0;
+            }
+        } else if self.n_rna > 0 {
+            for i in 0..len {
+                feats[13 * len + i] = 1.0;
+            }
+        }
+
+        if has_nascent && !matched_tracks.is_empty() && has_overlap {
+            let pad = PAUSE_FAR_BP as i64;
+            let ext_start_i = win_start_i - pad;
+            let ext_end_i = win_end_i + pad;
+            let ext_len = (ext_end_i - ext_start_i) as usize;
+            let left_pad = (win_start_i - ext_start_i) as usize;
+
+            let ext_act_s = ext_start_i.max(tg_s_i) as u32;
+            let ext_act_e = ext_end_i.min(tg_e_i) as u32;
+            let act_s = active_s_i as u32;
+            let act_e = active_e_i as u32;
+
+            let mut sum_sense_ext = vec![0.0_f64; ext_len];
+            let mut max_sense = vec![0.0_f64; len];
+            let mut sum_anti = vec![0.0_f64; len];
+
+            let mut tmp_ext = vec![0.0_f64; ext_len];
+            let mut tmp_anti = vec![0.0_f64; len];
+            let mut any_single_nt = false;
+            let m_f = matched_tracks.len() as f64;
+
+            for &m in matched_tracks {
+                let nc = &self.calib.nascent[m];
+                if nc.resolution == NascentResolution::SingleNt3Prime {
+                    any_single_nt = true;
+                }
+                let norm_m = nc.active_uq_norm.max(1e-3) as f64;
+
+                tmp_ext.fill(0.0);
+                if ext_act_s < ext_act_e {
+                    let sense_1bp: Cow<'_, [(u32, f32)]> =
+                        match self.tg.nascent_active_1bp_slice(m, self.strand, self.calib) {
+                            Some(sl) => Cow::Borrowed(sl),
+                            None => {
+                                Cow::Owned(self.tg.nascent_active_1bp(m, self.strand, self.calib))
+                            }
+                        };
+                    fill_nascent_1bp_with_10bp_fallback(
+                        &sense_1bp,
+                        &self.nasc_sense_10bp[m],
+                        ext_start_i,
+                        ext_act_s,
+                        ext_act_e,
+                        &mut tmp_ext,
+                    );
+                }
+                for i in 0..ext_len {
+                    sum_sense_ext[i] += tmp_ext[i] / norm_m;
+                }
+                for i in 0..len {
+                    let vn = tmp_ext[left_pad + i] / norm_m;
+                    if vn > max_sense[i] {
+                        max_sense[i] = vn;
+                    }
+                }
+
+                tmp_anti.fill(0.0);
+                let opp_strand = self.strand.flip();
+                let anti_1bp: Cow<'_, [(u32, f32)]> =
+                    match self.tg.nascent_active_1bp_slice(m, opp_strand, self.calib) {
+                        Some(sl) => Cow::Borrowed(sl),
+                        None => Cow::Owned(self.tg.nascent_active_1bp(m, opp_strand, self.calib)),
+                    };
+                fill_nascent_1bp_with_10bp_fallback(
+                    &anti_1bp,
+                    &self.nasc_anti_10bp[m],
+                    win_start_i,
+                    act_s,
+                    act_e,
+                    &mut tmp_anti,
+                );
+                for i in 0..len {
+                    sum_anti[i] += tmp_anti[i] / norm_m;
+                }
+            }
+
+            let mut mean_sense_ext = vec![0.0_f64; ext_len];
+            for i in 0..ext_len {
+                mean_sense_ext[i] = sum_sense_ext[i] / m_f;
+            }
+
+            let (pause_c, term_c) =
+                compute_nascent_contrasts(&mean_sense_ext, left_pad, len, 1, self.strand);
+
+            let single_nt_flag = if any_single_nt { 1.0_f32 } else { 0.0_f32 };
+            for i in 0..len {
+                feats[8 * len + i] = mean_sense_ext[left_pad + i].ln_1p() as f32;
+                feats[9 * len + i] = max_sense[i].ln_1p() as f32;
+                feats[10 * len + i] = (sum_anti[i] / m_f).ln_1p() as f32;
+                feats[11 * len + i] = pause_c[i];
+                feats[12 * len + i] = term_c[i];
+                feats[14 * len + i] = 1.0;
+                feats[15 * len + i] = single_nt_flag;
+            }
+        }
+
+        feats
+    }
+
+    /// Reference to optional FASTA helper signature compatibility (unused in NN features, zero leakage).
+    #[allow(dead_code)]
+    pub(crate) fn _assert_zero_sequence_leakage(_fasta: Option<&FastaStore>) {}
+}
+
+/// Convenience function extracting 16-channel coarse 10-bp features `[16, n_bins]`
+/// over `[reg_start, reg_end)` on `strand`.
+pub fn extract_coarse_features(
+    tg: &TileGroup,
+    reg_start: u32,
+    reg_end: u32,
+    strand: Strand,
+    calib: &CohortCalibration,
+) -> Vec<f32> {
+    BoundaryFeatureExtractor::new(tg, strand, calib).extract_coarse(reg_start, reg_end)
+}
+
+/// Convenience function extracting 16-channel 1-bp fine window features `[16, 513]`
+/// centered at `center_pos` on `strand`.
+pub fn extract_fine_window_features(
+    tg: &TileGroup,
+    center_pos: u32,
+    strand: Strand,
+    calib: &CohortCalibration,
+) -> Vec<f32> {
+    BoundaryFeatureExtractor::new(tg, strand, calib).extract_fine_window(center_pos)
+}
+
+/// Reverses the spatial/time axis of a `[16, len]` channel-major feature tensor
+/// so `Strand::Minus` enters `BoundaryNet` in canonical `5' -> 3'` orientation.
+pub fn reverse_features_time_axis(feats: &[f32], len: usize) -> Vec<f32> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * len];
+    for c in 0..NUM_BOUNDARY_CHANNELS {
+        let src = &feats[c * len..(c + 1) * len];
+        let dst = &mut out[c * len..(c + 1) * len];
+        for i in 0..len {
+            dst[i] = src[len - 1 - i];
+        }
+    }
+    out
+}
+
+/// In-place variant of `reverse_features_time_axis` (zero allocations).
+pub fn reverse_features_time_axis_inplace(feats: &mut [f32], len: usize) {
+    if len <= 1 {
+        return;
+    }
+    for c in 0..NUM_BOUNDARY_CHANNELS {
+        feats[c * len..(c + 1) * len].reverse();
+    }
+}
+
+fn slice_rle(rle: &[(u32, u32, f32)], start: u32, end: u32) -> &[(u32, u32, f32)] {
+    if rle.is_empty() || start >= end {
+        return &[];
+    }
+    let lo = rle.partition_point(|&(_, e, _)| e <= start);
+    let hi = lo + rle[lo..].partition_point(|&(s, _, _)| s < end);
+    &rle[lo..hi]
+}
+
+fn slice_points(pts: &[(u32, f32)], start: u32, end: u32) -> &[(u32, f32)] {
+    if pts.is_empty() || start >= end {
+        return &[];
+    }
+    let lo = pts.partition_point(|&(p, _)| p < start);
+    let hi = lo + pts[lo..].partition_point(|&(p, _)| p < end);
+    &pts[lo..hi]
+}
+
+fn slice_10bp_bins(bins: &[(u32, f32)], start: u32, end: u32) -> &[(u32, f32)] {
+    if bins.is_empty() || start >= end {
+        return &[];
+    }
+    let first_bin = (start / COARSE_BIN_SIZE) * COARSE_BIN_SIZE;
+    let lo = bins.partition_point(|&(b, _)| b < first_bin);
+    let hi = lo + bins[lo..].partition_point(|&(b, _)| b < end);
+    &bins[lo..hi]
+}
+
+type JunctionEndpointPair = (Vec<(u32, f32)>, Vec<(u32, f32)>);
+
+/// Projects `JunctionKey`s into biological `(donor_positions, acceptor_positions)` sorted and aggregated.
+fn project_junction_endpoints(
+    juncs: &[(JunctionKey, JunctionStats)],
+    target_strand: Strand,
+    mode: StrandMode,
+) -> JunctionEndpointPair {
+    let mut donors: Vec<(u32, f32)> = Vec::new();
+    let mut acceptors: Vec<(u32, f32)> = Vec::new();
+
+    for (jk, stats) in juncs {
+        let w = stats.total_weight();
+        if w <= 0.0 || !w.is_finite() {
+            continue;
+        }
+        let matches_strand = match target_strand {
+            Strand::Unstranded => true,
+            Strand::Plus | Strand::Minus => {
+                jk.strand == target_strand
+                    || (mode == StrandMode::Unstranded && jk.strand == Strand::Unstranded)
+            }
+        };
+        if !matches_strand {
+            continue;
+        }
+        let (d_pos, a_pos) = match target_strand {
+            Strand::Minus => (jk.acceptor, jk.donor),
+            Strand::Plus | Strand::Unstranded => (jk.donor, jk.acceptor),
+        };
+        donors.push((d_pos, w));
+        acceptors.push((a_pos, w));
+    }
+
+    aggregate_sorted_points(&mut donors);
+    aggregate_sorted_points(&mut acceptors);
+    (donors, acceptors)
+}
+
+fn aggregate_sorted_points(pts: &mut Vec<(u32, f32)>) {
+    if pts.is_empty() {
+        return;
+    }
+    pts.sort_unstable_by_key(|&(p, _)| p);
+    let mut write = 0usize;
+    for read in 0..pts.len() {
+        let (p, w) = pts[read];
+        if write > 0 && pts[write - 1].0 == p {
+            pts[write - 1].1 += w;
+        } else {
+            pts[write] = (p, w);
+            write += 1;
+        }
+    }
+    pts.truncate(write);
+}
+
+/// Computes `local_pause_contrast` and `termination_contrast` in O(L) via prefix sums.
+fn compute_nascent_contrasts(
+    ext_mean_norm: &[f64],
+    offset: usize,
+    len: usize,
+    bp_per_step: usize,
+    strand: Strand,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut pref = Vec::new();
+    let mut pause_out = Vec::new();
+    let mut term_out = Vec::new();
+    compute_nascent_contrasts_into(
+        ext_mean_norm,
+        offset,
+        len,
+        bp_per_step,
+        strand,
+        &mut pref,
+        &mut pause_out,
+        &mut term_out,
+    );
+    (pause_out, term_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_nascent_contrasts_into(
+    ext_mean_norm: &[f64],
+    offset: usize,
+    len: usize,
+    bp_per_step: usize,
+    strand: Strand,
+    pref: &mut Vec<f64>,
+    pause_out: &mut Vec<f32>,
+    term_out: &mut Vec<f32>,
+) {
+    let ext_len = ext_mean_norm.len();
+    pref.clear();
+    pref.reserve(ext_len + 1);
+    pref.push(0.0_f64);
+    let mut acc = 0.0_f64;
+    if strand == Strand::Minus {
+        for &v in ext_mean_norm.iter().rev() {
+            acc += v;
+            pref.push(acc);
+        }
+    } else {
+        for &v in ext_mean_norm {
+            acc += v;
+            pref.push(acc);
+        }
+    }
+
+    let w_100 = (PAUSE_NEAR_BP / bp_per_step).max(1) as isize;
+    let w_2000 = (PAUSE_FAR_BP / bp_per_step).max(2) as isize;
+    let w_1000 = (TERM_HALF_BP / bp_per_step).max(1) as isize;
+
+    let mean_win = |a: isize, b: isize| -> f64 {
+        let width = (b - a) as f64;
+        if width <= 0.0 {
+            return 0.0;
+        }
+        let ca = a.clamp(0, ext_len as isize) as usize;
+        let cb = b.clamp(0, ext_len as isize) as usize;
+        if cb <= ca {
+            return 0.0;
+        }
+        (pref[cb] - pref[ca]) / width
+    };
+
+    pause_out.resize(len, 0.0);
+    term_out.resize(len, 0.0);
+
+    for i in 0..len {
+        let x = if strand == Strand::Minus {
+            (ext_len - 1 - (offset + i)) as isize
+        } else {
+            (offset + i) as isize
+        };
+
+        let near_m = mean_win(x, x + w_100);
+        let far_m = mean_win(x + w_100, x + w_2000);
+        pause_out[i] = (((near_m + CONTRAST_EPS) / (far_m + CONTRAST_EPS)).ln()) as f32;
+
+        let up_m = mean_win(x - w_1000, x);
+        let dn_m = mean_win(x, x + w_1000);
+        term_out[i] = (((up_m + CONTRAST_EPS) / (dn_m + CONTRAST_EPS)).ln()) as f32;
+    }
+}
+
+#[inline]
+pub(crate) fn sum_rle_in_range(rle: &[(u32, u32, f32)], start: u32, end: u32) -> f64 {
+    if rle.is_empty() || start >= end {
+        return 0.0;
+    }
+    let idx = rle.partition_point(|&(_, e, _)| e <= start);
+    let mut sum = 0.0_f64;
+    for &(s, e, d) in &rle[idx..] {
+        if s >= end {
+            break;
+        }
+        let ov = e.min(end) - s.max(start);
+        sum += (ov as f64) * (d as f64);
+    }
+    sum
+}
+
+#[inline]
+pub(crate) fn sum_10bp_bins_in_range(bins: &[(u32, f32)], start: u32, end: u32) -> f64 {
+    if bins.is_empty() || start >= end {
+        return 0.0;
+    }
+    let first_bin = (start / COARSE_BIN_SIZE) * COARSE_BIN_SIZE;
+    let idx = bins.partition_point(|&(b, _)| b < first_bin);
+    let mut sum = 0.0_f64;
+    for &(b, v) in &bins[idx..] {
+        if b >= end {
+            break;
+        }
+        let be = b.saturating_add(COARSE_BIN_SIZE);
+        let ov = be.min(end).saturating_sub(b.max(start));
+        if ov > 0 {
+            sum += (v as f64) * (ov as f64) / (COARSE_BIN_SIZE as f64);
+        }
+    }
+    sum
+}
+
+fn accumulate_rle_bin_means(
+    rle: &[(u32, u32, f32)],
+    reg_start: u32,
+    reg_end: u32,
+    out_bins: &mut [f64],
+) {
+    if rle.is_empty() || reg_start >= reg_end || out_bins.is_empty() {
+        return;
+    }
+    let n_bins = out_bins.len();
+    let idx = rle.partition_point(|&(_, e, _)| e <= reg_start);
+    for &(s, e, d) in &rle[idx..] {
+        if s >= reg_end {
+            break;
+        }
+        let cs = s.max(reg_start);
+        let ce = e.min(reg_end);
+        if cs >= ce {
+            continue;
+        }
+        let b0 = ((cs - reg_start) / COARSE_BIN_SIZE) as usize;
+        let b1 = (((ce - 1) - reg_start) / COARSE_BIN_SIZE) as usize;
+        let b_end = b1.min(n_bins - 1);
+        for (b_off, slot) in out_bins[b0..=b_end].iter_mut().enumerate() {
+            let b = b0 + b_off;
+            let bs = reg_start + (b as u32) * COARSE_BIN_SIZE;
+            let be = (bs + COARSE_BIN_SIZE).min(reg_end);
+            let ov = ce.min(be) - cs.max(bs);
+            let width = (be - bs) as f64;
+            *slot += (d as f64) * (ov as f64) / width;
+        }
+    }
+}
+
+fn accumulate_point_bin_sums(
+    pts: &[(u32, f32)],
+    reg_start: u32,
+    reg_end: u32,
+    out_bins: &mut [f64],
+) {
+    if pts.is_empty() || reg_start >= reg_end || out_bins.is_empty() {
+        return;
+    }
+    let idx = pts.partition_point(|&(p, _)| p < reg_start);
+    for &(p, w) in &pts[idx..] {
+        if p >= reg_end {
+            break;
+        }
+        let b = ((p - reg_start) / COARSE_BIN_SIZE) as usize;
+        if b < out_bins.len() {
+            out_bins[b] += w as f64;
+        }
+    }
+}
+
+fn accumulate_10bp_bins(bins: &[(u32, f32)], reg_start: u32, reg_end: u32, out_bins: &mut [f64]) {
+    if bins.is_empty() || reg_start >= reg_end || out_bins.is_empty() {
+        return;
+    }
+    let first_bin = (reg_start / COARSE_BIN_SIZE) * COARSE_BIN_SIZE;
+    let idx = bins.partition_point(|&(b, _)| b < first_bin);
+    let n_bins = out_bins.len();
+    for &(b, v) in &bins[idx..] {
+        if b >= reg_end {
+            break;
+        }
+        let cs = b.max(reg_start);
+        let ce = b.saturating_add(COARSE_BIN_SIZE).min(reg_end);
+        if cs >= ce {
+            continue;
+        }
+        let bin0 = ((cs - reg_start) / COARSE_BIN_SIZE) as usize;
+        let bin1 = (((ce - 1) - reg_start) / COARSE_BIN_SIZE) as usize;
+        let bin_end = bin1.min(n_bins - 1);
+        for (b_off, slot) in out_bins[bin0..=bin_end].iter_mut().enumerate() {
+            let out_b = bin0 + b_off;
+            let bs = reg_start + (out_b as u32) * COARSE_BIN_SIZE;
+            let be = (bs + COARSE_BIN_SIZE).min(reg_end);
+            let ov = ce.min(be) - cs.max(bs);
+            let width = (be - bs) as f64;
+            *slot += (v as f64) * (ov as f64) / width;
+        }
+    }
+}
+
+const LOCAL_NASCENT_CLUSTER_BP: u32 = 500;
+const LOCAL_NASCENT_CLUSTER_BINS: f64 = (LOCAL_NASCENT_CLUSTER_BP / COARSE_BIN_SIZE) as f64;
+const LOCAL_NASCENT_MIN_NONZERO_BINS: usize = 3;
+
+/// Returns true when sparse sorted 10-bp `bins` contain a localized nascent cluster inside
+/// `[start, end)` (at least 3 non-zero bins within a 500-bp sliding window whose mean exceeds
+/// `max(2 * noise_floor, frac * active_uq_norm)` where `frac` is `0.08` for `SingleNt3Prime` and
+/// `0.04` for `FragmentBody`), preventing wide active-region dilution from hiding short divergent
+/// PROMPTs/eRNAs while rejecting isolated background spikes.
+fn has_local_nascent_cluster(
+    bins: &[(u32, f32)],
+    start: u32,
+    end: u32,
+    nc: &crate::types::NascentCalibration,
+) -> bool {
+    if bins.is_empty() || end <= start {
+        return false;
+    }
+    let first_bin = (start / COARSE_BIN_SIZE) * COARSE_BIN_SIZE;
+    let lo = bins.partition_point(|&(b, _)| b < first_bin);
+    if lo >= bins.len() {
+        return false;
+    }
+
+    let uq_frac = match nc.resolution {
+        NascentResolution::FragmentBody => 0.04,
+        NascentResolution::SingleNt3Prime => 0.08,
+    };
+    let thresh_sum = ((2.0 * nc.noise_floor).max(uq_frac * nc.active_uq_norm) as f64)
+        * LOCAL_NASCENT_CLUSTER_BINS;
+
+    let mut left = lo;
+    let mut win_sum = 0.0_f64;
+    let mut win_nonzero = 0usize;
+
+    for right in lo..bins.len() {
+        let (br, vr) = bins[right];
+        if br >= end {
+            break;
+        }
+        if vr <= 0.0 {
+            continue;
+        }
+        win_sum += vr as f64;
+        win_nonzero += 1;
+
+        while left <= right && br.saturating_sub(bins[left].0) >= LOCAL_NASCENT_CLUSTER_BP {
+            if bins[left].1 > 0.0 {
+                win_sum -= bins[left].1 as f64;
+                win_nonzero -= 1;
+            }
+            left += 1;
+        }
+
+        if win_nonzero >= LOCAL_NASCENT_MIN_NONZERO_BINS && win_sum >= thresh_sum {
+            return true;
+        }
+    }
+    false
+}
+
+fn fill_rle_1bp(
+    rle: &[(u32, u32, f32)],
+    win_start_i: i64,
+    act_s: u32,
+    act_e: u32,
+    out: &mut [f64],
+) {
+    if rle.is_empty() || act_s >= act_e {
+        return;
+    }
+    let idx = rle.partition_point(|&(_, e, _)| e <= act_s);
+    for &(s, e, d) in &rle[idx..] {
+        if s >= act_e {
+            break;
+        }
+        let cs = s.max(act_s);
+        let ce = e.min(act_e);
+        for p in cs..ce {
+            let off = ((p as i64) - win_start_i) as usize;
+            if off < out.len() {
+                out[off] += d as f64;
+            }
+        }
+    }
+}
+
+fn fill_points_1bp(pts: &[(u32, f32)], win_start_i: i64, act_s: u32, act_e: u32, out: &mut [f64]) {
+    if pts.is_empty() || act_s >= act_e {
+        return;
+    }
+    let idx = pts.partition_point(|&(p, _)| p < act_s);
+    for &(p, w) in &pts[idx..] {
+        if p >= act_e {
+            break;
+        }
+        let off = ((p as i64) - win_start_i) as usize;
+        if off < out.len() {
+            out[off] += w as f64;
+        }
+    }
+}
+
+fn fill_nascent_1bp_with_10bp_fallback(
+    pts_1bp: &[(u32, f32)],
+    bins_10bp: &[(u32, f32)],
+    win_start_i: i64,
+    act_s: u32,
+    act_e: u32,
+    out: &mut [f64],
+) {
+    if act_s >= act_e {
+        return;
+    }
+    let mut any_1bp = false;
+    if !pts_1bp.is_empty() {
+        let idx = pts_1bp.partition_point(|&(p, _)| p < act_s);
+        for &(p, v) in &pts_1bp[idx..] {
+            if p >= act_e {
+                break;
+            }
+            any_1bp = true;
+            let off = ((p as i64) - win_start_i) as usize;
+            if off < out.len() {
+                out[off] += v as f64;
+            }
+        }
+    }
+
+    if !bins_10bp.is_empty() {
+        let first_bin = (act_s / COARSE_BIN_SIZE) * COARSE_BIN_SIZE;
+        let idx = bins_10bp.partition_point(|&(b, _)| b < first_bin);
+        for &(b, v) in &bins_10bp[idx..] {
+            if b >= act_e {
+                break;
+            }
+            if v <= 0.0 {
+                continue;
+            }
+            let cs = b.max(act_s);
+            let ce = b.saturating_add(COARSE_BIN_SIZE).min(act_e);
+            if cs >= ce {
+                continue;
+            }
+            if any_1bp {
+                // Only fall back on 10-bp bins that had zero 1-bp points (e.g. if capped outside islands)
+                let off0 = ((cs as i64) - win_start_i) as usize;
+                let off1 = (((ce as i64) - win_start_i) as usize).min(out.len());
+                if off0 < off1 && out[off0..off1].iter().any(|&v| v > 0.0) {
+                    continue;
+                }
+            }
+            for p in cs..ce {
+                let off = ((p as i64) - win_start_i) as usize;
+                if off < out.len() {
+                    out[off] = v as f64;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sketch::{NascentTileBuilder, RnaTileBuilder, SketchStore};
+    use crate::types::{
+        AlignedRead, ChromRegistry, NascentCalibration, NascentPolarity, NascentResolution,
+        RawOrient, RnaCalibration, SampleAffinityMatrix,
+    };
+
+    fn mk_rna_read(chrom_id: usize, start: u32, end: u32, orient: RawOrient) -> AlignedRead {
+        AlignedRead {
+            chrom_id,
+            start,
+            end,
+            blocks: vec![(start, end)].into(),
+            introns: Vec::new().into(),
+            left_overhangs: Vec::new().into(),
+            right_overhangs: Vec::new().into(),
+            raw_orient: orient,
+            is_paired: true,
+            is_proper_pair: true,
+            mate_chrom_id: Some(chrom_id),
+            mate_start: Some(start),
+            tlen: (end - start) as i32,
+            nh: 1,
+            is_secondary: false,
+            mapq: 60,
+            mismatches: 0,
+            xs_strand: None,
+        }
+    }
+
+    #[test]
+    fn joint_mode_resolves_nascent_only_prompt_in_wide_region_while_protecting_unmatched_rna_locus()
+    {
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 200_000);
+        let mut store = SketchStore::new(2, 1).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        // Sample 0 (cellA, matched to nascent 0): active Plus gene at [64_000, 66_780)
+        let mut rna_a = RnaTileBuilder::new(0);
+        for p in (64_000..66_700).step_by(20) {
+            rna_a.ingest_read(&mk_rna_read(chr1, p, p + 80, RawOrient::R1Rev));
+        }
+        rna_a.finish_into_store(&mut store).unwrap();
+
+        // Sample 1 (cellB, UNMATCHED): active Plus gene at [100_000, 104_000)
+        let mut rna_b = RnaTileBuilder::new(1);
+        for p in (100_000..103_900).step_by(20) {
+            rna_b.ingest_read(&mk_rna_read(chr1, p, p + 80, RawOrient::R1Rev));
+        }
+        rna_b.finish_into_store(&mut store).unwrap();
+
+        // Nascent 0 (cellA):
+        // - Divergent PROMPT on Minus [63_350, 63_900) inside a wide 35 kb Minus region [52_330, 87_780)
+        //   whose region-wide mean is diluted below noise_floor!
+        // - Plus signal at [100_000, 104_000) to verify unmatched cellB RNA locus stays gated OFF
+        // - Only 2 stray 1-bp background hits in silent Minus region [130_000, 165_000)
+        let mut nasc0 = NascentTileBuilder::new(0);
+        for p in (63_350..63_900).step_by(20) {
+            nasc0.ingest_nascent_track_interval(chr1, Strand::Minus, p, p + 1, 1.5);
+        }
+        for p in (100_000..104_000).step_by(50) {
+            nasc0.ingest_nascent_track_interval(chr1, Strand::Plus, p, p + 1, 2.0);
+        }
+        nasc0.ingest_nascent_track_interval(chr1, Strand::Minus, 140_000, 140_001, 1.0);
+        nasc0.ingest_nascent_track_interval(chr1, Strand::Minus, 140_080, 140_081, 1.0);
+        nasc0.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "cellA".into(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            norm_factor: 1.0,
+            ..Default::default()
+        });
+        calib.rna.push(RnaCalibration {
+            sample_name: "cellB".into(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            norm_factor: 1.0,
+            ..Default::default()
+        });
+        calib.nascent.push(NascentCalibration {
+            sample_name: "pro_cellA".into(),
+            polarity: NascentPolarity::PairedTrack,
+            resolution: NascentResolution::SingleNt3Prime,
+            noise_floor: 0.015,
+            active_uq_norm: 0.20,
+            total_signal: 500.0,
+        });
+        let mut aff = SampleAffinityMatrix::new(2, 1);
+        aff.affinity[0][0] = 0.90;
+        aff.matched[0][0] = true;
+        aff.affinity[1][0] = -0.20;
+        aff.matched[1][0] = false;
+        calib.affinity = aff;
+
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+
+        // 1. Wide 35 kb Minus region with nascent-only PROMPT (no Minus RNA): MUST enable nascent!
+        let ext_minus = BoundaryFeatureExtractor::new(&tg, Strand::Minus, &calib);
+        let (has_prompt, tracks_prompt) = ext_minus.resolve_nascent_locus_tracks(52_330, 87_780);
+        assert!(
+            has_prompt && tracks_prompt == vec![0],
+            "expected nascent-only PROMPT inside wide region to resolve has_nasc=true, got ({}, {:?})",
+            has_prompt,
+            tracks_prompt
+        );
+
+        // Slice-based fine-window gating path must agree
+        let mut scratch = FeatureScratch::default();
+        let rna_slices: Vec<&[(u32, u32, f32)]> = ext_minus
+            .rna_sense_cov
+            .iter()
+            .map(|v| v.as_slice())
+            .collect();
+        let nasc_slices: Vec<&[(u32, f32)]> = ext_minus
+            .nasc_sense_10bp
+            .iter()
+            .map(|v| v.as_slice())
+            .collect();
+        let has_prompt_slice = ext_minus.resolve_nascent_locus_tracks_from_slices(
+            63_300,
+            63_813,
+            &rna_slices,
+            &nasc_slices,
+            &mut scratch,
+        );
+        assert!(
+            has_prompt_slice && scratch.matched_nasc == vec![0],
+            "expected slice path to enable nascent for nascent-only PROMPT fine window"
+        );
+
+        // 2. Silent Minus region with only 2 stray background hits: MUST remain gated OFF!
+        let (has_bg, tracks_bg) = ext_minus.resolve_nascent_locus_tracks(130_000, 165_000);
+        assert!(
+            !has_bg && tracks_bg.is_empty(),
+            "2 isolated background hits must NOT enable nascent, got ({}, {:?})",
+            has_bg,
+            tracks_bg
+        );
+
+        // 3. Unmatched cellB-only Plus RNA locus: MUST stay gated OFF!
+        let ext_plus = BoundaryFeatureExtractor::new(&tg, Strand::Plus, &calib);
+        let (has_cb, tracks_cb) = ext_plus.resolve_nascent_locus_tracks(99_000, 105_000);
+        assert!(
+            !has_cb && tracks_cb.is_empty(),
+            "unmatched cellB-only RNA locus must keep nascent gated OFF, got ({}, {:?})",
+            has_cb,
+            tracks_cb
+        );
+    }
+}

@@ -1,0 +1,40 @@
+[package]
+name = "confluence"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+authors = ["Carlos Guzman <cguzman@allthingsgenome.com>"]
+description = "Parameter-free, scalable, multi-sample and nascent-native transcriptome assembler in pure Rust"
+license = "MIT"
+repository = "https://github.com/allthingsgenome/confluence"
+readme = "README.md"
+keywords = ["bioinformatics", "transcriptome", "rna-seq", "pro-seq", "genomics"]
+categories = ["science::bioinformatics", "command-line-utilities"]
+exclude = ["bench/", "docs/", "assets/", "sim/", "training/", "pixi.toml", "pixi.lock"]
+
+[lib]
+name = "confluence"
+path = "src/lib.rs"
+
+[[bin]]
+name = "confluence"
+path = "src/main.rs"
+
+[dependencies]
+noodles = { version = "0.121.0", features = ["bam", "cram", "bgzf", "core", "sam", "fasta", "gtf"] }
+bigtools = "0.5.8"
+rayon = "1.12.0"
+zstd = "0.13"
+half = "2.7.1"
+clap = { version = "4.6.10", features = ["derive"] }
+smallvec = { version = "1.13", features = ["serde"] }
+flate2 = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

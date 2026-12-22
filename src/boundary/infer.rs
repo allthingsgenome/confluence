@@ -1,0 +1,943 @@
+//! Coarse (10-bp) and fine (1-bp) `BoundaryNet` inference with active-region skipping,
+//! FASTA TES logit updates, and non-maximum suppression peak extraction.
+
+use crate::boundary::features::{
+    reverse_features_time_axis_inplace, BoundaryFeatureExtractor, ClusterFineCache, FeatureScratch,
+};
+use crate::boundary::priors::{
+    FastaPriors, TOTAL_RNA_PRE_MRNA_MIN, TTZ_CLEAVAGE_SUPPORT_DIST_BP, TTZ_MIN_DROPOFF,
+};
+use crate::io::FastaStore;
+use crate::nn::BoundaryNet;
+use crate::types::{
+    BoundaryOutput, BoundaryStrandPreds, CohortCalibration, Strand, TileGroup,
+    BOUNDARY_PEAK_THRESHOLD, COARSE_BIN_SIZE, FINE_HALF_WINDOW, FINE_WINDOW_LEN,
+};
+use std::collections::BTreeSet;
+
+const COARSE_CHUNK_BINS: usize = 1024;
+const COARSE_CHUNK_OVERLAP: usize = 128;
+const FINE_COVER_HALF_BINS: usize = 20; // ±200 bp, leaving 56 bp margin inside ±256 bp window
+const FINE_COARSE_LOCAL_MAX_MIN_PROB: f32 = 0.25;
+const FINE_COARSE_HIGH_PROB: f32 = 0.40;
+const FINE_NMS_RADIUS_BP: u32 = 25;
+const COARSE_TES_FASTA_MIN_PROB: f32 = 0.05;
+
+/// Runs coarse 10-bp + fine 1-bp `BoundaryNet` inference across both strands of `tg`.
+pub fn predict_tile_boundaries(
+    tg: &TileGroup,
+    calib: &CohortCalibration,
+    net: &BoundaryNet,
+    fasta: Option<&FastaStore>,
+) -> BoundaryOutput {
+    let plus = predict_strand_boundaries(tg, Strand::Plus, calib, net, fasta);
+    let minus = predict_strand_boundaries(tg, Strand::Minus, calib, net, fasta);
+
+    BoundaryOutput {
+        plus,
+        minus,
+        nascent_tus: Vec::new(),
+        split_points_plus: Vec::new(),
+        split_points_minus: Vec::new(),
+    }
+}
+
+/// Runs coarse + fine `BoundaryNet` inference for a single `strand` on `tg`.
+pub fn predict_strand_boundaries(
+    tg: &TileGroup,
+    strand: Strand,
+    calib: &CohortCalibration,
+    net: &BoundaryNet,
+    fasta: Option<&FastaStore>,
+) -> Option<BoundaryStrandPreds> {
+    let extractor = BoundaryFeatureExtractor::new(tg, strand, calib);
+    let active_regions = extractor.find_active_regions();
+    if active_regions.is_empty() {
+        return None;
+    }
+
+    let preds_start = active_regions.first().unwrap().0;
+    let preds_end = active_regions.last().unwrap().1;
+    if preds_start >= preds_end {
+        return None;
+    }
+    let total_bins = (preds_end - preds_start).div_ceil(COARSE_BIN_SIZE) as usize;
+
+    let mut p_tss_coarse = vec![0.0_f32; total_bins];
+    let mut p_tes_coarse = vec![0.0_f32; total_bins];
+    let mut p_ttz_coarse = vec![0.0_f32; total_bins];
+    let mut p_split_coarse = vec![0.0_f32; total_bins];
+    let mut state_probs_coarse = vec![[1.0_f32, 0.0, 0.0, 0.0]; total_bins];
+
+    let mut all_refined_tss: Vec<(u32, f32)> = Vec::new();
+    let mut all_refined_tes: Vec<(u32, f32)> = Vec::new();
+    let mut all_refined_split: Vec<(u32, f32)> = Vec::new();
+    let mut cluster_probs: Vec<(f32, f32, f32)> = Vec::new();
+    let mut scratch = FeatureScratch::default();
+    let mut cluster_cache = ClusterFineCache::default();
+    let mut coarse_feats: Vec<f32> = Vec::new();
+    let mut fine_feats: Vec<f32> = Vec::new();
+    let mut fine_centers: Vec<u32> = Vec::new();
+    let mut triggers_buf: Vec<(usize, f32)> = Vec::new();
+    let mut covered_buf: Vec<bool> = Vec::new();
+
+    for (reg_start, reg_end) in active_regions {
+        let n_bins = (reg_end - reg_start).div_ceil(COARSE_BIN_SIZE) as usize;
+        if n_bins == 0 {
+            continue;
+        }
+
+        let reg_s_i = reg_start.max(tg.start) as i64;
+        let reg_e_i = reg_end.min(tg.end) as i64;
+        if reg_s_i >= reg_e_i {
+            continue;
+        }
+
+        let (has_nasc, matched_tracks) = extractor.resolve_nascent_locus_tracks(reg_start, reg_end);
+        let region_total_rna =
+            extractor.is_total_rna_dominated(reg_start, reg_end, TOTAL_RNA_PRE_MRNA_MIN);
+        let dst_reg_off = ((reg_start - preds_start) / COARSE_BIN_SIZE) as usize;
+
+        let mut core_start = 0usize;
+        while core_start < n_bins {
+            let (chunk_b0, chunk_b1, core_end) = if n_bins <= COARSE_CHUNK_BINS {
+                (0usize, n_bins, n_bins)
+            } else {
+                let b0 = core_start.saturating_sub(COARSE_CHUNK_OVERLAP);
+                let b1 = (b0 + COARSE_CHUNK_BINS).min(n_bins);
+                let ce = if b1 == n_bins {
+                    n_bins
+                } else {
+                    b1 - COARSE_CHUNK_OVERLAP
+                };
+                (b0, b1, ce)
+            };
+
+            let chunk_len = chunk_b1 - chunk_b0;
+            let chunk_s = reg_start + (chunk_b0 as u32) * COARSE_BIN_SIZE;
+            let chunk_e = (reg_start + (chunk_b1 as u32) * COARSE_BIN_SIZE).min(reg_end);
+
+            extractor.extract_coarse_with_nascent_override_into(
+                chunk_s,
+                chunk_e,
+                has_nasc,
+                &matched_tracks,
+                &mut scratch,
+                &mut coarse_feats,
+            );
+            if strand == Strand::Minus {
+                reverse_features_time_axis_inplace(&mut coarse_feats, chunk_len);
+            }
+
+            let mut coarse_out = net.forward_coarse(&coarse_feats, chunk_len);
+            if strand == Strand::Minus {
+                coarse_out.tss_probs.reverse();
+                coarse_out.tes_probs.reverse();
+                coarse_out.ttz_probs.reverse();
+                coarse_out.split_probs.reverse();
+                coarse_out.state_probs.reverse();
+            }
+
+            let left_trim = core_start - chunk_b0;
+            let right_trim = chunk_b1 - core_end;
+            let valid_end = chunk_len - right_trim;
+
+            // Apply optional FASTA polyA + A-tract logit update to candidate coarse TES probabilities
+            // using a single lazy-fetched contiguous slice per chunk.
+            if let Some(fa) = fasta {
+                let fa_s = chunk_s.saturating_sub(40);
+                let fa_e = chunk_e.saturating_add(COARSE_BIN_SIZE + 40);
+                let mut chunk_fa_seq: Option<Option<Vec<u8>>> = None;
+                for b in 0..chunk_len {
+                    let tes_prob = coarse_out.tes_probs[b];
+                    if tes_prob >= COARSE_TES_FASTA_MIN_PROB {
+                        let seq_opt =
+                            chunk_fa_seq.get_or_insert_with(|| fa.get_seq(tg.chrom_id, fa_s, fa_e));
+                        if let Some(seq) = seq_opt.as_deref() {
+                            let bin_center =
+                                chunk_s + (b as u32) * COARSE_BIN_SIZE + COARSE_BIN_SIZE / 2;
+                            let suppress_atract = region_total_rna
+                                || has_ttz_support_coarse(
+                                    &coarse_out.ttz_probs,
+                                    chunk_len,
+                                    b,
+                                    strand,
+                                );
+                            coarse_out.tes_probs[b] = FastaPriors::adjust_tes_prob_in_slice_gated(
+                                seq,
+                                fa_s,
+                                bin_center,
+                                strand,
+                                tes_prob,
+                                suppress_atract,
+                            );
+                        }
+                    }
+                }
+            }
+
+            for b in left_trim..valid_end {
+                let di = dst_reg_off + chunk_b0 + b;
+                if di < total_bins {
+                    p_tss_coarse[di] = coarse_out.tss_probs[b];
+                    p_tes_coarse[di] = coarse_out.tes_probs[b];
+                    p_ttz_coarse[di] = coarse_out.ttz_probs[b];
+                    p_split_coarse[di] = coarse_out.split_probs[b];
+                    state_probs_coarse[di] = coarse_out.state_probs[b];
+                }
+            }
+
+            // Trigger 513-bp fine refinement on chunk interior peaks
+            select_fine_window_centers_into(
+                chunk_s,
+                chunk_e,
+                left_trim,
+                valid_end,
+                &coarse_out.tss_probs,
+                &coarse_out.tes_probs,
+                &coarse_out.split_probs,
+                &mut triggers_buf,
+                &mut covered_buf,
+                &mut fine_centers,
+            );
+            if !fine_centers.is_empty() {
+                // Group sorted fine_centers into overlapping window clusters so we only extract
+                // cluster-level RNA features once per cluster and reuse one small flat buffer.
+                let mut c_idx = 0usize;
+                while c_idx < fine_centers.len() {
+                    let first_c = fine_centers[c_idx];
+                    let mut last_c = first_c;
+                    let mut c_end = c_idx + 1;
+                    while c_end < fine_centers.len()
+                        && fine_centers[c_end].saturating_sub(last_c) <= FINE_WINDOW_LEN as u32
+                    {
+                        last_c = fine_centers[c_end];
+                        c_end += 1;
+                    }
+
+                    let cluster_s_i = ((first_c as i64) - (FINE_HALF_WINDOW as i64)).max(reg_s_i);
+                    let cluster_e_i = ((last_c as i64) - (FINE_HALF_WINDOW as i64)
+                        + (FINE_WINDOW_LEN as i64))
+                        .min(reg_e_i);
+                    if cluster_s_i < cluster_e_i {
+                        let cache_s_i =
+                            ((first_c as i64) - (FINE_HALF_WINDOW as i64)).max(tg.start as i64);
+                        let cache_e_i = ((last_c as i64) - (FINE_HALF_WINDOW as i64)
+                            + (FINE_WINDOW_LEN as i64))
+                            .min(tg.end as i64);
+                        extractor.prepare_cluster_fine_cache(
+                            cache_s_i,
+                            cache_e_i,
+                            &mut scratch,
+                            &mut cluster_cache,
+                        );
+
+                        let cluster_s = cluster_s_i as u32;
+                        let cluster_len = (cluster_e_i - cluster_s_i) as usize;
+                        cluster_probs.clear();
+                        cluster_probs.resize(cluster_len, (0.0_f32, 0.0_f32, 0.0_f32));
+
+                        let cluster_fa_s = cluster_s.saturating_sub(40);
+                        let cluster_fa_e = (cluster_e_i as u32).saturating_add(40);
+                        let mut cluster_fa_seq: Option<Option<Vec<u8>>> = None;
+
+                        for &center_pos in &fine_centers[c_idx..c_end] {
+                            extractor.extract_fine_window_from_cluster_into(
+                                center_pos,
+                                &cluster_cache,
+                                &mut scratch,
+                                &mut fine_feats,
+                            );
+                            if strand == Strand::Minus {
+                                reverse_features_time_axis_inplace(
+                                    &mut fine_feats,
+                                    FINE_WINDOW_LEN,
+                                );
+                            }
+                            let mut fine_out = net.forward_fine(&fine_feats);
+                            if strand == Strand::Minus {
+                                fine_out.tss_probs.reverse();
+                                fine_out.tes_probs.reverse();
+                                fine_out.split_probs.reverse();
+                            }
+
+                            let win_start_i = (center_pos as i64) - (FINE_HALF_WINDOW as i64);
+                            for i in 0..FINE_WINDOW_LEN {
+                                let g_i = win_start_i + (i as i64);
+                                if g_i < cluster_s_i || g_i >= cluster_e_i {
+                                    continue;
+                                }
+                                let off = (g_i - cluster_s_i) as usize;
+                                let pos = g_i as u32;
+                                let p_tss = fine_out.tss_probs[i];
+                                let mut p_tes = fine_out.tes_probs[i];
+                                if let Some(fa) = fasta {
+                                    if p_tes >= COARSE_TES_FASTA_MIN_PROB {
+                                        let seq_opt = cluster_fa_seq.get_or_insert_with(|| {
+                                            fa.get_seq(tg.chrom_id, cluster_fa_s, cluster_fa_e)
+                                        });
+                                        if let Some(seq) = seq_opt.as_deref() {
+                                            let suppress_atract = region_total_rna
+                                                || has_ttz_support_fine(
+                                                    &coarse_out.ttz_probs,
+                                                    chunk_len,
+                                                    chunk_s,
+                                                    pos,
+                                                    strand,
+                                                );
+                                            p_tes = FastaPriors::adjust_tes_prob_in_slice_gated(
+                                                seq,
+                                                cluster_fa_s,
+                                                pos,
+                                                strand,
+                                                p_tes,
+                                                suppress_atract,
+                                            );
+                                        }
+                                    }
+                                }
+                                let p_split = fine_out.split_probs[i];
+
+                                let slot = &mut cluster_probs[off];
+                                slot.0 = slot.0.max(p_tss);
+                                slot.1 = slot.1.max(p_tes);
+                                slot.2 = slot.2.max(p_split);
+                            }
+                        }
+
+                        extract_cluster_local_maxima(
+                            cluster_s,
+                            &cluster_probs,
+                            |v| v.0,
+                            &mut all_refined_tss,
+                        );
+                        extract_cluster_local_maxima(
+                            cluster_s,
+                            &cluster_probs,
+                            |v| v.1,
+                            &mut all_refined_tes,
+                        );
+                        extract_cluster_local_maxima(
+                            cluster_s,
+                            &cluster_probs,
+                            |v| v.2,
+                            &mut all_refined_split,
+                        );
+                    }
+
+                    c_idx = c_end;
+                }
+            }
+
+            core_start = core_end;
+        }
+    }
+
+    let refined_tss = nms_dedup_peaks(all_refined_tss);
+    let refined_tes = nms_dedup_peaks(all_refined_tes);
+    let refined_split = nms_dedup_peaks(all_refined_split);
+
+    Some(BoundaryStrandPreds {
+        strand,
+        start: preds_start,
+        end: preds_end,
+        bin_size: COARSE_BIN_SIZE,
+        p_tss_coarse,
+        p_tes_coarse,
+        p_ttz_coarse,
+        p_split_coarse,
+        state_probs_coarse,
+        refined_tss,
+        refined_tes,
+        refined_split,
+    })
+}
+
+#[inline]
+fn has_ttz_support_coarse(
+    ttz_probs: &[f32],
+    chunk_len: usize,
+    bin_idx: usize,
+    strand: Strand,
+) -> bool {
+    let valid_len = ttz_probs.len().min(chunk_len);
+    if valid_len == 0 || bin_idx >= valid_len {
+        return false;
+    }
+    let lookahead_bins = (TTZ_CLEAVAGE_SUPPORT_DIST_BP / COARSE_BIN_SIZE) as usize;
+    let (lo_b, hi_b) = match strand {
+        Strand::Plus => (bin_idx, (bin_idx + lookahead_bins).min(valid_len - 1)),
+        Strand::Minus => (bin_idx.saturating_sub(lookahead_bins), bin_idx),
+        Strand::Unstranded => (bin_idx, bin_idx),
+    };
+    (lo_b..=hi_b).any(|bi| ttz_probs[bi] >= TTZ_MIN_DROPOFF)
+}
+
+#[inline]
+fn has_ttz_support_fine(
+    ttz_probs: &[f32],
+    chunk_len: usize,
+    chunk_s: u32,
+    pos: u32,
+    strand: Strand,
+) -> bool {
+    let valid_len = ttz_probs.len().min(chunk_len);
+    if valid_len == 0 {
+        return false;
+    }
+    let (p_lo, p_hi) = match strand {
+        Strand::Plus => (pos, pos.saturating_add(TTZ_CLEAVAGE_SUPPORT_DIST_BP)),
+        Strand::Minus => (pos.saturating_sub(TTZ_CLEAVAGE_SUPPORT_DIST_BP), pos),
+        Strand::Unstranded => (pos, pos),
+    };
+    let max_bi = valid_len - 1;
+    let b_lo = (((p_lo.saturating_sub(chunk_s)) / COARSE_BIN_SIZE) as usize).min(max_bi);
+    let b_hi = (((p_hi.saturating_sub(chunk_s)) / COARSE_BIN_SIZE) as usize).min(max_bi);
+    (b_lo..=b_hi).any(|bi| ttz_probs[bi] >= TTZ_MIN_DROPOFF)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_fine_window_centers_into(
+    chunk_start: u32,
+    chunk_end: u32,
+    trim_lo: usize,
+    trim_hi: usize,
+    tss: &[f32],
+    tes: &[f32],
+    split: &[f32],
+    triggers: &mut Vec<(usize, f32)>,
+    covered: &mut Vec<bool>,
+    centers: &mut Vec<u32>,
+) {
+    let n_bins = tss.len();
+    triggers.clear();
+    for b in trim_lo..trim_hi.min(n_bins) {
+        let m = tss[b].max(tes[b]).max(split[b]);
+        if m >= FINE_COARSE_HIGH_PROB {
+            triggers.push((b, m));
+        } else if m >= FINE_COARSE_LOCAL_MAX_MIN_PROB {
+            let left_m = if b > 0 {
+                tss[b - 1].max(tes[b - 1]).max(split[b - 1])
+            } else {
+                0.0
+            };
+            let right_m = if b + 1 < n_bins {
+                tss[b + 1].max(tes[b + 1]).max(split[b + 1])
+            } else {
+                0.0
+            };
+            if m >= left_m && m >= right_m {
+                triggers.push((b, m));
+            }
+        }
+    }
+    centers.clear();
+    if triggers.is_empty() {
+        return;
+    }
+
+    triggers.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    covered.resize(n_bins, false);
+    covered[..n_bins].fill(false);
+
+    for &(b, _) in triggers.iter() {
+        if covered[b] {
+            continue;
+        }
+        let raw_center = chunk_start + (b as u32) * COARSE_BIN_SIZE + COARSE_BIN_SIZE / 2;
+        let center = raw_center.min(chunk_end.saturating_sub(1));
+        centers.push(center);
+
+        let lo = b.saturating_sub(FINE_COVER_HALF_BINS);
+        let hi = (b + FINE_COVER_HALF_BINS + 1).min(n_bins);
+        covered[lo..hi].fill(true);
+    }
+
+    centers.sort_unstable();
+    centers.dedup();
+}
+
+fn extract_cluster_local_maxima<F>(
+    cluster_start: u32,
+    probs: &[(f32, f32, f32)],
+    get: F,
+    out: &mut Vec<(u32, f32)>,
+) where
+    F: Fn(&(f32, f32, f32)) -> f32,
+{
+    let n = probs.len();
+    let mut local_maxima: Vec<(u32, f32)> = Vec::new();
+    for i in 0..n {
+        let p = get(&probs[i]);
+        if p < BOUNDARY_PEAK_THRESHOLD {
+            continue;
+        }
+        let left_p = if i > 0 { get(&probs[i - 1]) } else { 0.0 };
+        let right_p = if i + 1 < n { get(&probs[i + 1]) } else { 0.0 };
+        if p >= left_p && p >= right_p {
+            local_maxima.push((cluster_start + (i as u32), p));
+        }
+    }
+    if local_maxima.is_empty() {
+        return;
+    }
+    out.extend(nms_dedup_peaks(local_maxima));
+}
+
+fn nms_dedup_peaks(mut candidates: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+    if candidates.is_empty() {
+        return candidates;
+    }
+    // Greedy NMS sorted by (-prob, pos)
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut kept: Vec<(u32, f32)> = Vec::new();
+    if candidates.len() <= 32 {
+        for (pos, p) in candidates {
+            let suppressed = kept
+                .iter()
+                .any(|&(kp, _)| kp.abs_diff(pos) < FINE_NMS_RADIUS_BP);
+            if !suppressed {
+                kept.push((pos, p));
+            }
+        }
+    } else {
+        let mut kept_pos: BTreeSet<u32> = BTreeSet::new();
+        let rad_minus_1 = FINE_NMS_RADIUS_BP - 1;
+        for (pos, p) in candidates {
+            let lo = pos.saturating_sub(rad_minus_1);
+            let hi = pos.saturating_add(rad_minus_1);
+            if kept_pos.range(lo..=hi).next().is_none() {
+                kept_pos.insert(pos);
+                kept.push((pos, p));
+            }
+        }
+    }
+    kept.sort_unstable_by_key(|&(pos, _)| pos);
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boundary::features::reverse_features_time_axis;
+    use crate::sketch::{NascentTileBuilder, RnaTileBuilder, SketchStore};
+    use crate::types::{
+        AlignedRead, ChromRegistry, NascentCalibration, NascentPolarity, NascentResolution,
+        RawOrient, RnaCalibration, StrandMode, FINE_HALF_WINDOW,
+    };
+    use smallvec::smallvec;
+
+    #[test]
+    fn cluster_fine_extraction_and_coarse_into_match_reference_exactly() {
+        let mut chrom_reg = ChromRegistry::new();
+        let chr1 = chrom_reg.get_or_insert("chr1", 20_000);
+        let mut store = SketchStore::new(1, 1).unwrap();
+        store.register_chrom_lengths(&chrom_reg);
+
+        let mut rna = RnaTileBuilder::new(0);
+        for _ in 0..8 {
+            rna.ingest_read(&AlignedRead {
+                chrom_id: chr1,
+                start: 5_000,
+                end: 5_500,
+                blocks: smallvec![(5_000, 5_500)],
+                introns: smallvec![],
+                left_overhangs: smallvec![],
+                right_overhangs: smallvec![],
+                raw_orient: RawOrient::R1Rev,
+                is_paired: false,
+                is_proper_pair: false,
+                mate_chrom_id: None,
+                mate_start: None,
+                tlen: 0,
+                mapq: 60,
+                nh: 1,
+                is_secondary: false,
+                xs_strand: None,
+                mismatches: 0,
+            });
+            rna.ingest_read(&AlignedRead {
+                chrom_id: chr1,
+                start: 5_200,
+                end: 6_200,
+                blocks: smallvec![(5_200, 5_300), (6_000, 6_200)],
+                introns: smallvec![(5_300, 6_000)],
+                left_overhangs: smallvec![10],
+                right_overhangs: smallvec![10],
+                raw_orient: RawOrient::R1Rev,
+                is_paired: false,
+                is_proper_pair: false,
+                mate_chrom_id: None,
+                mate_start: None,
+                tlen: 0,
+                mapq: 60,
+                nh: 1,
+                is_secondary: false,
+                xs_strand: None,
+                mismatches: 0,
+            });
+        }
+        rna.finish_into_store(&mut store).unwrap();
+
+        let mut nasc = NascentTileBuilder::new(0);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 5_000, 5_120, 10.0);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 5_120, 6_200, 2.0);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Minus, 4_800, 5_050, 4.0);
+        nasc.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            strand_mode: StrandMode::Rf,
+            norm_factor: 2.0,
+            mu_bg: 0.05,
+            ..Default::default()
+        });
+        calib.nascent.push(NascentCalibration {
+            sample_name: "n0".into(),
+            polarity: NascentPolarity::PairedTrack,
+            resolution: NascentResolution::SingleNt3Prime,
+            active_uq_norm: 1.0,
+            noise_floor: 0.01,
+            total_signal: 500.0,
+        });
+
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+        for strand in [Strand::Plus, Strand::Minus] {
+            let extractor = BoundaryFeatureExtractor::new(&tg, strand, &calib);
+            let mut scratch = FeatureScratch::default();
+            let mut cache = ClusterFineCache::default();
+
+            let (has_nasc, matched) = extractor.resolve_nascent_locus_tracks(4_000, 7_000);
+            let ref_coarse =
+                extractor.extract_coarse_with_nascent_override(4_000, 7_000, has_nasc, &matched);
+            let mut opt_coarse = Vec::new();
+            extractor.extract_coarse_with_nascent_override_into(
+                4_000,
+                7_000,
+                has_nasc,
+                &matched,
+                &mut scratch,
+                &mut opt_coarse,
+            );
+            assert_eq!(ref_coarse, opt_coarse);
+
+            let mut ref_rev = reverse_features_time_axis(&ref_coarse, 300);
+            let mut opt_rev = opt_coarse.clone();
+            reverse_features_time_axis_inplace(&mut opt_rev, 300);
+            assert_eq!(ref_rev, opt_rev);
+
+            let centers = [5_005_u32, 5_215, 5_425, 6_015];
+            let cache_s_i = ((centers[0] as i64) - (FINE_HALF_WINDOW as i64)).max(tg.start as i64);
+            let cache_e_i = ((centers[3] as i64) - (FINE_HALF_WINDOW as i64)
+                + (FINE_WINDOW_LEN as i64))
+                .min(tg.end as i64);
+            extractor.prepare_cluster_fine_cache(cache_s_i, cache_e_i, &mut scratch, &mut cache);
+
+            let mut opt_fine = Vec::new();
+            for &c in &centers {
+                let ref_fine = extractor.extract_fine_window(c);
+                extractor.extract_fine_window_from_cluster_into(
+                    c,
+                    &cache,
+                    &mut scratch,
+                    &mut opt_fine,
+                );
+                assert_eq!(
+                    ref_fine, opt_fine,
+                    "mismatch at center={c} strand={strand:?}"
+                );
+
+                ref_rev = reverse_features_time_axis(&ref_fine, FINE_WINDOW_LEN);
+                opt_rev.clear();
+                opt_rev.extend_from_slice(&opt_fine);
+                reverse_features_time_axis_inplace(&mut opt_rev, FINE_WINDOW_LEN);
+                assert_eq!(ref_rev, opt_rev);
+            }
+        }
+    }
+
+    #[test]
+    fn ttz_support_coarse_and_fine_gate_downstream_500bp_only() {
+        let chunk_s = 10_000_u32;
+        let chunk_len = 120_usize; // [10_000, 11_200)
+        let mut ttz_probs = vec![0.0_f32; chunk_len];
+        // Place TTZ peak >= 0.40 at bin 60 (genomic [10_600, 10_610))
+        ttz_probs[60] = 0.45;
+        // Place sub-threshold TTZ bump at bin 90 (genomic [10_900, 10_910))
+        ttz_probs[90] = 0.39;
+
+        // Plus strand: downstream of bin 10 (10_100..10_600) includes bin 60 -> true
+        assert!(has_ttz_support_coarse(
+            &ttz_probs,
+            chunk_len,
+            10,
+            Strand::Plus
+        ));
+        // Plus strand: bin 9 is 51 bins away (510 bp) -> false
+        assert!(!has_ttz_support_coarse(
+            &ttz_probs,
+            chunk_len,
+            9,
+            Strand::Plus
+        ));
+        // Plus strand: bin 61 is downstream of bin 60 -> false
+        assert!(!has_ttz_support_coarse(
+            &ttz_probs,
+            chunk_len,
+            61,
+            Strand::Plus
+        ));
+
+        // Minus strand: downstream of bin 110 (10_600..11_100) includes bin 60 -> true
+        assert!(has_ttz_support_coarse(
+            &ttz_probs,
+            chunk_len,
+            110,
+            Strand::Minus
+        ));
+        // Minus strand: bin 111 is 51 bins away -> false
+        assert!(!has_ttz_support_coarse(
+            &ttz_probs,
+            chunk_len,
+            111,
+            Strand::Minus
+        ));
+        // Sub-threshold bump at bin 90 must NOT trigger support
+        assert!(!has_ttz_support_coarse(
+            &ttz_probs,
+            chunk_len,
+            85,
+            Strand::Plus
+        ));
+
+        // Fine position checks with clamping at chunk boundaries
+        assert!(has_ttz_support_fine(
+            &ttz_probs,
+            chunk_len,
+            chunk_s,
+            10_105,
+            Strand::Plus
+        ));
+        assert!(!has_ttz_support_fine(
+            &ttz_probs,
+            chunk_len,
+            chunk_s,
+            10_099,
+            Strand::Plus
+        ));
+        assert!(has_ttz_support_fine(
+            &ttz_probs,
+            chunk_len,
+            chunk_s,
+            11_109,
+            Strand::Minus
+        ));
+        assert!(!has_ttz_support_fine(
+            &ttz_probs,
+            chunk_len,
+            chunk_s,
+            11_110,
+            Strand::Minus
+        ));
+        // Out-of-bounds fine positions clamp safely without panic
+        assert!(!has_ttz_support_fine(
+            &ttz_probs,
+            chunk_len,
+            chunk_s,
+            9_000,
+            Strand::Minus
+        ));
+        assert!(!has_ttz_support_fine(
+            &ttz_probs,
+            chunk_len,
+            chunk_s,
+            20_000,
+            Strand::Plus
+        ));
+    }
+
+    #[test]
+    fn predict_strand_boundaries_suppresses_atract_in_total_rna_cohort() {
+        use crate::io::FastaStore;
+        use crate::nn::load_embedded_boundary_net;
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let fa_path = dir.path().join("atract.fa");
+        let fai_path = dir.path().join("atract.fa.fai");
+        let mut seq = vec![b'C'; 20_000];
+        // Plus gene [5_000, 5_600) with strong downstream A-tract [5_600, 5_630)
+        seq[5_600..5_630].fill(b'A');
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(
+                f,
+                "chr1\t{}\t6\t{}\t{}",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            )
+            .unwrap();
+        }
+
+        let mut chrom_reg = ChromRegistry::new();
+        let chr1 = chrom_reg.get_or_insert("chr1", 20_000);
+        let fasta = FastaStore::open_with_registry(&fa_path, &chrom_reg).unwrap();
+        let net = load_embedded_boundary_net().unwrap();
+
+        let mut store = SketchStore::new(1, 0).unwrap();
+        store.register_chrom_lengths(&chrom_reg);
+        let mut rna = RnaTileBuilder::new(0);
+        for _ in 0..20 {
+            rna.ingest_read(&AlignedRead {
+                chrom_id: chr1,
+                start: 5_000,
+                end: 5_600,
+                blocks: smallvec![(5_000, 5_600)],
+                introns: smallvec![],
+                left_overhangs: smallvec![],
+                right_overhangs: smallvec![],
+                raw_orient: RawOrient::R1Rev,
+                is_paired: false,
+                is_proper_pair: false,
+                mate_chrom_id: None,
+                mate_start: None,
+                tlen: 0,
+                mapq: 60,
+                nh: 1,
+                is_secondary: false,
+                xs_strand: None,
+                mismatches: 0,
+            });
+        }
+        rna.finish_into_store(&mut store).unwrap();
+
+        let mut calib_polya = CohortCalibration::default();
+        calib_polya.rna.push(RnaCalibration {
+            strand_mode: StrandMode::Rf,
+            norm_factor: 1.0,
+            mu_bg: 0.05,
+            pre_mrna_ratio: 0.02,
+            ..Default::default()
+        });
+        let tg_polya = store
+            .materialize_tile_group(chr1, &[0], &calib_polya)
+            .unwrap();
+        let pred_polya =
+            predict_strand_boundaries(&tg_polya, Strand::Plus, &calib_polya, &net, Some(&fasta))
+                .unwrap();
+
+        let mut calib_total = calib_polya.clone();
+        calib_total.rna[0].pre_mrna_ratio = 0.20;
+        let tg_total = store
+            .materialize_tile_group(chr1, &[0], &calib_total)
+            .unwrap();
+        let pred_total =
+            predict_strand_boundaries(&tg_total, Strand::Plus, &calib_total, &net, Some(&fasta))
+                .unwrap();
+
+        let max_tes_in = |p: &BoundaryStrandPreds| -> f32 {
+            let mut m = 0.0_f32;
+            for (bi, &v) in p.p_tes_coarse.iter().enumerate() {
+                let pos = p.start + (bi as u32) * p.bin_size;
+                if (5_550..=5_630).contains(&pos) {
+                    m = m.max(v);
+                }
+            }
+            m
+        };
+        let m_polya = max_tes_in(&pred_polya);
+        let m_total = max_tes_in(&pred_total);
+        assert!(
+            m_total > m_polya,
+            "expected total-RNA TES prob ({m_total}) > polyA A-tract-penalized prob ({m_polya})"
+        );
+
+        // Mixed cohort (s0=polyA+, s1=total-RNA): polyA-dominated region keeps A-tract penalty,
+        // while total-RNA-dominated region suppresses it.
+        let mut mix_store = SketchStore::new(2, 0).unwrap();
+        mix_store.register_chrom_lengths(&chrom_reg);
+        let mut s0 = RnaTileBuilder::new(0);
+        let mut s1 = RnaTileBuilder::new(1);
+        for _ in 0..20 {
+            s0.ingest_read(&AlignedRead {
+                chrom_id: chr1,
+                start: 5_000,
+                end: 5_600,
+                blocks: smallvec![(5_000, 5_600)],
+                introns: smallvec![],
+                left_overhangs: smallvec![],
+                right_overhangs: smallvec![],
+                raw_orient: RawOrient::R1Rev,
+                is_paired: false,
+                is_proper_pair: false,
+                mate_chrom_id: None,
+                mate_start: None,
+                tlen: 0,
+                mapq: 60,
+                nh: 1,
+                is_secondary: false,
+                xs_strand: None,
+                mismatches: 0,
+            });
+        }
+        for _ in 0..4 {
+            s1.ingest_read(&AlignedRead {
+                chrom_id: chr1,
+                start: 5_000,
+                end: 5_600,
+                blocks: smallvec![(5_000, 5_600)],
+                introns: smallvec![],
+                left_overhangs: smallvec![],
+                right_overhangs: smallvec![],
+                raw_orient: RawOrient::R1Rev,
+                is_paired: false,
+                is_proper_pair: false,
+                mate_chrom_id: None,
+                mate_start: None,
+                tlen: 0,
+                mapq: 60,
+                nh: 1,
+                is_secondary: false,
+                xs_strand: None,
+                mismatches: 0,
+            });
+        }
+        s0.finish_into_store(&mut mix_store).unwrap();
+        s1.finish_into_store(&mut mix_store).unwrap();
+
+        let mut calib_mix = CohortCalibration::default();
+        calib_mix.rna.push(RnaCalibration {
+            strand_mode: StrandMode::Rf,
+            norm_factor: 1.0,
+            mu_bg: 0.05,
+            pre_mrna_ratio: 0.02,
+            ..Default::default()
+        });
+        calib_mix.rna.push(RnaCalibration {
+            strand_mode: StrandMode::Rf,
+            norm_factor: 1.0,
+            mu_bg: 0.05,
+            pre_mrna_ratio: 0.20,
+            ..Default::default()
+        });
+        let tg_mix = mix_store
+            .materialize_tile_group(chr1, &[0], &calib_mix)
+            .unwrap();
+        let ext_mix = BoundaryFeatureExtractor::new(&tg_mix, Strand::Plus, &calib_mix);
+        assert!(!ext_mix.is_total_rna_dominated(5_000, 5_600, TOTAL_RNA_PRE_MRNA_MIN));
+
+        // Flip norm_factor on s0 (polyA+ 10x deeper) so normalized total-RNA dominates:
+        calib_mix.rna[0].norm_factor = 10.0;
+        let ext_mix_tot = BoundaryFeatureExtractor::new(&tg_mix, Strand::Plus, &calib_mix);
+        assert!(ext_mix_tot.is_total_rna_dominated(5_000, 5_600, TOTAL_RNA_PRE_MRNA_MIN));
+    }
+}

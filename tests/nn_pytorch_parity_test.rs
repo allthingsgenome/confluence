@@ -1,0 +1,460 @@
+use confluence::nn::{
+    load_embedded_boundary_net, load_embedded_path_scorer_net, CflwWeights, PathScorerNet,
+    EMBEDDED_PATH_SCORER_NET_BYTES,
+};
+use confluence::types::{FINE_WINDOW_LEN, NUM_BOUNDARY_CHANNELS, PATH_GLOBAL_DIM, PATH_TOKEN_DIM};
+use half::f16;
+use std::path::PathBuf;
+
+const MAX_ABS_TOL: f32 = 1e-3;
+
+fn parse_floats(line: &str, prefix: &str) -> Vec<f32> {
+    let rest = line
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("expected prefix '{}' in '{}'", prefix, line))
+        .trim();
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    rest.split_whitespace()
+        .map(|tok| tok.parse::<f32>().expect("valid f32"))
+        .collect()
+}
+
+fn assert_slice_close(label: &str, rust: &[f32], pytorch: &[f32]) {
+    assert_eq!(
+        rust.len(),
+        pytorch.len(),
+        "{}: length mismatch {} vs {}",
+        label,
+        rust.len(),
+        pytorch.len()
+    );
+    let mut max_diff = 0.0_f32;
+    let mut max_idx = 0usize;
+    for (i, (&r, &p)) in rust.iter().zip(pytorch.iter()).enumerate() {
+        let d = (r - p).abs();
+        if d > max_diff {
+            max_diff = d;
+            max_idx = i;
+        }
+    }
+    assert!(
+        max_diff < MAX_ABS_TOL,
+        "{}: max |rust - pytorch| = {} >= {} at idx {} (rust={}, pytorch={})",
+        label,
+        max_diff,
+        MAX_ABS_TOL,
+        max_idx,
+        rust[max_idx],
+        pytorch[max_idx]
+    );
+}
+
+#[test]
+fn rust_vs_pytorch_golden_parity_under_1e_3() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture_path = manifest_dir.join("tests/fixtures/nn_parity_golden.txt");
+    let raw = std::fs::read_to_string(&fixture_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", fixture_path.display(), e));
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+
+    let bnet = load_embedded_boundary_net().expect("load BoundaryNet");
+    let pnet = load_embedded_path_scorer_net().expect("load PathScorerNet");
+    assert_eq!(pnet.global_dim(), PATH_GLOBAL_DIM);
+    assert!(pnet.has_locus_encoder());
+
+    let mut i = 0usize;
+    let mut coarse_cases = 0usize;
+    let mut fine_cases = 0usize;
+    let mut scorer_cases = 0usize;
+    let mut locus_cases = 0usize;
+    let mut v8_locus_cases = 0usize;
+    let mut pnet_v8: Option<PathScorerNet> = None;
+
+    while i < lines.len() {
+        let parts: Vec<&str> = lines[i].split_whitespace().collect();
+        match parts[0] {
+            "BOUNDARY_COARSE" => {
+                let name = parts[1];
+                let len: usize = parts[2].parse().unwrap();
+                let inp = parse_floats(lines[i + 1], "IN ");
+                assert_eq!(inp.len(), NUM_BOUNDARY_CHANNELS * len);
+                let exp_tss = parse_floats(lines[i + 2], "OUT_TSS_LOGITS ");
+                let exp_tes = parse_floats(lines[i + 3], "OUT_TES_LOGITS ");
+                let exp_ttz = parse_floats(lines[i + 4], "OUT_TTZ_LOGITS ");
+                let exp_split = parse_floats(lines[i + 5], "OUT_SPLIT_LOGITS ");
+                let exp_state = parse_floats(lines[i + 6], "OUT_STATE_PROBS ");
+
+                let out = bnet.forward_coarse(&inp, len);
+                assert_slice_close(&format!("{name}.tss_logits"), &out.tss_logits, &exp_tss);
+                assert_slice_close(&format!("{name}.tes_logits"), &out.tes_logits, &exp_tes);
+                assert_slice_close(&format!("{name}.ttz_logits"), &out.ttz_logits, &exp_ttz);
+                assert_slice_close(
+                    &format!("{name}.split_logits"),
+                    &out.split_logits,
+                    &exp_split,
+                );
+
+                let got_state: Vec<f32> = out
+                    .state_probs
+                    .iter()
+                    .flat_map(|s| s.iter().copied())
+                    .collect();
+                assert_slice_close(&format!("{name}.state_probs"), &got_state, &exp_state);
+
+                coarse_cases += 1;
+                i += 7;
+            }
+            "BOUNDARY_FINE" => {
+                let name = parts[1];
+                let len: usize = parts[2].parse().unwrap();
+                assert_eq!(len, FINE_WINDOW_LEN);
+                let inp = parse_floats(lines[i + 1], "IN ");
+                let exp_tss = parse_floats(lines[i + 2], "OUT_TSS_LOGITS ");
+                let exp_tes = parse_floats(lines[i + 3], "OUT_TES_LOGITS ");
+                let exp_split = parse_floats(lines[i + 4], "OUT_SPLIT_LOGITS ");
+
+                let out = bnet.forward_fine(&inp);
+                assert_slice_close(&format!("{name}.tss_logits"), &out.tss_logits, &exp_tss);
+                assert_slice_close(&format!("{name}.tes_logits"), &out.tes_logits, &exp_tes);
+                assert_slice_close(
+                    &format!("{name}.split_logits"),
+                    &out.split_logits,
+                    &exp_split,
+                );
+
+                fine_cases += 1;
+                i += 5;
+            }
+            "PATH_SCORER" => {
+                let name = parts[1];
+                let seq_len: usize = parts[2].parse().unwrap();
+                let tok_flat = parse_floats(lines[i + 1], "TOKENS ");
+                let glob_flat = parse_floats(lines[i + 2], "GLOBAL ");
+                let exp_out = parse_floats(lines[i + 3], "OUT ");
+
+                assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
+                assert_eq!(glob_flat.len(), PATH_GLOBAL_DIM);
+                assert_eq!(exp_out.len(), 2);
+
+                let tokens: Vec<[f32; PATH_TOKEN_DIM]> =
+                    tok_flat.as_chunks::<PATH_TOKEN_DIM>().0.to_vec();
+                let global: [f32; PATH_GLOBAL_DIM] = glob_flat.try_into().unwrap();
+
+                let (raw_logit, scaled_logit) = pnet.forward(&tokens, &global);
+                assert_slice_close(
+                    &format!("{name}.logits"),
+                    &[raw_logit, scaled_logit],
+                    &exp_out,
+                );
+
+                scorer_cases += 1;
+                i += 4;
+            }
+            "PATH_LOCUS" => {
+                let name = parts[1];
+                let m: usize = parts[2].parse().unwrap();
+                let mut cand_tokens: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(m);
+                let mut cand_globals: Vec<[f32; PATH_GLOBAL_DIM]> = Vec::with_capacity(m);
+                let mut exp_outs: Vec<Vec<f32>> = Vec::with_capacity(m);
+
+                let mut cursor = i + 1;
+                for _ in 0..m {
+                    let c_parts: Vec<&str> = lines[cursor].split_whitespace().collect();
+                    assert_eq!(c_parts[0], "CAND");
+                    let seq_len: usize = c_parts[1].parse().unwrap();
+                    let tok_flat = parse_floats(lines[cursor + 1], "TOKENS ");
+                    let glob_flat = parse_floats(lines[cursor + 2], "GLOBAL ");
+                    let exp_out = parse_floats(lines[cursor + 3], "OUT ");
+                    assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
+                    assert_eq!(glob_flat.len(), PATH_GLOBAL_DIM);
+                    assert_eq!(exp_out.len(), 2);
+
+                    let tokens: Vec<[f32; PATH_TOKEN_DIM]> =
+                        tok_flat.as_chunks::<PATH_TOKEN_DIM>().0.to_vec();
+                    let global: [f32; PATH_GLOBAL_DIM] = glob_flat.try_into().unwrap();
+                    cand_tokens.push(tokens);
+                    cand_globals.push(global);
+                    exp_outs.push(exp_out);
+                    cursor += 4;
+                }
+
+                let refs: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> = cand_tokens
+                    .iter()
+                    .zip(cand_globals.iter())
+                    .map(|(t, g)| (t.as_slice(), g.as_slice()))
+                    .collect();
+                let got_locus = pnet
+                    .forward_locus_batch(&refs)
+                    .expect("forward_locus_batch");
+                assert_eq!(got_locus.len(), m);
+
+                let mut any_differs_from_singleton = false;
+                for (ci, (&(raw, scaled), exp_out)) in
+                    got_locus.iter().zip(exp_outs.iter()).enumerate()
+                {
+                    assert_slice_close(&format!("{name}[{ci}].logits"), &[raw, scaled], exp_out);
+                    let (raw_s, _) = pnet.forward(&cand_tokens[ci], &cand_globals[ci]);
+                    if (raw - raw_s).abs() > 1e-4 {
+                        any_differs_from_singleton = true;
+                    }
+                }
+                assert!(
+                    any_differs_from_singleton,
+                    "M=3 locus Set-Transformer should yield cross-candidate context different from M=1"
+                );
+
+                locus_cases += 1;
+                i = cursor;
+            }
+            "V8_SE_PATCH" => {
+                let v8_temp: f32 = parts[1].parse().unwrap();
+                let v8_se_temp: f32 = parts[2].parse().unwrap();
+                let orig = CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES).unwrap();
+                let mut patch_tensors: std::collections::HashMap<String, (Vec<usize>, Vec<f32>)> =
+                    std::collections::HashMap::new();
+                for offset in 1..=6 {
+                    let t_parts: Vec<&str> = lines[i + offset].split_whitespace().collect();
+                    assert_eq!(t_parts[0], "V8_SE_TENSOR");
+                    let tname = t_parts[1].to_owned();
+                    let vals: Vec<f32> = t_parts[2..]
+                        .iter()
+                        .map(|tok| tok.parse::<f32>().expect("valid f32"))
+                        .collect();
+                    let shape = match tname.as_str() {
+                        "se_head.ln.weight" | "se_head.ln.bias" => vec![128],
+                        "se_head.fc1.weight" => vec![64, 128],
+                        "se_head.fc1.bias" => vec![64],
+                        "se_head.out.weight" => vec![1, 64],
+                        "se_head.out.bias" => vec![1],
+                        other => panic!("unexpected V8_SE_TENSOR '{other}'"),
+                    };
+                    patch_tensors.insert(tname, (shape, vals));
+                }
+
+                let mut merged: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+                for name in orig.tensor_names() {
+                    if name.starts_with("se_head.") || name == "se_temperature" {
+                        continue;
+                    }
+                    let t = &orig.tensors[name];
+                    if name == "temperature" {
+                        merged.push((name.clone(), vec![1], vec![v8_temp]));
+                    } else {
+                        merged.push((name.clone(), t.shape.clone(), t.data.clone()));
+                    }
+                }
+                for tname in [
+                    "se_head.ln.weight",
+                    "se_head.ln.bias",
+                    "se_head.fc1.weight",
+                    "se_head.fc1.bias",
+                    "se_head.out.weight",
+                    "se_head.out.bias",
+                ] {
+                    let (shape, vals) = patch_tensors.remove(tname).unwrap();
+                    merged.push((tname.to_owned(), shape, vals));
+                }
+                merged.push(("se_temperature".to_owned(), vec![1], vec![v8_se_temp]));
+
+                let mut blob = Vec::new();
+                blob.extend_from_slice(b"CFLW");
+                blob.extend_from_slice(&1_u16.to_le_bytes());
+                blob.extend_from_slice(&(merged.len() as u32).to_le_bytes());
+                for (name, shape, vals) in &merged {
+                    let nb = name.as_bytes();
+                    blob.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                    blob.extend_from_slice(nb);
+                    blob.push(shape.len() as u8);
+                    for &d in shape {
+                        blob.extend_from_slice(&(d as u32).to_le_bytes());
+                    }
+                    blob.push(1);
+                    for &v in vals {
+                        blob.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+                    }
+                }
+                let built = PathScorerNet::from_bytes(&blob).expect("build v8 PathScorerNet");
+                assert!(built.has_se_head());
+                assert!((built.temperature() - v8_temp).abs() < 1e-3);
+                assert!((built.se_temperature() - v8_se_temp).abs() < 1e-3);
+                pnet_v8 = Some(built);
+                i += 7;
+            }
+            "PATH_LOCUS_V8" => {
+                let net_v8 = pnet_v8
+                    .as_ref()
+                    .expect("V8_SE_PATCH must precede PATH_LOCUS_V8");
+                let name = parts[1];
+                let m: usize = parts[2].parse().unwrap();
+                let mut cand_tokens: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(m);
+                let mut cand_globals: Vec<[f32; PATH_GLOBAL_DIM]> = Vec::with_capacity(m);
+                let mut exp_outs: Vec<Vec<f32>> = Vec::with_capacity(m);
+
+                let mut cursor = i + 1;
+                for _ in 0..m {
+                    let c_parts: Vec<&str> = lines[cursor].split_whitespace().collect();
+                    assert_eq!(c_parts[0], "CAND");
+                    let seq_len: usize = c_parts[1].parse().unwrap();
+                    let tok_flat = parse_floats(lines[cursor + 1], "TOKENS ");
+                    let glob_flat = parse_floats(lines[cursor + 2], "GLOBAL ");
+                    let exp_out = parse_floats(lines[cursor + 3], "OUT ");
+                    assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
+                    assert_eq!(glob_flat.len(), PATH_GLOBAL_DIM);
+                    assert_eq!(exp_out.len(), 2);
+
+                    let tokens: Vec<[f32; PATH_TOKEN_DIM]> =
+                        tok_flat.as_chunks::<PATH_TOKEN_DIM>().0.to_vec();
+                    let global: [f32; PATH_GLOBAL_DIM] = glob_flat.try_into().unwrap();
+                    cand_tokens.push(tokens);
+                    cand_globals.push(global);
+                    exp_outs.push(exp_out);
+                    cursor += 4;
+                }
+
+                let refs: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> = cand_tokens
+                    .iter()
+                    .zip(cand_globals.iter())
+                    .map(|(t, g)| (t.as_slice(), g.as_slice()))
+                    .collect();
+                let got_locus = net_v8
+                    .forward_locus_batch(&refs)
+                    .expect("v8 forward_locus_batch");
+                assert_eq!(got_locus.len(), m);
+
+                for (ci, (&(raw, scaled), exp_out)) in
+                    got_locus.iter().zip(exp_outs.iter()).enumerate()
+                {
+                    assert_slice_close(&format!("{name}[{ci}].logits"), &[raw, scaled], exp_out);
+                }
+
+                v8_locus_cases += 1;
+                i = cursor;
+            }
+            other => panic!("unexpected golden directive '{}'", other),
+        }
+    }
+
+    assert_eq!(coarse_cases, 2);
+    assert_eq!(fine_cases, 1);
+    assert_eq!(scorer_cases, 4);
+    assert_eq!(locus_cases, 1);
+    assert_eq!(v8_locus_cases, 1);
+}
+
+#[test]
+fn path_scorer_temperature_clamping_and_scaling() {
+    // Rebuild a CFLW blob from embedded PathScorerNet with custom temperature T=0.5 and T=0.0
+    let make_with_temp = |temp: f32| -> PathScorerNet {
+        let orig = CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES).unwrap();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"CFLW");
+        blob.extend_from_slice(&1_u16.to_le_bytes());
+        blob.extend_from_slice(&(orig.num_tensors() as u32).to_le_bytes());
+        for name in orig.tensor_names() {
+            let t = &orig.tensors[name];
+            let nb = name.as_bytes();
+            blob.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            blob.extend_from_slice(nb);
+            blob.push(t.shape.len() as u8);
+            for &d in &t.shape {
+                blob.extend_from_slice(&(d as u32).to_le_bytes());
+            }
+            blob.push(1); // f16
+            if name == "temperature" {
+                blob.extend_from_slice(&f16::from_f32(temp).to_le_bytes());
+            } else {
+                for &v in &t.data {
+                    blob.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+                }
+            }
+        }
+        PathScorerNet::from_bytes(&blob).unwrap()
+    };
+
+    let tokens = [[0.4_f32; PATH_TOKEN_DIM], [1.1_f32; PATH_TOKEN_DIM]];
+    let global = [0.2_f32; PATH_GLOBAL_DIM];
+
+    let net_half = make_with_temp(0.5);
+    let (raw, scaled) = net_half.forward(&tokens, &global);
+    assert!((scaled - raw / 0.5).abs() < 1e-5);
+
+    // Zero or negative temperature must clamp safely to >= 1e-3 (never NaN/Inf)
+    let net_zero = make_with_temp(0.0);
+    let (raw_z, scaled_z) = net_zero.forward(&tokens, &global);
+    assert!(raw_z.is_finite());
+    assert!(scaled_z.is_finite());
+    assert!((net_zero.temperature() - 1e-3).abs() < 1e-7);
+}
+
+#[test]
+fn v8_se_temperature_clamping_and_dual_head_scaling() {
+    let orig = CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES).unwrap();
+    let make_v8 = |temp: f32, se_temp: f32| -> PathScorerNet {
+        let mut extra: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+            ("se_head.ln.weight", vec![128], vec![1.0; 128]),
+            ("se_head.ln.bias", vec![128], vec![0.0; 128]),
+            ("se_head.fc1.weight", vec![64, 128], vec![0.0; 64 * 128]),
+            ("se_head.fc1.bias", vec![64], vec![0.0; 64]),
+            ("se_head.out.weight", vec![1, 64], vec![0.0; 64]),
+            ("se_head.out.bias", vec![1], vec![1.25]),
+            ("se_temperature", vec![1], vec![se_temp]),
+        ];
+        let base_names: Vec<&String> = orig
+            .tensor_names()
+            .iter()
+            .filter(|name| !name.starts_with("se_head.") && *name != "se_temperature")
+            .collect();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"CFLW");
+        blob.extend_from_slice(&1_u16.to_le_bytes());
+        blob.extend_from_slice(&((base_names.len() + extra.len()) as u32).to_le_bytes());
+        let write_t = |buf: &mut Vec<u8>, name: &str, shape: &[usize], data: &[f32]| {
+            let nb = name.as_bytes();
+            buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            buf.extend_from_slice(nb);
+            buf.push(shape.len() as u8);
+            for &d in shape {
+                buf.extend_from_slice(&(d as u32).to_le_bytes());
+            }
+            buf.push(1);
+            for &v in data {
+                buf.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+            }
+        };
+        for name in base_names {
+            let t = &orig.tensors[name];
+            if name == "temperature" {
+                write_t(&mut blob, name, &t.shape, &[temp]);
+            } else {
+                write_t(&mut blob, name, &t.shape, &t.data);
+            }
+        }
+        for (name, shape, data) in extra.drain(..) {
+            write_t(&mut blob, name, &shape, &data);
+        }
+        PathScorerNet::from_bytes(&blob).unwrap()
+    };
+
+    let tok_se = [[0.4_f32; PATH_TOKEN_DIM]];
+    let tok_me = [[0.4_f32; PATH_TOKEN_DIM], [1.1_f32; PATH_TOKEN_DIM]];
+    let global_se = [0.2_f32; PATH_GLOBAL_DIM];
+    let global_me = [0.2_f32; PATH_GLOBAL_DIM];
+
+    let net_clamped = make_v8(0.75, 0.0);
+    assert!(net_clamped.has_se_head());
+    assert!((net_clamped.temperature() - 0.75).abs() < 1e-6);
+    assert!((net_clamped.se_temperature() - 1e-3).abs() < 1e-7);
+
+    let out = net_clamped
+        .forward_locus_batch(&[(&tok_se, &global_se), (&tok_me, &global_me)])
+        .unwrap();
+    assert!(out[0].0.is_finite() && out[0].1.is_finite());
+    assert!((out[0].1 - out[0].0 / 1e-3).abs() < 1e-2);
+    assert!((out[1].1 - out[1].0 / 0.75).abs() < 1e-5);
+}
