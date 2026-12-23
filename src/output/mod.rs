@@ -72,6 +72,7 @@ mod tests {
                 fpkm: 36.0,
                 tpm_mean: 1_000_000.0,
                 tpm_per_sample: vec![1_000_000.0, 1_000_000.0],
+                ..Default::default()
             },
             raw_logit: 2.0,
             adj_logit: 2.0,
@@ -113,6 +114,7 @@ mod tests {
                 fpkm: 1.0,
                 tpm_mean: 0.0,
                 tpm_per_sample: vec![0.0, 0.0],
+                ..Default::default()
             },
             raw_logit: -1.5,
             adj_logit: -1.5,
@@ -232,6 +234,7 @@ mod tests {
                 per_sample_rate: vec![2.5, 3.75],
                 per_sample_prob: vec![0.92, 0.99],
                 samples_active: 2,
+                ..Default::default()
             },
             gene_id: "CONF.NG1".to_string(),
             transcript_id: "CONF.NG1.1".to_string(),

@@ -1245,6 +1245,7 @@ mod tests {
             pause_index_locus: 3.0,
             ttz_end_locus: ttz_end,
             tss_pause_dist_locus: 25.0,
+            ..Default::default()
         };
         let cand = CandidateTranscript {
             chrom_id: 0,
@@ -1277,6 +1278,7 @@ mod tests {
             fpkm: 1.0,
             tpm_mean: 1.0,
             tpm_per_sample: vec![10.0; n],
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         for (i, &r) in pre_mrna_ratios.iter().enumerate() {

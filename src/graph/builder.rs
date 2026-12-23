@@ -1294,6 +1294,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
             PhasedSubpath {
                 edge_seq,
                 counts_per_sample,
+                ..Default::default()
             }
         })
         .collect();
@@ -1337,6 +1338,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         pause_index_locus,
         ttz_end_locus,
         tss_pause_dist_locus,
+        ..Default::default()
     }
 }
 
@@ -1989,6 +1991,7 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
                 phased_subpaths.push(PhasedSubpath {
                     edge_seq: new_seq,
                     counts_per_sample: ps.counts_per_sample.clone(),
+                    ..Default::default()
                 });
             }
         }
@@ -2021,6 +2024,7 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
             pause_index_locus: g.pause_index_locus,
             ttz_end_locus: g.ttz_end_locus,
             tss_pause_dist_locus: g.tss_pause_dist_locus,
+            ..Default::default()
         });
     }
 
@@ -4517,6 +4521,7 @@ mod tests {
             is_secondary: false,
             xs_strand: None,
             mismatches: 0,
+            ..Default::default()
         }
     }
 

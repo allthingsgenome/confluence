@@ -232,6 +232,7 @@ fn build_parity_tile_group_and_calib() -> (TileGroup, CohortCalibration) {
         tile_indices: vec![0],
         rna_samples: vec![s0, s1],
         nascent_samples: vec![n0, n1],
+        ..Default::default()
     };
 
     let mut affinity = SampleAffinityMatrix::new(2, 2);
@@ -239,6 +240,7 @@ fn build_parity_tile_group_and_calib() -> (TileGroup, CohortCalibration) {
     affinity.matched[0][1] = true;
 
     let calib = CohortCalibration {
+        long_reads: Vec::new(),
         rna: vec![
             RnaCalibration {
                 sample_name: "s0".into(),
@@ -356,6 +358,7 @@ fn build_path_case(
         pause_index_locus: pause_index,
         ttz_end_locus: ttz_end,
         tss_pause_dist_locus: tss_pause_dist,
+        ..Default::default()
     };
 
     let introns: Vec<(u32, u32)> = exons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
@@ -395,6 +398,7 @@ fn build_path_case(
         fpkm: 0.0,
         tpm_mean: 0.0,
         tpm_per_sample: tpm,
+        ..Default::default()
     };
 
     let mut calib = CohortCalibration::default();
@@ -482,6 +486,7 @@ fn build_locus_m3_case() -> (SpliceGraph, Vec<CandidateTranscript>, CohortCalibr
         pause_index_locus: 6.4,
         ttz_end_locus: Some(4500),
         tss_pause_dist_locus: 45.0,
+        ..Default::default()
     };
 
     let specs = [
@@ -554,6 +559,7 @@ fn build_locus_m3_case() -> (SpliceGraph, Vec<CandidateTranscript>, CohortCalibr
                     fpkm: 0.0,
                     tpm_mean: 0.0,
                     tpm_per_sample: tpm,
+                    ..Default::default()
                 }
             },
         )

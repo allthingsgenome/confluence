@@ -85,6 +85,7 @@ mod tests {
             fpkm: 0.0,
             tpm_mean: 0.0,
             tpm_per_sample: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -172,6 +173,7 @@ mod tests {
             pause_index_locus: 6.0,
             ttz_end_locus: Some(360),
             tss_pause_dist_locus: 45.0,
+            ..Default::default()
         };
 
         let mut cand = make_base_candidate(
@@ -547,6 +549,7 @@ mod tests {
             per_sample_rate: vec![3.5],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
         let distal_tu = NascentTu {
             chrom_id: 0,
@@ -562,6 +565,7 @@ mod tests {
             per_sample_rate: vec![1.5],
             per_sample_prob: vec![0.85],
             samples_active: 1,
+            ..Default::default()
         };
 
         let scored = score_nascent_tus(vec![distal_tu.clone(), prompt_tu.clone()], &[mature]);
@@ -588,6 +592,7 @@ mod tests {
             per_sample_rate: vec![2.0],
             per_sample_prob: vec![0.9],
             samples_active: 1,
+            ..Default::default()
         };
         let right_p = NascentTu {
             chrom_id: 0,
@@ -603,6 +608,7 @@ mod tests {
             per_sample_rate: vec![2.2],
             per_sample_prob: vec![0.92],
             samples_active: 1,
+            ..Default::default()
         };
         let n0 = score_nascent_tus(vec![left_m, right_p, distal_tu], &[]);
         assert_eq!(n0[0].tu.tu_class, TuClass::BidirectionalErna);
@@ -645,6 +651,7 @@ mod tests {
             per_sample_rate: vec![4.0],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
 
         // 2. Distal TU carrying a stale MATURE_ placeholder -> kept, placeholder cleared
@@ -662,6 +669,7 @@ mod tests {
             per_sample_rate: vec![2.0],
             per_sample_prob: vec![0.9],
             samples_active: 1,
+            ..Default::default()
         };
 
         // 3. Opposite-strand TU overlapping >= 50% of active mature -> kept as AntisenseTu, placeholder cleared
@@ -679,6 +687,7 @@ mod tests {
             per_sample_rate: vec![2.5],
             per_sample_prob: vec![0.9],
             samples_active: 1,
+            ..Default::default()
         };
 
         // 4. Divergent PROMPT with stale placeholder -> kept, placeholder replaced by CONF.G1
@@ -696,6 +705,7 @@ mod tests {
             per_sample_rate: vec![3.0],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
 
         let out = score_nascent_tus(
@@ -774,6 +784,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
 
         // Case 1: loc_bg <= 2 * 0.05 -> 1.0 even though mu_bg = 1e-4
@@ -874,6 +885,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut c4 = make_base_candidate(
             0,
@@ -1394,6 +1406,7 @@ mod tests {
             per_sample_rate: vec![3.0],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
 
         // 1. Intronic TU completely inside intron [1200, 5000): exonic_ov == 0 -> preserved
@@ -1743,6 +1756,7 @@ mod tests {
                 pause_index_locus: 0.0,
                 ttz_end_locus: None,
                 tss_pause_dist_locus: 0.0,
+                ..Default::default()
             }
         };
 

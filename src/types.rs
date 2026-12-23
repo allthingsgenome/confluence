@@ -187,6 +187,12 @@ pub struct NascentInputSpec {
     pub kind: NascentInputKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongReadInputSpec {
+    pub sample_name: String,
+    pub path: PathBuf,
+}
+
 // ---------------------------------------------------------------------------
 // Canonical Chromosome Registry
 // ---------------------------------------------------------------------------
@@ -261,6 +267,43 @@ pub struct AlignedRead {
     pub is_secondary: bool,
     pub xs_strand: Option<Strand>,
     pub mismatches: u16,
+    /// Deterministic FNV-1a 64-bit hash of alignment QNAME (0 when absent in synthetic tests).
+    #[serde(default)]
+    pub qname_hash: u64,
+    /// Trailing A-rich soft-clip length at right alignment end (direct 3' polyA signal on '+' strand).
+    #[serde(default)]
+    pub polya_softclip_3p: u16,
+    /// Leading T-rich soft-clip length at left alignment end (direct 3' polyA signal on '-' strand).
+    #[serde(default)]
+    pub polya_softclip_5p: u16,
+}
+
+impl Default for AlignedRead {
+    fn default() -> Self {
+        Self {
+            chrom_id: 0,
+            start: 0,
+            end: 0,
+            blocks: SmallVec::new(),
+            introns: SmallVec::new(),
+            left_overhangs: SmallVec::new(),
+            right_overhangs: SmallVec::new(),
+            raw_orient: RawOrient::R1Fwd,
+            is_paired: false,
+            is_proper_pair: false,
+            mate_chrom_id: None,
+            mate_start: None,
+            tlen: 0,
+            mapq: 60,
+            nh: 1,
+            is_secondary: false,
+            xs_strand: None,
+            mismatches: 0,
+            qname_hash: 0,
+            polya_softclip_3p: 0,
+            polya_softclip_5p: 0,
+        }
+    }
 }
 
 impl AlignedRead {
@@ -395,6 +438,29 @@ impl Default for NascentCalibration {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LongReadCalibration {
+    pub sample_name: String,
+    pub read_count: u64,
+    pub median_read_len: f32,
+    pub spliced_frac: f32,
+    pub polya_frac: f32,
+    pub is_direct_rna: bool,
+}
+
+impl Default for LongReadCalibration {
+    fn default() -> Self {
+        Self {
+            sample_name: String::new(),
+            read_count: 0,
+            median_read_len: 1500.0,
+            spliced_frac: 0.0,
+            polya_frac: 0.0,
+            is_direct_rna: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SampleAffinityMatrix {
     pub num_rna: usize,
@@ -403,10 +469,17 @@ pub struct SampleAffinityMatrix {
     pub matched: Vec<Vec<bool>>,
     pub beta_nasc: Vec<Vec<f32>>,
     pub null_p99: f32,
+    /// Symmetric N x N RNA-RNA rank correlation matrix preserved for replicate-cluster regularization.
+    #[serde(default)]
+    pub rna_rna_corr: Vec<Vec<f32>>,
 }
 
 impl SampleAffinityMatrix {
     pub fn new(num_rna: usize, num_nascent: usize) -> Self {
+        let mut rna_rna_corr = vec![vec![0.0; num_rna]; num_rna];
+        for (i, row) in rna_rna_corr.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
         Self {
             num_rna,
             num_nascent,
@@ -414,6 +487,7 @@ impl SampleAffinityMatrix {
             matched: vec![vec![false; num_nascent]; num_rna],
             beta_nasc: vec![vec![0.0; num_nascent]; num_rna],
             null_p99: 0.0,
+            rna_rna_corr,
         }
     }
 
@@ -443,6 +517,8 @@ pub struct CohortCalibration {
     pub rna: Vec<RnaCalibration>,
     pub nascent: Vec<NascentCalibration>,
     pub affinity: SampleAffinityMatrix,
+    #[serde(default)]
+    pub long_reads: Vec<LongReadCalibration>,
 }
 
 impl CohortCalibration {
@@ -454,6 +530,11 @@ impl CohortCalibration {
     #[inline]
     pub fn num_nascent(&self) -> usize {
         self.nascent.len()
+    }
+
+    #[inline]
+    pub fn num_long_reads(&self) -> usize {
+        self.long_reads.len()
     }
 
     /// Returns true iff at least one RNA sample `s` with expression > 2 * mu_bg_s
@@ -522,6 +603,34 @@ pub struct NascentTileSketch {
     pub minus_body_10bp: Vec<(u32, f32)>,
 }
 
+/// Collapsed full-length long-read isoform chain inside a tile/locus.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LongReadChain {
+    pub start: u32,
+    pub end: u32,
+    pub strand: Strand,
+    pub introns: SmallVec<[(u32, u32); 6]>,
+    pub support: f32,
+    pub polya_support: f32,
+    pub five_prime_complete: f32,
+    pub is_internal_priming_suspect: bool,
+}
+
+impl Default for Strand {
+    fn default() -> Self {
+        Strand::Unstranded
+    }
+}
+
+/// Per-tile long-read alignment sketch (PacBio HiFi / ONT cDNA / Direct RNA).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LongReadTileSketch {
+    pub chains: Vec<LongReadChain>,
+    pub junctions: Vec<(RawJunctionKey, JunctionStats)>,
+    pub tss_ends: Vec<(u32, Strand, f32)>,
+    pub tes_ends: Vec<(u32, Strand, f32)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TileSketch {
     pub chrom_id: usize,
@@ -530,6 +639,8 @@ pub struct TileSketch {
     pub end: u32,
     pub rna_samples: Vec<SampleTileSketch>,
     pub nascent_samples: Vec<NascentTileSketch>,
+    #[serde(default)]
+    pub long_read_samples: Vec<LongReadTileSketch>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -548,6 +659,8 @@ pub struct TileGroup {
     pub tile_indices: Vec<u32>,
     pub rna_samples: Vec<SampleTileSketch>,
     pub nascent_samples: Vec<NascentTileSketch>,
+    #[serde(default)]
+    pub long_read_samples: Vec<LongReadTileSketch>,
 }
 
 // ---------------------------------------------------------------------------
@@ -570,6 +683,34 @@ pub struct BoundaryStrandPreds {
     pub refined_split: Vec<(u32, f32)>,
 }
 
+/// Joint two-strand NDR & Pol II kinetic state metadata for decoded nascent TUs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NdrTuMeta {
+    pub ndr_center: Option<u32>,
+    pub ndr_width: u32,
+    pub is_paused_only: bool,
+    pub ttz_start: Option<u32>,
+    pub paired_arm_id: Option<String>,
+    pub symmetry_score: f32,
+}
+
+/// Enhancer-promoter nascent regulatory link inferred from co-variation + distance decay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EpRegulatoryLink {
+    pub tu_gene_id: String,
+    pub tu_transcript_id: String,
+    pub tu_class: TuClass,
+    pub target_gene_id: String,
+    pub target_transcript_id: String,
+    pub chrom_id: usize,
+    pub tu_tss: u32,
+    pub target_tss: u32,
+    pub distance_bp: u32,
+    pub corr: f32,
+    pub activity_score: f32,
+    pub n_samples: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NascentTu {
     pub chrom_id: usize,
@@ -585,6 +726,29 @@ pub struct NascentTu {
     pub per_sample_rate: Vec<f32>,
     pub per_sample_prob: Vec<f32>,
     pub samples_active: usize,
+    #[serde(default)]
+    pub ndr_meta: Option<NdrTuMeta>,
+}
+
+impl Default for NascentTu {
+    fn default() -> Self {
+        Self {
+            chrom_id: 0,
+            start: 0,
+            end: 0,
+            strand: Strand::Plus,
+            tu_class: TuClass::NascentTu,
+            nascent_rate: 0.0,
+            pause_index: 0.0,
+            ttz_end: None,
+            conf: 0.0,
+            paired_gene_id: None,
+            per_sample_rate: Vec::new(),
+            per_sample_prob: Vec::new(),
+            samples_active: 0,
+            ndr_meta: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -650,13 +814,22 @@ pub struct GraphEdge {
     pub junc_phasing_ratio: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PhasedSubpath {
     pub edge_seq: SmallVec<[usize; 6]>,
     pub counts_per_sample: Vec<f32>,
+    /// True when paired-end mates span an unsequenced intervening exon/intron gap.
+    #[serde(default)]
+    pub is_gapped: bool,
+    /// True when derived from a full-length long read (PacBio/ONT).
+    #[serde(default)]
+    pub is_long_read: bool,
+    /// Intervening exonic/genomic span (bp) between first and last edge for fragment-spanning scaling.
+    #[serde(default)]
+    pub expected_span_bp: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpliceGraph {
     pub chrom_id: usize,
     pub start: u32,
@@ -674,6 +847,51 @@ pub struct SpliceGraph {
     pub pause_index_locus: f32,
     pub ttz_end_locus: Option<u32>,
     pub tss_pause_dist_locus: f32,
+    /// Per-edge (len == edges.len()) x per-nascent-track resolved nascent signal for coupled kinetics.
+    #[serde(default)]
+    pub nascent_intron_rate_per_edge: Vec<Vec<f32>>,
+    /// Per-exon-node isoform-specific nascent TSS pause signal.
+    #[serde(default)]
+    pub nascent_tss_pause_per_node: Vec<f32>,
+    /// Per-exon-node isoform-specific downstream nascent TTZ cleavage drop score.
+    #[serde(default)]
+    pub nascent_ttz_drop_per_node: Vec<f32>,
+    /// Snapped, nascent-filtered long-read chains overlapping this locus.
+    #[serde(default)]
+    pub long_read_chains: Vec<LongReadChain>,
+}
+
+/// Isoform-resolved coupled nascent-mature kinetic metrics (Track C Pillar 1).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IsoformKineticMetrics {
+    pub synthesis_rate: f32,
+    pub relative_half_life: f32,
+    pub cotx_splicing_eff: f32,
+    pub pause_release_ratio: f32,
+    pub per_sample_synthesis: Vec<f32>,
+    pub per_sample_half_life: Vec<f32>,
+}
+
+/// Mathematical safety & bubble identifiability certificate from Safe-NMF-Flow (Track C Pillar 2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IdentifiabilityCert {
+    pub identifiability_score: f32,
+    pub safe_core_frac: f32,
+    pub phased_bubbles: u16,
+    pub total_bubbles: u16,
+    pub solver_exact: bool,
+}
+
+impl Default for IdentifiabilityCert {
+    fn default() -> Self {
+        Self {
+            identifiability_score: 1.0,
+            safe_core_frac: 1.0,
+            phased_bubbles: 0,
+            total_bubbles: 0,
+            solver_exact: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -708,6 +926,52 @@ pub struct CandidateTranscript {
     pub fpkm: f32,
     pub tpm_mean: f32,
     pub tpm_per_sample: Vec<f32>,
+    #[serde(default)]
+    pub kinetics: Option<IsoformKineticMetrics>,
+    #[serde(default)]
+    pub identifiability: IdentifiabilityCert,
+    #[serde(default)]
+    pub long_read_support: f32,
+}
+
+impl Default for CandidateTranscript {
+    fn default() -> Self {
+        Self {
+            chrom_id: 0,
+            start: 0,
+            end: 0,
+            strand: Strand::Plus,
+            exons: Vec::new(),
+            introns: Vec::new(),
+            weights_per_sample: Vec::new(),
+            present_prob_per_sample: Vec::new(),
+            samples_active: 0,
+            delta_mdl_on_removal: 0.0,
+            p_tss: 0.0,
+            p_tes: 0.0,
+            alt_tss: Vec::new(),
+            alt_tes: Vec::new(),
+            is_guide_seeded: false,
+            reference_id: None,
+            ref_gene_name: None,
+            nascent_matched: false,
+            nascent_rate: 0.0,
+            pause_index: 0.0,
+            ttz_end: None,
+            tss_support: TssSupport::RnaOnly,
+            nascent_tss: None,
+            token_features: Vec::new(),
+            global_features: [0.0; PATH_GLOBAL_DIM],
+            locus_bg_ratio: 1.0,
+            cov_mean: 0.0,
+            fpkm: 0.0,
+            tpm_mean: 0.0,
+            tpm_per_sample: Vec::new(),
+            kinetics: None,
+            identifiability: IdentifiabilityCert::default(),
+            long_read_support: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

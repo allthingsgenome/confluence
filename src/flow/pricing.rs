@@ -2470,6 +2470,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         calib.rna.push(RnaCalibration {

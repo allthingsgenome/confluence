@@ -467,6 +467,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
 
         let mut calib = CohortCalibration::default();
@@ -540,10 +541,12 @@ mod tests {
             PhasedSubpath {
                 edge_seq: smallvec![1, 3, 5],
                 counts_per_sample: vec![15.0],
+                ..Default::default()
             },
             PhasedSubpath {
                 edge_seq: smallvec![2, 4, 6],
                 counts_per_sample: vec![15.0],
+                ..Default::default()
             },
         ];
 
@@ -564,6 +567,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
 
         let mut calib = CohortCalibration::default();
@@ -625,6 +629,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
 
         let novel_out = solve_nmf_flow(&novel_graph, &calib);
@@ -744,6 +749,7 @@ mod tests {
             pause_index_locus: 4.0,
             ttz_end_locus: Some(50), // downstream of minus TES=100
             tss_pause_dist_locus: 35.0,
+            ..Default::default()
         };
 
         let mut calib = CohortCalibration::default();
@@ -805,6 +811,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         calib.rna.push(RnaCalibration {
@@ -863,6 +870,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         calib.rna.push(RnaCalibration {
@@ -933,6 +941,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         for _ in 0..3 {
@@ -1029,6 +1038,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         calib.rna.push(RnaCalibration {
@@ -1078,6 +1088,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         for _ in 0..4 {
@@ -1155,6 +1166,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         calib.rna.push(RnaCalibration {

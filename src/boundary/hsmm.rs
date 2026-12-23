@@ -420,6 +420,7 @@ fn decode_strand_tus(
                 per_sample_rate,
                 per_sample_prob,
                 samples_active,
+                ..Default::default()
             },
             is_unstable,
             has_active_fragment_body,

@@ -411,6 +411,7 @@ pub fn decode_tile_sketch_zst<R: Read>(r: R) -> Result<TileSketch> {
         end,
         rna_samples,
         nascent_samples,
+        ..Default::default()
     })
 }
 

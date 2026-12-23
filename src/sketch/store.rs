@@ -437,6 +437,7 @@ impl SketchStore {
             end,
             rna_samples,
             nascent_samples,
+            ..Default::default()
         })
     }
 
@@ -697,6 +698,7 @@ impl SketchStore {
             tile_indices: sorted_tiles,
             rna_samples,
             nascent_samples,
+            ..Default::default()
         })
     }
 }

@@ -36,6 +36,7 @@ fn make_read(
         is_secondary: false,
         xs_strand: None,
         mismatches: 0,
+        ..Default::default()
     }
 }
 

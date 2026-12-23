@@ -56,6 +56,7 @@ mod tests {
             is_secondary: false,
             xs_strand: None,
             mismatches,
+            ..Default::default()
         }
     }
 
@@ -1480,6 +1481,7 @@ mod tests {
             per_sample_rate: vec![2.0],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
         let g_nasc = build_splice_graph(
             &tg,

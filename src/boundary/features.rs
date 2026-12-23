@@ -1843,6 +1843,7 @@ mod tests {
             mapq: 60,
             mismatches: 0,
             xs_strand: None,
+            ..Default::default()
         }
     }
 

@@ -56,6 +56,7 @@ mod tests {
             is_secondary: false,
             xs_strand: None,
             mismatches: 0,
+            ..Default::default()
         }
     }
 

@@ -556,6 +556,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
             rna.ingest_read(&AlignedRead {
                 chrom_id: chr1,
@@ -576,6 +577,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
         }
         rna.finish_into_store(&mut store).unwrap();
@@ -816,6 +818,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
         }
         rna.finish_into_store(&mut store).unwrap();
@@ -887,6 +890,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
         }
         for _ in 0..4 {
@@ -909,6 +913,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
         }
         s0.finish_into_store(&mut mix_store).unwrap();

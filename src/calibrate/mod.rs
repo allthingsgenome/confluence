@@ -36,5 +36,6 @@ pub fn finalize_cohort_calibration(
             .map(|s| s.calibration.clone())
             .collect(),
         affinity,
+        ..Default::default()
     }
 }

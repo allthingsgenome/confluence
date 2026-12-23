@@ -770,6 +770,7 @@ fn extract_bam_aligned_read(
         is_secondary: flags.is_secondary(),
         xs_strand,
         mismatches,
+        ..Default::default()
     }))
 }
 
@@ -857,6 +858,7 @@ fn extract_cram_aligned_read(
         is_secondary: flags.is_secondary(),
         xs_strand,
         mismatches,
+        ..Default::default()
     }))
 }
 

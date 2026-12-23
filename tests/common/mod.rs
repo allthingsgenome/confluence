@@ -436,5 +436,6 @@ pub fn make_aligned_read(
         is_secondary: false,
         xs_strand,
         mismatches: 0,
+        ..Default::default()
     }
 }

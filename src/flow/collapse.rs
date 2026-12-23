@@ -1523,6 +1523,7 @@ fn finalize_candidate(
         fpkm: 0.0,
         tpm_mean: 0.0,
         tpm_per_sample: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -1636,6 +1637,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
 
         let mut calib = CohortCalibration::default();
