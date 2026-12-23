@@ -344,9 +344,8 @@ def build_remote_train_command(
     ]
     train_cmd = " ".join(cli_parts)
     dep_check = (
-        f"{py_q} -c 'import numpy, scipy' >/dev/null 2>&1 || {py_q} -m pip install --quiet numpy scipy; "
-        if task == "scorer"
-        else f"{py_q} -c 'import numpy' >/dev/null 2>&1 || {py_q} -m pip install --quiet numpy; "
+        f"{py_q} -c 'import numpy' >/dev/null 2>&1 || "
+        f"{py_q} -m pip install --quiet --break-system-packages numpy; "
     )
     return (
         "set -eo pipefail; "

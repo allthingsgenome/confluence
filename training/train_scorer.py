@@ -18,7 +18,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scipy.optimize import minimize_scalar
+try:
+    from scipy.optimize import minimize_scalar
+except ImportError:  # pragma: no cover - optional on air-gapped GPU VMs
+    minimize_scalar = None
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 if __package__ is None or __package__ == "":
@@ -95,14 +98,14 @@ class ScorerShardDataset(Dataset):
                     self.sample_num_exons.append(k)
                     self.samples.append(
                         (
-                            tokens[i, :k, :],
-                            masks[i, :k],
-                            gfeats[i],
+                            tokens[i, :k, :].copy(),
+                            masks[i, :k].copy(),
+                            gfeats[i].copy(),
                             float(max(1.0, bgr[i])),
                             float(labels[i]),
                             uid,
                             float(max(0.0, sample_weights[i])),
-                            exon_coords[i, :k, :],
+                            exon_coords[i, :k, :].copy(),
                         )
                     )
 
@@ -306,15 +309,17 @@ def class_balanced_focal_bce(
     pos_weight: float = 2.5,
 ) -> torch.Tensor:
     if logits.numel() == 0:
-        return logits.sum() * 0.0
-    bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
-    probs = torch.sigmoid(logits)
-    pt = probs * targets + (1.0 - probs) * (1.0 - targets)
-    alpha = 1.0 + (pos_weight - 1.0) * targets
+        return logits.sum().float() * 0.0
+    logits_f = logits.float()
+    targets_f = targets.float()
+    bce = F.binary_cross_entropy_with_logits(logits_f, targets_f, reduction="none")
+    probs = torch.sigmoid(logits_f)
+    pt = probs * targets_f + (1.0 - probs) * (1.0 - targets_f)
+    alpha = 1.0 + (pos_weight - 1.0) * targets_f
     focal = alpha * ((1.0 - pt).clamp(min=1e-6) ** gamma) * bce
     if weights is None:
         return focal.mean()
-    w = weights.to(dtype=focal.dtype)
+    w = weights.to(dtype=torch.float32)
     return (focal * w).sum() / w.sum().clamp(min=1e-6)
 
 
@@ -563,7 +568,7 @@ def se_delta_mdl_monotonicity_loss(
             locus_mask=lmask_sub,
             pair_rel=pair_rel_sub,
         )
-    return F.relu(raw_base_sub[expr_se_sub] - raw_hi_sub[expr_se_sub]).mean()
+    return F.relu(raw_base_sub[expr_se_sub].float() - raw_hi_sub[expr_se_sub].float()).mean()
 
 
 def _weighted_soft_f1_loss(
@@ -572,12 +577,17 @@ def _weighted_soft_f1_loss(
     weights: torch.Tensor,
 ) -> torch.Tensor:
     if logits.numel() == 0:
-        return logits.sum() * 0.0
-    probs = torch.sigmoid(logits)
-    w = weights.to(dtype=probs.dtype)
-    tp_soft = (w * probs * targets).sum()
-    denom = (w * probs).sum() + (w * targets).sum() + 1e-4
-    return 1.0 - ((2.0 * tp_soft + 1e-4) / denom)
+        return logits.sum().float() * 0.0
+    w = weights.to(dtype=torch.float32)
+    t = targets.to(dtype=torch.float32)
+    pos_sum = (w * t).sum()
+    probs = torch.sigmoid(logits.float())
+    tp_soft = (w * probs * t).sum()
+    denom = (w * probs).sum() + pos_sum + 1e-4
+    has_pos = pos_sum > 0.0
+    safe_denom = torch.where(has_pos, denom, torch.ones_like(denom))
+    soft_f1 = 1.0 - ((2.0 * tp_soft + 1e-4) / safe_denom)
+    return torch.where(has_pos, soft_f1, logits.new_zeros((), dtype=torch.float32))
 
 
 def scorer_locus_loss(
@@ -774,9 +784,29 @@ def fit_temperature_val(
         t_lbfgs = float(torch.clamp(torch.exp(log_temp), min=MIN_TEMPERATURE, max=50.0).item())
     nll_lbfgs = nll_fn(math.log(t_lbfgs))
 
-    res = minimize_scalar(nll_fn, bounds=(math.log(0.05), math.log(20.0)), method="bounded")
-    t_brent = float(max(MIN_TEMPERATURE, math.exp(float(res.x))))
-    nll_brent = float(res.fun)
+    if minimize_scalar is not None:
+        res = minimize_scalar(nll_fn, bounds=(math.log(0.05), math.log(20.0)), method="bounded")
+        t_brent = float(max(MIN_TEMPERATURE, math.exp(float(res.x))))
+        nll_brent = float(res.fun)
+    else:
+        # Pure-Python golden-section search on strictly convex 1D NLL bracket
+        a, b = math.log(0.05), math.log(20.0)
+        inv_phi = (math.sqrt(5.0) - 1.0) * 0.5
+        c = b - inv_phi * (b - a)
+        d = a + inv_phi * (b - a)
+        fc, fd = nll_fn(c), nll_fn(d)
+        for _ in range(64):
+            if fc < fd:
+                b, d, fd = d, c, fc
+                c = b - inv_phi * (b - a)
+                fc = nll_fn(c)
+            else:
+                a, c, fc = c, d, fd
+                d = a + inv_phi * (b - a)
+                fd = nll_fn(d)
+        x_best = 0.5 * (a + b)
+        t_brent = float(max(MIN_TEMPERATURE, math.exp(x_best)))
+        nll_brent = nll_fn(x_best)
 
     if nll_brent <= nll_lbfgs:
         return t_brent, nll_brent
@@ -893,6 +923,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = (device.type == "cuda") and (not args.no_amp)
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    use_grad_scaler = use_amp and (amp_dtype == torch.float16)
     pin = device.type == "cuda"
 
     train_sampler = LocusBatchSampler(
@@ -969,7 +1005,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
 
     start_epoch = 1
     best_val_score = float("inf")
@@ -987,7 +1023,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     n_params = sum(p.numel() for p in model.parameters())
     print(
         f"[train_scorer] v9 use_se_head={model.use_se_head} use_pair_bias={model.use_pair_bias} "
-        f"global_dim={model.global_dim} device={device} amp={use_amp} params={n_params} "
+        f"global_dim={model.global_dim} device={device} amp={use_amp}({amp_dtype if use_amp else 'fp32'}) params={n_params} "
         f"pos_weight={args.pos_weight} se_pos_weight={args.se_pos_weight} se_loss_w={args.se_loss_weight} "
         f"gamma={args.focal_gamma} soft_f1_w={args.soft_f1_weight} rank_w={args.rank_weight} "
         f"train_cands={len(train_ds)} ({len(train_ds.locus_groups)} loci) "
@@ -1055,7 +1091,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tok_in = tok
 
             with torch.enable_grad():
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     if args.freeze_backbone_for_se:
                         is_se_cur = lmask & (tmask.sum(dim=-1) <= 1)
                         with torch.no_grad():
@@ -1067,26 +1103,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 pair_rel=pair_rel,
                             )
                         raw_logit, _ = model._apply_heads(h_loc, is_se_cur)
-                        raw_logit = raw_logit * lmask.to(raw_logit.dtype)
-                        adj_logit = raw_logit - torch.log(torch.clamp(bgr, min=1.0))
-                        # Only optimize decoupled SE head loss + monotonicity hinge
-                        sw_se_only = torch.where(is_se_cur, sw, torch.zeros_like(sw))
-                        loss, loss_parts = scorer_locus_loss(
-                            adj_logit,
-                            y,
-                            lmask,
-                            sample_weights=sw_se_only,
-                            token_mask=tmask,
-                            global_feats=gf_in,
-                            tokens=tok_in,
-                            gamma=args.focal_gamma,
-                            pos_weight=args.pos_weight,
-                            se_pos_weight=args.se_pos_weight,
-                            se_loss_weight=1.0,
-                            soft_f1_weight=args.soft_f1_weight,
-                            rank_weight=0.0,
-                            rank_margin=args.rank_margin,
-                        )
+                        raw_logit = raw_logit.float() * lmask.to(torch.float32)
                     else:
                         raw_logit, _ = model(
                             tok_in,
@@ -1095,24 +1112,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             locus_mask=lmask,
                             pair_rel=pair_rel,
                         )
-                        adj_logit = raw_logit - torch.log(torch.clamp(bgr, min=1.0))
-                        loss, loss_parts = scorer_locus_loss(
-                            adj_logit,
-                            y,
-                            lmask,
-                            sample_weights=sw,
-                            token_mask=tmask,
-                            global_feats=gf_in,
-                            tokens=tok_in,
-                            gamma=args.focal_gamma,
-                            pos_weight=args.pos_weight,
-                            se_pos_weight=args.se_pos_weight,
-                            se_loss_weight=args.se_loss_weight,
-                            soft_f1_weight=args.soft_f1_weight,
-                            rank_weight=args.rank_weight,
-                            rank_margin=args.rank_margin,
-                        )
-                    if args.se_mono_weight > 0.0 and model.use_se_head:
+                        raw_logit = raw_logit.float()
+
+                adj_logit = raw_logit - torch.log(torch.clamp(bgr.float(), min=1.0))
+                if args.freeze_backbone_for_se:
+                    # Only optimize decoupled SE head loss + monotonicity hinge
+                    sw_se_only = torch.where(is_se_cur, sw, torch.zeros_like(sw))
+                    loss, loss_parts = scorer_locus_loss(
+                        adj_logit,
+                        y,
+                        lmask,
+                        sample_weights=sw_se_only,
+                        token_mask=tmask,
+                        global_feats=gf_in,
+                        tokens=tok_in,
+                        gamma=args.focal_gamma,
+                        pos_weight=args.pos_weight,
+                        se_pos_weight=args.se_pos_weight,
+                        se_loss_weight=1.0,
+                        soft_f1_weight=args.soft_f1_weight,
+                        rank_weight=0.0,
+                        rank_margin=args.rank_margin,
+                    )
+                else:
+                    loss, loss_parts = scorer_locus_loss(
+                        adj_logit,
+                        y,
+                        lmask,
+                        sample_weights=sw,
+                        token_mask=tmask,
+                        global_feats=gf_in,
+                        tokens=tok_in,
+                        gamma=args.focal_gamma,
+                        pos_weight=args.pos_weight,
+                        se_pos_weight=args.se_pos_weight,
+                        se_loss_weight=args.se_loss_weight,
+                        soft_f1_weight=args.soft_f1_weight,
+                        rank_weight=args.rank_weight,
+                        rank_margin=args.rank_margin,
+                    )
+                if args.se_mono_weight > 0.0 and model.use_se_head:
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                         mono_loss = se_delta_mdl_monotonicity_loss(
                             model,
                             tok_in,
@@ -1124,8 +1164,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             pair_rel=pair_rel,
                             freeze_backbone=args.freeze_backbone_for_se,
                         )
-                        loss = loss + float(args.se_mono_weight) * mono_loss
-                        loss_parts["se_mono"] = float(mono_loss.detach().item())
+                    loss = loss + float(args.se_mono_weight) * mono_loss.float()
+                    loss_parts["se_mono"] = float(mono_loss.detach().item())
 
                 scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
