@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import shlex
 import signal
@@ -25,7 +26,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_PROJECT = "cs-project-j0yhcnp4"
 DEFAULT_ZONE = "us-central1-a"
-DEFAULT_FALLBACK_ZONES = "us-central1-b,us-central1-c"
+DEFAULT_FALLBACK_ZONES = (
+    "us-central1-b,us-central1-c,"
+    "us-east4-a,us-east4-c,"
+    "us-east1-b,us-east1-c,us-east1-d,"
+    "us-west1-a,us-west1-b,us-west1-c,"
+    "us-west4-a,us-west4-c"
+)
 DEFAULT_MACHINE_TYPE = "g2-standard-8"
 DEFAULT_IMAGE_FAMILY = "pytorch-2-9-cu129-ubuntu-2404-nvidia-580"
 DEFAULT_IMAGE_PROJECT = "deeplearning-platform-release"
@@ -119,8 +126,10 @@ def build_create_instance_cmd(
         "--no-restart-on-failure",
         f"--provisioning-model={provisioning_model}",
         f"--labels={args.labels}",
-        "--quiet",
     ]
+    if not getattr(args, "external_ip", False):
+        cmd.append("--no-address")
+    cmd.append("--quiet")
     return cmd
 
 
@@ -140,8 +149,10 @@ def build_ssh_cmd(
         f"--project={args.project}",
         f"--zone={zone}",
         "--strict-host-key-checking=no",
-        "--quiet",
     ]
+    if not getattr(args, "external_ip", False):
+        cmd.append("--tunnel-through-iap")
+    cmd.append("--quiet")
     if keepalive:
         cmd.extend(
             [
@@ -163,7 +174,7 @@ def build_scp_upload_cmd(
     local_path: Path,
     remote_path: str = REMOTE_TARBALL,
 ) -> List[str]:
-    return [
+    cmd = [
         args.gcloud_bin,
         "compute",
         "scp",
@@ -171,10 +182,11 @@ def build_scp_upload_cmd(
         f"--zone={zone}",
         "--strict-host-key-checking=no",
         "--compress",
-        "--quiet",
-        str(local_path),
-        f"{vm_name}:{remote_path}",
     ]
+    if not getattr(args, "external_ip", False):
+        cmd.append("--tunnel-through-iap")
+    cmd.extend(["--quiet", str(local_path), f"{vm_name}:{remote_path}"])
+    return cmd
 
 
 def build_scp_download_cmd(
@@ -185,7 +197,7 @@ def build_scp_download_cmd(
     remote_path: str,
     local_dest: Path,
 ) -> List[str]:
-    return [
+    cmd = [
         args.gcloud_bin,
         "compute",
         "scp",
@@ -193,10 +205,11 @@ def build_scp_download_cmd(
         f"--zone={zone}",
         "--strict-host-key-checking=no",
         "--compress",
-        "--quiet",
-        f"{vm_name}:{remote_path}",
-        str(local_dest),
     ]
+    if not getattr(args, "external_ip", False):
+        cmd.append("--tunnel-through-iap")
+    cmd.extend(["--quiet", f"{vm_name}:{remote_path}", str(local_dest)])
+    return cmd
 
 
 def build_cleanup_cmd(
@@ -561,6 +574,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--labels", type=str, default=DEFAULT_LABELS)
     parser.add_argument("--spot", action="store_true", help="Use SPOT provisioning model instead of STANDARD")
     parser.add_argument(
+        "--external-ip",
+        action="store_true",
+        help="Assign an external IP and connect directly instead of --no-address + --tunnel-through-iap",
+    )
+    parser.add_argument(
         "--cleanup",
         choices=("stop", "delete"),
         default="stop",
@@ -679,62 +697,89 @@ def run_gcp_training(args: argparse.Namespace) -> int:
 
     active_zone: Optional[str] = None
     train_rc = 1
+    prev_env = {
+        k: os.environ.get(k)
+        for k in ("PYTHONPATH", "CLOUDSDK_PYTHON", "CLOUDSDK_PYTHON_SITEPACKAGES")
+    }
+    tmp_dir_obj = tempfile.TemporaryDirectory(prefix="confluence_gcp_")
     try:
-        with tempfile.TemporaryDirectory(prefix="confluence_gcp_") as tmp_dir:
-            tar_path = Path(tmp_dir) / "confluence_job.tar.gz"
-            pack_info = pack_job_tarball(
-                repo_root,
-                args.shard_dir,
-                args.task,
-                tar_path,
-                init_weights=args.init_weights,
+        tmp_dir = tmp_dir_obj.name
+        if not getattr(args, "external_ip", False):
+            site_dir = Path(tmp_dir) / "iap_site"
+            site_dir.mkdir(parents=True, exist_ok=True)
+            (site_dir / "sitecustomize.py").write_text(
+                "import socket as _socket\n"
+                "_orig_gai = _socket.getaddrinfo\n"
+                "def _ipv4_first_gai(host, port, family=0, type=0, proto=0, flags=0):\n"
+                "    res = _orig_gai(host, port, family, type, proto, flags)\n"
+                "    if family == 0:\n"
+                "        v4 = [r for r in res if r[0] == _socket.AF_INET]\n"
+                "        if v4:\n"
+                "            return v4\n"
+                "    return res\n"
+                "_socket.getaddrinfo = _ipv4_first_gai\n",
+                encoding="utf-8",
             )
-            print(
-                f"[gcp_train] Packed {pack_info['num_py_files']} training/*.py + "
-                f"{pack_info['num_train_shards']} train / {pack_info['num_val_shards']} val shards "
-                f"({pack_info['bytes'] / (1024 * 1024):.2f} MiB)",
-                flush=True,
-            )
+            prev_pp = os.environ.get("PYTHONPATH", "")
+            os.environ["PYTHONPATH"] = f"{site_dir}{os.pathsep}{prev_pp}" if prev_pp else str(site_dir)
+            if not os.environ.get("CLOUDSDK_PYTHON"):
+                os.environ["CLOUDSDK_PYTHON"] = sys.executable
+            os.environ["CLOUDSDK_PYTHON_SITEPACKAGES"] = "1"
 
-            active_zone = _create_vm_with_fallback(args, vm_name=vm_name, zones=zones)
-            remote_python, _ = _wait_for_ssh_and_gpu(args, vm_name=vm_name, zone=active_zone)
+        tar_path = Path(tmp_dir) / "confluence_job.tar.gz"
+        pack_info = pack_job_tarball(
+            repo_root,
+            args.shard_dir,
+            args.task,
+            tar_path,
+            init_weights=args.init_weights,
+        )
+        print(
+            f"[gcp_train] Packed {pack_info['num_py_files']} training/*.py + "
+            f"{pack_info['num_train_shards']} train / {pack_info['num_val_shards']} val shards "
+            f"({pack_info['bytes'] / (1024 * 1024):.2f} MiB)",
+            flush=True,
+        )
 
-            upload_cmd = build_scp_upload_cmd(
-                args,
-                vm_name=vm_name,
-                zone=active_zone,
-                local_path=tar_path,
-            )
-            print(f"[gcp_train] Uploading job archive to {vm_name}:{REMOTE_TARBALL}...", flush=True)
-            up_proc = subprocess.run(upload_cmd, check=False)
-            if up_proc.returncode != 0:
-                raise RuntimeError(f"gcloud compute scp upload failed with exit code {up_proc.returncode}")
+        active_zone = _create_vm_with_fallback(args, vm_name=vm_name, zones=zones)
+        remote_python, _ = _wait_for_ssh_and_gpu(args, vm_name=vm_name, zone=active_zone)
 
-            train_args = build_training_passthrough_args(
-                args,
-                remote_init_path=pack_info["remote_init_path"],
-            )
-            remote_train_cmd = build_remote_train_command(
-                args.task,
-                remote_python=remote_python,
-                train_args=train_args,
-            )
-            ssh_train_cmd = build_ssh_cmd(
-                args,
-                vm_name=vm_name,
-                zone=active_zone,
-                remote_cmd=remote_train_cmd,
-                keepalive=True,
-            )
-            print(f"[gcp_train] Launching remote {args.task} training on {vm_name}...", flush=True)
-            tr_proc = subprocess.run(
-                ssh_train_cmd,
-                timeout=max(60, int(args.train_timeout)),
-                check=False,
-            )
-            train_rc = int(tr_proc.returncode)
-            print(f"[gcp_train] Remote training exited with code {train_rc}.", flush=True)
-            return train_rc
+        upload_cmd = build_scp_upload_cmd(
+            args,
+            vm_name=vm_name,
+            zone=active_zone,
+            local_path=tar_path,
+        )
+        print(f"[gcp_train] Uploading job archive to {vm_name}:{REMOTE_TARBALL}...", flush=True)
+        up_proc = subprocess.run(upload_cmd, check=False)
+        if up_proc.returncode != 0:
+            raise RuntimeError(f"gcloud compute scp upload failed with exit code {up_proc.returncode}")
+
+        train_args = build_training_passthrough_args(
+            args,
+            remote_init_path=pack_info["remote_init_path"],
+        )
+        remote_train_cmd = build_remote_train_command(
+            args.task,
+            remote_python=remote_python,
+            train_args=train_args,
+        )
+        ssh_train_cmd = build_ssh_cmd(
+            args,
+            vm_name=vm_name,
+            zone=active_zone,
+            remote_cmd=remote_train_cmd,
+            keepalive=True,
+        )
+        print(f"[gcp_train] Launching remote {args.task} training on {vm_name}...", flush=True)
+        tr_proc = subprocess.run(
+            ssh_train_cmd,
+            timeout=max(60, int(args.train_timeout)),
+            check=False,
+        )
+        train_rc = int(tr_proc.returncode)
+        print(f"[gcp_train] Remote training exited with code {train_rc}.", flush=True)
+        return train_rc
     finally:
         if active_zone is not None:
             try:
@@ -756,6 +801,12 @@ def run_gcp_training(args: argparse.Namespace) -> int:
                 )
             else:
                 print(f"[gcp_train] Cleanup ({args.cleanup}) succeeded for '{vm_name}'.", flush=True)
+        for k, v in prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        tmp_dir_obj.cleanup()
         signal.signal(signal.SIGTERM, prev_sigterm)
 
 

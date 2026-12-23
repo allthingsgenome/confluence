@@ -109,7 +109,13 @@ def test_command_construction_defaults_spot_and_cleanup_delete(tmp_path: Path) -
     )
     create_std = gcp_train.build_create_instance_cmd(args_std, vm_name="confluence-tb-boundary-unit", zone="us-central1-a")
     assert "--provisioning-model=STANDARD" in create_std
+    assert "--no-address" in create_std
     assert "--quiet" in create_std
+
+    ssh_std = gcp_train.build_ssh_cmd(
+        args_std, vm_name="confluence-tb-boundary-unit", zone="us-central1-a", remote_cmd="echo ok"
+    )
+    assert "--tunnel-through-iap" in ssh_std
 
     stop_cmd = gcp_train.build_cleanup_cmd(args_std, vm_name="confluence-tb-boundary-unit", zone="us-central1-a")
     assert stop_cmd[:4] == ["gcloud", "compute", "instances", "stop"]
