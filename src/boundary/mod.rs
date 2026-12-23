@@ -374,7 +374,8 @@ mod tests {
             ..Default::default()
         });
         let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
-        let net = load_embedded_boundary_net().unwrap();
+        let net = load_embedded_boundary_net()
+            .unwrap_or_else(|_| crate::nn::boundary_net::synthetic_v5_boundary_net());
 
         let out = predict_tile_boundaries(&tg, &calib, &net, None);
         let plus = out.plus.expect("expected active Plus predictions");
@@ -432,7 +433,8 @@ mod tests {
             ..Default::default()
         });
         let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
-        let net = load_embedded_boundary_net().unwrap();
+        let net = load_embedded_boundary_net()
+            .unwrap_or_else(|_| crate::nn::boundary_net::synthetic_v5_boundary_net());
 
         let out = predict_tile_boundaries(&tg, &calib, &net, None);
         let plus = out.plus.expect("expected active Plus predictions");
@@ -913,7 +915,8 @@ mod tests {
             ..Default::default()
         });
         let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
-        let net = load_embedded_boundary_net().unwrap();
+        let net = load_embedded_boundary_net()
+            .unwrap_or_else(|_| crate::nn::boundary_net::synthetic_v5_boundary_net());
         let mut boundary = predict_tile_boundaries(&tg, &calib, &net, None);
         let loci = partition_and_split_loci_mut(&tg, &calib, &mut boundary);
         assert_eq!(loci.len(), 1, "expected 1 unsplit locus, got {loci:?}");

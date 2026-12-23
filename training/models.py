@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-NUM_BOUNDARY_CHANNELS = 16
+NUM_BOUNDARY_CHANNELS = 24
 FINE_WINDOW_LEN = 513
 PATH_TOKEN_DIM = 12
 PATH_GLOBAL_DIM = 36
@@ -51,20 +51,66 @@ class DilatedDWResBlock(nn.Module):
         return F.silu(x + y)
 
 
+class ChannelLayerNorm1d(nn.Module):
+    """Pointwise LayerNorm over channel axis C for [B, C, L] tensors.
+
+    Stores `.weight` and `.bias` of shape `[C]` directly so state_dict keys
+    match `*.ln.weight` / `*.ln.bias` (`*.ln1.*`, `*.ln2.*`) in CFLW v1.
+    """
+
+    def __init__(self, channels: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.channels = channels
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.bias = nn.Parameter(torch.zeros(channels))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_lc = x.transpose(1, 2)
+        y_lc = F.layer_norm(x_lc, (self.channels,), self.weight, self.bias, self.eps)
+        return y_lc.transpose(1, 2)
+
+
+class DilatedDWResBlockLN(nn.Module):
+    """Exact mirror of src/nn/boundary_net.rs::PackedDWResBlockLN (pointwise LayerNorm)."""
+
+    def __init__(self, channels: int, dilation: int) -> None:
+        super().__init__()
+        self.dw = nn.Conv1d(
+            channels,
+            channels,
+            kernel_size=5,
+            padding=2 * dilation,
+            dilation=dilation,
+            groups=channels,
+            bias=False,
+        )
+        self.ln1 = ChannelLayerNorm1d(channels, eps=1e-5)
+        self.pw = nn.Conv1d(channels, channels, kernel_size=1, bias=True)
+        self.ln2 = ChannelLayerNorm1d(channels, eps=1e-5)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.silu(self.ln1(self.dw(x)))
+        y = self.ln2(self.pw(y))
+        return F.silu(x + y)
+
+
 class BoundaryNet(nn.Module):
-    """Coarse (10 bp) + Fine (1 bp) boundary & nascent-state predictor."""
+    """BoundaryNet v5: 24-ch coarse (10 bp) + fine (1 bp) predictor with pointwise LayerNorm
+    and coarse-to-fine FiLM conditioning.
+    """
 
     def __init__(self) -> None:
         super().__init__()
-        # Coarse encoder (10 bp)
+        # Coarse encoder (10 bp, C = 64, RF = 10.27 kb)
         self.coarse = nn.Module()
         self.coarse.stem = nn.Module()
         self.coarse.stem.conv = nn.Conv1d(
             NUM_BOUNDARY_CHANNELS, 64, kernel_size=7, padding=3, bias=False
         )
-        self.coarse.stem.gn = nn.GroupNorm(8, 64, eps=1e-5)
+        self.coarse.stem.ln = ChannelLayerNorm1d(64, eps=1e-5)
         self.coarse.blocks = nn.ModuleList(
-            [DilatedDWResBlock(64, d, 8) for d in [1, 2, 4, 8, 16, 32]]
+            [DilatedDWResBlockLN(64, d) for d in [1, 2, 4, 8, 16, 32, 64, 128]]
         )
         self.coarse.fuse = nn.Conv1d(64, 64, kernel_size=1, bias=True)
         self.coarse.head_tss = nn.Conv1d(64, 1, kernel_size=1, bias=True)
@@ -73,27 +119,35 @@ class BoundaryNet(nn.Module):
         self.coarse.head_split = nn.Conv1d(64, 1, kernel_size=1, bias=True)
         self.coarse.head_state = nn.Conv1d(64, 4, kernel_size=1, bias=True)
 
-        # Fine refiner (1 bp)
+        # Fine refiner (1 bp, C = 32, RF = 257 bp) with coarse-to-fine FiLM conditioning
         self.fine = nn.Module()
         self.fine.stem = nn.Module()
         self.fine.stem.conv = nn.Conv1d(
             NUM_BOUNDARY_CHANNELS, 32, kernel_size=5, padding=2, bias=False
         )
-        self.fine.stem.gn = nn.GroupNorm(4, 32, eps=1e-5)
+        self.fine.stem.ln = ChannelLayerNorm1d(32, eps=1e-5)
+        self.fine.ctx_proj = nn.Linear(64, 64, bias=True)
         self.fine.blocks = nn.ModuleList(
-            [DilatedDWResBlock(32, d, 4) for d in [1, 2, 4]]
+            [DilatedDWResBlockLN(32, d) for d in [1, 2, 4, 8, 16, 32]]
         )
         self.fine.head = nn.Conv1d(32, 3, kernel_size=1, bias=True)
 
-    def forward_coarse_logits(
+    def forward_coarse_with_fused(
         self, x: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns `(tss_logits, tes_logits, ttz_logits, split_logits, state_logits [B,4,L])`."""
-        h = F.silu(self.coarse.stem.gn(self.coarse.stem.conv(x)))
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Returns `(tss_logits, tes_logits, ttz_logits, split_logits, state_logits [B,4,L], fused [B,64,L])`."""
+        h = F.silu(self.coarse.stem.ln(self.coarse.stem.conv(x)))
         skip = torch.zeros_like(h)
         for i, block in enumerate(self.coarse.blocks):
             h = block(h)
-            if i in (1, 3, 5):
+            if i in (1, 3, 5, 7):
                 skip = skip + h
         fused = F.silu(self.coarse.fuse(skip))
         tss_logits = self.coarse.head_tss(fused).squeeze(1)
@@ -101,7 +155,14 @@ class BoundaryNet(nn.Module):
         ttz_logits = self.coarse.head_ttz(fused).squeeze(1)
         split_logits = self.coarse.head_split(fused).squeeze(1)
         state_logits = self.coarse.head_state(fused)
-        return tss_logits, tes_logits, ttz_logits, split_logits, state_logits
+        return tss_logits, tes_logits, ttz_logits, split_logits, state_logits, fused
+
+    def forward_coarse_logits(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns `(tss_logits, tes_logits, ttz_logits, split_logits, state_logits [B,4,L])`."""
+        tss_l, tes_l, ttz_l, split_l, state_l, _ = self.forward_coarse_with_fused(x)
+        return tss_l, tes_l, ttz_l, split_l, state_l
 
     def forward_coarse(
         self, x: torch.Tensor
@@ -112,10 +173,20 @@ class BoundaryNet(nn.Module):
         return tss_l, tes_l, ttz_l, split_l, state_probs
 
     def forward_fine(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        coarse_ctx: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns `(tss_logits, tes_logits, split_logits)` of shape `[B, L]`."""
-        h = F.silu(self.fine.stem.gn(self.fine.stem.conv(x)))
+        h = F.silu(self.fine.stem.ln(self.fine.stem.conv(x)))
+        if coarse_ctx is None:
+            c_ctx = x.new_zeros((x.shape[0], 64))
+        else:
+            c_ctx = coarse_ctx.to(dtype=h.dtype, device=h.device)
+        gb = self.fine.ctx_proj(c_ctx)
+        gamma = torch.tanh(gb[:, :32]).unsqueeze(-1)
+        beta = gb[:, 32:].unsqueeze(-1)
+        h = h * (1.0 + gamma) + beta
         for block in self.fine.blocks:
             h = block(h)
         out = self.fine.head(h)
@@ -125,12 +196,13 @@ class BoundaryNet(nn.Module):
         self,
         coarse_x: torch.Tensor,
         fine_x: Optional[torch.Tensor] = None,
+        coarse_ctx: Optional[torch.Tensor] = None,
     ) -> Dict[str, Tuple[torch.Tensor, ...]]:
         out: Dict[str, Tuple[torch.Tensor, ...]] = {
             "coarse": self.forward_coarse_logits(coarse_x),
         }
         if fine_x is not None:
-            out["fine"] = self.forward_fine(fine_x)
+            out["fine"] = self.forward_fine(fine_x, coarse_ctx=coarse_ctx)
         return out
 
 

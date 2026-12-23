@@ -1,4 +1,4 @@
-//! 16-channel coarse (10-bp) and fine (1-bp) BoundaryNet feature extraction.
+//! 24-channel coarse (10-bp) and fine (1-bp) BoundaryNet v5 feature extraction.
 
 use crate::io::FastaStore;
 use crate::types::{
@@ -11,6 +11,12 @@ const PAUSE_NEAR_BP: usize = 100;
 const PAUSE_FAR_BP: usize = 2000;
 const TERM_HALF_BP: usize = 1000;
 const CONTRAST_EPS: f64 = 0.05;
+const RNA_STEP_COARSE_W: usize = 20;
+const RNA_STEP_FINE_W: usize = 200;
+const RNA_STEP_CLAMP: f64 = 6.0;
+const SAMPLE_DISSIM_COARSE_W: usize = 50;
+const SAMPLE_DISSIM_FINE_W: usize = 200;
+const SAMPLE_DISSIM_MIN_NORM: f64 = 1e-3;
 const ACTIVE_REGION_PAD_BP: u32 = 1000;
 const NASC_NEIGHBOR_MAX_DIST_BP: u32 = 200;
 
@@ -22,13 +28,23 @@ pub struct FeatureScratch {
     max_sense_cov: Vec<f64>,
     sum_anti_cov: Vec<f64>,
     sum_5p: Vec<f64>,
+    max_5p: Vec<f64>,
     sum_3p: Vec<f64>,
+    max_3p: Vec<f64>,
     sum_don: Vec<f64>,
+    max_don: Vec<f64>,
     sum_acc: Vec<f64>,
+    max_acc: Vec<f64>,
     active_cnt: Vec<u32>,
     tmp_cov: Vec<f64>,
     tmp_anti: Vec<f64>,
     tmp_ev: Vec<f64>,
+    norm_sense_all: Vec<f64>,
+    dissim_pref: Vec<f64>,
+    step_c: Vec<f32>,
+    dissim_c: Vec<f32>,
+    win_max_sense: Vec<f64>,
+    win_norm_sense: Vec<f64>,
     sum_sense_ext: Vec<f64>,
     max_sense_nasc: Vec<f64>,
     sum_anti_nasc: Vec<f64>,
@@ -44,13 +60,19 @@ pub struct FeatureScratch {
     matched_nasc: Vec<usize>,
 }
 
-/// Pre-extracted cluster-level 1-bp RNA channels (`0..8`) and pre-sliced nascent slices
+/// Pre-extracted cluster-level 1-bp RNA channels (`0..8` + `16..20`), per-sample normalized
+/// sense coverage (for `Ch 20` & `Ch 21` window-local parity), and pre-sliced nascent slices
 /// for overlapping fine windows in `[cluster_s_i, cluster_e_i)`.
 #[derive(Default)]
 pub struct ClusterFineCache<'a> {
     rna_start_i: i64,
     rna_end_i: i64,
+    /// Packed `12 * cluster_len`: slots `0..8` = Ch `0..8`, slots `8..12` = Ch `16..20`.
     rna_ch: Vec<f32>,
+    /// Raw `max_s(sense_cov_s / norm_s)` over the cluster (`cluster_len` elements) for `Ch 20`.
+    max_sense_cov: Vec<f64>,
+    /// Per-sample normalized sense coverage (`n_rna * cluster_len`, populated when `n_rna > 1`) for `Ch 21`.
+    norm_sense_per_sample: Vec<f64>,
     any_nasc_in_rna_span: bool,
     rna_cov_slices: Vec<&'a [(u32, u32, f32)]>,
     nasc_sense_10bp_slices: Vec<&'a [(u32, f32)]>,
@@ -142,6 +164,31 @@ impl<'a> BoundaryFeatureExtractor<'a> {
     #[inline]
     pub fn tile_group(&self) -> &'a TileGroup {
         self.tg
+    }
+
+    #[inline]
+    fn mean_pre_mrna_ratio(&self) -> f32 {
+        if self.n_rna == 0 {
+            return 0.0;
+        }
+        let mut sum = 0.0_f64;
+        for s in 0..self.n_rna {
+            sum += self
+                .calib
+                .rna
+                .get(s)
+                .map(|c| c.pre_mrna_ratio as f64)
+                .unwrap_or(0.02);
+        }
+        ((sum / (self.n_rna as f64)).clamp(0.0, 1.0)) as f32
+    }
+
+    #[inline]
+    fn n_rna_log_scale(&self) -> f32 {
+        if self.n_rna == 0 {
+            return 0.0;
+        }
+        (((self.n_rna as f64).ln_1p() / 12.0_f64.ln_1p()).clamp(0.0, 1.5)) as f32
     }
 
     /// Returns `true` when `[start, end)` is dominated by total-RNA (random-hexamer) libraries
@@ -506,7 +553,7 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             *w = be - bs;
         }
 
-        // RNA channels 1..=8 and 14
+        // RNA channels 0..8, 13, and 16..24
         if self.n_rna > 0 {
             scratch.sum_sense_cov.resize(n_bins, 0.0);
             scratch.sum_sense_cov[..n_bins].fill(0.0);
@@ -516,26 +563,41 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             scratch.sum_anti_cov[..n_bins].fill(0.0);
             scratch.sum_5p.resize(n_bins, 0.0);
             scratch.sum_5p[..n_bins].fill(0.0);
+            scratch.max_5p.resize(n_bins, 0.0);
+            scratch.max_5p[..n_bins].fill(0.0);
             scratch.sum_3p.resize(n_bins, 0.0);
             scratch.sum_3p[..n_bins].fill(0.0);
+            scratch.max_3p.resize(n_bins, 0.0);
+            scratch.max_3p[..n_bins].fill(0.0);
             scratch.sum_don.resize(n_bins, 0.0);
             scratch.sum_don[..n_bins].fill(0.0);
+            scratch.max_don.resize(n_bins, 0.0);
+            scratch.max_don[..n_bins].fill(0.0);
             scratch.sum_acc.resize(n_bins, 0.0);
             scratch.sum_acc[..n_bins].fill(0.0);
+            scratch.max_acc.resize(n_bins, 0.0);
+            scratch.max_acc[..n_bins].fill(0.0);
             scratch.active_cnt.resize(n_bins, 0);
             scratch.active_cnt[..n_bins].fill(0);
 
             scratch.tmp_cov.resize(n_bins, 0.0);
             scratch.tmp_anti.resize(n_bins, 0.0);
             scratch.tmp_ev.resize(n_bins, 0.0);
+            if self.n_rna > 1 {
+                scratch.norm_sense_all.resize(self.n_rna * n_bins, 0.0);
+            }
 
             let sum_sense_cov = &mut scratch.sum_sense_cov[..n_bins];
             let max_sense_cov = &mut scratch.max_sense_cov[..n_bins];
             let sum_anti_cov = &mut scratch.sum_anti_cov[..n_bins];
             let sum_5p = &mut scratch.sum_5p[..n_bins];
+            let max_5p = &mut scratch.max_5p[..n_bins];
             let sum_3p = &mut scratch.sum_3p[..n_bins];
+            let max_3p = &mut scratch.max_3p[..n_bins];
             let sum_don = &mut scratch.sum_don[..n_bins];
+            let max_don = &mut scratch.max_don[..n_bins];
             let sum_acc = &mut scratch.sum_acc[..n_bins];
+            let max_acc = &mut scratch.max_acc[..n_bins];
             let active_cnt = &mut scratch.active_cnt[..n_bins];
             let tmp_cov = &mut scratch.tmp_cov[..n_bins];
             let tmp_anti = &mut scratch.tmp_anti[..n_bins];
@@ -553,54 +615,118 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 tmp_anti.fill(0.0);
                 accumulate_rle_bin_means(&self.rna_anti_cov[s], reg_start, reg_end, tmp_anti);
 
-                for b in 0..n_bins {
-                    let c = tmp_cov[b];
-                    if c > active_thresh {
-                        active_cnt[b] += 1;
+                if self.n_rna > 1 {
+                    let ns_row = &mut scratch.norm_sense_all[s * n_bins..(s + 1) * n_bins];
+                    for b in 0..n_bins {
+                        let c = tmp_cov[b];
+                        if c > active_thresh {
+                            active_cnt[b] += 1;
+                        }
+                        let cn = c / norm_s;
+                        ns_row[b] = cn;
+                        sum_sense_cov[b] += cn;
+                        if cn > max_sense_cov[b] {
+                            max_sense_cov[b] = cn;
+                        }
+                        sum_anti_cov[b] += tmp_anti[b] / norm_s;
                     }
-                    let cn = c / norm_s;
-                    sum_sense_cov[b] += cn;
-                    if cn > max_sense_cov[b] {
-                        max_sense_cov[b] = cn;
+                } else {
+                    for b in 0..n_bins {
+                        let c = tmp_cov[b];
+                        if c > active_thresh {
+                            active_cnt[b] += 1;
+                        }
+                        let cn = c / norm_s;
+                        sum_sense_cov[b] += cn;
+                        if cn > max_sense_cov[b] {
+                            max_sense_cov[b] = cn;
+                        }
+                        sum_anti_cov[b] += tmp_anti[b] / norm_s;
                     }
-                    sum_anti_cov[b] += tmp_anti[b] / norm_s;
                 }
 
                 tmp_ev.fill(0.0);
                 accumulate_point_bin_sums(&self.rna_starts_5p[s], reg_start, reg_end, tmp_ev);
                 for b in 0..n_bins {
-                    sum_5p[b] += tmp_ev[b] / norm_s;
+                    let vn = tmp_ev[b] / norm_s;
+                    sum_5p[b] += vn;
+                    if vn > max_5p[b] {
+                        max_5p[b] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
                 accumulate_point_bin_sums(&self.rna_ends_3p[s], reg_start, reg_end, tmp_ev);
                 for b in 0..n_bins {
-                    sum_3p[b] += tmp_ev[b] / norm_s;
+                    let vn = tmp_ev[b] / norm_s;
+                    sum_3p[b] += vn;
+                    if vn > max_3p[b] {
+                        max_3p[b] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
                 accumulate_point_bin_sums(&self.rna_donors[s], reg_start, reg_end, tmp_ev);
                 for b in 0..n_bins {
-                    sum_don[b] += tmp_ev[b] / norm_s;
+                    let vn = tmp_ev[b] / norm_s;
+                    sum_don[b] += vn;
+                    if vn > max_don[b] {
+                        max_don[b] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
                 accumulate_point_bin_sums(&self.rna_acceptors[s], reg_start, reg_end, tmp_ev);
                 for b in 0..n_bins {
-                    sum_acc[b] += tmp_ev[b] / norm_s;
+                    let vn = tmp_ev[b] / norm_s;
+                    sum_acc[b] += vn;
+                    if vn > max_acc[b] {
+                        max_acc[b] = vn;
+                    }
                 }
             }
 
+            compute_rna_cov_step_contrast_into(
+                &scratch.max_sense_cov[..n_bins],
+                self.strand,
+                RNA_STEP_COARSE_W,
+                &mut scratch.pref,
+                &mut scratch.step_c,
+            );
+            compute_sample_profile_dissim_into(
+                if self.n_rna > 1 {
+                    &scratch.norm_sense_all[..self.n_rna * n_bins]
+                } else {
+                    &[]
+                },
+                self.n_rna,
+                n_bins,
+                SAMPLE_DISSIM_COARSE_W,
+                &mut scratch.dissim_pref,
+                &mut scratch.dissim_c,
+            );
+
+            let mean_pre_mrna = self.mean_pre_mrna_ratio();
+            let n_rna_scale = self.n_rna_log_scale();
+
             for b in 0..n_bins {
-                feats[b] = (sum_sense_cov[b] / n_rna_f).ln_1p() as f32;
-                feats[n_bins + b] = max_sense_cov[b].ln_1p() as f32;
-                feats[2 * n_bins + b] = (sum_anti_cov[b] / n_rna_f).ln_1p() as f32;
-                feats[3 * n_bins + b] = (sum_5p[b] / n_rna_f).ln_1p() as f32;
-                feats[4 * n_bins + b] = (sum_3p[b] / n_rna_f).ln_1p() as f32;
-                feats[5 * n_bins + b] = (sum_don[b] / n_rna_f).ln_1p() as f32;
-                feats[6 * n_bins + b] = (sum_acc[b] / n_rna_f).ln_1p() as f32;
-                feats[7 * n_bins + b] = (active_cnt[b] as f32) / (self.n_rna as f32);
+                feats[b] = (scratch.sum_sense_cov[b] / n_rna_f).ln_1p() as f32;
+                feats[n_bins + b] = scratch.max_sense_cov[b].ln_1p() as f32;
+                feats[2 * n_bins + b] = (scratch.sum_anti_cov[b] / n_rna_f).ln_1p() as f32;
+                feats[3 * n_bins + b] = (scratch.sum_5p[b] / n_rna_f).ln_1p() as f32;
+                feats[4 * n_bins + b] = (scratch.sum_3p[b] / n_rna_f).ln_1p() as f32;
+                feats[5 * n_bins + b] = (scratch.sum_don[b] / n_rna_f).ln_1p() as f32;
+                feats[6 * n_bins + b] = (scratch.sum_acc[b] / n_rna_f).ln_1p() as f32;
+                feats[7 * n_bins + b] = (scratch.active_cnt[b] as f32) / (self.n_rna as f32);
                 feats[13 * n_bins + b] = 1.0;
+                feats[16 * n_bins + b] = scratch.max_5p[b].ln_1p() as f32;
+                feats[17 * n_bins + b] = scratch.max_3p[b].ln_1p() as f32;
+                feats[18 * n_bins + b] = scratch.max_don[b].ln_1p() as f32;
+                feats[19 * n_bins + b] = scratch.max_acc[b].ln_1p() as f32;
+                feats[20 * n_bins + b] = scratch.step_c[b];
+                feats[21 * n_bins + b] = scratch.dissim_c[b];
+                feats[22 * n_bins + b] = mean_pre_mrna;
+                feats[23 * n_bins + b] = n_rna_scale;
             }
         }
 
@@ -726,6 +852,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
 
         if cs_i >= ce_i {
             cache.rna_ch.clear();
+            cache.max_sense_cov.clear();
+            cache.norm_sense_per_sample.clear();
             return;
         }
         let cs = cs_i as u32;
@@ -733,7 +861,13 @@ impl<'a> BoundaryFeatureExtractor<'a> {
         let len = (ce - cs) as usize;
 
         if self.n_rna > 0 {
-            cache.rna_ch.resize(8 * len, 0.0);
+            cache.rna_ch.resize(12 * len, 0.0);
+            cache.max_sense_cov.resize(len, 0.0);
+            if self.n_rna > 1 {
+                cache.norm_sense_per_sample.resize(self.n_rna * len, 0.0);
+            } else {
+                cache.norm_sense_per_sample.clear();
+            }
 
             scratch.sum_sense_cov.resize(len, 0.0);
             scratch.sum_sense_cov[..len].fill(0.0);
@@ -743,12 +877,20 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             scratch.sum_anti_cov[..len].fill(0.0);
             scratch.sum_5p.resize(len, 0.0);
             scratch.sum_5p[..len].fill(0.0);
+            scratch.max_5p.resize(len, 0.0);
+            scratch.max_5p[..len].fill(0.0);
             scratch.sum_3p.resize(len, 0.0);
             scratch.sum_3p[..len].fill(0.0);
+            scratch.max_3p.resize(len, 0.0);
+            scratch.max_3p[..len].fill(0.0);
             scratch.sum_don.resize(len, 0.0);
             scratch.sum_don[..len].fill(0.0);
+            scratch.max_don.resize(len, 0.0);
+            scratch.max_don[..len].fill(0.0);
             scratch.sum_acc.resize(len, 0.0);
             scratch.sum_acc[..len].fill(0.0);
+            scratch.max_acc.resize(len, 0.0);
+            scratch.max_acc[..len].fill(0.0);
             scratch.active_cnt.resize(len, 0);
             scratch.active_cnt[..len].fill(0);
 
@@ -760,9 +902,13 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             let max_sense_cov = &mut scratch.max_sense_cov[..len];
             let sum_anti_cov = &mut scratch.sum_anti_cov[..len];
             let sum_5p = &mut scratch.sum_5p[..len];
+            let max_5p = &mut scratch.max_5p[..len];
             let sum_3p = &mut scratch.sum_3p[..len];
+            let max_3p = &mut scratch.max_3p[..len];
             let sum_don = &mut scratch.sum_don[..len];
+            let max_don = &mut scratch.max_don[..len];
             let sum_acc = &mut scratch.sum_acc[..len];
+            let max_acc = &mut scratch.max_acc[..len];
             let active_cnt = &mut scratch.active_cnt[..len];
             let tmp_cov = &mut scratch.tmp_cov[..len];
             let tmp_anti = &mut scratch.tmp_anti[..len];
@@ -782,44 +928,78 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 tmp_anti.fill(0.0);
                 fill_rle_1bp(&self.rna_anti_cov[s], cs_i, cs, ce, tmp_anti);
 
-                for i in 0..len {
-                    let c = tmp_cov[i];
-                    if c > active_thresh {
-                        active_cnt[i] += 1;
+                if self.n_rna > 1 {
+                    let ns_row = &mut cache.norm_sense_per_sample[s * len..(s + 1) * len];
+                    for i in 0..len {
+                        let c = tmp_cov[i];
+                        if c > active_thresh {
+                            active_cnt[i] += 1;
+                        }
+                        let cn = c / norm_s;
+                        ns_row[i] = cn;
+                        sum_sense_cov[i] += cn;
+                        if cn > max_sense_cov[i] {
+                            max_sense_cov[i] = cn;
+                        }
+                        sum_anti_cov[i] += tmp_anti[i] / norm_s;
                     }
-                    let cn = c / norm_s;
-                    sum_sense_cov[i] += cn;
-                    if cn > max_sense_cov[i] {
-                        max_sense_cov[i] = cn;
+                } else {
+                    for i in 0..len {
+                        let c = tmp_cov[i];
+                        if c > active_thresh {
+                            active_cnt[i] += 1;
+                        }
+                        let cn = c / norm_s;
+                        sum_sense_cov[i] += cn;
+                        if cn > max_sense_cov[i] {
+                            max_sense_cov[i] = cn;
+                        }
+                        sum_anti_cov[i] += tmp_anti[i] / norm_s;
                     }
-                    sum_anti_cov[i] += tmp_anti[i] / norm_s;
                 }
 
                 tmp_ev.fill(0.0);
                 fill_points_1bp(&self.rna_starts_5p[s], cs_i, cs, ce, tmp_ev);
                 for i in 0..len {
-                    sum_5p[i] += tmp_ev[i] / norm_s;
+                    let vn = tmp_ev[i] / norm_s;
+                    sum_5p[i] += vn;
+                    if vn > max_5p[i] {
+                        max_5p[i] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
                 fill_points_1bp(&self.rna_ends_3p[s], cs_i, cs, ce, tmp_ev);
                 for i in 0..len {
-                    sum_3p[i] += tmp_ev[i] / norm_s;
+                    let vn = tmp_ev[i] / norm_s;
+                    sum_3p[i] += vn;
+                    if vn > max_3p[i] {
+                        max_3p[i] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
                 fill_points_1bp(&self.rna_donors[s], cs_i, cs, ce, tmp_ev);
                 for i in 0..len {
-                    sum_don[i] += tmp_ev[i] / norm_s;
+                    let vn = tmp_ev[i] / norm_s;
+                    sum_don[i] += vn;
+                    if vn > max_don[i] {
+                        max_don[i] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
                 fill_points_1bp(&self.rna_acceptors[s], cs_i, cs, ce, tmp_ev);
                 for i in 0..len {
-                    sum_acc[i] += tmp_ev[i] / norm_s;
+                    let vn = tmp_ev[i] / norm_s;
+                    sum_acc[i] += vn;
+                    if vn > max_acc[i] {
+                        max_acc[i] = vn;
+                    }
                 }
             }
 
+            cache.max_sense_cov[..len].copy_from_slice(max_sense_cov);
             for i in 0..len {
                 cache.rna_ch[i] = (sum_sense_cov[i] / n_rna_f).ln_1p() as f32;
                 cache.rna_ch[len + i] = max_sense_cov[i].ln_1p() as f32;
@@ -829,9 +1009,15 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 cache.rna_ch[5 * len + i] = (sum_don[i] / n_rna_f).ln_1p() as f32;
                 cache.rna_ch[6 * len + i] = (sum_acc[i] / n_rna_f).ln_1p() as f32;
                 cache.rna_ch[7 * len + i] = (active_cnt[i] as f32) / (self.n_rna as f32);
+                cache.rna_ch[8 * len + i] = max_5p[i].ln_1p() as f32;
+                cache.rna_ch[9 * len + i] = max_3p[i].ln_1p() as f32;
+                cache.rna_ch[10 * len + i] = max_don[i].ln_1p() as f32;
+                cache.rna_ch[11 * len + i] = max_acc[i].ln_1p() as f32;
             }
         } else {
             cache.rna_ch.clear();
+            cache.max_sense_cov.clear();
+            cache.norm_sense_per_sample.clear();
         }
 
         if self.n_nasc > 0 {
@@ -887,6 +1073,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
 
         if self.n_rna > 0 {
             feats[13 * len..14 * len].fill(1.0);
+            feats[22 * len..23 * len].fill(self.mean_pre_mrna_ratio());
+            feats[23 * len..24 * len].fill(self.n_rna_log_scale());
             if has_overlap {
                 let cluster_len = (cache.rna_end_i - cache.rna_start_i) as usize;
                 let src_off = (active_s_i - cache.rna_start_i) as usize;
@@ -897,6 +1085,50 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                         &cache.rna_ch
                             [ch * cluster_len + src_off..ch * cluster_len + src_off + copy_len],
                     );
+                }
+                for k in 0..4 {
+                    let ch_dst = 16 + k;
+                    let ch_src = 8 + k;
+                    feats[ch_dst * len + dst_off..ch_dst * len + dst_off + copy_len]
+                        .copy_from_slice(
+                            &cache.rna_ch[ch_src * cluster_len + src_off
+                                ..ch_src * cluster_len + src_off + copy_len],
+                        );
+                }
+
+                // Ch 20: window-local rna_cov_step_contrast (zero-padded outside [0..len))
+                scratch.win_max_sense.resize(len, 0.0);
+                scratch.win_max_sense[..len].fill(0.0);
+                scratch.win_max_sense[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&cache.max_sense_cov[src_off..src_off + copy_len]);
+                compute_rna_cov_step_contrast_into(
+                    &scratch.win_max_sense[..len],
+                    self.strand,
+                    RNA_STEP_FINE_W,
+                    &mut scratch.pref,
+                    &mut scratch.step_c,
+                );
+                feats[20 * len..21 * len].copy_from_slice(&scratch.step_c[..len]);
+
+                // Ch 21: window-local sample_profile_dissim (zero-padded outside [0..len))
+                if self.n_rna > 1 {
+                    scratch.win_norm_sense.resize(self.n_rna * len, 0.0);
+                    scratch.win_norm_sense[..self.n_rna * len].fill(0.0);
+                    for s in 0..self.n_rna {
+                        let dst_s = s * len + dst_off;
+                        let src_s = s * cluster_len + src_off;
+                        scratch.win_norm_sense[dst_s..dst_s + copy_len]
+                            .copy_from_slice(&cache.norm_sense_per_sample[src_s..src_s + copy_len]);
+                    }
+                    compute_sample_profile_dissim_into(
+                        &scratch.win_norm_sense[..self.n_rna * len],
+                        self.n_rna,
+                        len,
+                        SAMPLE_DISSIM_FINE_W,
+                        &mut scratch.dissim_pref,
+                        &mut scratch.dissim_c,
+                    );
+                    feats[21 * len..22 * len].copy_from_slice(&scratch.dissim_c[..len]);
                 }
             }
         }
@@ -1090,10 +1322,19 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             let mut max_sense_cov = vec![0.0_f64; len];
             let mut sum_anti_cov = vec![0.0_f64; len];
             let mut sum_5p = vec![0.0_f64; len];
+            let mut max_5p = vec![0.0_f64; len];
             let mut sum_3p = vec![0.0_f64; len];
+            let mut max_3p = vec![0.0_f64; len];
             let mut sum_don = vec![0.0_f64; len];
+            let mut max_don = vec![0.0_f64; len];
             let mut sum_acc = vec![0.0_f64; len];
+            let mut max_acc = vec![0.0_f64; len];
             let mut active_cnt = vec![0_u32; len];
+            let mut norm_sense_all = if self.n_rna > 1 {
+                vec![0.0_f64; self.n_rna * len]
+            } else {
+                Vec::new()
+            };
 
             let mut tmp_cov = vec![0.0_f64; len];
             let mut tmp_anti = vec![0.0_f64; len];
@@ -1128,6 +1369,9 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                         active_cnt[i] += 1;
                     }
                     let cn = c / norm_s;
+                    if self.n_rna > 1 {
+                        norm_sense_all[s * len + i] = cn;
+                    }
                     sum_sense_cov[i] += cn;
                     if cn > max_sense_cov[i] {
                         max_sense_cov[i] = cn;
@@ -1144,7 +1388,11 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                     &mut tmp_ev,
                 );
                 for i in 0..len {
-                    sum_5p[i] += tmp_ev[i] / norm_s;
+                    let vn = tmp_ev[i] / norm_s;
+                    sum_5p[i] += vn;
+                    if vn > max_5p[i] {
+                        max_5p[i] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
@@ -1156,7 +1404,11 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                     &mut tmp_ev,
                 );
                 for i in 0..len {
-                    sum_3p[i] += tmp_ev[i] / norm_s;
+                    let vn = tmp_ev[i] / norm_s;
+                    sum_3p[i] += vn;
+                    if vn > max_3p[i] {
+                        max_3p[i] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
@@ -1168,7 +1420,11 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                     &mut tmp_ev,
                 );
                 for i in 0..len {
-                    sum_don[i] += tmp_ev[i] / norm_s;
+                    let vn = tmp_ev[i] / norm_s;
+                    sum_don[i] += vn;
+                    if vn > max_don[i] {
+                        max_don[i] = vn;
+                    }
                 }
 
                 tmp_ev.fill(0.0);
@@ -1180,9 +1436,35 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                     &mut tmp_ev,
                 );
                 for i in 0..len {
-                    sum_acc[i] += tmp_ev[i] / norm_s;
+                    let vn = tmp_ev[i] / norm_s;
+                    sum_acc[i] += vn;
+                    if vn > max_acc[i] {
+                        max_acc[i] = vn;
+                    }
                 }
             }
+
+            let mut pref = Vec::new();
+            let mut step_c = Vec::new();
+            compute_rna_cov_step_contrast_into(
+                &max_sense_cov,
+                self.strand,
+                RNA_STEP_FINE_W,
+                &mut pref,
+                &mut step_c,
+            );
+            let mut dissim_pref = Vec::new();
+            let mut dissim_c = Vec::new();
+            compute_sample_profile_dissim_into(
+                &norm_sense_all,
+                self.n_rna,
+                len,
+                SAMPLE_DISSIM_FINE_W,
+                &mut dissim_pref,
+                &mut dissim_c,
+            );
+            let mean_pre_mrna = self.mean_pre_mrna_ratio();
+            let n_rna_scale = self.n_rna_log_scale();
 
             for i in 0..len {
                 feats[i] = (sum_sense_cov[i] / n_rna_f).ln_1p() as f32;
@@ -1194,11 +1476,21 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 feats[6 * len + i] = (sum_acc[i] / n_rna_f).ln_1p() as f32;
                 feats[7 * len + i] = (active_cnt[i] as f32) / (self.n_rna as f32);
                 feats[13 * len + i] = 1.0;
+                feats[16 * len + i] = max_5p[i].ln_1p() as f32;
+                feats[17 * len + i] = max_3p[i].ln_1p() as f32;
+                feats[18 * len + i] = max_don[i].ln_1p() as f32;
+                feats[19 * len + i] = max_acc[i].ln_1p() as f32;
+                feats[20 * len + i] = step_c[i];
+                feats[21 * len + i] = dissim_c[i];
+                feats[22 * len + i] = mean_pre_mrna;
+                feats[23 * len + i] = n_rna_scale;
             }
         } else if self.n_rna > 0 {
-            for i in 0..len {
-                feats[13 * len + i] = 1.0;
-            }
+            let mean_pre_mrna = self.mean_pre_mrna_ratio();
+            let n_rna_scale = self.n_rna_log_scale();
+            feats[13 * len..14 * len].fill(1.0);
+            feats[22 * len..23 * len].fill(mean_pre_mrna);
+            feats[23 * len..24 * len].fill(n_rna_scale);
         }
 
         if has_nascent && !matched_tracks.is_empty() && has_overlap {
@@ -1438,6 +1730,116 @@ fn aggregate_sorted_points(pts: &mut Vec<(u32, f32)>) {
         }
     }
     pts.truncate(write);
+}
+
+/// Computes `Ch 20` (`rna_cov_step_contrast`): `clamp(log((dn_mean + 0.05) / (up_mean + 0.05)), -6, 6)`
+/// on `max_s(sense_cov_s / norm_s)` in 5'->3' order with window width `w` (`20` coarse / `200` fine).
+fn compute_rna_cov_step_contrast_into(
+    max_norm_sense: &[f64],
+    strand: Strand,
+    w: usize,
+    pref: &mut Vec<f64>,
+    out: &mut Vec<f32>,
+) {
+    let len = max_norm_sense.len();
+    out.resize(len, 0.0);
+    if len == 0 {
+        return;
+    }
+    pref.clear();
+    pref.reserve(len + 1);
+    pref.push(0.0_f64);
+    let mut acc = 0.0_f64;
+    if strand == Strand::Minus {
+        for &v in max_norm_sense.iter().rev() {
+            acc += v;
+            pref.push(acc);
+        }
+    } else {
+        for &v in max_norm_sense {
+            acc += v;
+            pref.push(acc);
+        }
+    }
+
+    let wi = w.max(1) as isize;
+    let wf = wi as f64;
+    let mean_win = |a: isize, b: isize| -> f64 {
+        let ca = a.clamp(0, len as isize) as usize;
+        let cb = b.clamp(0, len as isize) as usize;
+        if cb <= ca {
+            0.0
+        } else {
+            (pref[cb] - pref[ca]) / wf
+        }
+    };
+
+    for (i, slot) in out.iter_mut().enumerate().take(len) {
+        let x = if strand == Strand::Minus {
+            (len - 1 - i) as isize
+        } else {
+            i as isize
+        };
+        let up_mean = mean_win(x - wi, x);
+        let dn_mean = mean_win(x, x + wi);
+        let val = ((dn_mean + CONTRAST_EPS) / (up_mean + CONTRAST_EPS))
+            .ln()
+            .clamp(-RNA_STEP_CLAMP, RNA_STEP_CLAMP);
+        *slot = val as f32;
+    }
+}
+
+/// Computes `Ch 21` (`sample_profile_dissim`): cross-sample cosine dissimilarity
+/// `1.0 - cos(v_left, v_right)` clamped to `[0.0, 1.0]` over `[t - w, t)` vs `[t, t + w)`.
+fn compute_sample_profile_dissim_into(
+    norm_sense_all: &[f64],
+    n_rna: usize,
+    len: usize,
+    w: usize,
+    pref_all: &mut Vec<f64>,
+    out: &mut Vec<f32>,
+) {
+    out.resize(len, 0.0);
+    out[..len].fill(0.0);
+    if n_rna <= 1 || len == 0 || w == 0 {
+        return;
+    }
+    let stride = len + 1;
+    pref_all.resize(n_rna * stride, 0.0);
+    for s in 0..n_rna {
+        let src = &norm_sense_all[s * len..(s + 1) * len];
+        let pref = &mut pref_all[s * stride..(s + 1) * stride];
+        pref[0] = 0.0;
+        let mut acc = 0.0_f64;
+        for t in 0..len {
+            acc += src[t];
+            pref[t + 1] = acc;
+        }
+    }
+    let wf = w as f64;
+    for (t, slot) in out.iter_mut().enumerate().take(len) {
+        let lo = t.saturating_sub(w);
+        let hi = (t + w).min(len);
+        let mut dot = 0.0_f64;
+        let mut nl2 = 0.0_f64;
+        let mut nr2 = 0.0_f64;
+        for s in 0..n_rna {
+            let pref = &pref_all[s * stride..(s + 1) * stride];
+            let vl = (pref[t] - pref[lo]) / wf;
+            let vr = (pref[hi] - pref[t]) / wf;
+            dot += vl * vr;
+            nl2 += vl * vl;
+            nr2 += vr * vr;
+        }
+        let nl = nl2.sqrt();
+        let nr = nr2.sqrt();
+        if nl < SAMPLE_DISSIM_MIN_NORM || nr < SAMPLE_DISSIM_MIN_NORM {
+            *slot = 0.0;
+        } else {
+            let cos = (dot / (nl * nr)).clamp(-1.0, 1.0);
+            *slot = (1.0 - cos).clamp(0.0, 1.0) as f32;
+        }
+    }
 }
 
 /// Computes `local_pause_contrast` and `termination_contrast` in O(L) via prefix sums.
@@ -1969,5 +2371,133 @@ mod tests {
             has_cb,
             tracks_cb
         );
+    }
+
+    #[test]
+    fn v5_24ch_new_channels_and_cluster_cache_exact_parity() {
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 40_000);
+        let mut store = SketchStore::new(2, 0).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        // Sample 0 (polyA+): active Plus gene A at [10_000, 10_600) with splice (10_200, 10_400)
+        let mut s0 = RnaTileBuilder::new(0);
+        for _ in 0..6 {
+            let mut r = mk_rna_read(chr1, 10_000, 10_600, RawOrient::R1Rev);
+            r.blocks = vec![(10_000, 10_200), (10_400, 10_600)].into();
+            r.introns = vec![(10_200, 10_400)].into();
+            r.left_overhangs = vec![20].into();
+            r.right_overhangs = vec![20].into();
+            s0.ingest_read(&r);
+        }
+        s0.finish_into_store(&mut store).unwrap();
+
+        // Sample 1 (total-RNA): orthogonal Plus gene B immediately downstream at [10_600, 12_200)
+        let mut s1 = RnaTileBuilder::new(1);
+        for _ in 0..8 {
+            s1.ingest_read(&mk_rna_read(chr1, 10_600, 12_200, RawOrient::R1Rev));
+        }
+        s1.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "s0".into(),
+            strand_mode: StrandMode::Rf,
+            norm_factor: 2.0,
+            mu_bg: 0.05,
+            pre_mrna_ratio: 0.02,
+            ..Default::default()
+        });
+        calib.rna.push(RnaCalibration {
+            sample_name: "s1".into(),
+            strand_mode: StrandMode::Rf,
+            norm_factor: 4.0,
+            mu_bg: 0.05,
+            pre_mrna_ratio: 0.18,
+            ..Default::default()
+        });
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+
+        let ext = BoundaryFeatureExtractor::new(&tg, Strand::Plus, &calib);
+        let reg_s = 9_500u32;
+        let reg_e = 12_700u32;
+        let n_bins = ((reg_e - reg_s) / COARSE_BIN_SIZE) as usize;
+        let feats = ext.extract_coarse(reg_s, reg_e);
+        assert_eq!(feats.len(), 24 * n_bins);
+
+        // Ch 16 (rna_5p_max): at bin 10_000 -> sample 0 has 6/2=3.0 (vs mean=1.5)
+        let b_10000 = ((10_000 - reg_s) / COARSE_BIN_SIZE) as usize;
+        assert!((feats[3 * n_bins + b_10000] - 1.5_f32.ln_1p()).abs() < 1e-5);
+        assert!((feats[16 * n_bins + b_10000] - 3.0_f32.ln_1p()).abs() < 1e-5);
+
+        // Ch 17 (rna_3p_max): at bin 12_190 (pos 12_199) -> sample 1 has 8/4=2.0
+        let b_12190 = ((12_190 - reg_s) / COARSE_BIN_SIZE) as usize;
+        assert!((feats[17 * n_bins + b_12190] - 2.0_f32.ln_1p()).abs() < 1e-5);
+
+        // Ch 18 (rna_donor_max) at 10_200 & Ch 19 (rna_acceptor_max) at 10_400: 6/2=3.0
+        let b_10200 = ((10_200 - reg_s) / COARSE_BIN_SIZE) as usize;
+        let b_10400 = ((10_400 - reg_s) / COARSE_BIN_SIZE) as usize;
+        assert!((feats[18 * n_bins + b_10200] - 3.0_f32.ln_1p()).abs() < 1e-5);
+        assert!((feats[19 * n_bins + b_10400] - 3.0_f32.ln_1p()).abs() < 1e-5);
+
+        // Ch 20 (rna_cov_step_contrast): strongly positive at TSS 10_000, strongly negative at TES 12_200
+        let b_12200 = ((12_200 - reg_s) / COARSE_BIN_SIZE) as usize;
+        assert!(feats[20 * n_bins + b_10000] > 3.0, "got {}", feats[20 * n_bins + b_10000]);
+        assert!(feats[20 * n_bins + b_12200] < -2.5, "got {}", feats[20 * n_bins + b_12200]);
+
+        // Ch 21 (sample_profile_dissim): orthogonal sample profiles across boundary 10_600 -> ~1.0!
+        let b_10600 = ((10_600 - reg_s) / COARSE_BIN_SIZE) as usize;
+        assert!(
+            (feats[21 * n_bins + b_10600] - 1.0).abs() < 1e-5,
+            "orthogonal profiles at 10_600 must give dissim=1.0, got {}",
+            feats[21 * n_bins + b_10600]
+        );
+        // Inside sample 1 uniform body [10_600, 12_200) at 11_400 (>500 bp from both edges) -> 0.0!
+        let b_11400 = ((11_400 - reg_s) / COARSE_BIN_SIZE) as usize;
+        assert!(
+            feats[21 * n_bins + b_11400].abs() < 1e-5,
+            "uniform sample profile must give dissim=0.0, got {}",
+            feats[21 * n_bins + b_11400]
+        );
+
+        // Ch 22 (mean_pre_mrna_ratio) = mean(0.02, 0.18) = 0.10
+        assert!((feats[22 * n_bins + b_10000] - 0.10).abs() < 1e-6);
+        // Ch 23 (n_rna_log_scale) = ln_1p(2) / ln_1p(12)
+        let expected_scale = (2.0_f64.ln_1p() / 12.0_f64.ln_1p()) as f32;
+        assert!((feats[23 * n_bins + b_10000] - expected_scale).abs() < 1e-6);
+
+        // Verify cluster fine cache matches direct fine window extraction to < 1e-6 across Plus & Minus
+        for strand in [Strand::Plus, Strand::Minus] {
+            let ext_s = BoundaryFeatureExtractor::new(&tg, strand, &calib);
+            let mut scratch = FeatureScratch::default();
+            let mut cache = ClusterFineCache::default();
+            let centers = [10_005_u32, 10_200, 10_600, 11_195];
+            let cs_i = (centers[0] as i64) - (FINE_HALF_WINDOW as i64);
+            let ce_i = (centers[3] as i64) - (FINE_HALF_WINDOW as i64) + (FINE_WINDOW_LEN as i64);
+            ext_s.prepare_cluster_fine_cache(cs_i, ce_i, &mut scratch, &mut cache);
+            let mut cached = Vec::new();
+            for &c in &centers {
+                let direct = ext_s.extract_fine_window_with_nascent_override(c, false, &[]);
+                ext_s.extract_fine_window_from_cluster_into(c, &cache, &mut scratch, &mut cached);
+                let max_d = direct
+                    .iter()
+                    .zip(cached.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_d < 1e-6,
+                    "cluster fine cache mismatch at c={c} strand={strand:?}: max_diff={max_d}"
+                );
+            }
+            // At fine boundary 10_600 on Plus, Ch 21 (sample_profile_dissim) at center index 256 == 1.0!
+            if strand == Strand::Plus {
+                let f10600 = ext_s.extract_fine_window(10_600);
+                assert!(
+                    (f10600[21 * FINE_WINDOW_LEN + 256] - 1.0).abs() < 1e-5,
+                    "fine Ch 21 at 10_600 got {}",
+                    f10600[21 * FINE_WINDOW_LEN + 256]
+                );
+            }
+        }
     }
 }

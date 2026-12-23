@@ -127,7 +127,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                 let exp_tes = parse_floats(lines[i + 3], "OUT_TES_LOGITS ");
                 let exp_split = parse_floats(lines[i + 4], "OUT_SPLIT_LOGITS ");
 
-                let out = bnet.forward_fine(&inp);
+                let out = bnet.forward_fine(&inp, None);
                 assert_slice_close(&format!("{name}.tss_logits"), &out.tss_logits, &exp_tss);
                 assert_slice_close(&format!("{name}.tes_logits"), &out.tes_logits, &exp_tes);
                 assert_slice_close(

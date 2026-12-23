@@ -1543,12 +1543,15 @@ def extract_real_boundary_samples(
                 sub_modes = [rna_calibs[i]["strand_mode"] for i in r_idx]
                 sub_norms = [rna_calibs[i]["norm_factor"] for i in r_idx]
                 sub_bgs = [rna_calibs[i]["mu_bg"] for i in r_idx]
+                sub_pre_mrna = [
+                    float(rna_calibs[i].get("pre_mrna_ratio", 0.02)) for i in r_idx
+                ]
                 sc_raw, ac_raw, s5p_raw, e3p_raw, don_raw, acc_raw = extract_rna_bam_window(
                     sub_bams, norm_c, ws, we, strand, sub_modes, COARSE_BIN_SIZE, cache=hc
                 )
             else:
                 r_idx = np.zeros(0, dtype=np.int64)
-                sub_bams, sub_modes, sub_norms, sub_bgs = [], [], None, None
+                sub_bams, sub_modes, sub_norms, sub_bgs, sub_pre_mrna = [], [], None, None, None
                 sc_raw = ac_raw = s5p_raw = e3p_raw = don_raw = acc_raw = None
 
             if use_nasc:
@@ -1592,6 +1595,16 @@ def extract_real_boundary_samples(
                 if ns_ext_raw is not None
                 else None
             )
+            if ns_ext_raw is not None and sub_nnorms:
+                nnorms_arr = np.maximum(1e-3, np.asarray(sub_nnorms, dtype=np.float32))[:, None]
+                nasc_sense_max_10bp: Optional[np.ndarray] = np.log1p(
+                    np.max(
+                        ns_ext_raw[:, left_off : left_off + coarse_window_bins] / nnorms_arr,
+                        axis=0,
+                    )
+                )
+            else:
+                nasc_sense_max_10bp = None
 
             # Expression gating at cluster level: skip 95% of silent windows
             rna_silent = (not use_rna) or (float(np.max(rna_eff_10bp)) < 1.5)
@@ -1603,7 +1616,8 @@ def extract_real_boundary_samples(
 
             processed += 1
 
-            # Apply depth dropout to input features ONLY (after expression gating)
+            # Apply depth dropout to input features ONLY (after expression gating),
+            # scaling sub_norms / sub_nnorms proportionally so signal / norm stays calibrated.
             if use_rna:
                 df_r = float(rng.uniform(0.1, 1.0))
                 sc = depth_dropout_fn(sc_raw, rng, df_r)
@@ -1612,17 +1626,23 @@ def extract_real_boundary_samples(
                 e3p = depth_dropout_fn(e3p_raw, rng, df_r)
                 don = depth_dropout_fn(don_raw, rng, df_r)
                 acc = depth_dropout_fn(acc_raw, rng, df_r)
+                df_r_scale = max(0.1, df_r)
+                sub_norms_eff = [float(n) * df_r_scale for n in sub_norms]
             else:
                 sc = ac = s5p = e3p = don = acc = None
                 df_r = 1.0
+                sub_norms_eff = None
 
             if use_nasc:
                 df_n = float(rng.uniform(0.1, 1.0))
                 ns_ext = depth_dropout_fn(ns_ext_raw, rng, df_n)
                 na = depth_dropout_fn(na_raw, rng, df_n)
+                df_n_scale = max(0.1, df_n)
+                sub_nnorms_eff = [float(n) * df_n_scale for n in sub_nnorms]
             else:
                 ns_ext = na = None
                 df_n = 1.0
+                sub_nnorms_eff = None
 
             cx = extract_boundary_coarse_features(
                 n_bins=coarse_window_bins,
@@ -1633,12 +1653,13 @@ def extract_real_boundary_samples(
                 rna_ends_3p_bins=e3p,
                 rna_donors_bins=don,
                 rna_acceptors_bins=acc,
-                rna_norms=sub_norms,
+                rna_norms=sub_norms_eff,
                 rna_mu_bgs=sub_bgs,
+                rna_pre_mrna_ratios=sub_pre_mrna,
                 nasc_sense_ext_bins=ns_ext,
                 nasc_anti_bins=na,
                 nasc_ext_offset=left_off,
-                nasc_norms=sub_nnorms,
+                nasc_norms=sub_nnorms_eff,
                 has_nascent=use_nasc,
                 is_single_nt_proseq=is_single_nt,
                 canonical_5p_to_3p=True,
@@ -1654,6 +1675,8 @@ def extract_real_boundary_samples(
             if is_silent_cluster:
                 if rna_eff_10bp is not None:
                     c_state_mask[(c_state == 0) & (rna_eff_10bp >= 1.0)] = 0.0
+                if nasc_sense_max_10bp is not None:
+                    c_state_mask[(c_state == 0) & (nasc_sense_max_10bp > 0.5)] = 0.0
                 if strand == "-":
                     c_state_mask = c_state_mask[::-1].copy()
                 # Negative-only silent example (all zero labels, no fine positives)
@@ -1908,9 +1931,11 @@ def extract_real_boundary_samples(
                             c_split[max(0, sb - 1) : min(coarse_window_bins, sb + 2)] = 1.0
                             fine_targets.append((s_mid, "split"))
 
-            # Mask unannotated expressed RNA regions out of State 0 Background loss
+            # Mask unannotated expressed RNA and active nascent regions out of State 0 Background loss
             if rna_eff_10bp is not None:
                 c_state_mask[(c_state == 0) & (rna_eff_10bp >= 1.0)] = 0.0
+            if nasc_sense_max_10bp is not None:
+                c_state_mask[(c_state == 0) & (nasc_sense_max_10bp > 0.5)] = 0.0
 
             if strand == "-":
                 c_tss = c_tss[::-1].copy()
@@ -1920,6 +1945,7 @@ def extract_real_boundary_samples(
                 c_state = c_state[::-1].copy()
                 c_state_mask = c_state_mask[::-1].copy()
 
+            parent_coarse_idx = len(coarse_by_split[split])
             coarse_by_split[split].append(
                 {
                     "coarse_x": cx.astype(np.float32),
@@ -1979,12 +2005,13 @@ def extract_real_boundary_samples(
                     rna_ends_3p_1bp=fe3p,
                     rna_donors_1bp=fdon,
                     rna_acceptors_1bp=facc,
-                    rna_norms=sub_norms,
+                    rna_norms=sub_norms_eff,
                     rna_mu_bgs=sub_bgs,
+                    rna_pre_mrna_ratios=sub_pre_mrna,
                     nasc_sense_ext_1bp=fns_ext,
                     nasc_anti_1bp=fna,
                     nasc_ext_offset=f_left,
-                    nasc_norms=sub_nnorms,
+                    nasc_norms=sub_nnorms_eff,
                     has_nascent=use_nasc,
                     is_single_nt_proseq=is_single_nt,
                     canonical_5p_to_3p=True,
@@ -2011,12 +2038,19 @@ def extract_real_boundary_samples(
                     ftes = ftes[::-1].copy()
                     fsplit = fsplit[::-1].copy()
 
+                b_genomic = max(0, min(coarse_window_bins - 1, (center_bp - ws) // COARSE_BIN_SIZE))
+                center_bin_canon = (
+                    (coarse_window_bins - 1 - b_genomic) if strand == "-" else b_genomic
+                )
+
                 fine_by_split[split].append(
                     {
                         "fine_x": fx.astype(np.float32),
                         "fine_tss": ftss,
                         "fine_tes": ftes,
                         "fine_split": fsplit,
+                        "parent_coarse_idx": np.int32(parent_coarse_idx),
+                        "center_bin": np.int32(center_bin_canon),
                         "chrom": norm_c,
                     }
                 )

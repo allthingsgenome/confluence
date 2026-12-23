@@ -21,7 +21,13 @@ from torch.utils.data import DataLoader
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from training.features import PAIR_REL_DIM, PATH_GLOBAL_DIM, VAL_CHROMS
+from training.features import (
+    FINE_WINDOW_LEN,
+    NUM_BOUNDARY_CHANNELS,
+    PAIR_REL_DIM,
+    PATH_GLOBAL_DIM,
+    VAL_CHROMS,
+)
 from training.models import (
     BoundaryNet,
     MIN_TEMPERATURE,
@@ -29,7 +35,14 @@ from training.models import (
     SCORER_D_MODEL,
     eval_fp16_parity_mode,
 )
-from training.train_boundary import BoundaryCoarseDataset, BoundaryFineDataset, evaluate_boundary
+from training.train_boundary import (
+    BoundaryCoarseDataset,
+    BoundaryFineDataset,
+    evaluate_boundary,
+    extract_live_coarse_ctx,
+    extract_nms_peaks_1d,
+    match_peaks_1to1,
+)
 from training.train_scorer import (
     LocusBatchSampler,
     ScorerShardDataset,
@@ -395,13 +408,135 @@ def _fit_single_head_bias_val(
     }
 
 
+def _fit_tolerance_peak_head_bias_val(
+    logits: np.ndarray,
+    targets: np.ndarray,
+    *,
+    nms_radius: int,
+    match_tol: int,
+    bound: float,
+    min_precision: float = 0.45,
+    min_recall: float = 0.30,
+) -> Dict[str, float]:
+    """Tolerance-aware NMS peak-F1 calibration over scalar bias shifts in `[-bound, +bound]`.
+
+    Uses exact greedy-NMS shift invariance: extracts candidate local maxima >= `-bound`
+    once per window, then sweeps bias offsets and evaluates 1-to-1 greedy peak matching
+    within `±match_tol` subject to precision and recall floors.
+    """
+    l_arr = np.asarray(logits, dtype=np.float64)
+    t_arr = np.asarray(targets, dtype=np.float64)
+    if l_arr.ndim == 1:
+        l_arr = l_arr[None, :]
+        t_arr = t_arr[None, :]
+    n_win = int(l_arr.shape[0])
+    if n_win == 0 or int(l_arr.shape[1]) == 0:
+        return {
+            "delta_b": 0.0,
+            "pre_f1": 0.0,
+            "post_f1": 0.0,
+            "pre_prec": 0.0,
+            "post_prec": 0.0,
+            "pre_rec": 0.0,
+            "post_rec": 0.0,
+            "nms_radius": float(nms_radius),
+            "match_tol": float(match_tol),
+            "bound": float(bound),
+        }
+
+    gold_per_win: List[List[int]] = []
+    cand_per_win: List[List[Tuple[int, float]]] = []
+    total_gold = 0
+    for w in range(n_win):
+        g_pks = [
+            pos
+            for pos, _ in extract_nms_peaks_1d(t_arr[w], min_score=0.5, nms_radius=nms_radius)
+        ]
+        c_pks = extract_nms_peaks_1d(l_arr[w], min_score=-float(bound), nms_radius=nms_radius)
+        gold_per_win.append(g_pks)
+        cand_per_win.append(c_pks)
+        total_gold += len(g_pks)
+
+    if total_gold == 0:
+        return {
+            "delta_b": 0.0,
+            "pre_f1": 0.0,
+            "post_f1": 0.0,
+            "pre_prec": 0.0,
+            "post_prec": 0.0,
+            "pre_rec": 0.0,
+            "post_rec": 0.0,
+            "nms_radius": float(nms_radius),
+            "match_tol": float(match_tol),
+            "bound": float(bound),
+        }
+
+    def eval_offset(db: float) -> Tuple[float, float, float]:
+        tp = fp = fn = 0
+        thr = -db
+        for w in range(n_win):
+            cands = cand_per_win[w]
+            if cands:
+                active = [(pos, sc + db) for pos, sc in cands if sc >= thr]
+            else:
+                active = []
+            a, b_fp, c_fn = match_peaks_1to1(active, gold_per_win[w], match_tol=match_tol)
+            tp += a
+            fp += b_fp
+            fn += c_fn
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        f1 = (2.0 * tp) / max(1, 2 * tp + fp + fn)
+        return prec, rec, f1
+
+    pre_prec, pre_rec, pre_f1 = eval_offset(0.0)
+    grid = np.unique(np.concatenate([np.linspace(-bound, bound, 161), np.array([0.0])]))
+    records = [(float(db), *eval_offset(float(db))) for db in grid]
+
+    p_floor = float(min_precision) - 1e-9
+    r_floor = float(min_recall) - 1e-9
+
+    valid = [r for r in records if r[3] >= pre_f1 - 1e-9 and r[1] >= p_floor and r[2] >= r_floor]
+    if not valid:
+        valid = [r for r in records if r[1] >= p_floor and r[2] >= r_floor]
+    if not valid:
+        valid = [r for r in records if r[3] >= pre_f1 - 1e-9 and r[1] >= p_floor]
+    if not valid:
+        valid = [r for r in records if r[1] >= p_floor and (r[3] > 0.0 or pre_f1 == 0.0)]
+    if not valid and pre_prec > 0.0:
+        valid = [
+            r
+            for r in records
+            if r[0] <= 0.0 and r[3] >= pre_f1 - 1e-9 and r[1] >= pre_prec - 1e-9
+        ]
+    if not valid:
+        valid = [(0.0, pre_prec, pre_rec, pre_f1)]
+
+    chosen = max(
+        valid,
+        key=lambda r: (round(r[3], 6), round(r[1], 6), round(r[2], 6), -abs(r[0])),
+    )
+    return {
+        "delta_b": float(chosen[0]),
+        "pre_f1": float(pre_f1),
+        "post_f1": float(chosen[3]),
+        "pre_prec": float(pre_prec),
+        "post_prec": float(chosen[1]),
+        "pre_rec": float(pre_rec),
+        "post_rec": float(chosen[2]),
+        "nms_radius": float(nms_radius),
+        "match_tol": float(match_tol),
+        "bound": float(bound),
+    }
+
+
 def calibrate_boundary_biases_val(
     bnet: BoundaryNet,
     val_c_loader: DataLoader,
     val_f_loader: Optional[DataLoader],
     device: torch.device,
 ) -> Dict[str, Dict[str, float]]:
-    """Fit and fold Val (chr8, chr12) scalar logit biases into BoundaryNet event heads."""
+    """Fit and fold Val (chr8, chr12) tolerance-aware NMS peak-F1 biases into BoundaryNet v5 heads."""
     bnet.eval()
     c_tss_l, c_tes_l, c_ttz_l, c_spl_l = [], [], [], []
     c_tss_t, c_tes_t, c_ttz_t, c_spl_t = [], [], [], []
@@ -421,24 +556,38 @@ def calibrate_boundary_biases_val(
     stats: Dict[str, Dict[str, float]] = {}
     if c_tss_l:
         for name, head, ls, ts, min_p in (
-            ("coarse.head_tss", bnet.coarse.head_tss, c_tss_l, c_tss_t, 0.52),
-            ("coarse.head_tes", bnet.coarse.head_tes, c_tes_l, c_tes_t, 0.52),
-            ("coarse.head_ttz", bnet.coarse.head_ttz, c_ttz_l, c_ttz_t, 0.52),
-            ("coarse.head_split", bnet.coarse.head_split, c_spl_l, c_spl_t, 0.55),
+            ("coarse.head_tss", bnet.coarse.head_tss, c_tss_l, c_tss_t, 0.45),
+            ("coarse.head_tes", bnet.coarse.head_tes, c_tes_l, c_tes_t, 0.45),
+            ("coarse.head_ttz", bnet.coarse.head_ttz, c_ttz_l, c_ttz_t, 0.45),
+            ("coarse.head_split", bnet.coarse.head_split, c_spl_l, c_spl_t, 0.50),
         ):
-            res = _fit_single_head_bias_val(
-                np.concatenate(ls, axis=0), np.concatenate(ts, axis=0), min_precision=min_p
+            res = _fit_tolerance_peak_head_bias_val(
+                np.concatenate(ls, axis=0),
+                np.concatenate(ts, axis=0),
+                nms_radius=2,
+                match_tol=2,
+                bound=0.8,
+                min_precision=min_p,
+                min_recall=0.30,
             )
             with torch.no_grad():
                 head.bias[0] += float(res["delta_b"])
             stats[name] = res
 
     if val_f_loader is not None and len(val_f_loader) > 0:
+        coarse_x_arr = getattr(val_c_loader.dataset, "x_arr", None)
         f_tss_l, f_tes_l, f_spl_l = [], [], []
         f_tss_t, f_tes_t, f_spl_t = [], [], []
         with torch.no_grad():
-            for fx, ftss, ftes, fspl in val_f_loader:
-                fltss, fltes, flspl = bnet.forward_fine(fx.to(device))
+            for batch in val_f_loader:
+                fx, ftss, ftes, fspl = batch[0], batch[1], batch[2], batch[3]
+                if len(batch) >= 6:
+                    c_ctx = extract_live_coarse_ctx(
+                        bnet, coarse_x_arr, batch[4], batch[5], device
+                    )
+                else:
+                    c_ctx = None
+                fltss, fltes, flspl = bnet.forward_fine(fx.to(device), coarse_ctx=c_ctx)
                 f_tss_l.append(fltss.cpu().numpy())
                 f_tes_l.append(fltes.cpu().numpy())
                 f_spl_l.append(flspl.cpu().numpy())
@@ -447,13 +596,19 @@ def calibrate_boundary_biases_val(
                 f_spl_t.append(fspl.numpy())
         for idx, (name, ls, ts, min_p) in enumerate(
             (
-                ("fine.head[tss]", f_tss_l, f_tss_t, 0.52),
-                ("fine.head[tes]", f_tes_l, f_tes_t, 0.52),
-                ("fine.head[split]", f_spl_l, f_spl_t, 0.55),
+                ("fine.head[tss]", f_tss_l, f_tss_t, 0.45),
+                ("fine.head[tes]", f_tes_l, f_tes_t, 0.45),
+                ("fine.head[split]", f_spl_l, f_spl_t, 0.50),
             )
         ):
-            res = _fit_single_head_bias_val(
-                np.concatenate(ls, axis=0), np.concatenate(ts, axis=0), min_precision=min_p
+            res = _fit_tolerance_peak_head_bias_val(
+                np.concatenate(ls, axis=0),
+                np.concatenate(ts, axis=0),
+                nms_radius=25,
+                match_tol=15,
+                bound=0.6,
+                min_precision=min_p,
+                min_recall=0.35,
             )
             with torch.no_grad():
                 bnet.fine.head.bias[idx] += float(res["delta_b"])
@@ -470,8 +625,12 @@ def check_fp16_parity(
 ) -> Dict[str, float]:
     """Verify CFLW fp16 reload matches eval_fp16_parity_mode bit-for-bit (< 1e-5)."""
     rng = np.random.default_rng(20261218)
-    cx = torch.from_numpy(rng.normal(0.0, 1.0, size=(2, 16, 128)).astype(np.float32))
-    fx = torch.from_numpy(rng.normal(0.0, 1.0, size=(2, 16, 513)).astype(np.float32))
+    cx = torch.from_numpy(
+        rng.normal(0.0, 1.0, size=(2, NUM_BOUNDARY_CHANNELS, 128)).astype(np.float32)
+    )
+    fx = torch.from_numpy(
+        rng.normal(0.0, 1.0, size=(2, NUM_BOUNDARY_CHANNELS, FINE_WINDOW_LEN)).astype(np.float32)
+    )
     tok = torch.from_numpy(rng.uniform(-0.5, 2.0, size=(2, 5, 12)).astype(np.float32))
     gf = torch.from_numpy(rng.uniform(-0.5, 2.0, size=(2, PATH_GLOBAL_DIM)).astype(np.float32))
     tok_loc = torch.from_numpy(rng.uniform(-0.5, 2.0, size=(2, 4, 5, 12)).astype(np.float32))
@@ -486,17 +645,29 @@ def check_fp16_parity(
         b_loaded.load_state_dict(load_cflw_fp16(boundary_bin), strict=True)
         b_loaded.eval()
         with torch.no_grad():
-            bc_ref = b_fp16_ref.forward_coarse(cx)
-            bc_cflw = b_loaded.forward_coarse(cx)
-            max_b_roundtrip = max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bc_ref, bc_cflw))
+            bc_ref = b_fp16_ref.forward_coarse_with_fused(cx)
+            bc_cflw = b_loaded.forward_coarse_with_fused(cx)
+            max_b_roundtrip = max(
+                float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bc_ref, bc_cflw)
+            )
 
-            bf_ref = b_fp16_ref.forward_fine(fx)
-            bf_cflw = b_loaded.forward_fine(fx)
-            max_bf_roundtrip = max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bf_ref, bf_cflw))
+            ctx_ref = bc_ref[5][:, :, 64]
+            ctx_cflw = bc_cflw[5][:, :, 64]
+            bf_none_ref = b_fp16_ref.forward_fine(fx, coarse_ctx=None)
+            bf_none_cflw = b_loaded.forward_fine(fx, coarse_ctx=None)
+            bf_ctx_ref = b_fp16_ref.forward_fine(fx, coarse_ctx=ctx_ref)
+            bf_ctx_cflw = b_loaded.forward_fine(fx, coarse_ctx=ctx_cflw)
+            max_bf_roundtrip = max(
+                max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bf_none_ref, bf_none_cflw)),
+                max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bf_ctx_ref, bf_ctx_cflw)),
+            )
 
             bnet.eval()
             bc_32 = bnet.forward_coarse(cx)
-            max_b_fp32_vs_fp16 = max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bc_32, bc_cflw))
+            bc_cflw_p = b_loaded.forward_coarse(cx)
+            max_b_fp32_vs_fp16 = max(
+                float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bc_32, bc_cflw_p)
+            )
 
         assert max_b_roundtrip < 1e-5, f"BoundaryNet CFLW roundtrip mismatch: {max_b_roundtrip}"
         assert max_bf_roundtrip < 1e-5, f"BoundaryNet fine CFLW roundtrip mismatch: {max_bf_roundtrip}"
