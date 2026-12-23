@@ -2,10 +2,12 @@
 
 pub mod ep_links;
 pub mod gtf;
+pub mod kinetics;
 pub mod quant;
 
 pub use ep_links::{infer_ep_regulatory_links, write_ep_links_tsv, DEFAULT_EP_MAX_DIST_BP};
 pub use gtf::{write_candidates_gtf, write_mature_gtf, write_nascent_gtf};
+pub use kinetics::write_kinetics_tsv;
 pub use quant::{write_nascent_quant_tsv, write_quant_tsv};
 
 #[cfg(test)]
