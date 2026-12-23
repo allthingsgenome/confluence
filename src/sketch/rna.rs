@@ -19,6 +19,18 @@ type CrossTilePhasedMap = BTreeMap<(usize, u32), BTreeMap<SmallVec<[RawJunctionK
 #[derive(Clone, Debug)]
 struct PendingMate {
     is_r1: bool,
+    is_rev: bool,
+    is_proper: bool,
+    chain: SmallVec<[RawJunctionKey; 4]>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingHashedMate {
+    start: u32,
+    mate_start: u32,
+    is_r1: bool,
+    is_rev: bool,
+    is_proper: bool,
     chain: SmallVec<[RawJunctionKey; 4]>,
 }
 
@@ -37,7 +49,13 @@ pub struct RnaTileBuilder {
     tiles: BTreeMap<(usize, u32), RnaTileAccum>,
     bridges: BTreeMap<(usize, u32), CrossTileBridge>,
     cross_tile_phased: CrossTilePhasedMap,
-    pending_mates: BTreeMap<(usize, u32, u32), SmallVec<[PendingMate; 2]>>,
+    /// QNAME-hashed mate pairing table keyed by `(chrom_id, qname_hash)` for `qname_hash != 0`.
+    pending_mates_hashed: HashMap<(usize, u64), PendingHashedMate>,
+    /// Deterministic coordinate-ordered index `(chrom_id, start, qname_hash)` for bounded eviction & flushing.
+    pending_mates_hashed_order: BTreeMap<(usize, u32, u64), ()>,
+    /// Coordinate fallback mate pairing table for synthetic/legacy reads with `qname_hash == 0`.
+    pending_mates_coord: BTreeMap<(usize, u32, u32), SmallVec<[PendingMate; 2]>>,
+    flushed_before: Option<(usize, u32)>,
     last_pos: Option<(usize, u32)>,
 }
 
@@ -48,7 +66,10 @@ impl RnaTileBuilder {
             tiles: BTreeMap::new(),
             bridges: BTreeMap::new(),
             cross_tile_phased: BTreeMap::new(),
-            pending_mates: BTreeMap::new(),
+            pending_mates_hashed: HashMap::new(),
+            pending_mates_hashed_order: BTreeMap::new(),
+            pending_mates_coord: BTreeMap::new(),
+            flushed_before: None,
             last_pos: None,
         }
     }
@@ -184,50 +205,125 @@ impl RnaTileBuilder {
         self.evict_stale_pending_mates(read.chrom_id, read.start);
 
         let is_r1 = matches!(read.raw_orient, RawOrient::R1Fwd | RawOrient::R1Rev);
+        let is_rev = matches!(read.raw_orient, RawOrient::R1Rev | RawOrient::R2Rev);
 
-        if read.is_paired && read.is_proper_pair && read.mate_chrom_id == Some(read.chrom_id) {
+        // Allow both proper pairs AND same-chromosome convergent mates within MAX_MATE_BRIDGE_SPAN
+        // (recovering long-intron mate pairs whose aligner cleared FLAGS::PROPERLY_SEGMENTED).
+        if read.is_paired && read.mate_chrom_id == Some(read.chrom_id) {
             if let Some(mate_start) = read.mate_start {
                 let dist = read.start.abs_diff(mate_start);
-                if dist <= MAX_MATE_BRIDGE_SPAN {
-                    let left = read.start.min(mate_start);
-                    let right = read.start.max(mate_start);
-                    let key = (read.chrom_id, left, right);
+                let convergent_ok =
+                    read.is_proper_pair || is_convergent_mate_candidate(read.start, mate_start, is_rev);
 
-                    if let Some(slot) = self.pending_mates.get_mut(&key) {
-                        if let Some(pos) = slot.iter().position(|pm| pm.is_r1 != is_r1) {
-                            let mate = slot.swap_remove(pos);
-                            if slot.is_empty() {
-                                self.pending_mates.remove(&key);
+                if dist <= MAX_MATE_BRIDGE_SPAN && convergent_ok {
+                    if read.qname_hash != 0 {
+                        let hkey = (read.chrom_id, read.qname_hash);
+                        if let Some(existing) = self.pending_mates_hashed.get(&hkey) {
+                            let orient_compat = existing.is_r1 != is_r1
+                                && (existing.is_proper
+                                    || read.is_proper_pair
+                                    || existing.is_rev != is_rev);
+                            if orient_compat {
+                                let mate = self.pending_mates_hashed.remove(&hkey).unwrap();
+                                self.pending_mates_hashed_order.remove(&(
+                                    read.chrom_id,
+                                    mate.start,
+                                    read.qname_hash,
+                                ));
+                                self.merge_and_record_mate_chains(read.chrom_id, mate.chain, chain);
+                                return;
                             }
-                            let mut merged = mate.chain;
-                            merged.extend(chain);
-                            merged.sort_unstable();
-                            merged.dedup();
-                            if merged.len() >= 2 {
-                                self.record_phased_chain(read.chrom_id, merged);
-                            }
-                            return;
                         }
-                    }
 
-                    // Only buffer if this read arrived before its mate (or exact tie) and has junctions.
-                    if read.start <= mate_start && !chain.is_empty() {
-                        if self.pending_mates.len() >= MAX_PENDING_MATES {
-                            if let Some((&oldest_key, _)) = self.pending_mates.iter().next() {
-                                if let Some(evicted) = self.pending_mates.remove(&oldest_key) {
-                                    for pm in evicted {
-                                        if pm.chain.len() >= 2 {
-                                            self.record_phased_chain(oldest_key.0, pm.chain);
+                        // Buffer only if this read precedes its mate (or ties) and carries junctions.
+                        if read.start <= mate_start && !chain.is_empty() {
+                            if self.pending_mates_hashed.len() >= MAX_PENDING_MATES {
+                                if let Some((&(oc, ostart, ohash), _)) =
+                                    self.pending_mates_hashed_order.iter().next()
+                                {
+                                    self.pending_mates_hashed_order
+                                        .remove(&(oc, ostart, ohash));
+                                    if let Some(evicted) =
+                                        self.pending_mates_hashed.remove(&(oc, ohash))
+                                    {
+                                        if evicted.chain.len() >= 2 {
+                                            self.record_phased_chain(oc, evicted.chain);
                                         }
                                     }
                                 }
                             }
+                            if let Some(prev) = self.pending_mates_hashed.insert(
+                                hkey,
+                                PendingHashedMate {
+                                    start: read.start,
+                                    mate_start,
+                                    is_r1,
+                                    is_rev,
+                                    is_proper: read.is_proper_pair,
+                                    chain,
+                                },
+                            ) {
+                                self.pending_mates_hashed_order.remove(&(
+                                    read.chrom_id,
+                                    prev.start,
+                                    read.qname_hash,
+                                ));
+                                if prev.chain.len() >= 2 {
+                                    self.record_phased_chain(read.chrom_id, prev.chain);
+                                }
+                            }
+                            self.pending_mates_hashed_order.insert(
+                                (read.chrom_id, read.start, read.qname_hash),
+                                (),
+                            );
+                            return;
                         }
-                        self.pending_mates
-                            .entry(key)
-                            .or_default()
-                            .push(PendingMate { is_r1, chain });
-                        return;
+                    } else {
+                        // Legacy coordinate fallback when qname_hash == 0 (synthetic unit tests).
+                        let left = read.start.min(mate_start);
+                        let right = read.start.max(mate_start);
+                        let key = (read.chrom_id, left, right);
+
+                        if let Some(slot) = self.pending_mates_coord.get_mut(&key) {
+                            if let Some(pos) = slot.iter().position(|pm| {
+                                pm.is_r1 != is_r1
+                                    && (pm.is_proper || read.is_proper_pair || pm.is_rev != is_rev)
+                            }) {
+                                let mate = slot.swap_remove(pos);
+                                if slot.is_empty() {
+                                    self.pending_mates_coord.remove(&key);
+                                }
+                                self.merge_and_record_mate_chains(read.chrom_id, mate.chain, chain);
+                                return;
+                            }
+                        }
+
+                        if read.start <= mate_start && !chain.is_empty() {
+                            if self.pending_mates_coord.len() >= MAX_PENDING_MATES {
+                                if let Some((&oldest_key, _)) =
+                                    self.pending_mates_coord.iter().next()
+                                {
+                                    if let Some(evicted) =
+                                        self.pending_mates_coord.remove(&oldest_key)
+                                    {
+                                        for pm in evicted {
+                                            if pm.chain.len() >= 2 {
+                                                self.record_phased_chain(oldest_key.0, pm.chain);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            self.pending_mates_coord.entry(key).or_default().push(
+                                PendingMate {
+                                    is_r1,
+                                    is_rev,
+                                    is_proper: read.is_proper_pair,
+                                    chain,
+                                },
+                            );
+                            return;
+                        }
                     }
                 }
             }
@@ -238,10 +334,60 @@ impl RnaTileBuilder {
         }
     }
 
+    fn merge_and_record_mate_chains(
+        &mut self,
+        chrom_id: usize,
+        mate_chain: SmallVec<[RawJunctionKey; 4]>,
+        read_chain: SmallVec<[RawJunctionKey; 4]>,
+    ) {
+        let mut merged = mate_chain.clone();
+        merged.extend(read_chain.iter().copied());
+        merged.sort_unstable();
+        merged.dedup();
+        if merged.len() >= 2 {
+            // Preserve both adjacent and non-adjacent mate pairs while rejecting mutually
+            // overlapping introns (impossible on a single RNA molecule).
+            let valid_monotonic = merged.windows(2).all(|w| w[0].acceptor <= w[1].donor);
+            if valid_monotonic {
+                let t_first = merged[0].donor / TILE_SIZE;
+                let t_last = merged.last().unwrap().acceptor / TILE_SIZE;
+                for t in (t_first + 1)..=t_last {
+                    self.record_bridge(chrom_id, t * TILE_SIZE, true, false);
+                }
+                self.record_phased_chain(chrom_id, merged);
+                return;
+            }
+        }
+        if mate_chain.len() >= 2 {
+            self.record_phased_chain(chrom_id, mate_chain);
+        }
+        if read_chain.len() >= 2 {
+            self.record_phased_chain(chrom_id, read_chain);
+        }
+    }
+
     fn evict_stale_pending_mates(&mut self, chrom_id: usize, read_start: u32) {
         let cutoff = read_start.saturating_sub(MAX_MATE_BRIDGE_SPAN);
+
+        let mut stale_hashed = Vec::new();
+        for &ok @ (c, start, _hash) in self.pending_mates_hashed_order.keys() {
+            if c < chrom_id || (c == chrom_id && start < cutoff) {
+                stale_hashed.push(ok);
+            } else if c > chrom_id || start >= cutoff {
+                break;
+            }
+        }
+        for ok @ (c, _start, hash) in stale_hashed {
+            self.pending_mates_hashed_order.remove(&ok);
+            if let Some(evicted) = self.pending_mates_hashed.remove(&(c, hash)) {
+                if evicted.chain.len() >= 2 {
+                    self.record_phased_chain(c, evicted.chain);
+                }
+            }
+        }
+
         let mut stale_keys = Vec::new();
-        for &k @ (c, left, _right) in self.pending_mates.keys() {
+        for &k @ (c, left, _right) in self.pending_mates_coord.keys() {
             if c < chrom_id || (c == chrom_id && left < cutoff) {
                 stale_keys.push(k);
             } else if c > chrom_id || left >= cutoff {
@@ -249,7 +395,7 @@ impl RnaTileBuilder {
             }
         }
         for k in stale_keys {
-            if let Some(evicted) = self.pending_mates.remove(&k) {
+            if let Some(evicted) = self.pending_mates_coord.remove(&k) {
                 for pm in evicted {
                     if pm.chain.len() >= 2 {
                         self.record_phased_chain(k.0, pm.chain);
@@ -265,7 +411,11 @@ impl RnaTileBuilder {
         }
         let t0 = chain[0].donor / TILE_SIZE;
         let same_tile = chain.iter().all(|j| j.donor / TILE_SIZE == t0);
-        if same_tile {
+        let tile_already_flushed = self
+            .flushed_before
+            .map(|fb| (chrom_id, t0) < fb)
+            .unwrap_or(false);
+        if same_tile && !tile_already_flushed {
             let acc = self.tiles.entry((chrom_id, t0)).or_default();
             *acc.raw_subpaths.entry(chain).or_insert(0) += 1;
         } else {
@@ -330,8 +480,35 @@ impl RnaTileBuilder {
     ) -> Result<()> {
         // Flush stale pending mates before finalizing tiles so no phased chains are lost.
         let cutoff_pos = tile_idx.saturating_mul(TILE_SIZE);
+
+        let mut flush_hashed_keys = Vec::new();
+        for &ok @ (c, start, hash) in self.pending_mates_hashed_order.keys() {
+            if c > chrom_id || (c == chrom_id && start >= cutoff_pos) {
+                break;
+            }
+            let ready = if c < chrom_id {
+                true
+            } else {
+                self.pending_mates_hashed
+                    .get(&(c, hash))
+                    .map(|pm| pm.mate_start < cutoff_pos)
+                    .unwrap_or(true)
+            };
+            if ready {
+                flush_hashed_keys.push(ok);
+            }
+        }
+        for ok @ (c, _start, hash) in flush_hashed_keys {
+            self.pending_mates_hashed_order.remove(&ok);
+            if let Some(evicted) = self.pending_mates_hashed.remove(&(c, hash)) {
+                if evicted.chain.len() >= 2 {
+                    self.record_phased_chain(c, evicted.chain);
+                }
+            }
+        }
+
         let mut flush_mate_keys = Vec::new();
-        for &k @ (c, left, right) in self.pending_mates.keys() {
+        for &k @ (c, left, right) in self.pending_mates_coord.keys() {
             if c < chrom_id || (c == chrom_id && right < cutoff_pos && left < cutoff_pos) {
                 flush_mate_keys.push(k);
             } else if c > chrom_id {
@@ -339,7 +516,7 @@ impl RnaTileBuilder {
             }
         }
         for k in flush_mate_keys {
-            if let Some(evicted) = self.pending_mates.remove(&k) {
+            if let Some(evicted) = self.pending_mates_coord.remove(&k) {
                 for pm in evicted {
                     if pm.chain.len() >= 2 {
                         self.record_phased_chain(k.0, pm.chain);
@@ -367,6 +544,12 @@ impl RnaTileBuilder {
             }
         }
 
+        let new_fb = (chrom_id, tile_idx);
+        self.flushed_before = Some(match self.flushed_before {
+            Some(prev) if prev > new_fb => prev,
+            _ => new_fb,
+        });
+
         let bridge_cutoff = (chrom_id, cutoff_pos);
         let bridge_keys: Vec<(usize, u32)> = self
             .bridges
@@ -383,16 +566,30 @@ impl RnaTileBuilder {
         Ok(())
     }
 
-    /// Finalizes all remaining tiles, cross-tile phased subpaths, and bridges into `store`.
-    pub fn finish_into_store(mut self, store: &mut SketchStore) -> Result<()> {
-        let pending = std::mem::take(&mut self.pending_mates);
-        for ((c, _, _), list) in pending {
+    fn drain_all_pending_mates(&mut self) {
+        let hashed_order = std::mem::take(&mut self.pending_mates_hashed_order);
+        let mut hashed_map = std::mem::take(&mut self.pending_mates_hashed);
+        for (c, _start, hash) in hashed_order.into_keys() {
+            if let Some(evicted) = hashed_map.remove(&(c, hash)) {
+                if evicted.chain.len() >= 2 {
+                    self.record_phased_chain(c, evicted.chain);
+                }
+            }
+        }
+
+        let pending_coord = std::mem::take(&mut self.pending_mates_coord);
+        for ((c, _, _), list) in pending_coord {
             for pm in list {
                 if pm.chain.len() >= 2 {
                     self.record_phased_chain(c, pm.chain);
                 }
             }
         }
+    }
+
+    /// Finalizes all remaining tiles, cross-tile phased subpaths, and bridges into `store`.
+    pub fn finish_into_store(mut self, store: &mut SketchStore) -> Result<()> {
+        self.drain_all_pending_mates();
 
         let tiles = std::mem::take(&mut self.tiles);
         for ((c, t), accum) in tiles {
@@ -417,14 +614,7 @@ impl RnaTileBuilder {
 
     /// Standalone finalization returning `(chrom_id, tile_idx, SampleTileSketch)` and bridges.
     pub fn finish(mut self) -> (Vec<(usize, u32, SampleTileSketch)>, Vec<CrossTileBridge>) {
-        let pending = std::mem::take(&mut self.pending_mates);
-        for ((c, _, _), list) in pending {
-            for pm in list {
-                if pm.chain.len() >= 2 {
-                    self.record_phased_chain(c, pm.chain);
-                }
-            }
-        }
+        self.drain_all_pending_mates();
 
         let tiles = std::mem::take(&mut self.tiles);
         let out_tiles = tiles
@@ -433,6 +623,19 @@ impl RnaTileBuilder {
             .collect();
         let out_bridges = self.bridges.into_values().collect();
         (out_tiles, out_bridges)
+    }
+}
+
+/// Checks whether a read and its same-chromosome mate position are consistent with standard
+/// convergent FR orientation (left mate forward, right mate reverse).
+#[inline]
+fn is_convergent_mate_candidate(read_start: u32, mate_start: u32, is_rev: bool) -> bool {
+    if read_start < mate_start {
+        !is_rev
+    } else if read_start > mate_start {
+        is_rev
+    } else {
+        true
     }
 }
 

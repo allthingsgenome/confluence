@@ -4,12 +4,16 @@ use crate::sketch::codec::{
     decode_nascent_tile_zst, decode_sample_tile_zst, encode_nascent_tile_zst,
     encode_sample_tile_zst, estimate_nascent_tile_bytes, estimate_sample_tile_bytes,
 };
+use crate::sketch::long_read::{
+    decode_long_read_tile_zst, encode_long_read_tile_zst, estimate_long_read_tile_bytes,
+    is_long_read_tile_empty, merge_two_long_read_tiles,
+};
 use crate::sketch::nascent::merge_sorted_pos_vals;
 use crate::sketch::rna::{concat_coalesce_rle, merge_sorted_read_ends, sum_rle_slices, RlePair};
 use crate::types::{
     ChromRegistry, CohortCalibration, CrossTileBridge, JunctionKey, JunctionStats,
-    NascentTileSketch, RawJunctionKey, SampleTileSketch, Strand, StrandMode, TileGroup, TileSketch,
-    TILE_SIZE,
+    LongReadTileSketch, NascentTileSketch, RawJunctionKey, SampleTileSketch, Strand, StrandMode,
+    TileGroup, TileSketch, TILE_SIZE,
 };
 use anyhow::{bail, Context, Result};
 use smallvec::SmallVec;
@@ -49,17 +53,27 @@ enum StoredNascentTile {
     Spilled(PathBuf),
 }
 
-/// Manages completed per-sample RNA & nascent `TileSketch`es across all chromosomes,
+enum StoredLongReadTile {
+    InMemory {
+        sketch: LongReadTileSketch,
+        est_bytes: usize,
+    },
+    Spilled(PathBuf),
+}
+
+/// Manages completed per-sample RNA, nascent, and long-read `TileSketch`es across all chromosomes,
 /// spilling least-needed / largest in-memory sketches to `zstd`-compressed files inside a
 /// `tempfile::TempDir` whenever `in_memory_bytes > spill_bytes_limit`.
 pub struct SketchStore {
     num_rna: usize,
     num_nascent: usize,
+    num_long_reads: usize,
     spill_dir: TempDir,
     spill_bytes_limit: usize,
     in_memory_bytes: usize,
     rna_tiles: BTreeMap<(usize, u32, usize), StoredSampleTile>,
     nascent_tiles: BTreeMap<(usize, u32, usize), StoredNascentTile>,
+    long_read_tiles: BTreeMap<(usize, u32, usize), StoredLongReadTile>,
     bridges: BTreeMap<(usize, u32), CrossTileBridge>,
     cross_tile_phased: CrossTilePhasedStoreMap,
     chrom_lens: BTreeMap<usize, u32>,
@@ -84,15 +98,33 @@ impl SketchStore {
         Ok(Self {
             num_rna,
             num_nascent,
+            num_long_reads: 0,
             spill_dir,
             spill_bytes_limit,
             in_memory_bytes: 0,
             rna_tiles: BTreeMap::new(),
             nascent_tiles: BTreeMap::new(),
+            long_read_tiles: BTreeMap::new(),
             bridges: BTreeMap::new(),
             cross_tile_phased: BTreeMap::new(),
             chrom_lens: BTreeMap::new(),
         })
+    }
+
+    /// Configures the expected number of long-read samples in this store (builder style).
+    pub fn with_long_reads(mut self, num_long_reads: usize) -> Self {
+        self.num_long_reads = self.num_long_reads.max(num_long_reads);
+        self
+    }
+
+    /// Updates the expected number of long-read samples in this store.
+    pub fn set_num_long_reads(&mut self, num_long_reads: usize) {
+        self.num_long_reads = self.num_long_reads.max(num_long_reads);
+    }
+
+    #[inline]
+    pub fn num_long_reads(&self) -> usize {
+        self.num_long_reads
     }
 
     /// Registers chromosome lengths from `ChromRegistry` so `TileGroup.end` and boundary checks
@@ -145,7 +177,12 @@ impl SketchStore {
             .values()
             .filter(|t| matches!(t, StoredNascentTile::Spilled(_)))
             .count();
-        rna_spilled + nasc_spilled
+        let lr_spilled = self
+            .long_read_tiles
+            .values()
+            .filter(|t| matches!(t, StoredLongReadTile::Spilled(_)))
+            .count();
+        rna_spilled + nasc_spilled + lr_spilled
     }
 
     pub fn bridges(&self) -> impl Iterator<Item = &CrossTileBridge> {
@@ -282,6 +319,67 @@ impl SketchStore {
         self.maybe_spill()
     }
 
+    /// Inserts a finalized per-sample long-read tile sketch, spilling to zstd disk if needed.
+    pub fn insert_long_read_sample_tile(
+        &mut self,
+        chrom_id: usize,
+        tile_idx: u32,
+        sample_idx: usize,
+        sketch: LongReadTileSketch,
+    ) -> Result<()> {
+        if sample_idx >= self.num_long_reads {
+            self.num_long_reads = sample_idx + 1;
+        }
+        if is_long_read_tile_empty(&sketch) {
+            return Ok(());
+        }
+
+        let key = (chrom_id, tile_idx, sample_idx);
+        let merged = if let Some(prev) = self.long_read_tiles.remove(&key) {
+            let mut prev_sketch = match prev {
+                StoredLongReadTile::InMemory {
+                    sketch: s,
+                    est_bytes,
+                } => {
+                    self.in_memory_bytes = self.in_memory_bytes.saturating_sub(est_bytes);
+                    s
+                }
+                StoredLongReadTile::Spilled(path) => {
+                    let f = File::open(&path)?;
+                    let s = decode_long_read_tile_zst(BufReader::new(f))?;
+                    let _ = std::fs::remove_file(&path);
+                    s
+                }
+            };
+            merge_two_long_read_tiles(&mut prev_sketch, &sketch);
+            prev_sketch
+        } else {
+            sketch
+        };
+
+        let est_bytes = estimate_long_read_tile_bytes(&merged);
+        self.in_memory_bytes += est_bytes;
+        self.long_read_tiles.insert(
+            key,
+            StoredLongReadTile::InMemory {
+                sketch: merged,
+                est_bytes,
+            },
+        );
+        self.maybe_spill()
+    }
+
+    /// Alias for `insert_long_read_sample_tile`.
+    pub fn add_long_read_tile(
+        &mut self,
+        chrom_id: usize,
+        tile_idx: u32,
+        sample_idx: usize,
+        sketch: LongReadTileSketch,
+    ) -> Result<()> {
+        self.insert_long_read_sample_tile(chrom_id, tile_idx, sample_idx, sketch)
+    }
+
     /// Inserts a full multi-sample `TileSketch`.
     pub fn insert_tile(&mut self, tile: TileSketch) -> Result<()> {
         if tile.end > 0 {
@@ -293,6 +391,9 @@ impl SketchStore {
         for (m, nasc) in tile.nascent_samples.into_iter().enumerate() {
             self.insert_nascent_sample_tile(tile.chrom_id, tile.tile_idx, m, nasc)?;
         }
+        for (l, lr) in tile.long_read_samples.into_iter().enumerate() {
+            self.insert_long_read_sample_tile(tile.chrom_id, tile.tile_idx, l, lr)?;
+        }
         Ok(())
     }
 
@@ -301,10 +402,11 @@ impl SketchStore {
             return Ok(());
         }
 
-        #[derive(Copy, Clone, Eq, PartialEq)]
+        #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
         enum Kind {
-            Rna,
-            Nascent,
+            Rna = 0,
+            Nascent = 1,
+            LongRead = 2,
         }
 
         let mut candidates: Vec<(usize, Kind, usize, u32, usize)> = Vec::new();
@@ -318,10 +420,16 @@ impl SketchStore {
                 candidates.push((*est_bytes, Kind::Nascent, c, t, m));
             }
         }
+        for (&(c, t, l), entry) in &self.long_read_tiles {
+            if let StoredLongReadTile::InMemory { est_bytes, .. } = entry {
+                candidates.push((*est_bytes, Kind::LongRead, c, t, l));
+            }
+        }
 
         // Spill largest tiles first, deterministic tie-breaking.
         candidates.sort_unstable_by(|a, b| {
             b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.cmp(&b.3))
                 .then_with(|| a.4.cmp(&b.4))
@@ -361,6 +469,22 @@ impl SketchStore {
                         self.in_memory_bytes = self.in_memory_bytes.saturating_sub(est_bytes);
                         self.nascent_tiles
                             .insert(key, StoredNascentTile::Spilled(path));
+                    }
+                }
+                Kind::LongRead => {
+                    let key = (c, t, idx);
+                    if let Some(StoredLongReadTile::InMemory { sketch, est_bytes }) =
+                        self.long_read_tiles.remove(&key)
+                    {
+                        let path = self
+                            .spill_dir
+                            .path()
+                            .join(format!("tile_lr_c{}_t{}_l{}.zst", c, t, idx));
+                        let f = File::create(&path)?;
+                        encode_long_read_tile_zst(BufWriter::new(f), &sketch)?;
+                        self.in_memory_bytes = self.in_memory_bytes.saturating_sub(est_bytes);
+                        self.long_read_tiles
+                            .insert(key, StoredLongReadTile::Spilled(path));
                     }
                 }
             }
@@ -405,6 +529,24 @@ impl SketchStore {
         }
     }
 
+    fn load_long_read_sample_tile(
+        &self,
+        chrom_id: usize,
+        tile_idx: u32,
+        sample_idx: usize,
+    ) -> Result<Option<LongReadTileSketch>> {
+        match self.long_read_tiles.get(&(chrom_id, tile_idx, sample_idx)) {
+            None => Ok(None),
+            Some(StoredLongReadTile::InMemory { sketch, .. }) => Ok(Some(sketch.clone())),
+            Some(StoredLongReadTile::Spilled(path)) => {
+                let f = File::open(path)
+                    .with_context(|| format!("failed to open spilled long-read tile {:?}", path))?;
+                let decoded = decode_long_read_tile_zst(BufReader::new(f))?;
+                Ok(Some(decoded))
+            }
+        }
+    }
+
     /// Loads (decompressing if spilled) a full `TileSketch` for `(chrom_id, tile_idx)`.
     pub fn load_tile(&self, chrom_id: usize, tile_idx: u32) -> Result<TileSketch> {
         let start = tile_idx.saturating_mul(TILE_SIZE);
@@ -430,6 +572,14 @@ impl SketchStore {
             );
         }
 
+        let mut long_read_samples = Vec::with_capacity(self.num_long_reads);
+        for l in 0..self.num_long_reads {
+            long_read_samples.push(
+                self.load_long_read_sample_tile(chrom_id, tile_idx, l)?
+                    .unwrap_or_default(),
+            );
+        }
+
         Ok(TileSketch {
             chrom_id,
             tile_idx,
@@ -437,7 +587,7 @@ impl SketchStore {
             end,
             rna_samples,
             nascent_samples,
-            ..Default::default()
+            long_read_samples,
         })
     }
 
@@ -453,6 +603,9 @@ impl SketchStore {
             all_chroms.insert(cid);
         }
         for &(cid, _, _) in self.nascent_tiles.keys() {
+            all_chroms.insert(cid);
+        }
+        for &(cid, _, _) in self.long_read_tiles.keys() {
             all_chroms.insert(cid);
         }
         for &(cid, _) in self.bridges.keys() {
@@ -472,6 +625,14 @@ impl SketchStore {
             }
             for (&(c, t, _), _) in self
                 .nascent_tiles
+                .range((chrom_id, 0, 0)..=(chrom_id, u32::MAX, usize::MAX))
+            {
+                if c == chrom_id {
+                    active_tiles.insert(t);
+                }
+            }
+            for (&(c, t, _), _) in self
+                .long_read_tiles
                 .range((chrom_id, 0, 0)..=(chrom_id, u32::MAX, usize::MAX))
             {
                 if c == chrom_id {
@@ -566,6 +727,7 @@ impl SketchStore {
 
         let n_rna = self.num_rna.max(calib.num_rna());
         let n_nasc = self.num_nascent.max(calib.num_nascent());
+        let n_lr = self.num_long_reads.max(calib.num_long_reads());
 
         let mut rna_samples = Vec::with_capacity(n_rna);
         for s in 0..n_rna {
@@ -691,6 +853,17 @@ impl SketchStore {
             nascent_samples.push(merged);
         }
 
+        let mut long_read_samples = Vec::with_capacity(n_lr);
+        for l in 0..n_lr {
+            let mut merged = LongReadTileSketch::default();
+            for &t in &sorted_tiles {
+                if let Some(tile_l) = self.load_long_read_sample_tile(chrom_id, t, l)? {
+                    merge_two_long_read_tiles(&mut merged, &tile_l);
+                }
+            }
+            long_read_samples.push(merged);
+        }
+
         Ok(TileGroup {
             chrom_id,
             start,
@@ -698,7 +871,7 @@ impl SketchStore {
             tile_indices: sorted_tiles,
             rna_samples,
             nascent_samples,
-            ..Default::default()
+            long_read_samples,
         })
     }
 }
