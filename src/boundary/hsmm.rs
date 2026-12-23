@@ -428,6 +428,7 @@ fn decode_strand_tus(
         is_unstable: bool,
         has_active_fragment_body: bool,
         tss_peak_p: f32,
+        max_sig: f32,
         bs: usize,
         be: usize,
         active_len: f64,
@@ -581,6 +582,7 @@ fn decode_strand_tus(
             is_unstable,
             has_active_fragment_body,
             tss_peak_p,
+            max_sig,
             bs,
             be,
             active_len: (tu_end - tu_start) as f64,
@@ -593,7 +595,7 @@ fn decode_strand_tus(
             let should_merge = if let Some(prev) = coalesced.last() {
                 let both_frag = prev.has_active_fragment_body && curr.has_active_fragment_body;
                 let max_gap_bp: u32 = if both_frag { 3_000 } else { 1_500 };
-                let tandem_thresh: f32 = if both_frag { 0.65 } else { 0.50 };
+                let tandem_thresh: f32 = if both_frag { 0.65 } else { 0.55 };
                 let gap_bp = curr.tu.start.saturating_sub(prev.tu.end);
                 let active_direction_ok = match preds.strand {
                     Strand::Minus => curr.tu.samples_active > 0,
@@ -611,23 +613,32 @@ fn decode_strand_tus(
                 };
                 let has_ttz_in_gap =
                     (ttz_lo..ttz_hi).any(|g| preds.p_ttz_coarse[g] >= tandem_thresh);
-                let down_tss_peak_p = match preds.strand {
-                    Strand::Minus => prev.tss_peak_p,
-                    Strand::Plus | Strand::Unstranded => curr.tss_peak_p,
+                let (down_tss_peak_p, down_pause_idx, down_max_sig) = match preds.strand {
+                    Strand::Minus => (prev.tss_peak_p, prev.tu.pause_index, prev.max_sig),
+                    Strand::Plus | Strand::Unstranded => {
+                        (curr.tss_peak_p, curr.tu.pause_index, curr.max_sig)
+                    }
                 };
-                let split_for_tandem = has_ttz_in_gap && down_tss_peak_p >= tandem_thresh;
+                let split_for_tandem = if both_frag {
+                    has_ttz_in_gap && down_tss_peak_p >= tandem_thresh
+                } else {
+                    down_tss_peak_p >= 0.35
+                        || (down_pause_idx >= 2.5 && down_max_sig >= 1.5)
+                        || has_ttz_in_gap
+                };
                 let crosses_opp_mature_tss = mature_genes.iter().any(|g| {
                     g.chrom_id == tg.chrom_id
                         && g.strand == preds.strand.flip()
                         && g.tss >= prev.tu.end.saturating_sub(200)
                         && g.tss <= curr.tu.start.saturating_add(200)
                 });
+                let opp_tss_thresh = if both_frag { 0.55 } else { 0.45 };
                 let crosses_opp_pred_tss = opp_preds.is_some_and(|op| {
                     has_opp_tss_peak(
                         op,
                         prev.tu.end.saturating_sub(200),
                         curr.tu.start.saturating_add(200),
-                        0.55,
+                        opp_tss_thresh,
                     )
                 });
                 active_direction_ok
@@ -681,6 +692,7 @@ fn decode_strand_tus(
                 prev.be = curr.be;
                 prev.tu.end = curr.tu.end;
                 prev.active_len = tot_len;
+                prev.max_sig = prev.max_sig.max(curr.max_sig);
                 prev.has_active_fragment_body |= curr.has_active_fragment_body;
                 prev.tu.pause_index = compute_tu_pause_index(
                     &mean_norm_sig[prev.bs..prev.be],
