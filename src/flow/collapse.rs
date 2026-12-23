@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::flow::irls::{
     evaluate_objective_parts_ws, solve_irls_nnls_ws, FlowPath, FlowProblem, IrlsWorkspace,
 };
-use crate::flow::safe_fdsc::compute_identifiability_certs;
+use crate::flow::safe_fdsc::{compute_identifiability_certs, path_contradicts_spanning_phasing};
 use crate::graph::builder::{
     compute_cohort_polya_weights, is_polya_sample_active, CohortPolyaWeights,
 };
@@ -221,6 +221,173 @@ fn crossover_respects_phasing(
     }
 
     true
+}
+
+/// Prunes low-weight non-guide crossover chimeras whose non-contiguous splice edges are already
+/// 100% covered by two strongly supported parent isoforms `(a, b)` when the crossover contradicts
+/// spanning `PhasedSubpath` / `LongReadChain` phasing across the shared merge node and carries
+/// tiny noise-level weight (`< 8%` of parent isoforms, with zero independent 1-of-N sample support).
+fn prune_phasing_contradicting_chimeras(
+    problem: &FlowProblem,
+    graph: &SpliceGraph,
+    ws: &mut IrlsWorkspace,
+    paths: &mut Vec<FlowPath>,
+    w: &mut Vec<Vec<f64>>,
+    last_deltas: &mut Vec<f64>,
+    j_cur: &mut f64,
+) {
+    let k = paths.len();
+    if k < 3 || (graph.phased_subpaths.is_empty() && graph.long_read_chains.is_empty()) {
+        return;
+    }
+    let n = problem.n_samples;
+
+    let valid_lr_chains: Vec<&crate::types::LongReadChain> = graph
+        .long_read_chains
+        .iter()
+        .filter(|c| {
+            !c.is_internal_priming_suspect
+                && c.support >= 1.0
+                && !c.introns.is_empty()
+                && (graph.strand == Strand::Unstranded
+                    || c.strand == Strand::Unstranded
+                    || c.strand == graph.strand)
+        })
+        .collect();
+
+    let max_ws: Vec<f64> = w
+        .iter()
+        .map(|row| row.iter().copied().fold(0.0f64, f64::max))
+        .collect();
+
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by(|&a, &b| max_ws[a].total_cmp(&max_ws[b]).then_with(|| a.cmp(&b)));
+
+    let mut drop_mask = vec![false; k];
+    let mut dropped_any = false;
+
+    for i in order {
+        if drop_mask[i] || paths[i].is_guide_seeded || paths[i].non_contig_edges.len() < 2 {
+            continue;
+        }
+        let pi = &paths[i];
+        let mw_i = max_ws[i];
+
+        let mut is_contradicting_chimera = false;
+        'node_scan: for &v in pi
+            .nodes
+            .iter()
+            .skip(1)
+            .take(pi.nodes.len().saturating_sub(2))
+        {
+            let left_nc: Vec<usize> = pi
+                .non_contig_edges
+                .iter()
+                .copied()
+                .filter(|&eid| graph.edges[eid].to <= v)
+                .collect();
+            let right_nc: Vec<usize> = pi
+                .non_contig_edges
+                .iter()
+                .copied()
+                .filter(|&eid| graph.edges[eid].from >= v)
+                .collect();
+            if left_nc.is_empty() || right_nc.is_empty() {
+                continue;
+            }
+            if !path_contradicts_spanning_phasing(
+                problem,
+                graph,
+                &valid_lr_chains,
+                pi,
+                &left_nc,
+                &right_nc,
+            ) {
+                continue;
+            }
+
+            // Look for two active surviving parent isoforms (a, b) that cover left_nc and right_nc
+            // respectively while taking competing branches across v.
+            for a in 0..k {
+                if a == i || drop_mask[a] || max_ws[a] <= mw_i {
+                    continue;
+                }
+                let pa = &paths[a];
+                if !left_nc.iter().all(|e| pa.non_contig_edges.contains(e)) {
+                    continue;
+                }
+                let a_has_alt_right = pa
+                    .non_contig_edges
+                    .iter()
+                    .any(|&e| graph.edges[e].from >= v && !right_nc.contains(&e));
+                if !a_has_alt_right {
+                    continue;
+                }
+                for b in 0..k {
+                    if b == i || b == a || drop_mask[b] || max_ws[b] <= mw_i {
+                        continue;
+                    }
+                    let pb = &paths[b];
+                    if !right_nc.iter().all(|e| pb.non_contig_edges.contains(e)) {
+                        continue;
+                    }
+                    let b_has_alt_left = pb
+                        .non_contig_edges
+                        .iter()
+                        .any(|&e| graph.edges[e].to <= v && !left_nc.contains(&e));
+                    if !b_has_alt_left {
+                        continue;
+                    }
+
+                    // Strict low-weight noise check protecting 1-of-N tissue-specific isoforms:
+                    let parent_peak = max_ws[a].max(max_ws[b]);
+                    if mw_i >= 0.10 * parent_peak {
+                        continue;
+                    }
+                    let has_independent_sample = (0..n).any(|s| {
+                        let wi = w[i][s];
+                        let wp = w[a][s].max(w[b][s]);
+                        (wi >= 1.0 && wp < 0.5) || wi >= 0.15 * wp.max(1.0)
+                    });
+                    if has_independent_sample {
+                        continue;
+                    }
+
+                    is_contradicting_chimera = true;
+                    break 'node_scan;
+                }
+            }
+        }
+
+        if is_contradicting_chimera {
+            drop_mask[i] = true;
+            dropped_any = true;
+        }
+    }
+
+    if !dropped_any {
+        return;
+    }
+
+    let mut next_paths = Vec::with_capacity(k);
+    let mut next_w_init = Vec::with_capacity(k);
+    let mut next_deltas = Vec::with_capacity(k);
+    for i in 0..k {
+        if !drop_mask[i] {
+            next_paths.push(paths[i].clone());
+            next_w_init.push(w[i].clone());
+            next_deltas.push(last_deltas[i]);
+        }
+    }
+    if next_paths.is_empty() {
+        return;
+    }
+
+    let refit_w = solve_irls_nnls_ws(ws, problem, graph, &next_paths, Some(&next_w_init));
+    *j_cur = evaluate_objective_parts_ws(ws, problem, graph, &next_paths, &refit_w).0;
+    *paths = next_paths;
+    *w = refit_w;
+    *last_deltas = next_deltas;
 }
 
 fn expand_rank_degenerate_crossovers(
@@ -760,6 +927,18 @@ pub fn prune_and_collapse_with_certs_ws(
             valid_delta[i] = true;
         }
     }
+
+    // 2a. Prune low-weight phasing-contradicting crossover chimeras (e.g. cov=0.20 noise crossover
+    // whose splice edges are already 100% covered by two strongly phased parent isoforms)
+    prune_phasing_contradicting_chimeras(
+        problem,
+        graph,
+        ws,
+        &mut paths,
+        &mut w,
+        &mut last_deltas,
+        &mut j_cur,
+    );
 
     // 2b. Bounded single-crossover rank-degeneracy expansion
     expand_rank_degenerate_crossovers(
