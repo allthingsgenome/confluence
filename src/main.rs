@@ -13,7 +13,7 @@ use confluence::flow::{
     solve_nmf_flow,
 };
 use confluence::graph::{
-    build_long_read_splice_graphs, build_tile_group_splice_graphs, fuse_long_reads_into_graph,
+    build_long_read_splice_graphs, build_tile_group_splice_graphs, fuse_long_reads_into_graphs,
 };
 use confluence::io::spec::is_bigwig_path;
 use confluence::io::{
@@ -598,15 +598,13 @@ fn run() -> Result<()> {
                             fasta.as_deref(),
                         );
                         if n_long > 0 {
-                            for g in &mut g_list {
-                                fuse_long_reads_into_graph(
-                                    g,
-                                    &tg,
-                                    &calib,
-                                    fasta.as_deref(),
-                                    *chrom_id,
-                                );
-                            }
+                            fuse_long_reads_into_graphs(
+                                &mut g_list,
+                                &tg,
+                                &calib,
+                                fasta.as_deref(),
+                                *chrom_id,
+                            );
                         }
                         let gr_ns = t_gr.elapsed().as_nanos() as u64;
                         prof.p2_graph_build_ns.fetch_add(gr_ns, Ordering::Relaxed);
