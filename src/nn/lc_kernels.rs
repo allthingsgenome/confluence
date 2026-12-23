@@ -19,14 +19,14 @@ pub fn has_avx512f_fma() -> bool {
     })
 }
 
-/// Transpose `[16, len]` -> `[len, 16]` for contiguous `[L, C]` entry.
-pub fn transpose_16xl_to_lx16(src: &[f32], len: usize, dst: &mut [f32]) {
-    let need = 16_usize.checked_mul(len).expect("size overflow");
+/// Transpose `[in_c, len]` -> `[len, in_c]` for contiguous `[L, C]` entry.
+pub fn transpose_cxl_to_lxc(in_c: usize, src: &[f32], len: usize, dst: &mut [f32]) {
+    let need = in_c.checked_mul(len).expect("size overflow");
     assert_eq!(src.len(), need);
     assert_eq!(dst.len(), need);
     for t in 0..len {
-        let out = &mut dst[t * 16..(t + 1) * 16];
-        for c in 0..16 {
+        let out = &mut dst[t * in_c..(t + 1) * in_c];
+        for c in 0..in_c {
             out[c] = src[c * len + t];
         }
     }
@@ -169,6 +169,78 @@ pub fn conv1d_dw_k5_lc(
     );
 }
 
+/// Pointwise LayerNorm over channel axis `C` independently at each position `t`, fused with SiLU.
+pub fn layer_norm_lc_silu(
+    num_channels: usize,
+    eps: f32,
+    weight: &[f32],
+    bias: &[f32],
+    data_lc: &mut [f32],
+    len: usize,
+) {
+    assert!(num_channels > 0);
+    assert!(weight.len() >= num_channels && bias.len() >= num_channels);
+    assert!(data_lc.len() >= len.checked_mul(num_channels).expect("size overflow"));
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && (num_channels == 64 || num_channels == 32) {
+        // SAFETY: AVX-512F + FMA verified at runtime, `num_channels` is 32 or 64, and slice lengths asserted above.
+        unsafe {
+            avx512::layer_norm_lc_silu(num_channels, eps, weight, bias, data_lc, len);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && num_channels.is_multiple_of(8) {
+        // SAFETY: AVX2+FMA verified at runtime, `num_channels % 8 == 0`, and slice lengths asserted above.
+        unsafe {
+            avx2::layer_norm_lc_silu(num_channels, eps, weight, bias, data_lc, len);
+        }
+        return;
+    }
+    scalar_lc::layer_norm_lc_silu(num_channels, eps, weight, bias, data_lc, len);
+}
+
+/// Pointwise LayerNorm over channel axis `C` independently at each position `t`, fused with residual add + SiLU.
+#[allow(clippy::too_many_arguments)]
+pub fn layer_norm_lc_add_silu(
+    num_channels: usize,
+    eps: f32,
+    weight: &[f32],
+    bias: &[f32],
+    data_lc: &mut [f32],
+    res_lc: &[f32],
+    len: usize,
+) {
+    assert!(num_channels > 0);
+    assert!(weight.len() >= num_channels && bias.len() >= num_channels);
+    let need = len.checked_mul(num_channels).expect("size overflow");
+    assert!(data_lc.len() >= need && res_lc.len() >= need);
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && (num_channels == 64 || num_channels == 32) {
+        // SAFETY: AVX-512F + FMA verified at runtime, `num_channels` is 32 or 64, and slice lengths asserted above.
+        unsafe {
+            avx512::layer_norm_lc_add_silu(num_channels, eps, weight, bias, data_lc, res_lc, len);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && num_channels.is_multiple_of(8) {
+        // SAFETY: AVX2+FMA verified at runtime, `num_channels % 8 == 0`, and slice lengths asserted above.
+        unsafe {
+            avx2::layer_norm_lc_add_silu(num_channels, eps, weight, bias, data_lc, res_lc, len);
+        }
+        return;
+    }
+    scalar_lc::layer_norm_lc_add_silu(num_channels, eps, weight, bias, data_lc, res_lc, len);
+}
+
+#[allow(dead_code)]
 pub fn group_norm_lc_silu(
     num_groups: usize,
     num_channels: usize,
@@ -208,7 +280,7 @@ pub fn group_norm_lc_silu(
     scalar_lc::group_norm_lc_silu(num_groups, num_channels, eps, weight, bias, data_lc, len);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn group_norm_lc_add_silu(
     num_groups: usize,
     num_channels: usize,
@@ -459,6 +531,78 @@ pub mod scalar_lc {
         }
     }
 
+    pub fn layer_norm_lc_silu(
+        num_channels: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        data_lc: &mut [f32],
+        len: usize,
+    ) {
+        if len == 0 || num_channels == 0 {
+            return;
+        }
+        let inv_c = 1.0_f64 / (num_channels as f64);
+        let eps64 = eps as f64;
+        for t in 0..len {
+            let row = &mut data_lc[t * num_channels..(t + 1) * num_channels];
+            let mut sum = 0.0_f64;
+            for &v in row.iter() {
+                sum += v as f64;
+            }
+            let mean = sum * inv_c;
+            let mut var_sum = 0.0_f64;
+            for &v in row.iter() {
+                let d = (v as f64) - mean;
+                var_sum += d * d;
+            }
+            let inv_std = (1.0 / (var_sum * inv_c + eps64).sqrt()) as f32;
+            let mean_f32 = mean as f32;
+            for c in 0..num_channels {
+                let y = (row[c] - mean_f32) * inv_std * weight[c] + bias[c];
+                row[c] = scalar::silu(y);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer_norm_lc_add_silu(
+        num_channels: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        data_lc: &mut [f32],
+        res_lc: &[f32],
+        len: usize,
+    ) {
+        if len == 0 || num_channels == 0 {
+            return;
+        }
+        let inv_c = 1.0_f64 / (num_channels as f64);
+        let eps64 = eps as f64;
+        for t in 0..len {
+            let row = &mut data_lc[t * num_channels..(t + 1) * num_channels];
+            let res = &res_lc[t * num_channels..(t + 1) * num_channels];
+            let mut sum = 0.0_f64;
+            for &v in row.iter() {
+                sum += v as f64;
+            }
+            let mean = sum * inv_c;
+            let mut var_sum = 0.0_f64;
+            for &v in row.iter() {
+                let d = (v as f64) - mean;
+                var_sum += d * d;
+            }
+            let inv_std = (1.0 / (var_sum * inv_c + eps64).sqrt()) as f32;
+            let mean_f32 = mean as f32;
+            for c in 0..num_channels {
+                let y = (row[c] - mean_f32) * inv_std * weight[c] + bias[c];
+                row[c] = scalar::silu(y + res[c]);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn group_norm_lc_silu(
         num_groups: usize,
         num_channels: usize,
@@ -523,7 +667,7 @@ pub mod scalar_lc {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn group_norm_lc_add_silu(
         num_groups: usize,
         num_channels: usize,
@@ -908,6 +1052,312 @@ mod avx2 {
         }
     }
 
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn sum_ps_to_pd(v: __m256) -> __m256d {
+        _mm256_add_pd(
+            _mm256_cvtps_pd(_mm256_castps256_ps128(v)),
+            _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn var_ps_to_pd(v: __m256, mean_pd: __m256d) -> __m256d {
+        let d_lo = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(v)), mean_pd);
+        let d_hi = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)), mean_pd);
+        _mm256_fmadd_pd(d_hi, d_hi, _mm256_mul_pd(d_lo, d_lo))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn layer_norm_lc_silu(
+        num_channels: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        data_lc: &mut [f32],
+        len: usize,
+    ) {
+        if len == 0 || num_channels == 0 {
+            return;
+        }
+        let ptr = data_lc.as_mut_ptr();
+        let w_ptr = weight.as_ptr();
+        let b_ptr = bias.as_ptr();
+        let inv_c64 = 1.0_f64 / (num_channels as f64);
+        let eps64 = eps as f64;
+
+        if num_channels == 64 {
+            for t in 0..len {
+                let row = ptr.add(t * 64);
+                let x0 = _mm256_loadu_ps(row);
+                let x1 = _mm256_loadu_ps(row.add(8));
+                let x2 = _mm256_loadu_ps(row.add(16));
+                let x3 = _mm256_loadu_ps(row.add(24));
+                let x4 = _mm256_loadu_ps(row.add(32));
+                let x5 = _mm256_loadu_ps(row.add(40));
+                let x6 = _mm256_loadu_ps(row.add(48));
+                let x7 = _mm256_loadu_ps(row.add(56));
+
+                let sp0 = _mm256_add_pd(sum_ps_to_pd(x0), sum_ps_to_pd(x1));
+                let sp1 = _mm256_add_pd(sum_ps_to_pd(x2), sum_ps_to_pd(x3));
+                let sp2 = _mm256_add_pd(sum_ps_to_pd(x4), sum_ps_to_pd(x5));
+                let sp3 = _mm256_add_pd(sum_ps_to_pd(x6), sum_ps_to_pd(x7));
+                let mean = hsum_pd(_mm256_add_pd(_mm256_add_pd(sp0, sp1), _mm256_add_pd(sp2, sp3)))
+                    * inv_c64;
+                let mean_pd = _mm256_set1_pd(mean);
+
+                let vp0 = _mm256_add_pd(var_ps_to_pd(x0, mean_pd), var_ps_to_pd(x1, mean_pd));
+                let vp1 = _mm256_add_pd(var_ps_to_pd(x2, mean_pd), var_ps_to_pd(x3, mean_pd));
+                let vp2 = _mm256_add_pd(var_ps_to_pd(x4, mean_pd), var_ps_to_pd(x5, mean_pd));
+                let vp3 = _mm256_add_pd(var_ps_to_pd(x6, mean_pd), var_ps_to_pd(x7, mean_pd));
+                let var = hsum_pd(_mm256_add_pd(_mm256_add_pd(vp0, vp1), _mm256_add_pd(vp2, vp3)))
+                    * inv_c64;
+                let vm = _mm256_set1_ps(mean as f32);
+                let vi = _mm256_set1_ps((1.0_f64 / (var + eps64).sqrt()) as f32);
+
+                let y0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x0, vm), vi), _mm256_loadu_ps(w_ptr), _mm256_loadu_ps(b_ptr));
+                let y1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x1, vm), vi), _mm256_loadu_ps(w_ptr.add(8)), _mm256_loadu_ps(b_ptr.add(8)));
+                let y2 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x2, vm), vi), _mm256_loadu_ps(w_ptr.add(16)), _mm256_loadu_ps(b_ptr.add(16)));
+                let y3 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x3, vm), vi), _mm256_loadu_ps(w_ptr.add(24)), _mm256_loadu_ps(b_ptr.add(24)));
+                let y4 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x4, vm), vi), _mm256_loadu_ps(w_ptr.add(32)), _mm256_loadu_ps(b_ptr.add(32)));
+                let y5 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x5, vm), vi), _mm256_loadu_ps(w_ptr.add(40)), _mm256_loadu_ps(b_ptr.add(40)));
+                let y6 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x6, vm), vi), _mm256_loadu_ps(w_ptr.add(48)), _mm256_loadu_ps(b_ptr.add(48)));
+                let y7 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x7, vm), vi), _mm256_loadu_ps(w_ptr.add(56)), _mm256_loadu_ps(b_ptr.add(56)));
+
+                _mm256_storeu_ps(row, silu_ps(y0));
+                _mm256_storeu_ps(row.add(8), silu_ps(y1));
+                _mm256_storeu_ps(row.add(16), silu_ps(y2));
+                _mm256_storeu_ps(row.add(24), silu_ps(y3));
+                _mm256_storeu_ps(row.add(32), silu_ps(y4));
+                _mm256_storeu_ps(row.add(40), silu_ps(y5));
+                _mm256_storeu_ps(row.add(48), silu_ps(y6));
+                _mm256_storeu_ps(row.add(56), silu_ps(y7));
+            }
+            return;
+        }
+
+        if num_channels == 32 {
+            let w0 = _mm256_loadu_ps(w_ptr);
+            let w1 = _mm256_loadu_ps(w_ptr.add(8));
+            let w2 = _mm256_loadu_ps(w_ptr.add(16));
+            let w3 = _mm256_loadu_ps(w_ptr.add(24));
+            let b0 = _mm256_loadu_ps(b_ptr);
+            let b1 = _mm256_loadu_ps(b_ptr.add(8));
+            let b2 = _mm256_loadu_ps(b_ptr.add(16));
+            let b3 = _mm256_loadu_ps(b_ptr.add(24));
+
+            for t in 0..len {
+                let row = ptr.add(t * 32);
+                let x0 = _mm256_loadu_ps(row);
+                let x1 = _mm256_loadu_ps(row.add(8));
+                let x2 = _mm256_loadu_ps(row.add(16));
+                let x3 = _mm256_loadu_ps(row.add(24));
+
+                let mean = hsum_pd(_mm256_add_pd(
+                    _mm256_add_pd(sum_ps_to_pd(x0), sum_ps_to_pd(x1)),
+                    _mm256_add_pd(sum_ps_to_pd(x2), sum_ps_to_pd(x3)),
+                )) * inv_c64;
+                let mean_pd = _mm256_set1_pd(mean);
+                let var = hsum_pd(_mm256_add_pd(
+                    _mm256_add_pd(var_ps_to_pd(x0, mean_pd), var_ps_to_pd(x1, mean_pd)),
+                    _mm256_add_pd(var_ps_to_pd(x2, mean_pd), var_ps_to_pd(x3, mean_pd)),
+                )) * inv_c64;
+                let vm = _mm256_set1_ps(mean as f32);
+                let vi = _mm256_set1_ps((1.0_f64 / (var + eps64).sqrt()) as f32);
+
+                _mm256_storeu_ps(row, silu_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x0, vm), vi), w0, b0)));
+                _mm256_storeu_ps(row.add(8), silu_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x1, vm), vi), w1, b1)));
+                _mm256_storeu_ps(row.add(16), silu_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x2, vm), vi), w2, b2)));
+                _mm256_storeu_ps(row.add(24), silu_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x3, vm), vi), w3, b3)));
+            }
+            return;
+        }
+
+        for t in 0..len {
+            let row = ptr.add(t * num_channels);
+            let mut s = _mm256_setzero_pd();
+            let mut c = 0;
+            while c < num_channels {
+                s = _mm256_add_pd(s, sum_ps_to_pd(_mm256_loadu_ps(row.add(c))));
+                c += 8;
+            }
+            let mean = hsum_pd(s) * inv_c64;
+            let mean_pd = _mm256_set1_pd(mean);
+            let mut v = _mm256_setzero_pd();
+            let mut c = 0;
+            while c < num_channels {
+                v = _mm256_add_pd(v, var_ps_to_pd(_mm256_loadu_ps(row.add(c)), mean_pd));
+                c += 8;
+            }
+            let vm = _mm256_set1_ps(mean as f32);
+            let vi = _mm256_set1_ps((1.0_f64 / (hsum_pd(v) * inv_c64 + eps64).sqrt()) as f32);
+            let mut c = 0;
+            while c < num_channels {
+                let d = _mm256_sub_ps(_mm256_loadu_ps(row.add(c)), vm);
+                let y = _mm256_fmadd_ps(
+                    _mm256_mul_ps(d, vi),
+                    _mm256_loadu_ps(w_ptr.add(c)),
+                    _mm256_loadu_ps(b_ptr.add(c)),
+                );
+                _mm256_storeu_ps(row.add(c), silu_ps(y));
+                c += 8;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn layer_norm_lc_add_silu(
+        num_channels: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        data_lc: &mut [f32],
+        res_lc: &[f32],
+        len: usize,
+    ) {
+        if len == 0 || num_channels == 0 {
+            return;
+        }
+        let ptr = data_lc.as_mut_ptr();
+        let r_ptr = res_lc.as_ptr();
+        let w_ptr = weight.as_ptr();
+        let b_ptr = bias.as_ptr();
+        let inv_c64 = 1.0_f64 / (num_channels as f64);
+        let eps64 = eps as f64;
+
+        if num_channels == 64 {
+            for t in 0..len {
+                let row = ptr.add(t * 64);
+                let r_row = r_ptr.add(t * 64);
+                let x0 = _mm256_loadu_ps(row);
+                let x1 = _mm256_loadu_ps(row.add(8));
+                let x2 = _mm256_loadu_ps(row.add(16));
+                let x3 = _mm256_loadu_ps(row.add(24));
+                let x4 = _mm256_loadu_ps(row.add(32));
+                let x5 = _mm256_loadu_ps(row.add(40));
+                let x6 = _mm256_loadu_ps(row.add(48));
+                let x7 = _mm256_loadu_ps(row.add(56));
+
+                let sp0 = _mm256_add_pd(sum_ps_to_pd(x0), sum_ps_to_pd(x1));
+                let sp1 = _mm256_add_pd(sum_ps_to_pd(x2), sum_ps_to_pd(x3));
+                let sp2 = _mm256_add_pd(sum_ps_to_pd(x4), sum_ps_to_pd(x5));
+                let sp3 = _mm256_add_pd(sum_ps_to_pd(x6), sum_ps_to_pd(x7));
+                let mean = hsum_pd(_mm256_add_pd(_mm256_add_pd(sp0, sp1), _mm256_add_pd(sp2, sp3)))
+                    * inv_c64;
+                let mean_pd = _mm256_set1_pd(mean);
+
+                let vp0 = _mm256_add_pd(var_ps_to_pd(x0, mean_pd), var_ps_to_pd(x1, mean_pd));
+                let vp1 = _mm256_add_pd(var_ps_to_pd(x2, mean_pd), var_ps_to_pd(x3, mean_pd));
+                let vp2 = _mm256_add_pd(var_ps_to_pd(x4, mean_pd), var_ps_to_pd(x5, mean_pd));
+                let vp3 = _mm256_add_pd(var_ps_to_pd(x6, mean_pd), var_ps_to_pd(x7, mean_pd));
+                let var = hsum_pd(_mm256_add_pd(_mm256_add_pd(vp0, vp1), _mm256_add_pd(vp2, vp3)))
+                    * inv_c64;
+                let vm = _mm256_set1_ps(mean as f32);
+                let vi = _mm256_set1_ps((1.0_f64 / (var + eps64).sqrt()) as f32);
+
+                let y0 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x0, vm), vi), _mm256_loadu_ps(w_ptr), _mm256_loadu_ps(b_ptr)), _mm256_loadu_ps(r_row));
+                let y1 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x1, vm), vi), _mm256_loadu_ps(w_ptr.add(8)), _mm256_loadu_ps(b_ptr.add(8))), _mm256_loadu_ps(r_row.add(8)));
+                let y2 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x2, vm), vi), _mm256_loadu_ps(w_ptr.add(16)), _mm256_loadu_ps(b_ptr.add(16))), _mm256_loadu_ps(r_row.add(16)));
+                let y3 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x3, vm), vi), _mm256_loadu_ps(w_ptr.add(24)), _mm256_loadu_ps(b_ptr.add(24))), _mm256_loadu_ps(r_row.add(24)));
+                let y4 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x4, vm), vi), _mm256_loadu_ps(w_ptr.add(32)), _mm256_loadu_ps(b_ptr.add(32))), _mm256_loadu_ps(r_row.add(32)));
+                let y5 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x5, vm), vi), _mm256_loadu_ps(w_ptr.add(40)), _mm256_loadu_ps(b_ptr.add(40))), _mm256_loadu_ps(r_row.add(40)));
+                let y6 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x6, vm), vi), _mm256_loadu_ps(w_ptr.add(48)), _mm256_loadu_ps(b_ptr.add(48))), _mm256_loadu_ps(r_row.add(48)));
+                let y7 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x7, vm), vi), _mm256_loadu_ps(w_ptr.add(56)), _mm256_loadu_ps(b_ptr.add(56))), _mm256_loadu_ps(r_row.add(56)));
+
+                _mm256_storeu_ps(row, silu_ps(y0));
+                _mm256_storeu_ps(row.add(8), silu_ps(y1));
+                _mm256_storeu_ps(row.add(16), silu_ps(y2));
+                _mm256_storeu_ps(row.add(24), silu_ps(y3));
+                _mm256_storeu_ps(row.add(32), silu_ps(y4));
+                _mm256_storeu_ps(row.add(40), silu_ps(y5));
+                _mm256_storeu_ps(row.add(48), silu_ps(y6));
+                _mm256_storeu_ps(row.add(56), silu_ps(y7));
+            }
+            return;
+        }
+
+        if num_channels == 32 {
+            let w0 = _mm256_loadu_ps(w_ptr);
+            let w1 = _mm256_loadu_ps(w_ptr.add(8));
+            let w2 = _mm256_loadu_ps(w_ptr.add(16));
+            let w3 = _mm256_loadu_ps(w_ptr.add(24));
+            let b0 = _mm256_loadu_ps(b_ptr);
+            let b1 = _mm256_loadu_ps(b_ptr.add(8));
+            let b2 = _mm256_loadu_ps(b_ptr.add(16));
+            let b3 = _mm256_loadu_ps(b_ptr.add(24));
+
+            for t in 0..len {
+                let row = ptr.add(t * 32);
+                let r_row = r_ptr.add(t * 32);
+                let x0 = _mm256_loadu_ps(row);
+                let x1 = _mm256_loadu_ps(row.add(8));
+                let x2 = _mm256_loadu_ps(row.add(16));
+                let x3 = _mm256_loadu_ps(row.add(24));
+
+                let mean = hsum_pd(_mm256_add_pd(
+                    _mm256_add_pd(sum_ps_to_pd(x0), sum_ps_to_pd(x1)),
+                    _mm256_add_pd(sum_ps_to_pd(x2), sum_ps_to_pd(x3)),
+                )) * inv_c64;
+                let mean_pd = _mm256_set1_pd(mean);
+                let var = hsum_pd(_mm256_add_pd(
+                    _mm256_add_pd(var_ps_to_pd(x0, mean_pd), var_ps_to_pd(x1, mean_pd)),
+                    _mm256_add_pd(var_ps_to_pd(x2, mean_pd), var_ps_to_pd(x3, mean_pd)),
+                )) * inv_c64;
+                let vm = _mm256_set1_ps(mean as f32);
+                let vi = _mm256_set1_ps((1.0_f64 / (var + eps64).sqrt()) as f32);
+
+                let y0 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x0, vm), vi), w0, b0), _mm256_loadu_ps(r_row));
+                let y1 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x1, vm), vi), w1, b1), _mm256_loadu_ps(r_row.add(8)));
+                let y2 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x2, vm), vi), w2, b2), _mm256_loadu_ps(r_row.add(16)));
+                let y3 = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_sub_ps(x3, vm), vi), w3, b3), _mm256_loadu_ps(r_row.add(24)));
+
+                _mm256_storeu_ps(row, silu_ps(y0));
+                _mm256_storeu_ps(row.add(8), silu_ps(y1));
+                _mm256_storeu_ps(row.add(16), silu_ps(y2));
+                _mm256_storeu_ps(row.add(24), silu_ps(y3));
+            }
+            return;
+        }
+
+        for t in 0..len {
+            let row = ptr.add(t * num_channels);
+            let r_row = r_ptr.add(t * num_channels);
+            let mut s = _mm256_setzero_pd();
+            let mut c = 0;
+            while c < num_channels {
+                s = _mm256_add_pd(s, sum_ps_to_pd(_mm256_loadu_ps(row.add(c))));
+                c += 8;
+            }
+            let mean = hsum_pd(s) * inv_c64;
+            let mean_pd = _mm256_set1_pd(mean);
+            let mut v = _mm256_setzero_pd();
+            let mut c = 0;
+            while c < num_channels {
+                v = _mm256_add_pd(v, var_ps_to_pd(_mm256_loadu_ps(row.add(c)), mean_pd));
+                c += 8;
+            }
+            let vm = _mm256_set1_ps(mean as f32);
+            let vi = _mm256_set1_ps((1.0_f64 / (hsum_pd(v) * inv_c64 + eps64).sqrt()) as f32);
+            let mut c = 0;
+            while c < num_channels {
+                let d = _mm256_sub_ps(_mm256_loadu_ps(row.add(c)), vm);
+                let y = _mm256_add_ps(
+                    _mm256_fmadd_ps(
+                        _mm256_mul_ps(d, vi),
+                        _mm256_loadu_ps(w_ptr.add(c)),
+                        _mm256_loadu_ps(b_ptr.add(c)),
+                    ),
+                    _mm256_loadu_ps(r_row.add(c)),
+                );
+                _mm256_storeu_ps(row.add(c), silu_ps(y));
+                c += 8;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn group_stats_lc(
         num_groups: usize,
@@ -956,6 +1406,7 @@ mod avx2 {
         }
     }
 
+    #[allow(dead_code)]
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn group_norm_lc_silu(
         num_groups: usize,
@@ -998,7 +1449,7 @@ mod avx2 {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn group_norm_lc_add_silu(
         num_groups: usize,
@@ -1824,6 +2275,232 @@ mod avx512 {
         }
     }
 
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn sum_ps512_to_pd512(v: __m512) -> __m512d {
+        let lo = _mm512_castps512_ps256(v);
+        let hi = _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xEE>(v, v));
+        _mm512_add_pd(_mm512_cvtps_pd(lo), _mm512_cvtps_pd(hi))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn var_ps512_to_pd512(v: __m512, mean_pd: __m512d) -> __m512d {
+        let lo = _mm512_castps512_ps256(v);
+        let hi = _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xEE>(v, v));
+        let d_lo = _mm512_sub_pd(_mm512_cvtps_pd(lo), mean_pd);
+        let d_hi = _mm512_sub_pd(_mm512_cvtps_pd(hi), mean_pd);
+        _mm512_fmadd_pd(d_hi, d_hi, _mm512_mul_pd(d_lo, d_lo))
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn layer_norm_lc_silu(
+        num_channels: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        data_lc: &mut [f32],
+        len: usize,
+    ) {
+        if len == 0 || num_channels == 0 {
+            return;
+        }
+        let ptr = data_lc.as_mut_ptr();
+        let w_ptr = weight.as_ptr();
+        let b_ptr = bias.as_ptr();
+        let eps64 = eps as f64;
+
+        if num_channels == 64 {
+            let inv_c64 = 1.0_f64 / 64.0_f64;
+            let w0 = _mm512_loadu_ps(w_ptr);
+            let w1 = _mm512_loadu_ps(w_ptr.add(16));
+            let w2 = _mm512_loadu_ps(w_ptr.add(32));
+            let w3 = _mm512_loadu_ps(w_ptr.add(48));
+            let b0 = _mm512_loadu_ps(b_ptr);
+            let b1 = _mm512_loadu_ps(b_ptr.add(16));
+            let b2 = _mm512_loadu_ps(b_ptr.add(32));
+            let b3 = _mm512_loadu_ps(b_ptr.add(48));
+
+            for t in 0..len {
+                let row = ptr.add(t * 64);
+                let x0 = _mm512_loadu_ps(row);
+                let x1 = _mm512_loadu_ps(row.add(16));
+                let x2 = _mm512_loadu_ps(row.add(32));
+                let x3 = _mm512_loadu_ps(row.add(48));
+
+                let sum_pd = _mm512_add_pd(
+                    _mm512_add_pd(sum_ps512_to_pd512(x0), sum_ps512_to_pd512(x1)),
+                    _mm512_add_pd(sum_ps512_to_pd512(x2), sum_ps512_to_pd512(x3)),
+                );
+                let mean = _mm512_reduce_add_pd(sum_pd) * inv_c64;
+                let mean_pd = _mm512_set1_pd(mean);
+
+                let var_pd = _mm512_add_pd(
+                    _mm512_add_pd(
+                        var_ps512_to_pd512(x0, mean_pd),
+                        var_ps512_to_pd512(x1, mean_pd),
+                    ),
+                    _mm512_add_pd(
+                        var_ps512_to_pd512(x2, mean_pd),
+                        var_ps512_to_pd512(x3, mean_pd),
+                    ),
+                );
+                let var = _mm512_reduce_add_pd(var_pd) * inv_c64;
+                let vm = _mm512_set1_ps(mean as f32);
+                let vi = _mm512_set1_ps((1.0_f64 / (var + eps64).sqrt()) as f32);
+
+                let y0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, vm), vi), w0, b0);
+                let y1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, vm), vi), w1, b1);
+                let y2 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, vm), vi), w2, b2);
+                let y3 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, vm), vi), w3, b3);
+
+                _mm512_storeu_ps(row, silu_ps_512(y0));
+                _mm512_storeu_ps(row.add(16), silu_ps_512(y1));
+                _mm512_storeu_ps(row.add(32), silu_ps_512(y2));
+                _mm512_storeu_ps(row.add(48), silu_ps_512(y3));
+            }
+            return;
+        }
+
+        // num_channels == 32 (2 ZMM registers)
+        let inv_c64 = 1.0_f64 / 32.0_f64;
+        let w0 = _mm512_loadu_ps(w_ptr);
+        let w1 = _mm512_loadu_ps(w_ptr.add(16));
+        let b0 = _mm512_loadu_ps(b_ptr);
+        let b1 = _mm512_loadu_ps(b_ptr.add(16));
+
+        for t in 0..len {
+            let row = ptr.add(t * 32);
+            let x0 = _mm512_loadu_ps(row);
+            let x1 = _mm512_loadu_ps(row.add(16));
+
+            let mean = _mm512_reduce_add_pd(_mm512_add_pd(
+                sum_ps512_to_pd512(x0),
+                sum_ps512_to_pd512(x1),
+            )) * inv_c64;
+            let mean_pd = _mm512_set1_pd(mean);
+            let var = _mm512_reduce_add_pd(_mm512_add_pd(
+                var_ps512_to_pd512(x0, mean_pd),
+                var_ps512_to_pd512(x1, mean_pd),
+            )) * inv_c64;
+            let vm = _mm512_set1_ps(mean as f32);
+            let vi = _mm512_set1_ps((1.0_f64 / (var + eps64).sqrt()) as f32);
+
+            let y0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, vm), vi), w0, b0);
+            let y1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, vm), vi), w1, b1);
+
+            _mm512_storeu_ps(row, silu_ps_512(y0));
+            _mm512_storeu_ps(row.add(16), silu_ps_512(y1));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn layer_norm_lc_add_silu(
+        num_channels: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        data_lc: &mut [f32],
+        res_lc: &[f32],
+        len: usize,
+    ) {
+        if len == 0 || num_channels == 0 {
+            return;
+        }
+        let ptr = data_lc.as_mut_ptr();
+        let r_ptr = res_lc.as_ptr();
+        let w_ptr = weight.as_ptr();
+        let b_ptr = bias.as_ptr();
+        let eps64 = eps as f64;
+
+        if num_channels == 64 {
+            let inv_c64 = 1.0_f64 / 64.0_f64;
+            let w0 = _mm512_loadu_ps(w_ptr);
+            let w1 = _mm512_loadu_ps(w_ptr.add(16));
+            let w2 = _mm512_loadu_ps(w_ptr.add(32));
+            let w3 = _mm512_loadu_ps(w_ptr.add(48));
+            let b0 = _mm512_loadu_ps(b_ptr);
+            let b1 = _mm512_loadu_ps(b_ptr.add(16));
+            let b2 = _mm512_loadu_ps(b_ptr.add(32));
+            let b3 = _mm512_loadu_ps(b_ptr.add(48));
+
+            for t in 0..len {
+                let row = ptr.add(t * 64);
+                let r_row = r_ptr.add(t * 64);
+                let x0 = _mm512_loadu_ps(row);
+                let x1 = _mm512_loadu_ps(row.add(16));
+                let x2 = _mm512_loadu_ps(row.add(32));
+                let x3 = _mm512_loadu_ps(row.add(48));
+
+                let sum_pd = _mm512_add_pd(
+                    _mm512_add_pd(sum_ps512_to_pd512(x0), sum_ps512_to_pd512(x1)),
+                    _mm512_add_pd(sum_ps512_to_pd512(x2), sum_ps512_to_pd512(x3)),
+                );
+                let mean = _mm512_reduce_add_pd(sum_pd) * inv_c64;
+                let mean_pd = _mm512_set1_pd(mean);
+
+                let var_pd = _mm512_add_pd(
+                    _mm512_add_pd(
+                        var_ps512_to_pd512(x0, mean_pd),
+                        var_ps512_to_pd512(x1, mean_pd),
+                    ),
+                    _mm512_add_pd(
+                        var_ps512_to_pd512(x2, mean_pd),
+                        var_ps512_to_pd512(x3, mean_pd),
+                    ),
+                );
+                let var = _mm512_reduce_add_pd(var_pd) * inv_c64;
+                let vm = _mm512_set1_ps(mean as f32);
+                let vi = _mm512_set1_ps((1.0_f64 / (var + eps64).sqrt()) as f32);
+
+                let y0 = _mm512_add_ps(_mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, vm), vi), w0, b0), _mm512_loadu_ps(r_row));
+                let y1 = _mm512_add_ps(_mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, vm), vi), w1, b1), _mm512_loadu_ps(r_row.add(16)));
+                let y2 = _mm512_add_ps(_mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, vm), vi), w2, b2), _mm512_loadu_ps(r_row.add(32)));
+                let y3 = _mm512_add_ps(_mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, vm), vi), w3, b3), _mm512_loadu_ps(r_row.add(48)));
+
+                _mm512_storeu_ps(row, silu_ps_512(y0));
+                _mm512_storeu_ps(row.add(16), silu_ps_512(y1));
+                _mm512_storeu_ps(row.add(32), silu_ps_512(y2));
+                _mm512_storeu_ps(row.add(48), silu_ps_512(y3));
+            }
+            return;
+        }
+
+        // num_channels == 32 (2 ZMM registers)
+        let inv_c64 = 1.0_f64 / 32.0_f64;
+        let w0 = _mm512_loadu_ps(w_ptr);
+        let w1 = _mm512_loadu_ps(w_ptr.add(16));
+        let b0 = _mm512_loadu_ps(b_ptr);
+        let b1 = _mm512_loadu_ps(b_ptr.add(16));
+
+        for t in 0..len {
+            let row = ptr.add(t * 32);
+            let r_row = r_ptr.add(t * 32);
+            let x0 = _mm512_loadu_ps(row);
+            let x1 = _mm512_loadu_ps(row.add(16));
+
+            let mean = _mm512_reduce_add_pd(_mm512_add_pd(
+                sum_ps512_to_pd512(x0),
+                sum_ps512_to_pd512(x1),
+            )) * inv_c64;
+            let mean_pd = _mm512_set1_pd(mean);
+            let var = _mm512_reduce_add_pd(_mm512_add_pd(
+                var_ps512_to_pd512(x0, mean_pd),
+                var_ps512_to_pd512(x1, mean_pd),
+            )) * inv_c64;
+            let vm = _mm512_set1_ps(mean as f32);
+            let vi = _mm512_set1_ps((1.0_f64 / (var + eps64).sqrt()) as f32);
+
+            let y0 = _mm512_add_ps(_mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, vm), vi), w0, b0), _mm512_loadu_ps(r_row));
+            let y1 = _mm512_add_ps(_mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, vm), vi), w1, b1), _mm512_loadu_ps(r_row.add(16)));
+
+            _mm512_storeu_ps(row, silu_ps_512(y0));
+            _mm512_storeu_ps(row.add(16), silu_ps_512(y1));
+        }
+    }
+
+    #[allow(dead_code)]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn group_stats_lc(
         num_groups: usize,
@@ -1980,6 +2657,7 @@ mod avx512 {
         }
     }
 
+    #[allow(dead_code)]
     #[target_feature(enable = "avx512f,fma")]
     pub unsafe fn group_norm_lc_silu(
         num_groups: usize,
@@ -2031,7 +2709,7 @@ mod avx512 {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
     pub unsafe fn group_norm_lc_add_silu(
         num_groups: usize,
@@ -2083,6 +2761,146 @@ mod avx512 {
                 let r = _mm512_loadu_ps(r_row.add(off));
                 let y = _mm512_add_ps(_mm512_fmadd_ps(_mm512_sub_ps(x, vm[c]), vs[c], vb[c]), r);
                 _mm512_storeu_ps(row.add(off), silu_ps_512(y));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::layers::NORM_EPS;
+
+    #[test]
+    fn transpose_cxl_to_lxc_supports_16_and_24() {
+        for &in_c in &[16usize, 24usize] {
+            for &len in &[0usize, 1, 7, 137] {
+                let src: Vec<f32> = (0..in_c * len).map(|i| (i as f32) * 0.25 - 3.0).collect();
+                let mut dst = vec![0.0_f32; in_c * len];
+                transpose_cxl_to_lxc(in_c, &src, len, &mut dst);
+                for c in 0..in_c {
+                    for t in 0..len {
+                        assert_eq!(dst[t * in_c + c], src[c * len + t]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layer_norm_lc_simd_matches_scalar_within_1e_5() {
+        for &c in &[16usize, 32usize, 64usize] {
+            for &len in &[0usize, 1, 7, 259, 513] {
+                let w: Vec<f32> = (0..c).map(|i| 0.75 + (i as f32) * 0.013).collect();
+                let b: Vec<f32> = (0..c).map(|i| -0.3 + (i as f32) * 0.007).collect();
+                let input: Vec<f32> = (0..c * len)
+                    .map(|i| ((i as f32) * 0.037).sin() * 3.0 + ((i / c) as f32) * 0.15)
+                    .collect();
+                let res: Vec<f32> = (0..c * len)
+                    .map(|i| ((i as f32) * 0.023).cos() * 1.4 - 0.2)
+                    .collect();
+
+                let mut ref_silu = input.clone();
+                scalar_lc::layer_norm_lc_silu(c, NORM_EPS, &w, &b, &mut ref_silu, len);
+
+                let mut ref_add = input.clone();
+                scalar_lc::layer_norm_lc_add_silu(c, NORM_EPS, &w, &b, &mut ref_add, &res, len);
+
+                // Dispatched public entrypoints
+                let mut got_silu = input.clone();
+                layer_norm_lc_silu(c, NORM_EPS, &w, &b, &mut got_silu, len);
+                let max_d = got_silu
+                    .iter()
+                    .zip(ref_silu.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_d < 1e-5,
+                    "layer_norm_lc_silu C={c} len={len} max_diff={max_d}"
+                );
+
+                let mut got_add = input.clone();
+                layer_norm_lc_add_silu(c, NORM_EPS, &w, &b, &mut got_add, &res, len);
+                let max_da = got_add
+                    .iter()
+                    .zip(ref_add.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_da < 1e-5,
+                    "layer_norm_lc_add_silu C={c} len={len} max_diff={max_da}"
+                );
+
+                // Explicitly test AVX2 backend when supported (even on AVX-512 hosts!)
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2_fma() {
+                    let mut avx2_silu = input.clone();
+                    let mut avx2_add = input.clone();
+                    unsafe {
+                        avx2::layer_norm_lc_silu(c, NORM_EPS, &w, &b, &mut avx2_silu, len);
+                        avx2::layer_norm_lc_add_silu(
+                            c,
+                            NORM_EPS,
+                            &w,
+                            &b,
+                            &mut avx2_add,
+                            &res,
+                            len,
+                        );
+                    }
+                    let d2 = avx2_silu
+                        .iter()
+                        .zip(ref_silu.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0_f32, f32::max);
+                    let d2a = avx2_add
+                        .iter()
+                        .zip(ref_add.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(d2 < 1e-5, "avx2 layer_norm_lc_silu C={c} len={len} diff={d2}");
+                    assert!(
+                        d2a < 1e-5,
+                        "avx2 layer_norm_lc_add_silu C={c} len={len} diff={d2a}"
+                    );
+                }
+
+                // Explicitly test AVX-512 backend when supported
+                #[cfg(target_arch = "x86_64")]
+                if has_avx512f_fma() && (c == 32 || c == 64) {
+                    let mut avx512_silu = input.clone();
+                    let mut avx512_add = input.clone();
+                    unsafe {
+                        avx512::layer_norm_lc_silu(c, NORM_EPS, &w, &b, &mut avx512_silu, len);
+                        avx512::layer_norm_lc_add_silu(
+                            c,
+                            NORM_EPS,
+                            &w,
+                            &b,
+                            &mut avx512_add,
+                            &res,
+                            len,
+                        );
+                    }
+                    let d5 = avx512_silu
+                        .iter()
+                        .zip(ref_silu.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0_f32, f32::max);
+                    let d5a = avx512_add
+                        .iter()
+                        .zip(ref_add.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        d5 < 1e-5,
+                        "avx512 layer_norm_lc_silu C={c} len={len} diff={d5}"
+                    );
+                    assert!(
+                        d5a < 1e-5,
+                        "avx512 layer_norm_lc_add_silu C={c} len={len} diff={d5a}"
+                    );
+                }
             }
         }
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyTorch training script for BoundaryNet (coarse 10bp + fine 1bp).
+"""PyTorch training script for BoundaryNet v5 (24-ch coarse 10bp + fine 1bp with FiLM).
 
 Strict anti-leakage: trains strictly on TRAIN_CHROMS and early-stops strictly on VAL_CHROMS (chr8, chr12).
 Emits newline-delimited flushed logs (flush=True) after step 1, every 30s, and every epoch.
@@ -8,7 +8,6 @@ Emits newline-delimited flushed logs (flush=True) after step 1, every 30s, and e
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 import time
 from pathlib import Path
@@ -23,7 +22,13 @@ from torch.utils.data import DataLoader, Dataset
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from training.features import TRAIN_CHROMS, VAL_CHROMS, assert_not_test_chrom
+from training.features import (
+    FINE_WINDOW_LEN,
+    NUM_BOUNDARY_CHANNELS,
+    TRAIN_CHROMS,
+    VAL_CHROMS,
+    assert_not_test_chrom,
+)
 from training.models import BoundaryNet
 from training.weight_io import load_cflw_fp16
 
@@ -72,7 +77,7 @@ class BoundaryCoarseDataset(Dataset):
             self.state_mask_arr = np.concatenate(self.state_mask, axis=0)
             self.has_nasc_arr = np.concatenate(self.has_nasc, axis=0)
         else:
-            self.x_arr = np.zeros((0, 16, 512), dtype=np.float32)
+            self.x_arr = np.zeros((0, NUM_BOUNDARY_CHANNELS, 512), dtype=np.float32)
             self.tss_arr = np.zeros((0, 512), dtype=np.float32)
             self.tes_arr = np.zeros((0, 512), dtype=np.float32)
             self.ttz_arr = np.zeros((0, 512), dtype=np.float32)
@@ -99,31 +104,55 @@ class BoundaryCoarseDataset(Dataset):
 
 class BoundaryFineDataset(Dataset):
     def __init__(self, shard_paths: Sequence[Path], split: str) -> None:
-        xs, tss_l, tes_l, spl_l = [], [], [], []
+        xs: List[np.ndarray] = []
+        tss_l: List[np.ndarray] = []
+        tes_l: List[np.ndarray] = []
+        spl_l: List[np.ndarray] = []
+        pidx_l: List[np.ndarray] = []
+        cbin_l: List[np.ndarray] = []
+
         allowed = TRAIN_CHROMS if split == "train" else VAL_CHROMS
+        coarse_offset = 0
         for p in shard_paths:
             with np.load(p, allow_pickle=False) as d:
-                if "fine_x" not in d:
-                    continue
-                for ch in d["fine_chroms"]:
-                    nc = assert_not_test_chrom(str(ch), f"train_boundary_fine:{split}:{p.name}")
-                    if nc not in allowed:
-                        raise AssertionError(f"Chrom {nc} not allowed in {split} shard {p.name}")
-                xs.append(d["fine_x"].astype(np.float32))
-                tss_l.append(d["fine_tss"].astype(np.float32))
-                tes_l.append(d["fine_tes"].astype(np.float32))
-                spl_l.append(d["fine_split"].astype(np.float32))
+                n_coarse_in_shard = int(d["coarse_x"].shape[0]) if "coarse_x" in d else 0
+                if "fine_x" in d:
+                    for ch in d["fine_chroms"]:
+                        nc = assert_not_test_chrom(str(ch), f"train_boundary_fine:{split}:{p.name}")
+                        if nc not in allowed:
+                            raise AssertionError(f"Chrom {nc} not allowed in {split} shard {p.name}")
+                    fx = d["fine_x"].astype(np.float32)
+                    n_f = int(fx.shape[0])
+                    xs.append(fx)
+                    tss_l.append(d["fine_tss"].astype(np.float32))
+                    tes_l.append(d["fine_tes"].astype(np.float32))
+                    spl_l.append(d["fine_split"].astype(np.float32))
+                    if "fine_parent_coarse_idx" in d:
+                        raw_pidx = d["fine_parent_coarse_idx"].astype(np.int32)
+                        shifted = np.where(raw_pidx >= 0, raw_pidx + coarse_offset, -1).astype(np.int32)
+                        pidx_l.append(shifted)
+                    else:
+                        pidx_l.append(np.full((n_f,), -1, dtype=np.int32))
+                    if "fine_center_bin" in d:
+                        cbin_l.append(d["fine_center_bin"].astype(np.int32))
+                    else:
+                        cbin_l.append(np.zeros((n_f,), dtype=np.int32))
+                coarse_offset += n_coarse_in_shard
 
         if xs:
             self.x_arr = np.concatenate(xs, axis=0)
             self.tss_arr = np.concatenate(tss_l, axis=0)
             self.tes_arr = np.concatenate(tes_l, axis=0)
             self.split_arr = np.concatenate(spl_l, axis=0)
+            self.parent_coarse_idx_arr = np.concatenate(pidx_l, axis=0)
+            self.center_bin_arr = np.concatenate(cbin_l, axis=0)
         else:
-            self.x_arr = np.zeros((0, 16, 513), dtype=np.float32)
-            self.tss_arr = np.zeros((0, 513), dtype=np.float32)
-            self.tes_arr = np.zeros((0, 513), dtype=np.float32)
-            self.split_arr = np.zeros((0, 513), dtype=np.float32)
+            self.x_arr = np.zeros((0, NUM_BOUNDARY_CHANNELS, FINE_WINDOW_LEN), dtype=np.float32)
+            self.tss_arr = np.zeros((0, FINE_WINDOW_LEN), dtype=np.float32)
+            self.tes_arr = np.zeros((0, FINE_WINDOW_LEN), dtype=np.float32)
+            self.split_arr = np.zeros((0, FINE_WINDOW_LEN), dtype=np.float32)
+            self.parent_coarse_idx_arr = np.zeros((0,), dtype=np.int32)
+            self.center_bin_arr = np.zeros((0,), dtype=np.int32)
 
     def __len__(self) -> int:
         return int(self.x_arr.shape[0])
@@ -134,14 +163,61 @@ class BoundaryFineDataset(Dataset):
             torch.from_numpy(self.tss_arr[idx]),
             torch.from_numpy(self.tes_arr[idx]),
             torch.from_numpy(self.split_arr[idx]),
+            torch.tensor(int(self.parent_coarse_idx_arr[idx]), dtype=torch.int64),
+            torch.tensor(int(self.center_bin_arr[idx]), dtype=torch.int64),
         )
+
+
+def extract_live_coarse_ctx(
+    model: BoundaryNet,
+    coarse_x_arr: Optional[np.ndarray],
+    parent_idx: torch.Tensor,
+    center_bin: torch.Tensor,
+    device: torch.device,
+    *,
+    non_blocking: bool = False,
+) -> torch.Tensor:
+    """Compute live `[B, 64]` coarse FiLM context vectors from parent coarse windows.
+
+    Deduplicates unique parent coarse indices per batch via `torch.unique` and preserves
+    end-to-end autograd flow into `model.coarse` and `model.fine.ctx_proj` during training.
+    Falls back to zeros for standalone fine windows (`parent_idx < 0`).
+    """
+    bsz = int(parent_idx.shape[0])
+    if coarse_x_arr is None or int(coarse_x_arr.shape[0]) == 0 or bsz == 0:
+        return torch.zeros((bsz, 64), dtype=torch.float32, device=device)
+
+    n_coarse = int(coarse_x_arr.shape[0])
+    pidx_cpu = parent_idx.detach().cpu()
+    cbin_cpu = center_bin.detach().cpu()
+    valid_mask_cpu = (pidx_cpu >= 0) & (pidx_cpu < n_coarse)
+    if not bool(valid_mask_cpu.any().item()):
+        return torch.zeros((bsz, 64), dtype=torch.float32, device=device)
+
+    valid_pidx = pidx_cpu[valid_mask_cpu]
+    valid_cbin = cbin_cpu[valid_mask_cpu]
+    uniq_pidx, inv_idx = torch.unique(valid_pidx, return_inverse=True)
+
+    parent_cx = torch.from_numpy(coarse_x_arr[uniq_pidx.numpy()]).to(
+        device, non_blocking=non_blocking
+    )
+    _, _, _, _, _, parent_fused = model.forward_coarse_with_fused(parent_cx)
+
+    c_len = int(parent_fused.shape[2])
+    inv_dev = inv_idx.to(device, non_blocking=non_blocking)
+    cbin_dev = valid_cbin.clamp(0, max(0, c_len - 1)).to(device, non_blocking=non_blocking)
+    valid_ctx = parent_fused[inv_dev, :, cbin_dev]
+
+    ctx = parent_fused.new_zeros((bsz, int(parent_fused.shape[1])))
+    ctx[valid_mask_cpu.to(device, non_blocking=non_blocking)] = valid_ctx
+    return ctx
 
 
 def focal_bce_with_logits(
     logits: torch.Tensor,
     targets: torch.Tensor,
     *,
-    gamma: float = 0.0,
+    gamma: float = 1.5,
     pos_weight: float = 6.0,
 ) -> torch.Tensor:
     bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
@@ -176,7 +252,6 @@ def soft_dice_loss(logits: torch.Tensor, targets: torch.Tensor, eps: float = 1e-
     inter = (probs * targets).sum(dim=-1)
     denom = probs.sum(dim=-1) + targets.sum(dim=-1)
     dice = (2.0 * inter + eps) / (denom + eps)
-    # Only penalize windows with positive peaks or high false positive mass
     return (1.0 - dice).mean()
 
 
@@ -184,7 +259,7 @@ def peak_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
     pos_weight: float = 6.0,
-    gamma: float = 0.0,
+    gamma: float = 1.5,
 ) -> torch.Tensor:
     return focal_bce_with_logits(
         logits, targets, gamma=gamma, pos_weight=pos_weight
@@ -214,6 +289,100 @@ def logit_bound_reg(*logits: torch.Tensor, bound: float = 9.0, weight: float = 0
     return weight * reg
 
 
+def extract_nms_peaks_1d(
+    scores: np.ndarray,
+    *,
+    min_score: float,
+    nms_radius: int,
+) -> List[Tuple[int, float]]:
+    """Extract local-maximum (including flat-plateau midpoint) peaks >= `min_score`
+    followed by greedy descending-score NMS suppressing `|pos - kp| <= nms_radius`.
+
+    Returns `[(pos, score), ...]` sorted by descending score, then ascending position.
+    """
+    arr = np.asarray(scores, dtype=np.float64)
+    n = int(arr.shape[0])
+    if n == 0:
+        return []
+    cands: List[Tuple[int, float]] = []
+    i = 0
+    while i < n:
+        v = float(arr[i])
+        if v < min_score:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and float(arr[j + 1]) == v:
+            j += 1
+        left_ok = (i == 0) or (float(arr[i - 1]) < v)
+        right_ok = (j == n - 1) or (float(arr[j + 1]) < v)
+        if left_ok and right_ok and not (i == 0 and j == n - 1 and n > 1):
+            cands.append(((i + j) // 2, v))
+        i = j + 1
+    if not cands:
+        return []
+    cands.sort(key=lambda item: (-item[1], item[0]))
+    kept: List[Tuple[int, float]] = []
+    rad = max(0, int(nms_radius))
+    for pos, val in cands:
+        if all(abs(pos - kp) > rad for kp, _ in kept):
+            kept.append((pos, val))
+    return kept
+
+
+def match_peaks_1to1(
+    pred_peaks: Sequence[Tuple[int, float]],
+    gold_positions: Sequence[int],
+    match_tol: int,
+) -> Tuple[int, int, int]:
+    """1-to-1 greedy peak matching within `|pred - gold| <= match_tol`. Returns `(tp, fp, fn)`."""
+    n_pred = len(pred_peaks)
+    n_gold = len(gold_positions)
+    if n_pred == 0 or n_gold == 0:
+        return 0, n_pred, n_gold
+    pairs: List[Tuple[int, float, int, int]] = []
+    for pi, (p_pos, p_score) in enumerate(pred_peaks):
+        for gi, g_pos in enumerate(gold_positions):
+            dist = abs(p_pos - g_pos)
+            if dist <= match_tol:
+                pairs.append((dist, -p_score, pi, gi))
+    if not pairs:
+        return 0, n_pred, n_gold
+    pairs.sort()
+    used_p = [False] * n_pred
+    used_g = [False] * n_gold
+    tp = 0
+    for _dist, _neg_s, pi, gi in pairs:
+        if not used_p[pi] and not used_g[gi]:
+            used_p[pi] = True
+            used_g[gi] = True
+            tp += 1
+    return tp, n_pred - tp, n_gold - tp
+
+
+def compute_tolerance_peak_counts(
+    logits: np.ndarray,
+    targets: np.ndarray,
+    *,
+    nms_radius: int,
+    match_tol: int,
+    logit_thresh: float = 0.0,
+) -> Tuple[int, int, int]:
+    """Accumulate tolerance-aware NMS peak `(tp, fp, fn)` over a `[B, L]` batch."""
+    tp = fp = fn = 0
+    for b in range(int(logits.shape[0])):
+        gold_pks = [
+            pos
+            for pos, _ in extract_nms_peaks_1d(targets[b], min_score=0.5, nms_radius=nms_radius)
+        ]
+        pred_pks = extract_nms_peaks_1d(logits[b], min_score=logit_thresh, nms_radius=nms_radius)
+        a, b_fp, c_fn = match_peaks_1to1(pred_pks, gold_pks, match_tol=match_tol)
+        tp += a
+        fp += b_fp
+        fn += c_fn
+    return tp, fp, fn
+
+
 def compute_binary_f1(logits: torch.Tensor, targets: torch.Tensor, thresh: float = 0.5) -> Tuple[int, int, int]:
     probs = torch.sigmoid(logits)
     pred = probs >= thresh
@@ -233,9 +402,12 @@ def evaluate_boundary(
     model.eval()
     total_loss = 0.0
     n_batches = 0
-    tp = fp = fn = 0
+    tp_c = fp_c = fn_c = 0
+    tp_f = fp_f = fn_f = 0
     state_correct = 0
     state_total = 0
+
+    coarse_x_arr = getattr(coarse_loader.dataset, "x_arr", None)
 
     with torch.no_grad():
         for bx, btss, btes, bttz, bspl, bstate, bnasc, bstate_mask in coarse_loader:
@@ -260,10 +432,12 @@ def evaluate_boundary(
             n_batches += 1
 
             for l, t in ((ltss, btss), (ltes, btes), (lspl, bspl)):
-                a, b, c = compute_binary_f1(l, t)
-                tp += a
-                fp += b
-                fn += c
+                a, b, c = compute_tolerance_peak_counts(
+                    l.cpu().numpy(), t.cpu().numpy(), nms_radius=2, match_tol=2
+                )
+                tp_c += a
+                fp_c += b
+                fn_c += c
 
             pred_st = lstate.argmax(dim=1)
             nasc_idx = (bnasc[:, None] > 0.5) & (bstate_mask > 0.5)
@@ -274,12 +448,20 @@ def evaluate_boundary(
         fine_loss = 0.0
         n_fine = 0
         if fine_loader is not None and len(fine_loader) > 0:
-            for fx, ftss, ftes, fspl in fine_loader:
+            for batch in fine_loader:
+                fx, ftss, ftes, fspl = batch[0], batch[1], batch[2], batch[3]
+                if len(batch) >= 6:
+                    fpidx, fcbin = batch[4], batch[5]
+                    c_ctx = extract_live_coarse_ctx(
+                        model, coarse_x_arr, fpidx, fcbin, device
+                    )
+                else:
+                    c_ctx = None
                 fx = fx.to(device)
                 ftss = ftss.to(device)
                 ftes = ftes.to(device)
                 fspl = fspl.to(device)
-                fltss, fltes, flspl = model.forward_fine(fx)
+                fltss, fltes, flspl = model.forward_fine(fx, coarse_ctx=c_ctx)
                 fl = (
                     peak_loss(fltss, ftss, pos_weight=6.0)
                     + peak_loss(fltes, ftes, pos_weight=6.0)
@@ -288,21 +470,31 @@ def evaluate_boundary(
                 fine_loss += float(fl.item())
                 n_fine += 1
 
+                for l, t in ((fltss, ftss), (fltes, ftes), (flspl, fspl)):
+                    a, b, c = compute_tolerance_peak_counts(
+                        l.cpu().numpy(), t.cpu().numpy(), nms_radius=25, match_tol=15
+                    )
+                    tp_f += a
+                    fp_f += b
+                    fn_f += c
+
     mean_coarse = total_loss / max(1, n_batches)
     mean_fine = fine_loss / max(1, n_fine)
-    f1 = (2.0 * tp) / max(1, 2 * tp + fp + fn)
+    coarse_f1 = (2.0 * tp_c) / max(1, 2 * tp_c + fp_c + fn_c)
+    fine_f1 = (2.0 * tp_f) / max(1, 2 * tp_f + fp_f + fn_f)
     st_acc = state_correct / max(1, state_total)
     return {
         "val_loss": mean_coarse + 0.5 * mean_fine,
         "val_coarse_loss": mean_coarse,
         "val_fine_loss": mean_fine,
-        "val_peak_f1": f1,
+        "val_peak_f1": coarse_f1,
+        "val_fine_peak_f1": fine_f1,
         "val_state_acc": st_acc,
     }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Train BoundaryNet on prepared shards (AMP + Val chr8,12 early stopping).")
+    parser = argparse.ArgumentParser(description="Train BoundaryNet v5 on prepared shards (AMP + Val chr8,12 early stopping).")
     parser.add_argument("--shard-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=20)
@@ -422,15 +614,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 if fine_iter is not None:
                     try:
-                        fx, ftss, ftes, fspl = next(fine_iter)
+                        fx, ftss, ftes, fspl, fpidx, fcbin = next(fine_iter)
                     except StopIteration:
                         fine_iter = iter(train_f_loader)
-                        fx, ftss, ftes, fspl = next(fine_iter)
+                        fx, ftss, ftes, fspl, fpidx, fcbin = next(fine_iter)
                     fx = fx.to(device, non_blocking=pin)
                     ftss = ftss.to(device, non_blocking=pin)
                     ftes = ftes.to(device, non_blocking=pin)
                     fspl = fspl.to(device, non_blocking=pin)
-                    fltss, fltes, flspl = model.forward_fine(fx)
+                    c_ctx = extract_live_coarse_ctx(
+                        model,
+                        train_coarse.x_arr,
+                        fpidx,
+                        fcbin,
+                        device,
+                        non_blocking=pin,
+                    )
+                    fltss, fltes, flspl = model.forward_fine(fx, coarse_ctx=c_ctx)
                     loss_f = (
                         peak_loss(fltss, ftss, pos_weight=6.0)
                         + peak_loss(fltes, ftes, pos_weight=6.0)
@@ -462,7 +662,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         now = time.monotonic()
         print(
             f"[train_boundary] epoch={epoch}/{args.epochs} train_loss={ep_loss/max(1,steps):.4f} "
-            f"val_loss={val_loss:.4f} val_f1={metrics['val_peak_f1']:.4f} "
+            f"val_loss={val_loss:.4f} val_tol_f1={metrics['val_peak_f1']:.4f} "
+            f"val_fine_tol_f1={metrics['val_fine_peak_f1']:.4f} "
             f"val_state_acc={metrics['val_state_acc']:.4f} elapsed={now - t0:.1f}s",
             flush=True,
         )

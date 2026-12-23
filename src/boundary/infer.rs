@@ -8,7 +8,7 @@ use crate::boundary::priors::{
     FastaPriors, TOTAL_RNA_PRE_MRNA_MIN, TTZ_CLEAVAGE_SUPPORT_DIST_BP, TTZ_MIN_DROPOFF,
 };
 use crate::io::FastaStore;
-use crate::nn::BoundaryNet;
+use crate::nn::{BoundaryNet, BOUNDARY_COARSE_CHANNELS};
 use crate::types::{
     BoundaryOutput, BoundaryStrandPreds, CohortCalibration, Strand, TileGroup,
     BOUNDARY_PEAK_THRESHOLD, COARSE_BIN_SIZE, FINE_HALF_WINDOW, FINE_WINDOW_LEN,
@@ -16,7 +16,7 @@ use crate::types::{
 use std::collections::BTreeSet;
 
 const COARSE_CHUNK_BINS: usize = 1024;
-const COARSE_CHUNK_OVERLAP: usize = 128;
+const COARSE_CHUNK_OVERLAP: usize = 256;
 const FINE_COVER_HALF_BINS: usize = 20; // ±200 bp, leaving 56 bp margin inside ±256 bp window
 const FINE_COARSE_LOCAL_MAX_MIN_PROB: f32 = 0.25;
 const FINE_COARSE_HIGH_PROB: f32 = 0.40;
@@ -254,7 +254,17 @@ pub fn predict_strand_boundaries(
                                     FINE_WINDOW_LEN,
                                 );
                             }
-                            let mut fine_out = net.forward_fine(&fine_feats);
+                            let b_genomic = (((center_pos.saturating_sub(chunk_s))
+                                / COARSE_BIN_SIZE) as usize)
+                                .min(chunk_len.saturating_sub(1));
+                            let b_canon = if strand == Strand::Minus {
+                                chunk_len - 1 - b_genomic
+                            } else {
+                                b_genomic
+                            };
+                            let ctx = &coarse_out.fused_lc[b_canon * BOUNDARY_COARSE_CHANNELS
+                                ..(b_canon + 1) * BOUNDARY_COARSE_CHANNELS];
+                            let mut fine_out = net.forward_fine(&fine_feats, Some(ctx));
                             if strand == Strand::Minus {
                                 fine_out.tss_probs.reverse();
                                 fine_out.tes_probs.reverse();
@@ -793,7 +803,8 @@ mod tests {
         let mut chrom_reg = ChromRegistry::new();
         let chr1 = chrom_reg.get_or_insert("chr1", 20_000);
         let fasta = FastaStore::open_with_registry(&fa_path, &chrom_reg).unwrap();
-        let net = load_embedded_boundary_net().unwrap();
+        let net = load_embedded_boundary_net()
+            .unwrap_or_else(|_| crate::nn::boundary_net::synthetic_v5_boundary_net());
 
         let mut store = SketchStore::new(1, 0).unwrap();
         store.register_chrom_lengths(&chrom_reg);
