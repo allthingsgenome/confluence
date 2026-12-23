@@ -555,20 +555,20 @@ def calibrate_boundary_biases_val(
 
     stats: Dict[str, Dict[str, float]] = {}
     if c_tss_l:
-        for name, head, ls, ts, min_p in (
-            ("coarse.head_tss", bnet.coarse.head_tss, c_tss_l, c_tss_t, 0.45),
-            ("coarse.head_tes", bnet.coarse.head_tes, c_tes_l, c_tes_t, 0.45),
-            ("coarse.head_ttz", bnet.coarse.head_ttz, c_ttz_l, c_ttz_t, 0.45),
-            ("coarse.head_split", bnet.coarse.head_split, c_spl_l, c_spl_t, 0.50),
+        for name, head, ls, ts, min_p, min_r, h_bound in (
+            ("coarse.head_tss", bnet.coarse.head_tss, c_tss_l, c_tss_t, 0.45, 0.52, 0.35),
+            ("coarse.head_tes", bnet.coarse.head_tes, c_tes_l, c_tes_t, 0.45, 0.30, 0.50),
+            ("coarse.head_ttz", bnet.coarse.head_ttz, c_ttz_l, c_ttz_t, 0.45, 0.25, 0.50),
+            ("coarse.head_split", bnet.coarse.head_split, c_spl_l, c_spl_t, 0.50, 0.78, 0.35),
         ):
             res = _fit_tolerance_peak_head_bias_val(
                 np.concatenate(ls, axis=0),
                 np.concatenate(ts, axis=0),
                 nms_radius=2,
                 match_tol=2,
-                bound=0.8,
+                bound=h_bound,
                 min_precision=min_p,
-                min_recall=0.30,
+                min_recall=min_r,
             )
             with torch.no_grad():
                 head.bias[0] += float(res["delta_b"])
@@ -594,11 +594,11 @@ def calibrate_boundary_biases_val(
                 f_tss_t.append(ftss.numpy())
                 f_tes_t.append(ftes.numpy())
                 f_spl_t.append(fspl.numpy())
-        for idx, (name, ls, ts, min_p) in enumerate(
+        for idx, (name, ls, ts, min_p, min_r, f_bound) in enumerate(
             (
-                ("fine.head[tss]", f_tss_l, f_tss_t, 0.45),
-                ("fine.head[tes]", f_tes_l, f_tes_t, 0.45),
-                ("fine.head[split]", f_spl_l, f_spl_t, 0.50),
+                ("fine.head[tss]", f_tss_l, f_tss_t, 0.45, 0.35, 0.60),
+                ("fine.head[tes]", f_tes_l, f_tes_t, 0.45, 0.35, 0.60),
+                ("fine.head[split]", f_spl_l, f_spl_t, 0.50, 0.78, 0.35),
             )
         ):
             res = _fit_tolerance_peak_head_bias_val(
@@ -606,9 +606,9 @@ def calibrate_boundary_biases_val(
                 np.concatenate(ts, axis=0),
                 nms_radius=25,
                 match_tol=15,
-                bound=0.6,
+                bound=f_bound,
                 min_precision=min_p,
-                min_recall=0.35,
+                min_recall=min_r,
             )
             with torch.no_grad():
                 bnet.fine.head.bias[idx] += float(res["delta_b"])

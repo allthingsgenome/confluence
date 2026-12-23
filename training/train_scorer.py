@@ -37,7 +37,7 @@ from training.features import (
     assert_not_test_chrom,
     compute_locus_pair_relations,
 )
-from training.models import MIN_TEMPERATURE, PathScorerNet
+from training.models import MIN_TEMPERATURE, PathScorerNet, SCORER_D_MODEL
 
 
 class ScorerShardDataset(Dataset):
@@ -442,59 +442,114 @@ def augment_multi_exon_batch(
     *,
     hetero_drop_prob: float = 0.20,
     single_sample_prob: float = 0.15,
+    lr_sparse_drop_prob: float = 0.50,
+    lr_locus_drop_prob: float = 0.25,
+    lr_null_flag_prob: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Multi-exon sample-dropout augmentation (Spec §3.4) on multi-sample multi-exon candidates (`g[20] >= 0.5`, `k >= 2`):
+    """Multi-exon sample-dropout & sparse long-read dropout augmentation (Spec §3.4):
 
-    1. 1-of-N heterogeneous tissue dropout (`hetero_drop_prob`, default 20%):
+    1. 1-of-N heterogeneous tissue dropout (`hetero_drop_prob`, default 20%) on multi-sample ME (`g[20] >= 0.5`, `k >= 2`):
        `g[1] = 0.0`, `g[2] = U(0.08, 0.25)`, `tok[11] = U(0.08, 0.25)` where `tok[6] > 0.5`.
-    2. N=1 single-sample simulation (`single_sample_prob`, default 15%):
+    2. N=1 single-sample simulation (`single_sample_prob`, default 15%) on multi-sample ME:
        `g[1] = 0.0`, `g[2] = 1.0`, `g[5] = 1.0`, `g[20] = 0.0`, `tok[11] = 1.0` where `tok[6] > 0.5`.
+    3. Sparse long-read dropout on LR cohorts (`g[33] >= 0.5`):
+       - With prob `lr_locus_drop_prob` (default 25%) per locus: zero `g[32]` across all valid candidates in the locus, keeping `g[33] = 1.0`.
+       - With prob `lr_sparse_drop_prob` (default 50%) per remaining candidate with `g[32] > 0`: zero `g[32]`, keeping `g[33] = 1.0`.
+    4. Optional null long-read flag on non-LR loci (`lr_null_flag_prob`):
+       - With prob `lr_null_flag_prob` per non-LR locus (where `g[32] == 0`): set `g[33] = 1.0` across all valid candidates in the locus,
+         preventing any shortcut penalty for `(has_long_reads=1, lr_support=0)`.
     """
-    if hetero_drop_prob <= 0.0 and single_sample_prob <= 0.0:
-        return tok, gf
-    if gf.shape[-1] <= 20 or tok.shape[-1] <= 11:
-        return tok, gf
-
-    eligible = lmask & (tmask.sum(dim=-1) >= 2) & (sw > 0.0) & (gf[..., 20] >= 0.5)
-    if not eligible.any():
-        return tok, gf
-
+    tok_aug = tok
+    gf_aug = gf
     device = gf.device
     dtype = gf.dtype
-    shape = eligible.shape
-    u = torch.rand(shape, device=device)
-    p_het = max(0.0, float(hetero_drop_prob))
-    p_one = max(0.0, float(single_sample_prob))
 
-    drop_hetero = eligible & (u < p_het)
-    drop_single = eligible & (u >= p_het) & (u < p_het + p_one)
-    if not (drop_hetero.any() or drop_single.any()):
-        return tok, gf
+    # Parts 1 & 2: Multi-exon sample dropout (1-of-N hetero and N=1 single-sample)
+    if (hetero_drop_prob > 0.0 or single_sample_prob > 0.0) and gf.shape[-1] > 20 and tok.shape[-1] > 11:
+        eligible = lmask & (tmask.sum(dim=-1) >= 2) & (sw > 0.0) & (gf[..., 20] >= 0.5)
+        if eligible.any():
+            shape = eligible.shape
+            u = torch.rand(shape, device=device)
+            p_het = max(0.0, float(hetero_drop_prob))
+            p_one = max(0.0, float(single_sample_prob))
 
-    tok_aug = tok.clone()
-    gf_aug = gf.clone()
-    has_next = tmask & (tok_aug[..., 6] > 0.5)
+            drop_hetero = eligible & (u < p_het)
+            drop_single = eligible & (u >= p_het) & (u < p_het + p_one)
+            if drop_hetero.any() or drop_single.any():
+                tok_aug = tok.clone()
+                gf_aug = gf.clone()
+                has_next = tmask & (tok_aug[..., 6] > 0.5)
 
-    if drop_hetero.any():
-        frac = 0.08 + 0.17 * torch.rand(shape, device=device, dtype=dtype)
-        gf_aug[..., 1] = torch.where(drop_hetero, torch.zeros_like(gf_aug[..., 1]), gf_aug[..., 1])
-        gf_aug[..., 2] = torch.where(drop_hetero, frac, gf_aug[..., 2])
-        j_mask_h = drop_hetero.unsqueeze(-1) & has_next
-        tok_aug[..., 11] = torch.where(
-            j_mask_h, frac.unsqueeze(-1).expand_as(tok_aug[..., 11]), tok_aug[..., 11]
-        )
+                if drop_hetero.any():
+                    frac = 0.08 + 0.17 * torch.rand(shape, device=device, dtype=dtype)
+                    gf_aug[..., 1] = torch.where(
+                        drop_hetero, torch.zeros_like(gf_aug[..., 1]), gf_aug[..., 1]
+                    )
+                    gf_aug[..., 2] = torch.where(drop_hetero, frac, gf_aug[..., 2])
+                    j_mask_h = drop_hetero.unsqueeze(-1) & has_next
+                    tok_aug[..., 11] = torch.where(
+                        j_mask_h, frac.unsqueeze(-1).expand_as(tok_aug[..., 11]), tok_aug[..., 11]
+                    )
 
-    if drop_single.any():
-        zeros = torch.zeros_like(gf_aug[..., 1])
-        ones = torch.ones_like(gf_aug[..., 2])
-        gf_aug[..., 1] = torch.where(drop_single, zeros, gf_aug[..., 1])
-        gf_aug[..., 2] = torch.where(drop_single, ones, gf_aug[..., 2])
-        gf_aug[..., 5] = torch.where(drop_single, ones, gf_aug[..., 5])
-        gf_aug[..., 20] = torch.where(drop_single, zeros, gf_aug[..., 20])
-        j_mask_s = drop_single.unsqueeze(-1) & has_next
-        tok_aug[..., 11] = torch.where(
-            j_mask_s, torch.ones_like(tok_aug[..., 11]), tok_aug[..., 11]
-        )
+                if drop_single.any():
+                    zeros = torch.zeros_like(gf_aug[..., 1])
+                    ones = torch.ones_like(gf_aug[..., 2])
+                    gf_aug[..., 1] = torch.where(drop_single, zeros, gf_aug[..., 1])
+                    gf_aug[..., 2] = torch.where(drop_single, ones, gf_aug[..., 2])
+                    gf_aug[..., 5] = torch.where(drop_single, ones, gf_aug[..., 5])
+                    gf_aug[..., 20] = torch.where(drop_single, zeros, gf_aug[..., 20])
+                    j_mask_s = drop_single.unsqueeze(-1) & has_next
+                    tok_aug[..., 11] = torch.where(
+                        j_mask_s, torch.ones_like(tok_aug[..., 11]), tok_aug[..., 11]
+                    )
+
+    # Parts 3 & 4: Sparse long-read dropout & null LR flag augmentation
+    p_lr_loc = max(0.0, float(lr_locus_drop_prob))
+    p_lr_cand = max(0.0, float(lr_sparse_drop_prob))
+    p_lr_null = max(0.0, float(lr_null_flag_prob))
+    if gf_aug.shape[-1] > 33 and (p_lr_loc > 0.0 or p_lr_cand > 0.0 or p_lr_null > 0.0):
+        has_lr_cand = lmask & (gf_aug[..., 33] >= 0.5)
+        has_lr_locus = has_lr_cand.any(dim=-1, keepdim=True)
+        b_shape = gf_aug.shape[:-2] + (1,)
+
+        if p_lr_loc > 0.0 and has_lr_cand.any():
+            drop_lr_locus = has_lr_cand & (torch.rand(b_shape, device=device) < p_lr_loc)
+        else:
+            drop_lr_locus = torch.zeros_like(lmask)
+
+        if p_lr_cand > 0.0 and has_lr_cand.any():
+            drop_lr_cand = (
+                has_lr_cand
+                & (~drop_lr_locus)
+                & (gf_aug[..., 32] > 0.0)
+                & (torch.rand(lmask.shape, device=device) < p_lr_cand)
+            )
+        else:
+            drop_lr_cand = torch.zeros_like(lmask)
+
+        drop_lr = drop_lr_locus | drop_lr_cand
+
+        if p_lr_null > 0.0:
+            set_null_lr = (
+                lmask
+                & (~has_lr_locus)
+                & (gf_aug[..., 32] <= 0.0)
+                & (torch.rand(b_shape, device=device) < p_lr_null)
+            )
+        else:
+            set_null_lr = torch.zeros_like(lmask)
+
+        if drop_lr.any() or set_null_lr.any():
+            if gf_aug is gf:
+                gf_aug = gf.clone()
+            if drop_lr.any():
+                gf_aug[..., 32] = torch.where(
+                    drop_lr, torch.zeros_like(gf_aug[..., 32]), gf_aug[..., 32]
+                )
+            if set_null_lr.any():
+                gf_aug[..., 33] = torch.where(
+                    set_null_lr, torch.ones_like(gf_aug[..., 33]), gf_aug[..., 33]
+                )
 
     return tok_aug, gf_aug
 
@@ -893,6 +948,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--se-bound-drop-prob", type=float, default=0.20, help="SE high-contrast p_tss/p_tes dropout prob (default: 0.20)")
     parser.add_argument("--me-hetero-drop-prob", type=float, default=0.20, help="ME 1-of-N heterogeneous tissue dropout prob (default: 0.20)")
     parser.add_argument("--me-single-sample-prob", type=float, default=0.15, help="ME N=1 single-sample simulation prob (default: 0.15)")
+    parser.add_argument("--lr-sparse-drop-prob", type=float, default=0.50, help="Per-candidate sparse long-read g[32] dropout prob on LR cohorts (default: 0.50)")
+    parser.add_argument("--lr-locus-drop-prob", type=float, default=0.25, help="Per-locus whole-locus long-read g[32] dropout prob on LR cohorts (default: 0.25)")
+    parser.add_argument("--lr-null-flag-prob", type=float, default=0.50, help="Per-locus prob to set g[33]=1 with g[32]=0 on non-LR cohorts (default: 0.50)")
+    parser.add_argument("--reset-lr-flag-weight", action="store_true", help="Zero mlp_in column for g[33] (has_long_reads) after --init-from warm-start")
     parser.add_argument("--focal-gamma", type=float, default=1.5, help="Focal gamma (default: 1.5)")
     parser.add_argument("--soft-f1-weight", type=float, default=0.5, help="Differentiable Soft-F1 loss weight (default: 0.5)")
     parser.add_argument("--rank-weight", type=float, default=0.4, help="Intra-locus ranking margin loss weight (default: 0.4)")
@@ -989,6 +1048,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             model.se_head.fc1.reset_parameters()
             model.se_head.out.reset_parameters()
             print("[train_scorer] Re-initialized se_head parameters", flush=True)
+        if args.reset_lr_flag_weight and model.global_dim > 33:
+            with torch.no_grad():
+                model.mlp_in.weight[:, SCORER_D_MODEL + 33].zero_()
+            print("[train_scorer] Reset mlp_in g[33] (has_long_reads) column to 0.0", flush=True)
 
     if args.freeze_backbone_for_se:
         if model.se_head is None:
@@ -1026,6 +1089,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"global_dim={model.global_dim} device={device} amp={use_amp}({amp_dtype if use_amp else 'fp32'}) params={n_params} "
         f"pos_weight={args.pos_weight} se_pos_weight={args.se_pos_weight} se_loss_w={args.se_loss_weight} "
         f"gamma={args.focal_gamma} soft_f1_w={args.soft_f1_weight} rank_w={args.rank_weight} "
+        f"lr_drop=(loc={args.lr_locus_drop_prob:.2f},cand={args.lr_sparse_drop_prob:.2f},null={args.lr_null_flag_prob:.2f}) "
         f"train_cands={len(train_ds)} ({len(train_ds.locus_groups)} loci) "
         f"val_cands={len(val_ds)} ({len(val_ds.locus_groups)} loci)",
         flush=True,
@@ -1086,6 +1150,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     sw,
                     hetero_drop_prob=args.me_hetero_drop_prob,
                     single_sample_prob=args.me_single_sample_prob,
+                    lr_sparse_drop_prob=args.lr_sparse_drop_prob,
+                    lr_locus_drop_prob=args.lr_locus_drop_prob,
+                    lr_null_flag_prob=args.lr_null_flag_prob,
                 )
             else:
                 tok_in = tok

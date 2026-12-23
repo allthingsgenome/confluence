@@ -1232,6 +1232,53 @@ def test_v9_exon_coords_shard_pair_rel_collation_me_augment_and_val_alpha_sweep(
     assert tok_s[0, 0, 0, 11].item() == pytest.approx(1.0)
     assert torch.allclose(gf_s[0, 2], gf_me[0, 2])  # SE untouched
 
+    # 2b. Sparse long-read dropout augmentation (whole-locus, per-candidate, and null LR flag)
+    gf_lr = torch.zeros((2, 3, PATH_GLOBAL_DIM), dtype=torch.float32)
+    gf_lr[0, :, 33] = 1.0  # locus 0: LR cohort
+    gf_lr[0, 0, 32] = 2.5
+    gf_lr[0, 1, 32] = 1.2
+    gf_lr[0, 2, 32] = 0.0
+    gf_lr[1, :, 33] = 0.0  # locus 1: non-LR cohort
+    gf_lr[1, :, 32] = 0.0
+    tok_lr = torch.zeros((2, 3, 2, PATH_TOKEN_DIM), dtype=torch.float32)
+    tmask_lr = torch.ones((2, 3, 2), dtype=torch.bool)
+    lmask_lr = torch.tensor([[True, True, True], [True, True, False]], dtype=torch.bool)
+    sw_lr = torch.ones((2, 3), dtype=torch.float32)
+
+    _, gf_loc_drop = train_scorer.augment_multi_exon_batch(
+        tok_lr,
+        tmask_lr,
+        gf_lr,
+        lmask_lr,
+        sw_lr,
+        hetero_drop_prob=0.0,
+        single_sample_prob=0.0,
+        lr_sparse_drop_prob=0.0,
+        lr_locus_drop_prob=1.0,
+        lr_null_flag_prob=0.0,
+    )
+    assert torch.all(gf_loc_drop[0, :, 32] == 0.0)
+    assert torch.all(gf_loc_drop[0, :, 33] == 1.0)
+    assert torch.all(gf_loc_drop[1, :, 33] == 0.0)
+
+    _, gf_cand_drop = train_scorer.augment_multi_exon_batch(
+        tok_lr,
+        tmask_lr,
+        gf_lr,
+        lmask_lr,
+        sw_lr,
+        hetero_drop_prob=0.0,
+        single_sample_prob=0.0,
+        lr_sparse_drop_prob=1.0,
+        lr_locus_drop_prob=0.0,
+        lr_null_flag_prob=1.0,
+    )
+    assert torch.all(gf_cand_drop[0, :, 32] == 0.0)
+    assert torch.all(gf_cand_drop[0, :, 33] == 1.0)
+    assert torch.all(gf_cand_drop[1, :2, 33] == 1.0)
+    assert gf_cand_drop[1, 2, 33].item() == pytest.approx(0.0)  # padding untouched
+    assert torch.all(gf_cand_drop[1, :, 32] == 0.0)
+
     # 3. Signed asinh g[6] monotonicity loss works with negative g[6] and pair_rel
     with torch.enable_grad():
         m_v9 = PathScorerNet(use_se_head=True, use_pair_bias=True)

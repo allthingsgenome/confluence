@@ -8,6 +8,7 @@ Emits newline-delimited flushed logs (flush=True) after step 1, every 30s, and e
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -34,7 +35,13 @@ from training.weight_io import load_cflw_fp16
 
 
 class BoundaryCoarseDataset(Dataset):
-    def __init__(self, shard_paths: Sequence[Path], split: str) -> None:
+    def __init__(
+        self,
+        shard_paths: Sequence[Path],
+        split: str,
+        *,
+        unmask_weak_nasc_thresh: float = 3.0,
+    ) -> None:
         self.x: List[np.ndarray] = []
         self.tss: List[np.ndarray] = []
         self.tes: List[np.ndarray] = []
@@ -43,8 +50,12 @@ class BoundaryCoarseDataset(Dataset):
         self.state: List[np.ndarray] = []
         self.state_mask: List[np.ndarray] = []
         self.has_nasc: List[np.ndarray] = []
+        self.restored_state0_bins: int = 0
+        self.total_nasc_state0_bins: int = 0
+        self.prev_masked_nasc_state0_bins: int = 0
 
         allowed = TRAIN_CHROMS if split == "train" else VAL_CHROMS
+        rna_x0_thresh = math.log1p(0.5)
         for p in shard_paths:
             with np.load(p, allow_pickle=False) as d:
                 if "coarse_x" not in d:
@@ -54,18 +65,41 @@ class BoundaryCoarseDataset(Dataset):
                     nc = assert_not_test_chrom(str(ch), f"train_boundary:{split}:{p.name}")
                     if nc not in allowed:
                         raise AssertionError(f"Chrom {nc} not allowed in {split} shard {p.name}")
-                self.x.append(d["coarse_x"].astype(np.float32))
+                cx = d["coarse_x"].astype(np.float32)
+                st = d["coarse_state"].astype(np.int64)
+                hn = d["coarse_has_nascent"].astype(np.float32)
+                if "coarse_state_mask" in d:
+                    sm = d["coarse_state_mask"].astype(np.float32)
+                else:
+                    sm = np.ones_like(st, dtype=np.float32)
+
+                nasc_st0 = (hn[:, None] > 0.5) & (st == 0)
+                self.total_nasc_state0_bins += int(nasc_st0.sum())
+                self.prev_masked_nasc_state0_bins += int((nasc_st0 & (sm < 0.5)).sum())
+                if unmask_weak_nasc_thresh > 0.0 and cx.shape[1] > 9:
+                    # Restore State 0 (Background) hard negatives on nascent windows wherever
+                    # nascent signal is low/moderate (expm1(x[9]) <= thresh) and there is no
+                    # active unannotated RNA (x[0] <= log1p(0.5) and x[7] <= 0.0).
+                    restore = (
+                        nasc_st0
+                        & (sm < 0.5)
+                        & (np.expm1(cx[:, 9, :]) <= float(unmask_weak_nasc_thresh))
+                        & (cx[:, 0, :] <= rna_x0_thresh)
+                        & (cx[:, 7, :] <= 0.0)
+                    )
+                    n_rest = int(restore.sum())
+                    if n_rest > 0:
+                        sm[restore] = 1.0
+                        self.restored_state0_bins += n_rest
+
+                self.x.append(cx)
                 self.tss.append(d["coarse_tss"].astype(np.float32))
                 self.tes.append(d["coarse_tes"].astype(np.float32))
                 self.ttz.append(d["coarse_ttz"].astype(np.float32))
                 self.split_lbl.append(d["coarse_split"].astype(np.float32))
-                st = d["coarse_state"].astype(np.int64)
                 self.state.append(st)
-                if "coarse_state_mask" in d:
-                    self.state_mask.append(d["coarse_state_mask"].astype(np.float32))
-                else:
-                    self.state_mask.append(np.ones_like(st, dtype=np.float32))
-                self.has_nasc.append(d["coarse_has_nascent"].astype(np.float32))
+                self.state_mask.append(sm)
+                self.has_nasc.append(hn)
 
         if self.x:
             self.x_arr = np.concatenate(self.x, axis=0)
@@ -279,6 +313,35 @@ def ttz_loss(lttz: torch.Tensor, bttz: torch.Tensor, bnasc: torch.Tensor) -> tor
             + 0.25 * F.relu(l_no.amax(dim=-1) + 2.0).square().mean()
         )
     return base
+
+
+def apply_joint_rna_dropout(
+    bx: torch.Tensor,
+    bnasc: torch.Tensor,
+    drop_prob: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Randomly drop RNA channels on active joint (RNA+nascent) coarse windows during training.
+
+    Prevents `BoundaryNet v5` from over-relying on the 16 RNA channels for nascent `head_state`
+    and `head_tss`, restoring strong standalone nascent (`has_rna == 0`) recall and precision.
+    Returns `(bx_aug, dropped_mask)` where `dropped_mask` is `[B]` bool.
+    """
+    bsz = int(bx.shape[0])
+    if drop_prob <= 0.0 or bsz == 0 or bx.shape[1] < NUM_BOUNDARY_CHANNELS:
+        return bx, torch.zeros((bsz,), dtype=torch.bool, device=bx.device)
+    has_rna = bx[:, 13, 0] > 0.5
+    has_nasc_sig = (bnasc > 0.5) & (bx[:, 8, :].amax(dim=-1) > 0.2)
+    eligible = has_rna & has_nasc_sig
+    if not bool(eligible.any().item()):
+        return bx, torch.zeros((bsz,), dtype=torch.bool, device=bx.device)
+    drop = eligible & (torch.rand((bsz,), device=bx.device) < float(drop_prob))
+    if not bool(drop.any().item()):
+        return bx, drop
+    bx_aug = bx.clone()
+    bx_aug[drop, 0:8, :] = 0.0
+    bx_aug[drop, 13, :] = 0.0
+    bx_aug[drop, 16:24, :] = 0.0
+    return bx_aug, drop
 
 
 def logit_bound_reg(*logits: torch.Tensor, bound: float = 9.0, weight: float = 0.02) -> torch.Tensor:
@@ -505,8 +568,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=20261216)
     parser.add_argument("--resume", type=Path, default=None)
-    parser.add_argument("--init-cflw", type=Path, default=None, help="Warm-start model weights from an existing CFLW v1 .bin file")
+    parser.add_argument(
+        "--init-cflw",
+        type=Path,
+        default=None,
+        help="Warm-start model weights from an existing CFLW v1 .bin file or PyTorch .pt checkpoint",
+    )
     parser.add_argument("--reset-head-biases", action="store_true", help="Reset final event-head biases to -1.0 after --init-cflw warm-start")
+    parser.add_argument(
+        "--unmask-weak-nasc-thresh",
+        type=float,
+        default=3.0,
+        help="Restore state_mask=1.0 on nascent state==0 bins with expm1(x[9])<=thresh and no active RNA (<=0 disables, default: 3.0)",
+    )
+    parser.add_argument(
+        "--joint-rna-drop-prob",
+        type=float,
+        default=0.35,
+        help="Probability of dropping RNA channels on active joint windows during training to bolster standalone nascent recall (default: 0.35)",
+    )
     parser.add_argument("--no-amp", action="store_true")
     args = parser.parse_args(argv)
 
@@ -519,8 +599,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not train_shards or not val_shards:
         raise FileNotFoundError(f"Expected boundary_train_*.npz and boundary_val_*.npz in {args.shard_dir}")
 
-    train_coarse = BoundaryCoarseDataset(train_shards, "train")
-    val_coarse = BoundaryCoarseDataset(val_shards, "val")
+    train_coarse = BoundaryCoarseDataset(
+        train_shards, "train", unmask_weak_nasc_thresh=args.unmask_weak_nasc_thresh
+    )
+    val_coarse = BoundaryCoarseDataset(
+        val_shards, "val", unmask_weak_nasc_thresh=args.unmask_weak_nasc_thresh
+    )
     train_fine = BoundaryFineDataset(train_shards, "train")
     val_fine = BoundaryFineDataset(val_shards, "val")
 
@@ -535,7 +619,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     model = BoundaryNet().to(device)
     if args.init_cflw is not None and args.init_cflw.exists():
-        model.load_state_dict(load_cflw_fp16(args.init_cflw), strict=True)
+        if args.init_cflw.suffix == ".bin":
+            init_sd = load_cflw_fp16(args.init_cflw)
+            src_kind = "CFLW"
+        else:
+            init_ckpt = torch.load(args.init_cflw, map_location=device, weights_only=True)
+            init_sd = (
+                init_ckpt["model_state"]
+                if isinstance(init_ckpt, dict) and "model_state" in init_ckpt
+                else init_ckpt
+            )
+            src_kind = "checkpoint"
+        model.load_state_dict(init_sd, strict=True)
         if args.reset_head_biases:
             with torch.no_grad():
                 for head in (
@@ -547,7 +642,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ):
                     head.bias.fill_(-1.0)
         print(
-            f"[train_boundary] Warm-started weights from CFLW {args.init_cflw}"
+            f"[train_boundary] Warm-started weights from {src_kind} {args.init_cflw}"
             f"{' (reset head biases=-1.0)' if args.reset_head_biases else ''}",
             flush=True,
         )
@@ -570,7 +665,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"[train_boundary] device={device} amp={use_amp} train_coarse={len(train_coarse)} "
-        f"val_coarse={len(val_coarse)} train_fine={len(train_fine)} val_fine={len(val_fine)}",
+        f"val_coarse={len(val_coarse)} train_fine={len(train_fine)} val_fine={len(val_fine)} "
+        f"unmask_weak_nasc_thresh={args.unmask_weak_nasc_thresh:.2f} "
+        f"joint_rna_drop_prob={args.joint_rna_drop_prob:.2f} "
+        f"(restored train={train_coarse.restored_state0_bins}/{train_coarse.prev_masked_nasc_state0_bins}, "
+        f"val={val_coarse.restored_state0_bins}/{val_coarse.prev_masked_nasc_state0_bins} nascent st0 masked bins)",
         flush=True,
     )
 
@@ -600,11 +699,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             bstate_mask = bstate_mask.to(device, non_blocking=pin)
 
             optimizer.zero_grad(set_to_none=True)
+            bx_in, rna_dropped = apply_joint_rna_dropout(bx, bnasc, args.joint_rna_drop_prob)
             with torch.amp.autocast("cuda", enabled=use_amp):
-                ltss, ltes, lttz, lspl, lstate = model.forward_coarse_logits(bx)
+                ltss, ltes, lttz, lspl, lstate = model.forward_coarse_logits(bx_in)
+                keep_tes = ~rna_dropped
+                tes_loss_c = (
+                    peak_loss(ltes[keep_tes], btes[keep_tes], pos_weight=6.0)
+                    if bool(keep_tes.any().item())
+                    else ltes.sum() * 0.0
+                )
                 loss_c = (
                     peak_loss(ltss, btss, pos_weight=6.0)
-                    + peak_loss(ltes, btes, pos_weight=6.0)
+                    + tes_loss_c
                     + ttz_loss(lttz, bttz, bnasc)
                     + peak_loss(lspl, bspl, pos_weight=6.0)
                 )

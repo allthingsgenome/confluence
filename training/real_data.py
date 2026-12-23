@@ -1597,11 +1597,9 @@ def extract_real_boundary_samples(
             )
             if ns_ext_raw is not None and sub_nnorms:
                 nnorms_arr = np.maximum(1e-3, np.asarray(sub_nnorms, dtype=np.float32))[:, None]
-                nasc_sense_max_10bp: Optional[np.ndarray] = np.log1p(
-                    np.max(
-                        ns_ext_raw[:, left_off : left_off + coarse_window_bins] / nnorms_arr,
-                        axis=0,
-                    )
+                nasc_sense_max_10bp: Optional[np.ndarray] = np.max(
+                    ns_ext_raw[:, left_off : left_off + coarse_window_bins] / nnorms_arr,
+                    axis=0,
                 )
             else:
                 nasc_sense_max_10bp = None
@@ -1676,7 +1674,7 @@ def extract_real_boundary_samples(
                 if rna_eff_10bp is not None:
                     c_state_mask[(c_state == 0) & (rna_eff_10bp >= 1.0)] = 0.0
                 if nasc_sense_max_10bp is not None:
-                    c_state_mask[(c_state == 0) & (nasc_sense_max_10bp > 0.5)] = 0.0
+                    c_state_mask[(c_state == 0) & (nasc_sense_max_10bp > 3.0)] = 0.0
                 if strand == "-":
                     c_state_mask = c_state_mask[::-1].copy()
                 # Negative-only silent example (all zero labels, no fine positives)
@@ -1931,11 +1929,12 @@ def extract_real_boundary_samples(
                             c_split[max(0, sb - 1) : min(coarse_window_bins, sb + 2)] = 1.0
                             fine_targets.append((s_mid, "split"))
 
-            # Mask unannotated expressed RNA and active nascent regions out of State 0 Background loss
+            # Mask unannotated expressed RNA and genuine strong unannotated nascent peaks (> 3.0x norm)
+            # out of State 0 Background loss, keeping low/moderate nascent background (<= 3.0) as hard negatives.
             if rna_eff_10bp is not None:
                 c_state_mask[(c_state == 0) & (rna_eff_10bp >= 1.0)] = 0.0
             if nasc_sense_max_10bp is not None:
-                c_state_mask[(c_state == 0) & (nasc_sense_max_10bp > 0.5)] = 0.0
+                c_state_mask[(c_state == 0) & (nasc_sense_max_10bp > 3.0)] = 0.0
 
             if strand == "-":
                 c_tss = c_tss[::-1].copy()

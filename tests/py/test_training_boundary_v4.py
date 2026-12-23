@@ -740,7 +740,7 @@ def test_v5_24ch_features_new_channels_and_nascent_state_mask(tmp_path: Path):
     _write_minimal_bam(bam_rna, chrom, chrom_len, reads_rna)
 
     # Nascent BAM (sense polarity, fragment_body) with active signal at BOTH annotated [2000, 2500)
-    # and unannotated intergenic region [3600, 4000) -> unannotated bins must get coarse_state_mask == 0.0!
+    # and strong unannotated intergenic region [3600, 4000) (> 3.0x norm -> coarse_state_mask == 0.0!)
     reads_nasc = (
         [(pos, pos + 50, False, False) for pos in range(2000, 2450, 10) for _ in range(4)]
         + [(pos, pos + 50, False, False) for pos in range(3600, 3950, 10) for _ in range(4)]
@@ -797,10 +797,19 @@ def test_v5_24ch_features_new_channels_and_nascent_state_mask(tmp_path: Path):
     assert rec["coarse_x"][22, 0] == pytest.approx(0.12, abs=1e-5)
     # With proportional norm scaling, normalized signal stays invariant to df_r < 1.0!
     assert float(np.max(rec["coarse_x"][0])) > 0.5
-    # Unannotated active nascent region [3600, 4000) has c_state == 0 and nasc_sense_max > 0.5 -> masked 0.0!
-    masked_zero_nasc = (rec["coarse_state"] == 0) & (rec["coarse_x"][9] > 0.5)
+    # Unannotated strong active nascent region [3600, 4000) has c_state == 0 and nasc_sense_max > 3.0 -> masked 0.0!
+    masked_zero_nasc = (rec["coarse_state"] == 0) & (np.expm1(rec["coarse_x"][9]) > 3.0)
     assert bool(np.any(masked_zero_nasc))
     assert np.all(rec["coarse_state_mask"][masked_zero_nasc] == 0.0)
+    # Low/moderate nascent background (<= 3.0) with no unannotated RNA stays unmasked (1.0) as hard negatives!
+    unmasked_weak_nasc = (
+        (rec["coarse_state"] == 0)
+        & (rec["coarse_x"][9] > 0.0)
+        & (np.expm1(rec["coarse_x"][9]) <= 3.0)
+        & (rec["coarse_x"][7] <= 0.0)
+    )
+    if bool(np.any(unmasked_weak_nasc)):
+        assert np.all(rec["coarse_state_mask"][unmasked_weak_nasc] == 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -877,7 +886,7 @@ def test_v5_multishard_parent_idx_film_gradients_and_train_loop(tmp_path: Path):
     assert model.coarse.stem.conv.weight.grad is not None
     assert float(model.coarse.stem.conv.weight.grad.abs().sum().item()) > 0.0
 
-    # End-to-end 1-epoch train_boundary CLI smoke check
+    # End-to-end 1-epoch train_boundary CLI smoke check + .pt warm-start + unmask_weak_nasc_thresh
     out_dir = tmp_path / "ckpt_out"
     rc = train_boundary.main(
         [
@@ -898,6 +907,76 @@ def test_v5_multishard_parent_idx_film_gradients_and_train_loop(tmp_path: Path):
     )
     assert rc == 0
     assert (out_dir / "boundary_best.pt").is_file()
+
+    # Verify --init-cflw accepts a .pt checkpoint cleanly
+    out_dir_pt = tmp_path / "ckpt_out_pt"
+    rc_pt = train_boundary.main(
+        [
+            "--shard-dir",
+            str(shard_dir),
+            "--out-dir",
+            str(out_dir_pt),
+            "--init-cflw",
+            str(out_dir / "boundary_best.pt"),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "2",
+            "--lr",
+            "5e-4",
+            "--num-workers",
+            "0",
+            "--no-amp",
+        ]
+    )
+    assert rc_pt == 0
+    assert (out_dir_pt / "boundary_best.pt").is_file()
+
+    # Verify BoundaryCoarseDataset(unmask_weak_nasc_thresh=3.0) restores weak/moderate nascent state0 masks
+    # while preserving strong nascent peaks (> 3.0) and active unannotated RNA (x[7] > 0) masks.
+    unmask_shard = tmp_path / "boundary_val_unmask.npz"
+    cx_u = np.zeros((1, 24, 512), dtype=np.float32)
+    cx_u[0, 9, 10] = np.log1p(1.5)  # weak/moderate nascent -> should be restored to 1.0
+    cx_u[0, 9, 20] = np.log1p(5.0)  # strong nascent (> 3.0) -> must stay masked 0.0
+    cx_u[0, 9, 30] = np.log1p(1.0)
+    cx_u[0, 7, 30] = 0.5            # active unannotated RNA -> must stay masked 0.0
+    sm_u = np.ones((1, 512), dtype=np.float32)
+    sm_u[0, [10, 20, 30]] = 0.0
+    np.savez_compressed(
+        unmask_shard,
+        coarse_x=cx_u,
+        coarse_tss=np.zeros((1, 512), dtype=np.float32),
+        coarse_tes=np.zeros((1, 512), dtype=np.float32),
+        coarse_ttz=np.zeros((1, 512), dtype=np.float32),
+        coarse_split=np.zeros((1, 512), dtype=np.float32),
+        coarse_state=np.zeros((1, 512), dtype=np.int64),
+        coarse_state_mask=sm_u,
+        coarse_has_nascent=np.ones((1,), dtype=np.float32),
+        coarse_chroms=np.array(["chr8"]),
+    )
+    ds_u = train_boundary.BoundaryCoarseDataset([unmask_shard], "val", unmask_weak_nasc_thresh=3.0)
+    assert ds_u.restored_state0_bins == 1
+    assert ds_u.state_mask_arr[0, 10] == pytest.approx(1.0)
+    assert ds_u.state_mask_arr[0, 20] == pytest.approx(0.0)
+    assert ds_u.state_mask_arr[0, 30] == pytest.approx(0.0)
+
+    # Verify apply_joint_rna_dropout zeroes RNA channels on active joint windows only
+    bx_d = torch.zeros((2, 24, 32), dtype=torch.float32)
+    bx_d[0, 0:8, :] = 1.5
+    bx_d[0, 8, 5] = 0.8
+    bx_d[0, 13, :] = 1.0
+    bx_d[0, 14, :] = 1.0
+    bx_d[0, 16:24, :] = 1.0
+    bx_d[1, 0:8, :] = 1.5
+    bx_d[1, 13, :] = 1.0  # rna_only -> untouched
+    bn_d = torch.tensor([1.0, 0.0], dtype=torch.float32)
+    bx_aug, dropped = train_boundary.apply_joint_rna_dropout(bx_d, bn_d, 1.0)
+    assert bool(dropped[0].item()) is True and bool(dropped[1].item()) is False
+    assert float(bx_aug[0, 0:8].abs().sum().item()) == 0.0
+    assert float(bx_aug[0, 13].abs().sum().item()) == 0.0
+    assert float(bx_aug[0, 16:24].abs().sum().item()) == 0.0
+    assert bx_aug[0, 8, 5].item() == pytest.approx(0.8)  # nascent untouched
+    assert torch.allclose(bx_aug[1], bx_d[1])           # rna_only untouched
 
 
 # ---------------------------------------------------------------------------
