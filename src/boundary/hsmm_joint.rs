@@ -462,10 +462,11 @@ fn compute_ndr_coupling_field(
             if m_sig[bm] <= 0.0 {
                 continue;
             }
-            // Must be the right edge (5' TSS) of an outward-extending Minus arm.
-            let m_right = range_mean(&m_pref, bm + 1, (bm + 12).min(n));
+            // Must be the right edge (5' TSS) of an outward-extending Minus arm, NOT the middle
+            // of an elongating gene body passing across `bp`.
+            let m_right = range_mean(&m_pref, bm + 1, (bm + 15).min(n));
             let m_left = range_mean(&m_pref, bm.saturating_sub(39), bm + 1);
-            if m_left < 0.08 || m_right > 0.40 * m_left {
+            if m_left < 0.08 || m_right > 0.15 * m_left {
                 continue;
             }
             // Require genuine contiguous/clustered Minus signal (>= 10 active bins in 600 bp).
@@ -552,9 +553,9 @@ fn compute_ndr_coupling_field(
             if p_sig[bp] <= 0.0 {
                 continue;
             }
-            let p_left = range_mean(&p_pref, bp.saturating_sub(12), bp);
+            let p_left = range_mean(&p_pref, bp.saturating_sub(15), bp);
             let p_right = range_mean(&p_pref, bp, (bp + 40).min(n));
-            if p_right < 0.08 || p_left > 0.40 * p_right {
+            if p_right < 0.08 || p_left > 0.15 * p_right {
                 continue;
             }
             let arm_hi = (bp + 60).min(n);
@@ -678,8 +679,8 @@ fn viterbi_joint_25state_decode(
         let p_bg = probs[0].clamp(1e-4, 1.0);
         let p_pause = probs[1].clamp(1e-4, 1.0);
         let p_elong_raw = probs[2].clamp(1e-4, 1.0);
-        let ttz_gate = if p_ttz_v >= 0.30 {
-            ((p_ttz_v - 0.20) / 0.80).clamp(0.10, 0.85)
+        let ttz_gate = if p_ttz_v >= 0.45 {
+            ((p_ttz_v - 0.20) / 0.80).clamp(0.15, 0.85)
         } else {
             0.0
         };
@@ -709,8 +710,9 @@ fn viterbi_joint_25state_decode(
                 *slot += 0.8 * (p_tss_v - 0.5).max(0.0);
             }
         }
-        // Directional NDR coupling bonus rescues moderate divergent arms with real local signal.
-        if ndr_b > 0.0 && has_local_sig {
+        // Directional NDR coupling bonus rescues moderate divergent arms with real local signal,
+        // without flipping unambiguous ElongatingBody bins into DivergentRegulatory.
+        if ndr_b > 0.0 && has_local_sig && probs[2] < 0.55 {
             em[4] += 2.2 * ndr_b;
             em[1] += 0.9 * ndr_b;
         }
@@ -896,6 +898,7 @@ struct JointEmittedTu {
     is_unstable: bool,
     has_active_fragment_body: bool,
     tss_peak_p: f32,
+    max_sig: f32,
     bs: usize,
     be: usize,
     active_len: f64,
@@ -990,7 +993,19 @@ fn extract_strand_joint_tus(
             .iter()
             .copied()
             .fold(0.0_f32, f32::max);
-        let ndr_boost_max = ndr_boost[bs..be].iter().copied().fold(0.0_f32, f32::max);
+        // Only evaluate NDR rescue boost near the 5' TSS of the segment (first <= 500 bp),
+        // never from an unrelated interior antisense site inside a long gene body.
+        let ndr_tss_win = ((500 / bin_size).max(1) as usize).min(len_bins);
+        let ndr_boost_max = match preds.strand {
+            Strand::Minus => ndr_boost[be.saturating_sub(ndr_tss_win)..be]
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max),
+            Strand::Plus | Strand::Unstranded => ndr_boost[bs..(bs + ndr_tss_win).min(be)]
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max),
+        };
 
         if len_bins < MIN_TU_BINS
             && !(len_bins >= MIN_STRONG_TU_BINS && (max_sig >= 1.5 || ndr_boost_max >= 0.35))
@@ -1017,12 +1032,16 @@ fn extract_strand_joint_tus(
 
         let frag_high_conf =
             mean_non_bg_p >= 0.75 || (mean_non_bg_p >= 0.60 && effective_tss_p >= 0.25);
+        let ndr_rescue_eligible = ndr_boost_max >= 0.25
+            && (tu_end - tu_start) <= 3_000
+            && (tss_peak_pm50 >= 0.20 || pause_index >= 1.2 || mean_non_bg_p >= 0.40);
 
         let mut per_sample_rate = Vec::with_capacity(m_nasc);
         let mut per_sample_prob = Vec::with_capacity(m_nasc);
         let mut samples_active = 0usize;
+        let mut samples_active_base = 0usize;
+        let mut max_sample_prob_base = 0.0_f32;
         let mut has_active_fragment_body = false;
-        let mut is_ndr_rescued_candidate = false;
         let mut is_body_continuation_candidate = false;
 
         for m in 0..m_nasc {
@@ -1063,17 +1082,21 @@ fn extract_strand_joint_tus(
             let raw_sum = sum_10bp_bins_in_range(&nasc_tracks_10bp[m], tu_start, tu_end);
             let mean_raw = raw_sum / tu_bins_f;
             let rate = (mean_raw as f32) / norm_m;
-            let mut prob = nascent_presence_prob(mean_raw, eff_nf_m, tu_bins_f);
+            let base_prob = nascent_presence_prob(mean_raw, eff_nf_m, tu_bins_f);
+            max_sample_prob_base = max_sample_prob_base.max(base_prob);
+            if base_prob >= 0.5 {
+                samples_active_base += 1;
+            }
+            let mut prob = base_prob;
 
             // NDR-coupled asymmetric enhancer rescue: if coupled across a verified central NDR
             // to a strong opposite-strand arm AND clearly above background noise, evaluate with
             // the NDR-coupled initiation floor.
-            if prob < 0.5 && ndr_boost_max >= 0.25 && mean_raw > 2.5 * nf_m {
+            if prob < 0.5 && ndr_rescue_eligible && mean_raw > 2.5 * nf_m {
                 let ndr_eff_nf = (2.0 * nf_m).max(0.08 * (norm_m as f64));
                 let ndr_prob = nascent_presence_prob(mean_raw, ndr_eff_nf, tu_bins_f);
                 if ndr_prob >= 0.5 {
                     prob = ndr_prob;
-                    is_ndr_rescued_candidate = true;
                 }
             }
 
@@ -1100,7 +1123,8 @@ fn extract_strand_joint_tus(
         if samples_active == 0 && !is_body_continuation_candidate {
             continue;
         }
-        if has_active_fragment_body && !is_ndr_rescued_candidate && max_sig < 1.5 && len_bins < 35 {
+        let needed_ndr_for_sample = samples_active_base == 0 && samples_active > 0;
+        if has_active_fragment_body && !needed_ndr_for_sample && max_sig < 1.5 && len_bins < 35 {
             continue;
         }
 
@@ -1126,15 +1150,16 @@ fn extract_strand_joint_tus(
             // B8a fix: ±50 bp window-pooled TSS probability for SingleNt3Prime.
             tss_peak_pm50
         };
+        let base_conf =
+            (0.5 * max_sample_prob_base + 0.35 * mean_non_bg_p + 0.15 * tss_p).clamp(0.0, 1.0);
         let mut conf =
             (0.5 * max_sample_prob + 0.35 * mean_non_bg_p + 0.15 * tss_p).clamp(0.0, 1.0);
-        if ndr_boost_max >= 0.25 && samples_active > 0 {
-            let boosted = (conf + 0.22 * ndr_boost_max).clamp(0.0, 0.99);
-            if boosted >= MIN_EMIT_TU_CONF && conf < MIN_EMIT_TU_CONF {
-                is_ndr_rescued_candidate = true;
-            }
-            conf = boosted;
+        if ndr_rescue_eligible && samples_active > 0 {
+            conf = (conf + 0.22 * ndr_boost_max).clamp(0.0, 0.99);
         }
+        // Only mark `is_ndr_rescued_candidate` if this TU would NOT have passed on its own
+        // without NDR coupling — self-sufficient TUs must NEVER be dropped if unpaired!
+        let is_ndr_rescued_candidate = samples_active_base == 0 || base_conf < MIN_EMIT_TU_CONF;
         if samples_active > 0 && conf < MIN_PRE_COALESCE_CONF {
             continue;
         }
@@ -1178,6 +1203,7 @@ fn extract_strand_joint_tus(
             is_unstable,
             has_active_fragment_body,
             tss_peak_p: effective_tss_p,
+            max_sig,
             bs,
             be,
             active_len: (tu_end - tu_start) as f64,
@@ -1188,14 +1214,16 @@ fn extract_strand_joint_tus(
 
     // Post-Viterbi gap coalescing:
     // - FragmentBody: up to 3,000 bp (vetoed by tandem TTZ+TSS >= 0.65 or opposite-strand TSS)
-    // - SingleNt3Prime (B8a): up to 1,500 bp (vetoed by tandem TTZ+TSS >= 0.50 or opposite-strand TSS)
+    // - SingleNt3Prime (B8a): up to 1,500 bp across zero-signal repeat/mappability dropouts
+    //   (strictly vetoed by downstream TSS peak >= 0.35, crisp downstream pause spike,
+    //    strong TTZ >= 0.55, or opposite-strand TSS so adjacent PRO-cap starts are never merged).
     if emitted.len() >= 2 {
         let mut coalesced: Vec<JointEmittedTu> = Vec::with_capacity(emitted.len());
         for curr in emitted {
             let should_merge = if let Some(prev) = coalesced.last() {
                 let both_frag = prev.has_active_fragment_body && curr.has_active_fragment_body;
                 let max_gap_bp: u32 = if both_frag { 3_000 } else { 1_500 };
-                let tandem_thresh: f32 = if both_frag { 0.65 } else { 0.50 };
+                let tandem_thresh: f32 = if both_frag { 0.65 } else { 0.55 };
                 let gap_bp = curr.tu.start.saturating_sub(prev.tu.end);
 
                 // Ensure any body-continuation-only (samples_active == 0) chunk can ONLY attach
@@ -1217,11 +1245,21 @@ fn extract_strand_joint_tus(
                 };
                 let has_ttz_in_gap =
                     (ttz_lo..ttz_hi).any(|g| preds.p_ttz_coarse[g] >= tandem_thresh);
-                let down_tss_peak_p = match preds.strand {
-                    Strand::Minus => prev.tss_peak_p,
-                    Strand::Plus | Strand::Unstranded => curr.tss_peak_p,
+                let (down_tss_peak_p, down_pause_idx, down_max_sig) = match preds.strand {
+                    Strand::Minus => (prev.tss_peak_p, prev.tu.pause_index, prev.max_sig),
+                    Strand::Plus | Strand::Unstranded => {
+                        (curr.tss_peak_p, curr.tu.pause_index, curr.max_sig)
+                    }
                 };
-                let split_for_tandem = has_ttz_in_gap && down_tss_peak_p >= tandem_thresh;
+                let split_for_tandem = if both_frag {
+                    has_ttz_in_gap && down_tss_peak_p >= tandem_thresh
+                } else {
+                    // For SingleNt3Prime (PRO-seq), a crisp downstream TSS or promoter pause spike
+                    // marks a distinct initiation site (not an internal repeat dropout).
+                    down_tss_peak_p >= 0.35
+                        || (down_pause_idx >= 2.5 && down_max_sig >= 1.5)
+                        || has_ttz_in_gap
+                };
 
                 let crosses_opp_mature_tss = mature_genes.iter().any(|g| {
                     g.chrom_id == tg.chrom_id
@@ -1229,12 +1267,13 @@ fn extract_strand_joint_tus(
                         && g.tss >= prev.tu.end.saturating_sub(200)
                         && g.tss <= curr.tu.start.saturating_add(200)
                 });
+                let opp_tss_thresh = if both_frag { 0.55 } else { 0.45 };
                 let crosses_opp_pred_tss = opp_preds.is_some_and(|op| {
                     has_opp_tss_peak_in_span(
                         op,
                         prev.tu.end.saturating_sub(200),
                         curr.tu.start.saturating_add(200),
-                        0.55,
+                        opp_tss_thresh,
                     )
                 });
 
@@ -1289,7 +1328,9 @@ fn extract_strand_joint_tus(
                 prev.be = curr.be;
                 prev.tu.end = curr.tu.end;
                 prev.active_len = tot_len;
+                prev.max_sig = prev.max_sig.max(curr.max_sig);
                 prev.ndr_boost_max = prev.ndr_boost_max.max(curr.ndr_boost_max);
+                prev.is_ndr_rescued_candidate &= curr.is_ndr_rescued_candidate;
                 prev.has_active_fragment_body |= curr.has_active_fragment_body;
                 prev.tu.pause_index = compute_tu_pause_index(
                     &mean_norm_sig[prev.bs..prev.be],
@@ -2061,5 +2102,126 @@ mod tests {
         let b = decode_joint_two_strand_hsmm(&tg, &calib, &boundary, &[]);
         assert_eq!(a, b);
         assert_eq!(a.len(), 2);
+    }
+
+    #[test]
+    fn self_sufficient_multi_sample_gene_with_interior_antisense_tss_survives_and_procap_starts_stay_split(
+    ) {
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 40_000);
+        let mut store = SketchStore::new(0, 2).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        let mut n0 = NascentTileBuilder::new(0);
+        let mut n1 = NascentTileBuilder::new(1);
+
+        // 1. Self-sufficient 10 kb Minus gene [5_000, 15_000): strong in sample 0 (2.0), low-depth in sample 1 (0.35),
+        //    with an interior opposite-strand Plus TU starting at 10_000 -> MUST survive intact (never poisoned by
+        //    is_ndr_rescued_candidate or shattered into DivergentRegulatory!).
+        n0.ingest_nascent_track_interval(chr1, Strand::Minus, 14_820, 15_000, 6.0);
+        n0.ingest_nascent_track_interval(chr1, Strand::Minus, 5_000, 14_820, 2.0);
+        n1.ingest_nascent_track_interval(chr1, Strand::Minus, 14_820, 15_000, 0.9);
+        n1.ingest_nascent_track_interval(chr1, Strand::Minus, 5_000, 14_820, 0.30);
+
+        n0.ingest_nascent_track_interval(chr1, Strand::Plus, 10_000, 10_150, 5.0);
+        n0.ingest_nascent_track_interval(chr1, Strand::Plus, 10_150, 12_000, 1.5);
+        n1.ingest_nascent_track_interval(chr1, Strand::Plus, 10_000, 10_150, 4.0);
+        n1.ingest_nascent_track_interval(chr1, Strand::Plus, 10_150, 12_000, 1.2);
+
+        // 2. Two closely spaced Plus PRO-seq TUs separated by 700 bp ([22_000, 23_000) and [23_700, 25_000))
+        //    with ZERO p_ttz in the gap, but downstream has a crisp PRO-cap TSS (p_tss = 0.45 at 23_710) ->
+        //    MUST stay split as 2 separate TUs!
+        n0.ingest_nascent_track_interval(chr1, Strand::Plus, 22_000, 22_120, 4.0);
+        n0.ingest_nascent_track_interval(chr1, Strand::Plus, 22_120, 23_000, 1.2);
+        n0.ingest_nascent_track_interval(chr1, Strand::Plus, 23_700, 23_820, 4.0);
+        n0.ingest_nascent_track_interval(chr1, Strand::Plus, 23_820, 25_000, 1.2);
+
+        n0.finish_into_store(&mut store).unwrap();
+        n1.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        for sname in ["pro0", "pro1"] {
+            calib.nascent.push(NascentCalibration {
+                sample_name: sname.into(),
+                polarity: NascentPolarity::PairedTrack,
+                resolution: NascentResolution::SingleNt3Prime,
+                noise_floor: 0.02,
+                active_uq_norm: 1.0,
+                total_signal: 5000.0,
+            });
+        }
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+
+        let boundary = BoundaryOutput {
+            plus: Some(make_preds(
+                Strand::Plus,
+                0,
+                30_000,
+                &[
+                    (
+                        10_000,
+                        12_000,
+                        [0.03, 0.15, 0.80, 0.02],
+                        Some((10_010, 0.85)),
+                        None,
+                    ),
+                    (
+                        22_000,
+                        23_000,
+                        [0.03, 0.15, 0.80, 0.02],
+                        Some((22_010, 0.80)),
+                        None,
+                    ),
+                    (
+                        23_700,
+                        25_000,
+                        [0.03, 0.15, 0.80, 0.02],
+                        Some((23_710, 0.45)),
+                        None,
+                    ),
+                ],
+            )),
+            minus: Some(make_preds(
+                Strand::Minus,
+                0,
+                30_000,
+                &[
+                    (
+                        14_820,
+                        15_000,
+                        [0.03, 0.85, 0.10, 0.02],
+                        Some((14_990, 0.88)),
+                        None,
+                    ),
+                    (5_000, 14_820, [0.03, 0.04, 0.91, 0.02], None, None),
+                ],
+            )),
+            ..Default::default()
+        };
+
+        let tus = decode_joint_two_strand_hsmm(&tg, &calib, &boundary, &[]);
+
+        // 10 kb Minus gene must survive intact as a single NascentTu [5_000, 15_000)
+        let minus_tus: Vec<_> = tus.iter().filter(|t| t.strand == Strand::Minus).collect();
+        assert_eq!(
+            minus_tus.len(),
+            1,
+            "self-sufficient 10 kb Minus gene must survive intact (not dropped or shattered); got {minus_tus:?}"
+        );
+        assert_eq!((minus_tus[0].start, minus_tus[0].end), (5_000, 15_000));
+        assert_eq!(minus_tus[0].tu_class, TuClass::NascentTu);
+
+        // Two closely spaced Plus PRO-cap starts must stay split despite zero p_ttz in gap
+        let close_plus: Vec<_> = tus
+            .iter()
+            .filter(|t| t.strand == Strand::Plus && t.start >= 21_900 && t.end <= 25_100)
+            .collect();
+        assert_eq!(
+            close_plus.len(),
+            2,
+            "adjacent PRO-cap starts with downstream p_tss >= 0.35 must stay split; got {close_plus:?}"
+        );
+        assert_eq!((close_plus[0].start, close_plus[0].end), (22_000, 23_000));
+        assert_eq!((close_plus[1].start, close_plus[1].end), (23_700, 25_000));
     }
 }
