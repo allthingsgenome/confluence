@@ -23,7 +23,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from training.models import BoundaryNet, PathScorerNet, eval_fp16_parity_mode  # noqa: E402
+from training.models import (  # noqa: E402
+    BoundaryNet,
+    PAIR_REL_DIM,
+    PATH_GLOBAL_DIM,
+    PathScorerNet,
+    SCORER_D_MODEL,
+    eval_fp16_parity_mode,
+)
 
 CFLW_MAGIC = b"CFLW"
 CFLW_VERSION = 1
@@ -82,7 +89,13 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
 
     p_tensors = load_cflw_v1(repo_root / "weights" / "path_scorer_net.bin")
     has_se = any(k.startswith("se_head.") for k in p_tensors)
-    pnet = PathScorerNet(use_se_head=has_se)
+    has_pair_bias = "locus_enc.0.pair_bias.weight" in p_tensors
+    p_gdim = int(p_tensors["mlp_in.weight"].shape[1]) - SCORER_D_MODEL
+    pnet = PathScorerNet(
+        use_se_head=has_se,
+        use_pair_bias=has_pair_bias,
+        global_dim=p_gdim,
+    )
     load_into_module(pnet, p_tensors)
     pnet.eval()
 
@@ -126,7 +139,7 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
     lines.append(f"OUT_TES_LOGITS {fmt_floats(ftes[0].numpy())}")
     lines.append(f"OUT_SPLIT_LOGITS {fmt_floats(fsplit[0].numpy())}")
 
-    # PathScorerNet M=1 cases (single-exon + multi-exon, 29-dim global v7/v8)
+    # PathScorerNet M=1 cases (single-exon + multi-exon, matching embedded global_dim)
     for name, seq_len in [
         ("single_exon_1", 1),
         ("multi_exon_3", 3),
@@ -134,7 +147,7 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         ("long_chain_15", 15),
     ]:
         tok_np = rng.uniform(-1.0, 3.0, size=(1, seq_len, 12)).astype(np.float32)
-        glob_np = rng.uniform(-0.5, 2.5, size=(1, 29)).astype(np.float32)
+        glob_np = rng.uniform(-0.5, 2.5, size=(1, p_gdim)).astype(np.float32)
         glob_np[:, 19] = 1.0 if seq_len <= 1 else 0.0
         raw, scaled = pnet(torch.from_numpy(tok_np), torch.from_numpy(glob_np))
         lines.append(f"PATH_SCORER {name} {seq_len}")
@@ -147,7 +160,7 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
     max_t = max(locus_lens)
     batch_tok = np.zeros((len(locus_lens), max_t, 12), dtype=np.float32)
     batch_mask = np.zeros((len(locus_lens), max_t), dtype=bool)
-    batch_glob = rng.uniform(-0.5, 2.5, size=(len(locus_lens), 29)).astype(np.float32)
+    batch_glob = rng.uniform(-0.5, 2.5, size=(len(locus_lens), p_gdim)).astype(np.float32)
     cand_toks = []
     for ci, k_ex in enumerate(locus_lens):
         t_ci = rng.uniform(-1.0, 3.0, size=(k_ex, 12)).astype(np.float32)
@@ -170,11 +183,13 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         lines.append(f"OUT {float(raw_loc[ci]):.9g} {float(scaled_loc[ci]):.9g}")
 
     # Explicit PathScorerNet v8 dual-head parity case (joint K=1 and K>=2 candidates with distinct temperatures)
-    pnet_v8 = PathScorerNet(use_se_head=True)
+    pnet_v8 = PathScorerNet(use_se_head=True, use_pair_bias=False, global_dim=p_gdim)
     base_state = {
         k: v.clone()
         for k, v in p_tensors.items()
-        if not k.startswith("se_head.") and k != "se_temperature"
+        if not k.startswith("se_head.")
+        and k != "se_temperature"
+        and k != "locus_enc.0.pair_bias.weight"
     }
     se_rng = np.random.default_rng(20261219)
     v8_temp = 1.35
@@ -221,7 +236,7 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
     v8_max_t = max(v8_lens)
     v8_tok = np.zeros((len(v8_lens), v8_max_t, 12), dtype=np.float32)
     v8_mask = np.zeros((len(v8_lens), v8_max_t), dtype=bool)
-    v8_glob = se_rng.uniform(-0.5, 2.5, size=(len(v8_lens), 29)).astype(np.float32)
+    v8_glob = se_rng.uniform(-0.5, 2.5, size=(len(v8_lens), p_gdim)).astype(np.float32)
     v8_cand_toks = []
     for ci, k_ex in enumerate(v8_lens):
         t_ci = se_rng.uniform(-1.0, 3.0, size=(k_ex, 12)).astype(np.float32)
@@ -242,6 +257,76 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         lines.append(f"TOKENS {fmt_floats(v8_cand_toks[ci])}")
         lines.append(f"GLOBAL {fmt_floats(v8_glob[ci])}")
         lines.append(f"OUT {float(v8_raw[ci]):.9g} {float(v8_scaled[ci]):.9g}")
+
+    # Explicit PathScorerNet v9 parity case (36-dim global + dual head + locus_enc.0.pair_bias + pair_rel)
+    pnet_v9 = PathScorerNet(use_se_head=True, use_pair_bias=True, global_dim=PATH_GLOBAL_DIM)
+    v9_rng = np.random.default_rng(20261223)
+    v9_state = {k: v.clone() for k, v in pnet_v8.state_dict().items()}
+    old_mlp_w = v9_state["mlp_in.weight"]  # [128, 64 + p_gdim]
+    if old_mlp_w.shape[1] == SCORER_D_MODEL + PATH_GLOBAL_DIM:
+        v9_mlp_w = old_mlp_w.clone()
+    else:
+        extra_cols = SCORER_D_MODEL + PATH_GLOBAL_DIM - old_mlp_w.shape[1]
+        v9_extra_w = torch.from_numpy(
+            v9_rng.normal(0.0, 0.12, size=(128, extra_cols)).astype(np.float32)
+        )
+        v9_mlp_w = torch.cat([old_mlp_w, v9_extra_w], dim=1)
+    v9_pair_bias_w = torch.from_numpy(
+        v9_rng.normal(0.0, 0.45, size=(4, PAIR_REL_DIM)).astype(np.float32)
+    )
+    v9_state["mlp_in.weight"] = v9_mlp_w
+    v9_state["locus_enc.0.pair_bias.weight"] = v9_pair_bias_w
+    load_into_module(pnet_v9, v9_state)
+    pnet_v9 = eval_fp16_parity_mode(pnet_v9)
+
+    v9_sd = pnet_v9.state_dict()
+    lines.append(f"V9_PAIR_PATCH {PATH_GLOBAL_DIM}")
+    lines.append(f"V9_TENSOR mlp_in.weight {fmt_floats(v9_sd['mlp_in.weight'].cpu().numpy())}")
+    lines.append(
+        f"V9_TENSOR locus_enc.0.pair_bias.weight "
+        f"{fmt_floats(v9_sd['locus_enc.0.pair_bias.weight'].cpu().numpy())}"
+    )
+
+    v9_lens = [3, 2, 1, 4]
+    v9_m = len(v9_lens)
+    v9_max_t = max(v9_lens)
+    v9_tok = np.zeros((v9_m, v9_max_t, 12), dtype=np.float32)
+    v9_mask = np.zeros((v9_m, v9_max_t), dtype=bool)
+    v9_glob = v9_rng.uniform(-0.5, 2.5, size=(v9_m, PATH_GLOBAL_DIM)).astype(np.float32)
+    v9_cand_toks = []
+    for ci, k_ex in enumerate(v9_lens):
+        t_ci = v9_rng.uniform(-1.0, 3.0, size=(k_ex, 12)).astype(np.float32)
+        v9_cand_toks.append(t_ci)
+        v9_tok[ci, :k_ex, :] = t_ci
+        v9_mask[ci, :k_ex] = True
+        v9_glob[ci, 19] = 1.0 if k_ex <= 1 else 0.0
+    v9_pair_rel = np.zeros((v9_m, v9_m, PAIR_REL_DIM), dtype=np.float32)
+    for ii in range(v9_m):
+        for jj in range(v9_m):
+            if ii == jj:
+                v9_pair_rel[ii, jj] = [1.0, 0.0, 0.0, 0.0]
+            else:
+                v9_pair_rel[ii, jj] = [
+                    float(v9_rng.uniform(0.0, 1.0)),
+                    1.0 if (ii == 1 and jj == 0) or (ii == 2 and jj in (0, 1)) else 0.0,
+                    1.0 if (ii == 0 and jj == 1) or (ii in (0, 1) and jj == 2) else 0.0,
+                    float(np.clip((v9_glob[ii, 4] - v9_glob[jj, 4]) / 5.0, -1.0, 1.0)),
+                ]
+
+    v9_raw, v9_scaled = pnet_v9(
+        torch.from_numpy(v9_tok),
+        torch.from_numpy(v9_glob),
+        token_mask=torch.from_numpy(v9_mask),
+        joint_locus=True,
+        pair_rel=torch.from_numpy(v9_pair_rel),
+    )
+    lines.append(f"PATH_LOCUS_V9 locus_v9_pair_bias {v9_m}")
+    lines.append(f"PAIR_REL {fmt_floats(v9_pair_rel)}")
+    for ci, k_ex in enumerate(v9_lens):
+        lines.append(f"CAND {k_ex}")
+        lines.append(f"TOKENS {fmt_floats(v9_cand_toks[ci])}")
+        lines.append(f"GLOBAL {fmt_floats(v9_glob[ci])}")
+        lines.append(f"OUT {float(v9_raw[ci]):.9g} {float(v9_scaled[ci]):.9g}")
 
     return lines
 

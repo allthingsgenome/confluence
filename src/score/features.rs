@@ -18,8 +18,8 @@ const TOP_POLYA_VARIANTS: [&[u8; 6]; 11] = [
     b"TTTAAA", b"ACTAAA", b"AATAGA",
 ];
 
-/// Populate `token_features` (`[f32; 12]` per exon) and `global_features` (`[f32; 29]`)
-/// on `candidate` (12 per-exon token features and 29 global + locus-context features).
+/// Populate `token_features` (`[f32; 12]` per exon) and `global_features` (`[f32; 36]`)
+/// on `candidate` (12 per-exon token features and 36 global, locus-context, and Track C features).
 ///
 /// If `candidate.tpm_per_sample` is empty while `weights_per_sample` is populated,
 /// provisional local TPM values are computed temporarily until `score_candidates`
@@ -156,7 +156,11 @@ pub fn populate_path_features(
             let (sup, ent, phase, act_frac) = match edge {
                 Some(e) => (
                     e.junc_support.max(0.0).ln_1p(),
-                    e.overhang_entropy.max(0.0),
+                    if e.overhang_entropy.is_finite() {
+                        e.overhang_entropy.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
                     e.junc_phasing_ratio.clamp(0.0, 1.0),
                     e.junc_active_sample_frac.clamp(0.0, 1.0),
                 ),
@@ -295,9 +299,11 @@ pub fn populate_path_features(
         }
     };
 
-    // 6: norm_delta_mdl_per_exon = log1p((-delta_mdl_on_removal).max(0.0) / num_exons)
+    // 6: signed norm_delta_mdl_per_exon = asinh((-delta_mdl_on_removal) / num_exons).clamp(-15, 15)
     g[6] = if candidate.delta_mdl_on_removal.is_finite() {
-        ((-candidate.delta_mdl_on_removal).max(0.0) / (k as f32)).ln_1p()
+        ((-candidate.delta_mdl_on_removal) / (k as f32))
+            .asinh()
+            .clamp(-15.0, 15.0)
     } else {
         0.0
     };
@@ -520,6 +526,45 @@ pub fn populate_path_features(
     g[27] = 0.0;
     g[28] = 2.0_f32.ln();
 
+    // 29..=35: Track C identifiability, long-read support, and coupled kinetic features (v9)
+    g[29] = if candidate.identifiability.identifiability_score.is_finite() {
+        candidate.identifiability.identifiability_score.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    g[30] = if candidate.identifiability.safe_core_frac.is_finite() {
+        candidate.identifiability.safe_core_frac.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    g[31] = if candidate.identifiability.total_bubbles > 0 {
+        ((candidate.identifiability.phased_bubbles as f32)
+            / (candidate.identifiability.total_bubbles as f32))
+            .clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    g[32] = if candidate.long_read_support.is_finite() {
+        candidate.long_read_support.max(0.0).ln_1p()
+    } else {
+        0.0
+    };
+    g[33] = if calib.num_long_reads() > 0 { 1.0 } else { 0.0 };
+    if graph.has_nascent_locus && candidate.nascent_matched {
+        if let Some(ref kin) = candidate.kinetics {
+            g[34] = if kin.cotx_splicing_eff.is_finite() {
+                kin.cotx_splicing_eff.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            g[35] = if kin.relative_half_life.is_finite() {
+                kin.relative_half_life.max(0.0).ln_1p()
+            } else {
+                0.0
+            };
+        }
+    }
+
     candidate.global_features = g;
 }
 
@@ -661,7 +706,7 @@ pub fn populate_locus_relative_features_group(
         };
         tpm_vals.push((g0 as f64).exp_m1());
         cov_vals.push((g4 as f64).exp_m1());
-        abs_dmdl_vals.push((g6 as f64).exp_m1() * k_i);
+        abs_dmdl_vals.push((g6 as f64).sinh() * k_i);
     }
 
     // Deterministic descending rank maximizing (tpm, cov, -abs_delta_mdl, -pos)
@@ -758,6 +803,141 @@ pub fn populate_locus_relative_features_group(
         gf[27] = (rank_of[i] as f32) / rank_denom;
         gf[28] = log_m;
     }
+}
+
+/// Compute the deterministic row-major `M * M` pairwise structural relation tensor
+/// (`pair_rel[i * M + j] = [overlap_jaccard, is_subchain_of_j, is_superchain_of_j, rel_log_cov_diff]`)
+/// for a pre-partitioned locus group `group_indices`.
+///
+/// Exact parity with `training/features.py::compute_locus_pair_relations`.
+pub fn compute_locus_pair_relations(
+    candidates: &[CandidateTranscript],
+    group_indices: &[usize],
+) -> Vec<[f32; 4]> {
+    let m = group_indices.len();
+    let all_keys: Vec<usize> = (0..m).collect();
+    compute_locus_pair_relations_subset(candidates, group_indices, &all_keys)
+}
+
+/// Compute the deterministic row-major `M * key_indices.len()` pairwise structural relation tensor
+/// (`pair_rel[i * K + kj]` for query `i in 0..M` and key local index `j = key_indices[kj]`)
+/// for bounded mega-locus attention (`M > LOCUS_MAX_KEYS`).
+pub fn compute_locus_pair_relations_subset(
+    candidates: &[CandidateTranscript],
+    group_indices: &[usize],
+    key_indices: &[usize],
+) -> Vec<[f32; 4]> {
+    let m = group_indices.len();
+    let k_len = key_indices.len();
+    if m == 0 || k_len == 0 {
+        return Vec::new();
+    }
+
+    let mut introns_list: Vec<Vec<(u32, u32)>> = Vec::with_capacity(m);
+    let mut intron_sets: Vec<HashSet<(u32, u32)>> = Vec::with_capacity(m);
+    let mut g4_vals: Vec<f32> = Vec::with_capacity(m);
+
+    for &ci in group_indices {
+        let c = &candidates[ci];
+        let intr: Vec<(u32, u32)> = if !c.introns.is_empty() || c.exons.len() < 2 {
+            c.introns.clone()
+        } else {
+            c.exons.windows(2).map(|w| (w[0].1, w[1].0)).collect()
+        };
+        let iset: HashSet<(u32, u32)> = intr.iter().copied().collect();
+        introns_list.push(intr);
+        intron_sets.push(iset);
+        let g4 = c.global_features[4];
+        g4_vals.push(if g4.is_finite() { g4 } else { 0.0 });
+    }
+
+    let mut out = Vec::with_capacity(m * k_len);
+    for i in 0..m {
+        let exons_i = &candidates[group_indices[i]].exons;
+        let introns_i = &introns_list[i];
+        let set_i = &intron_sets[i];
+        let g4_i = g4_vals[i];
+
+        for &j in key_indices {
+            if i == j {
+                out.push([1.0, 0.0, 0.0, 0.0]);
+                continue;
+            }
+            let exons_j = &candidates[group_indices[j]].exons;
+            let introns_j = &introns_list[j];
+            let set_j = &intron_sets[j];
+
+            // rel[0]: overlap_jaccard
+            let rel0 = if !introns_i.is_empty() && !introns_j.is_empty() {
+                let inter = set_i.intersection(set_j).count();
+                let union = set_i.union(set_j).count().max(1);
+                (inter as f32) / (union as f32)
+            } else if introns_i.is_empty()
+                && introns_j.is_empty()
+                && !exons_i.is_empty()
+                && !exons_j.is_empty()
+            {
+                let si = exons_i[0].0;
+                let ei = exons_i[exons_i.len() - 1].1;
+                let sj = exons_j[0].0;
+                let ej = exons_j[exons_j.len() - 1].1;
+                let ov_bp = ei.min(ej).saturating_sub(si.max(sj)) as u64;
+                if ov_bp == 0 {
+                    0.0
+                } else {
+                    let len_i = ei.saturating_sub(si) as u64;
+                    let len_j = ej.saturating_sub(sj) as u64;
+                    let union_bp = (len_i + len_j).saturating_sub(ov_bp).max(1);
+                    ((ov_bp as f32) / (union_bp as f32)).clamp(0.0, 1.0)
+                }
+            } else {
+                0.0
+            };
+
+            // rel[1]: is_subchain_of_j
+            let rel1 = if !introns_i.is_empty() && !introns_j.is_empty() {
+                if is_contiguous_intron_subchain(introns_i, introns_j) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else if introns_i.is_empty() && !introns_j.is_empty() && !exons_i.is_empty() {
+                let es0 = exons_i[0].0;
+                let ee0 = exons_i[exons_i.len() - 1].1;
+                if exons_j.iter().any(|&(js, je)| js < ee0 && es0 < je) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            // rel[2]: is_superchain_of_j
+            let rel2 = if !introns_j.is_empty() && !introns_i.is_empty() {
+                if is_contiguous_intron_subchain(introns_j, introns_i) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else if !introns_i.is_empty() && introns_j.is_empty() && !exons_j.is_empty() {
+                let js0 = exons_j[0].0;
+                let je0 = exons_j[exons_j.len() - 1].1;
+                if exons_i.iter().any(|&(is_, ie)| is_ < je0 && js0 < ie) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            // rel[3]: rel_log_cov_diff
+            let rel3 = ((g4_i - g4_vals[j]) / 5.0).clamp(-1.0, 1.0);
+            out.push([rel0, rel1, rel2, rel3]);
+        }
+    }
+    out
 }
 
 /// Exact FASTA splice-dinucleotide log-odds:
@@ -2141,6 +2321,141 @@ mod tests {
                 val, 0.0,
                 "unmatched sample isoform must have global_features[{d}] == 0.0"
             );
+        }
+    }
+
+    #[test]
+    fn v9_signed_asinh_g6_track_c_features_g29_to_g35_and_pair_relations() {
+        use crate::types::{IdentifiabilityCert, IsoformKineticMetrics, LongReadCalibration};
+
+        // 1. Signed asinh g[6] preserves positive AND negative delta_mdl_on_removal and clamps [-15, 15]
+        let (g_base, mut c_pos, mut calib) = make_single_exon_graph_and_cand(
+            Strand::Plus,
+            500,
+            1000,
+            &[0.02],
+            &[20.0],
+            &[0.9],
+            true,
+            true,
+            Some(1200),
+        );
+        c_pos.delta_mdl_on_removal = -10.0;
+        c_pos.identifiability = IdentifiabilityCert {
+            identifiability_score: 0.72,
+            safe_core_frac: 0.85,
+            phased_bubbles: 3,
+            total_bubbles: 4,
+            solver_exact: true,
+        };
+        c_pos.long_read_support = 15.0;
+        c_pos.kinetics = Some(IsoformKineticMetrics {
+            synthesis_rate: 2.5,
+            relative_half_life: 4.5,
+            cotx_splicing_eff: 0.68,
+            pause_release_ratio: 0.4,
+            ..Default::default()
+        });
+        calib.long_reads.push(LongReadCalibration {
+            sample_name: "pacbio1".into(),
+            read_count: 1000,
+            ..Default::default()
+        });
+
+        populate_path_features(&g_base, &mut c_pos, &calib, None);
+        assert!((c_pos.global_features[6] - 10.0_f32.asinh()).abs() < 1e-5);
+        assert!((c_pos.global_features[29] - 0.72).abs() < 1e-6);
+        assert!((c_pos.global_features[30] - 0.85).abs() < 1e-6);
+        assert!((c_pos.global_features[31] - 0.75).abs() < 1e-6);
+        assert!((c_pos.global_features[32] - 15.0_f32.ln_1p()).abs() < 1e-6);
+        assert_eq!(c_pos.global_features[33], 1.0);
+        assert!((c_pos.global_features[34] - 0.68).abs() < 1e-6);
+        assert!((c_pos.global_features[35] - 4.5_f32.ln_1p()).abs() < 1e-6);
+
+        // Positive delta_mdl_on_removal (> 0 -> removing candidate improves MDL) yields negative g[6]!
+        let mut c_neg = c_pos.clone();
+        c_neg.delta_mdl_on_removal = 8.0;
+        populate_path_features(&g_base, &mut c_neg, &calib, None);
+        assert!((c_neg.global_features[6] - (-8.0_f32).asinh()).abs() < 1e-5);
+        assert!(c_neg.global_features[6] < -2.0);
+
+        // Huge delta_mdl clamps to [-15, 15]; non-finite maps to 0.0
+        let mut c_huge = c_pos.clone();
+        c_huge.delta_mdl_on_removal = -1.0e12;
+        populate_path_features(&g_base, &mut c_huge, &calib, None);
+        assert_eq!(c_huge.global_features[6], 15.0);
+        c_huge.delta_mdl_on_removal = 1.0e12;
+        populate_path_features(&g_base, &mut c_huge, &calib, None);
+        assert_eq!(c_huge.global_features[6], -15.0);
+        c_huge.delta_mdl_on_removal = f32::NAN;
+        populate_path_features(&g_base, &mut c_huge, &calib, None);
+        assert_eq!(c_huge.global_features[6], 0.0);
+
+        // When !has_nascent_locus, g[34] and g[35] must be 0.0 even if kinetics is Some
+        let mut g_no_nasc = g_base.clone();
+        g_no_nasc.has_nascent_locus = false;
+        let mut c_no_nasc = c_pos.clone();
+        populate_path_features(&g_no_nasc, &mut c_no_nasc, &calib, None);
+        assert_eq!(c_no_nasc.global_features[34], 0.0);
+        assert_eq!(c_no_nasc.global_features[35], 0.0);
+
+        // 2. Pairwise structural relations: ME superchain, ME subchain, overlapping SE, disjoint SE
+        let mk_cand = |exons: Vec<(u32, u32)>, g4: f32| -> CandidateTranscript {
+            let introns = exons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+            let mut c = CandidateTranscript {
+                start: exons[0].0,
+                end: exons.last().unwrap().1,
+                exons,
+                introns,
+                ..Default::default()
+            };
+            c.global_features[4] = g4;
+            c
+        };
+        let cands = vec![
+            mk_cand(vec![(100, 200), (400, 500), (800, 900)], 5.0), // 0: 3-exon (introns A, B)
+            mk_cand(vec![(400, 500), (800, 900)], 2.5),             // 1: 2-exon subchain (intron B)
+            mk_cand(vec![(420, 520)], 1.0), // 2: SE overlapping exon [400, 500)
+            mk_cand(vec![(470, 570)], 0.0), // 3: SE overlapping SE 2 (50/150 = 1/3)
+        ];
+        let grp = [0usize, 1, 2, 3];
+        let pr = compute_locus_pair_relations(&cands, &grp);
+        assert_eq!(pr.len(), 16);
+
+        // Diagonal: [1, 0, 0, 0]
+        for i in 0..4 {
+            assert_eq!(pr[i * 4 + i], [1.0, 0.0, 0.0, 0.0]);
+        }
+        // (0, 1): Jaccard=1/2=0.5, sub=0, sup=1, cov_diff=(5-2.5)/5=0.5
+        assert!((pr[1][0] - 0.5).abs() < 1e-6);
+        assert_eq!(pr[1][1], 0.0);
+        assert_eq!(pr[1][2], 1.0);
+        assert!((pr[1][3] - 0.5).abs() < 1e-6);
+        // (1, 0): symmetric Jaccard, antisymmetric sub/sup/cov_diff
+        assert!((pr[4][0] - 0.5).abs() < 1e-6);
+        assert_eq!(pr[4][1], 1.0);
+        assert_eq!(pr[4][2], 0.0);
+        assert!((pr[4][3] - (-0.5)).abs() < 1e-6);
+        // (2, 0): SE overlapping ME exon -> Jaccard=0, sub=1, sup=0
+        assert_eq!(pr[2 * 4][0], 0.0);
+        assert_eq!(pr[2 * 4][1], 1.0);
+        assert_eq!(pr[2 * 4][2], 0.0);
+        // (0, 2): ME overlapping SE -> Jaccard=0, sub=0, sup=1
+        assert_eq!(pr[2][0], 0.0);
+        assert_eq!(pr[2][1], 0.0);
+        assert_eq!(pr[2][2], 1.0);
+        // (2, 3): SE [420,520) vs SE [470,570) -> ov=50, union=150 -> Jaccard=1/3, sub=0, sup=0
+        assert!((pr[2 * 4 + 3][0] - (1.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(pr[2 * 4 + 3][1], 0.0);
+        assert_eq!(pr[2 * 4 + 3][2], 0.0);
+
+        // Subset helper matches exact slice of full matrix
+        let keys = [3usize, 0];
+        let pr_sub = compute_locus_pair_relations_subset(&cands, &grp, &keys);
+        assert_eq!(pr_sub.len(), 8);
+        for i in 0..4 {
+            assert_eq!(pr_sub[i * 2], pr[i * 4 + 3]);
+            assert_eq!(pr_sub[i * 2 + 1], pr[i * 4]);
         }
     }
 }

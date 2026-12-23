@@ -22,7 +22,9 @@ from features import (  # noqa: E402
     COARSE_BIN_SIZE,
     FINE_HALF_WINDOW,
     FINE_WINDOW_LEN,
+    PATH_GLOBAL_DIM,
     TOP_POLYA_VARIANTS,
+    compute_locus_pair_relations,
     extract_boundary_coarse_features,
     extract_boundary_fine_features,
     extract_path_scorer_features,
@@ -288,7 +290,7 @@ def generate_golden_lines() -> List[str]:
             np.array([[0.25, 0.15], [0.20, 0.10], [0.30, 0.20]], dtype=np.float32),
             np.array([[2.0, 4.0], [1.5, 3.0], [2.5, 5.0]], dtype=np.float32),
             [32.0, 28.0],
-            [1.6, 1.4],
+            [0.77, 0.67],
             [0.75, 0.0],
             [1.0, 0.5],
             [40.0, 80.0],
@@ -318,7 +320,7 @@ def generate_golden_lines() -> List[str]:
             np.array([[0.3, 0.4], [0.1, 0.2], [0.15, 0.25]], dtype=np.float32),
             np.array([[1.0, 0.5], [2.0, 1.0], [1.5, 1.0]], dtype=np.float32),
             [22.0, 19.0],
-            [1.2, 1.8],
+            [0.58, 0.86],
             [0.5, 0.8],
             [1.0, 1.0],
             [35.0, 10.0],
@@ -348,7 +350,7 @@ def generate_golden_lines() -> List[str]:
             np.array([[0.25, 0.15], [0.20, 0.10], [0.30, 0.20]], dtype=np.float32),
             np.array([[2.0, 4.0], [1.5, 3.0], [2.5, 5.0]], dtype=np.float32),
             [32.0, 28.0],
-            [1.6, 1.4],
+            [0.77, 0.67],
             [0.75, 0.0],
             [1.0, 0.5],
             [40.0, 80.0],
@@ -557,6 +559,50 @@ def generate_golden_lines() -> List[str]:
         lines.append("TOKENS " + " ".join(f"{float(v):.9g}" for v in toks.reshape(-1)))
         lines.append("GLOBAL " + " ".join(f"{float(v):.9g}" for v in glob.reshape(-1)))
 
+    # Track C & signed positive delta_mdl parity case (g[6] < 0, g[29..36] populated)
+    toks_tc, glob_tc = extract_path_scorer_features(
+        chrom="chr1",
+        strand="+",
+        exons=[(1000, 1300), (2000, 2300)],
+        exon_cov=np.array([[45.0, 90.0], [60.0, 110.0]], dtype=np.float32),
+        exon_cov_cv=np.array([[0.25, 0.15], [0.20, 0.10]], dtype=np.float32),
+        exon_adj_intron_cov=np.array([[2.0, 4.0], [1.5, 3.0]], dtype=np.float32),
+        junc_supports=[32.0],
+        junc_overhang_entropies=[0.82],
+        junc_phasing_ratios=[0.75],
+        junc_active_sample_fracs=[1.0],
+        weights_per_sample=[40.0, 80.0],
+        present_prob_per_sample=[0.95, 0.90],
+        tpm_per_sample=[350000.0, 420000.0],
+        rna_norms=[10.0, 20.0],
+        locus_bg_per_sample=[0.3, 0.8],
+        delta_mdl_on_removal=14.0,  # positive delta_mdl -> negative signed asinh g[6]
+        p_tss=0.88,
+        p_tes=0.81,
+        has_nascent_locus=True,
+        nascent_rate=3.2,
+        pause_index=6.4,
+        ttz_end=2600,
+        locus_start=1000,
+        locus_end=2300,
+        tss_pause_dist=45.0,
+        is_guide_seeded=False,
+        seq_provider=seq_prov,
+        rna_pre_mrna_ratios=[0.02, 0.02],
+        rna_mu_bgs=[0.3, 0.8],
+        identifiability_score=0.73,
+        safe_core_frac=0.84,
+        phased_bubbles=2,
+        total_bubbles=3,
+        long_read_support=19.5,
+        has_long_read_cohort=True,
+        cotx_splicing_eff=0.78,
+        relative_half_life=5.2,
+    )
+    lines.append("PATH path_track_c_signed_mdl 2")
+    lines.append("TOKENS " + " ".join(f"{float(v):.9g}" for v in toks_tc.reshape(-1)))
+    lines.append("GLOBAL " + " ".join(f"{float(v):.9g}" for v in glob_tc.reshape(-1)))
+
     # Multi-candidate M=3 locus-relative parity case (g[22..29])
     shared_exons = [(500, 800), (1000, 1300), (2000, 2300), (3500, 4000)]
     shared_ex_cov = np.array(
@@ -572,7 +618,7 @@ def generate_golden_lines() -> List[str]:
         dtype=np.float32,
     )
     shared_j_sup = [12.0, 32.0, 28.0]
-    shared_j_ent = [1.1, 1.6, 1.4]
+    shared_j_ent = [0.53, 0.77, 0.67]
     shared_j_ph = [0.25, 0.75, 0.0]
     shared_j_act = [0.5, 1.0, 0.5]
     locus_specs = [
@@ -626,6 +672,18 @@ def generate_golden_lines() -> List[str]:
             "GLOBAL "
             + " ".join(f"{float(v):.9g}" for v in item["global_feats"].reshape(-1))
         )
+
+    # Pairwise structural relation parity case (M=4 mixed ME+SE)
+    pr_exons = [
+        [(500, 800), (1000, 1300), (2000, 2300), (3500, 4000)],
+        [(1000, 1300), (2000, 2300), (3500, 4000)],
+        [(1050, 1280)],
+        [(1150, 1450)],
+    ]
+    pr_g4 = [4.5, 2.2, 1.1, 0.4]
+    pr_mat = compute_locus_pair_relations(pr_exons, pr_g4)
+    lines.append(f"PAIR_REL pair_rel_m4_mixed {len(pr_exons)}")
+    lines.append("REL " + " ".join(f"{float(v):.9g}" for v in pr_mat.reshape(-1)))
 
     return lines
 
@@ -730,7 +788,7 @@ def test_polya_variant_11_hexamers_and_atract_gating():
 
 def test_g25_distinct_endpoint_single_exon_not_marked_subchain():
     def mk_gf(cov: float, p_tss: float, p_tes: float) -> np.ndarray:
-        gf = np.zeros((29,), dtype=np.float32)
+        gf = np.zeros((PATH_GLOBAL_DIM,), dtype=np.float32)
         gf[0] = np.log1p(cov)
         gf[4] = np.log1p(cov)
         gf[9] = p_tss

@@ -21,6 +21,7 @@ from training.features import (
     FINE_WINDOW_LEN,
     PATH_GLOBAL_BASE_DIM,
     PATH_GLOBAL_DIM,
+    PATH_GLOBAL_V7_DIM,
     PATH_TOKEN_DIM,
     TRAIN_CHROMS,
     VAL_CHROMS,
@@ -431,7 +432,11 @@ def parse_gtf_feat_comments(
     *,
     allowed_tids: Optional[Iterable[str]] = None,
 ) -> Dict[str, Tuple[float, np.ndarray, np.ndarray]]:
-    """Parse Rust `#!feat\\t<transcript_id>\\t<bg_ratio>\\t<g0,...,g21>\\t<t0_0,...,tK_11>` comments."""
+    """Parse Rust `#!feat\\t<transcript_id>\\t<bg_ratio>\\t<g0,...,g35>\\t<t0_0,...,tK_11>` comments.
+
+    Supports 36-dim (v9) directly and pads legacy 22-dim (v6) or 29-dim (v7/v8) vectors
+    with default Track C identifiability slots (`g[29:32] = 1.0`, `g[32:36] = 0.0`).
+    """
     allowed_set = set(allowed_tids) if allowed_tids is not None else None
     feats: Dict[str, Tuple[float, np.ndarray, np.ndarray]] = {}
     with _open_text_auto(gtf_path) as fh:
@@ -448,15 +453,18 @@ def parse_gtf_feat_comments(
             if not math.isfinite(bg_ratio):
                 raise ValueError(f"Non-finite bg_ratio in #!feat for {tid}: {parts[2]!r}")
             g_raw = np.fromstring(parts[3], sep=",", dtype=np.float32)
-            if g_raw.shape not in ((PATH_GLOBAL_BASE_DIM,), (PATH_GLOBAL_DIM,)) or not np.all(np.isfinite(g_raw)):
+            valid_shapes = ((PATH_GLOBAL_BASE_DIM,), (PATH_GLOBAL_V7_DIM,), (PATH_GLOBAL_DIM,))
+            if g_raw.shape not in valid_shapes or not np.all(np.isfinite(g_raw)):
                 raise ValueError(
-                    f"Malformed #!feat global vector for {tid}: expected finite len {PATH_GLOBAL_BASE_DIM} or {PATH_GLOBAL_DIM}, got {g_raw.shape}"
+                    f"Malformed #!feat global vector for {tid}: expected finite len "
+                    f"{PATH_GLOBAL_BASE_DIM}, {PATH_GLOBAL_V7_DIM}, or {PATH_GLOBAL_DIM}, got {g_raw.shape}"
                 )
-            if g_raw.shape == (PATH_GLOBAL_BASE_DIM,):
-                g = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
-                g[:PATH_GLOBAL_BASE_DIM] = g_raw
-            else:
+            if g_raw.shape == (PATH_GLOBAL_DIM,):
                 g = g_raw
+            else:
+                g = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
+                g[: g_raw.shape[0]] = g_raw
+                g[PATH_GLOBAL_V7_DIM : PATH_GLOBAL_V7_DIM + 3] = 1.0
             t_flat = np.fromstring(parts[4], sep=",", dtype=np.float32)
             if t_flat.size < PATH_TOKEN_DIM or (t_flat.size % PATH_TOKEN_DIM) != 0 or not np.all(np.isfinite(t_flat)):
                 raise ValueError(
@@ -2116,12 +2124,12 @@ def _label_candidate_vs_truth(
     """Label a scorer candidate against GENCODE truth & PacBio Iso-Seq chains.
 
     Returns `(label, sample_weight)`:
-      - Multi-exon (`len(introns) >= 1`): exact intron-chain match -> `(1.0, biotype_w / sqrt(n_iso))`;
+      - Multi-exon (`len(introns) >= 1`): exact intron-chain match -> `(1.0, 1.0)` (or dict weight);
         GENCODE-negative matching PacBio Iso-Seq intron chain -> `(0.0, 0.0)` (masked);
         other GENCODE-negative -> `(0.0, 1.0)`.
       - Single-exon (`len(introns) == 0`): reciprocal overlap `ov / max(len_p, len_r)`:
-        `>= 0.50` -> `(1.0, biotype_w / sqrt(n_iso))`;
-        `[0.20, 0.50)` -> `(0.0, 0.0)` (masked);
+        `>= 0.50` -> `(1.0, 1.0)` (or entry weight);
+        `[0.20, 0.50)` or `>= 80%` subfragment of giant `>= 5 kb` SE -> `(0.0, 0.0)` (masked);
         `< 0.20` -> `(0.0, 1.0)`.
     """
     exons = cand.get("exons") or []
@@ -2186,6 +2194,25 @@ def _label_candidate_vs_truth(
     if max_ov >= 0.20 or giant_se_contained:
         return 0.0, 0.0
     return 0.0, 1.0
+
+
+def _overhang_bucket(min_overhang: int) -> int:
+    """Exact mirror of `src/sketch/rna.rs::overhang_bucket` (8 histogram bins)."""
+    if min_overhang <= 1:
+        return 0
+    if min_overhang <= 3:
+        return 1
+    if min_overhang <= 5:
+        return 2
+    if min_overhang <= 7:
+        return 3
+    if min_overhang <= 11:
+        return 4
+    if min_overhang <= 15:
+        return 5
+    if min_overhang <= 23:
+        return 6
+    return 7
 
 
 def _measure_candidate_bam_stats(
@@ -2301,7 +2328,7 @@ def _measure_candidate_bam_stats(
                         junc_counts[ji, s_idx] += w
                         lo = blocks[bi][1] - blocks[bi][0]
                         ro_h = blocks[bi + 1][1] - blocks[bi + 1][0]
-                        junc_overhangs[ji].append(min(lo, ro_h, 16))
+                        junc_overhangs[ji].append(_overhang_bucket(min(lo, ro_h)))
 
             left_flank_cov[s_idx] = left_bp / float(left_len)
             right_flank_cov[s_idx] = right_bp / float(right_len)
@@ -2351,11 +2378,12 @@ def _measure_candidate_bam_stats(
     for ji in range(max(0, k - 1)):
         tot = float(np.sum(junc_counts[ji]))
         j_sup.append(tot)
-        if junc_overhangs[ji]:
-            counts = np.bincount(np.asarray(junc_overhangs[ji], dtype=np.int64), minlength=17)[1:]
+        if len(junc_overhangs[ji]) > 1:
+            counts = np.bincount(np.asarray(junc_overhangs[ji], dtype=np.int64), minlength=8)
             p = counts[counts > 0].astype(np.float64)
             p /= np.sum(p)
-            j_ent.append(float(-np.sum(p * np.log(p + 1e-12))))
+            h_val = float(-np.sum(p * np.log(p)))
+            j_ent.append(float(max(0.0, min(1.0, h_val / math.log(8.0)))))
         else:
             j_ent.append(0.0)
         j_phase.append(1.0 if tot >= 2.0 else 0.0)
@@ -2599,16 +2627,6 @@ def extract_real_scorer_samples(
             for i, c in enumerate(rna_calibs)
         ]
 
-    gene_tids: Dict[str, set[str]] = {}
-    for ch, txs in truth_by_chrom.items():
-        if ch not in TRAIN_CHROMS and ch not in VAL_CHROMS:
-            continue
-        for t in txs:
-            gid = str(t.get("gene_id") or t.get("transcript_id") or "")
-            tid_t = str(t.get("transcript_id") or "")
-            if gid and tid_t:
-                gene_tids.setdefault(gid, set()).add(tid_t)
-
     truth_intron_chains: Dict[Tuple[str, str, Tuple[Tuple[int, int], ...]], Dict[str, Any]] = {}
     truth_single_exons: Dict[Tuple[str, str], List[Tuple[int, int, float]]] = {}
     for ch, txs in truth_by_chrom.items():
@@ -2616,15 +2634,13 @@ def extract_real_scorer_samples(
             continue
         for t in txs:
             biotype = _classify_biotype_dict(t)
-            bio_w = _biotype_weight(biotype)
-            gid = str(t.get("gene_id") or t.get("transcript_id") or "")
-            n_iso = max(1, len(gene_tids.get(gid, ())))
-            cand_w = bio_w / math.sqrt(float(n_iso))
+            # v9: remove 1/sqrt(n_iso) high-isoform downweighting; uniform 1.0 weight for valid TPs/FPs
+            # (preserving 0.0 masking for PacBio novel chains & partial/giant SE overlaps).
+            cand_w = 1.0
             if len(t["introns"]) >= 1:
                 key = (ch, t["strand"], tuple(t["introns"]))
-                prev = truth_intron_chains.get(key)
-                if prev is None or cand_w > float(prev["weight"]):
-                    truth_intron_chains[key] = {"weight": cand_w, "biotype": biotype, "n_iso": n_iso}
+                if key not in truth_intron_chains:
+                    truth_intron_chains[key] = {"weight": cand_w, "biotype": biotype}
             else:
                 truth_single_exons.setdefault((ch, t["strand"]), []).append(
                     (t["exons"][0][0], t["exons"][0][1], cand_w)
@@ -2769,12 +2785,14 @@ def extract_real_scorer_samples(
 
                     if regime == "rna_only" and float(gfeats[17]) > 0.5:
                         gfeats[13:18] = 0.0
+                        gfeats[34:36] = 0.0
                     if (not use_fasta_locus) and float(gfeats[18]) > 0.5:
                         gfeats[11] = 0.0
                         gfeats[12] = 0.0
                         gfeats[18] = 0.0
                         tokens[:, 9] = 0.0
 
+                    exon_coords = np.asarray(exons, dtype=np.int32).reshape(len(exons), 2)
                     locus_recs.append(
                         {
                             "tokens": tokens,
@@ -2784,6 +2802,7 @@ def extract_real_scorer_samples(
                             "sample_weight": np.float32(sample_w),
                             "chrom": chrom,
                             "exons": exons,
+                            "exon_coords": exon_coords,
                             "introns": cand["introns"],
                             "locus_id": int(locus_lid),
                         }
@@ -2879,6 +2898,7 @@ def extract_real_scorer_samples(
                     probs=probs,
                     junc_supports=j_sup,
                 )
+                exon_coords = np.asarray(exons, dtype=np.int32).reshape(len(exons), 2)
                 locus_recs.append(
                     {
                         "tokens": tokens,
@@ -2888,6 +2908,7 @@ def extract_real_scorer_samples(
                         "sample_weight": np.float32(sample_w),
                         "chrom": chrom,
                         "exons": exons,
+                        "exon_coords": exon_coords,
                         "introns": cand["introns"],
                         "locus_id": int(locus_lid),
                     }
@@ -2993,6 +3014,7 @@ def extract_real_scorer_samples(
                         probs=np_p,
                         junc_supports=nj_sup,
                     )
+                    neg_exon_coords = np.asarray(neg_exons, dtype=np.int32).reshape(len(neg_exons), 2)
                     locus_recs.append(
                         {
                             "tokens": ntok,
@@ -3002,6 +3024,7 @@ def extract_real_scorer_samples(
                             "sample_weight": np.float32(neg_w),
                             "chrom": chrom,
                             "exons": neg_exons,
+                            "exon_coords": neg_exon_coords,
                             "introns": neg_introns,
                             "locus_id": int(locus_lid),
                         }

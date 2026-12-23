@@ -12,7 +12,7 @@ pub const MAX_PHASING_SPAN_EXONS: usize = 6;
 pub const BEAM_WIDTH: usize = 16;
 pub const NUM_BOUNDARY_CHANNELS: usize = 16;
 pub const PATH_TOKEN_DIM: usize = 12;
-pub const PATH_GLOBAL_DIM: usize = 29;
+pub const PATH_GLOBAL_DIM: usize = 36;
 pub const COARSE_BIN_SIZE: u32 = 10;
 pub const FINE_HALF_WINDOW: u32 = 256;
 pub const FINE_WINDOW_LEN: usize = 513;
@@ -889,6 +889,55 @@ impl Default for IdentifiabilityCert {
     }
 }
 
+mod serde_path_global {
+    use super::PATH_GLOBAL_DIM;
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::ser::SerializeTuple;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(arr: &[f32; PATH_GLOBAL_DIM], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut tup = serializer.serialize_tuple(PATH_GLOBAL_DIM)?;
+        for elem in arr {
+            tup.serialize_element(elem)?;
+        }
+        tup.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[f32; PATH_GLOBAL_DIM], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ArrVisitor;
+
+        impl<'de> Visitor<'de> for ArrVisitor {
+            type Value = [f32; PATH_GLOBAL_DIM];
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "an array of {PATH_GLOBAL_DIM} f32 values")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut arr = [0.0_f32; PATH_GLOBAL_DIM];
+                for (i, slot) in arr.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                }
+                Ok(arr)
+            }
+        }
+
+        deserializer.deserialize_tuple(PATH_GLOBAL_DIM, ArrVisitor)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CandidateTranscript {
     pub chrom_id: usize,
@@ -915,6 +964,7 @@ pub struct CandidateTranscript {
     pub tss_support: TssSupport,
     pub nascent_tss: Option<u32>,
     pub token_features: Vec<[f32; PATH_TOKEN_DIM]>,
+    #[serde(with = "serde_path_global")]
     pub global_features: [f32; PATH_GLOBAL_DIM],
     pub locus_bg_ratio: f32,
     pub cov_mean: f32,

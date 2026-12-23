@@ -386,6 +386,21 @@ impl Linear {
         })
     }
 
+    pub fn from_cflw_no_bias(
+        weights: &CflwWeights,
+        prefix: &str,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Result<Self, NnError> {
+        let weight = weights.get_tensor(&format!("{prefix}.weight"), &[out_dim, in_dim])?;
+        Ok(Self {
+            in_dim,
+            out_dim,
+            weight,
+            bias: vec![0.0_f32; out_dim],
+        })
+    }
+
     #[inline]
     pub fn forward_into(&self, input: &[f32], out: &mut [f32]) {
         assert_eq!(input.len(), self.in_dim);
