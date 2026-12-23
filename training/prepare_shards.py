@@ -653,7 +653,7 @@ def _build_scorer_record(
             exon_adj_intron[:, s] = rna_mu_bgs[s]
 
     j_sup = [float(np.sum(weights) * rng.uniform(0.4, 0.9)) if is_positive else float(rng.uniform(0.0, 3.0)) for _ in range(max(0, k - 1))]
-    j_ent = [float(rng.uniform(1.2, 2.5)) if is_positive else float(rng.uniform(0.0, 0.7)) for _ in range(max(0, k - 1))]
+    j_ent = [float(rng.uniform(0.35, 0.95)) if is_positive else float(rng.uniform(0.0, 0.55)) for _ in range(max(0, k - 1))]
     j_phase = [float(rng.uniform(0.4, 1.0)) if is_positive else float(rng.uniform(0.0, 0.2)) for _ in range(max(0, k - 1))]
     act_frac = len(active_rna) / max(1, n_rna)
     j_act = [act_frac for _ in range(max(0, k - 1))]
@@ -708,7 +708,35 @@ def _build_scorer_record(
         contrast_m = float(rng.uniform(0.3, 1.5))
         delta_mdl_sim = -max(500.0, min(1_800_000.0, w_sum * len_scale * contrast_m))
     else:
-        delta_mdl_sim = -float(rng.uniform(0.0, 12.0))
+        # Exercise both slightly negative and positive delta_mdl_on_removal (signed asinh g[6])
+        delta_mdl_sim = float(rng.uniform(-12.0, 12.0))
+
+    has_lr_sim = bool(rng.random() < 0.25)
+    lr_sup_sim = (
+        float(rng.uniform(1.0, 40.0))
+        if (has_lr_sim and is_positive and rng.random() < 0.75)
+        else (float(rng.uniform(0.0, 2.0)) if (has_lr_sim and not is_positive and rng.random() < 0.15) else 0.0)
+    )
+    if k >= 3 and rng.random() < 0.35:
+        total_bub = int(rng.integers(1, 4))
+        phased_bub = total_bub if (is_positive and rng.random() < 0.75) else int(rng.integers(0, total_bub + 1))
+        ident_score = float(rng.uniform(0.65, 1.0)) if is_positive else float(rng.uniform(0.15, 0.85))
+        safe_frac = float(rng.uniform(0.60, 1.0)) if is_positive else float(rng.uniform(0.20, 0.85))
+    else:
+        total_bub = 0
+        phased_bub = 0
+        ident_score = 1.0
+        safe_frac = 1.0
+    cotx_sim = (
+        (float(rng.uniform(0.45, 0.98)) if is_positive else float(rng.uniform(0.05, 0.55)))
+        if has_nascent_locus
+        else None
+    )
+    hl_sim = (
+        (float(rng.uniform(0.5, 10.0)) if is_positive else float(rng.uniform(0.05, 2.0)))
+        if has_nascent_locus
+        else None
+    )
 
     tokens, global_feats = extract_path_scorer_features(
         chrom=chrom,
@@ -744,8 +772,17 @@ def _build_scorer_record(
         has_fasta_override=has_fasta,
         rna_pre_mrna_ratios=rna_pre_mrna_ratios,
         rna_mu_bgs=rna_mu_bgs,
+        identifiability_score=ident_score,
+        safe_core_frac=safe_frac,
+        phased_bubbles=phased_bub,
+        total_bubbles=total_bub,
+        long_read_support=lr_sup_sim,
+        has_long_read_cohort=has_lr_sim,
+        cotx_splicing_eff=cotx_sim,
+        relative_half_life=hl_sim,
     )
 
+    ex_tuples = [(int(s), int(e)) for s, e in exons]
     return {
         "tokens": tokens,
         "global_feats": global_feats,
@@ -753,7 +790,10 @@ def _build_scorer_record(
         "label": np.float32(1.0 if is_positive else 0.0),
         "sample_weight": np.float32(1.0),
         "chrom": chrom,
-        "exons": [(int(s), int(e)) for s, e in exons],
+        "exons": ex_tuples,
+        "exon_coords": np.asarray(ex_tuples, dtype=np.int32).reshape(len(ex_tuples), 2)
+        if ex_tuples
+        else np.zeros((0, 2), dtype=np.int32),
         "introns": [(int(exons[i][1]), int(exons[i + 1][0])) for i in range(max(0, len(exons) - 1))],
     }
 
@@ -1193,11 +1233,23 @@ def write_scorer_shards(
         n = len(sl)
         tokens = np.zeros((n, max_k, PATH_TOKEN_DIM), dtype=np.float32)
         mask = np.zeros((n, max_k), dtype=bool)
+        exon_coords = np.zeros((n, max_k, 2), dtype=np.int32)
         for i, r in enumerate(sl):
             k = int(r["tokens"].shape[0])
             if k > 0:
                 tokens[i, :k, :] = r["tokens"]
                 mask[i, :k] = True
+                ec = r.get("exon_coords")
+                if ec is not None:
+                    ec_arr = np.asarray(ec, dtype=np.int32).reshape(-1, 2)
+                    kc = min(k, int(ec_arr.shape[0]))
+                    if kc > 0:
+                        exon_coords[i, :kc, :] = ec_arr[:kc, :]
+                elif r.get("exons"):
+                    ex_list = r["exons"]
+                    kc = min(k, len(ex_list))
+                    if kc > 0:
+                        exon_coords[i, :kc, :] = np.asarray(ex_list[:kc], dtype=np.int32)
 
         global_feats = np.stack([r["global_feats"] for r in sl], axis=0).astype(np.float32)
         bg_ratio = np.asarray([r["locus_bg_ratio"] for r in sl], dtype=np.float32)
@@ -1211,6 +1263,7 @@ def write_scorer_shards(
             spath,
             tokens=tokens,
             token_mask=mask,
+            exon_coords=exon_coords,
             global_feats=global_feats,
             locus_bg_ratio=bg_ratio,
             labels=labels,
@@ -1378,6 +1431,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "excluded_cell_lines": sorted(EXCLUDED_CELL_LINES),
         },
         "v7_global_dim": PATH_GLOBAL_DIM,
+        "v9_global_dim": PATH_GLOBAL_DIM,
         "total_bytes": total_bytes,
         "max_bytes": args.max_bytes,
         "shards": shard_metas,

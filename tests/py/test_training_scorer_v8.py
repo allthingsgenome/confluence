@@ -19,7 +19,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from training import calibrate_and_export, prepare_shards, real_data, train_scorer  # noqa: E402
-from training.features import PATH_GLOBAL_DIM, PATH_TOKEN_DIM  # noqa: E402
+from training.features import (  # noqa: E402
+    PAIR_REL_DIM,
+    PATH_GLOBAL_DIM,
+    PATH_GLOBAL_V7_DIM,
+    PATH_TOKEN_DIM,
+    compute_locus_pair_relations,
+    extract_path_scorer_features,
+)
 from training.models import PathScorerNet, eval_fp16_parity_mode  # noqa: E402
 from training.weight_io import load_cflw_fp16  # noqa: E402
 
@@ -265,7 +272,10 @@ def test_gtf_biotype_weighting_inverse_isoform_and_lifted_se_cap(tmp_path: Path)
 
     r_lnc = by_exons[((1000, 1400),)]
     assert float(r_lnc["label"]) == pytest.approx(1.0)
-    assert float(r_lnc["sample_weight"]) == pytest.approx(2.0)
+    assert float(r_lnc["sample_weight"]) == pytest.approx(1.0)
+    assert r_lnc["exon_coords"].dtype == np.int32
+    assert r_lnc["exon_coords"].shape == (1, 2)
+    assert r_lnc["exon_coords"].tolist() == [[1000, 1400]]
 
     r_part = by_exons[((1000, 1150),)]
     assert float(r_part["label"]) == pytest.approx(0.0)
@@ -273,7 +283,9 @@ def test_gtf_biotype_weighting_inverse_isoform_and_lifted_se_cap(tmp_path: Path)
 
     r_pc = by_exons[((5000, 5200), (5400, 5600))]
     assert float(r_pc["label"]) == pytest.approx(1.0)
-    assert float(r_pc["sample_weight"]) == pytest.approx(0.5)
+    # v9 removes 1/sqrt(n_iso) high-isoform downweighting -> uniform 1.0
+    assert float(r_pc["sample_weight"]) == pytest.approx(1.0)
+    assert r_pc["exon_coords"].tolist() == [[5000, 5200], [5400, 5600]]
 
     r_pb = by_exons[((8000, 8100), (8300, 8400))]
     assert float(r_pb["label"]) == pytest.approx(0.0)
@@ -474,13 +486,14 @@ def test_train_scorer_dual_head_gradients_masked_loss_and_legacy_fallback(tmp_pa
     ds_leg = train_scorer.ScorerShardDataset([legacy_path], "train")
     assert len(ds_leg) == 2
     batch = train_scorer.collate_locus_batch([ds_leg[0], ds_leg[1]])
-    assert len(batch) == 7
+    assert len(batch) == 8
     assert torch.allclose(batch[6], torch.ones((1, 2), dtype=torch.float32))
+    assert batch[7].shape == (1, 2, 2, PAIR_REL_DIM)
 
-    # (b) Dual-head gradients & exact zero gradient for sample_weight == 0.0
+    # (b) Dual-head + pair_bias gradients & exact zero gradient for sample_weight == 0.0
     rng = np.random.default_rng(42)
     with torch.enable_grad():
-        model = PathScorerNet(use_se_head=True)
+        model = PathScorerNet(use_se_head=True, use_pair_bias=True)
         model.train()
 
         tok = torch.from_numpy(rng.normal(0.0, 0.5, size=(2, 4, 3, PATH_TOKEN_DIM)).astype(np.float32))
@@ -504,8 +517,9 @@ def test_train_scorer_dual_head_gradients_masked_loss_and_legacy_fallback(tmp_pa
         lmask = torch.tensor([[True, True, True, True], [True, True, False, False]], dtype=torch.bool)
         y = torch.tensor([[1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
         sw = torch.tensor([[1.0, 1.0, 2.0, 1.0], [2.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+        pr = torch.from_numpy(rng.uniform(-0.5, 1.0, size=(2, 4, 4, PAIR_REL_DIM)).astype(np.float32))
 
-        raw_logit, _ = model(tok, gf, token_mask=tmask, locus_mask=lmask)
+        raw_logit, _ = model(tok, gf, token_mask=tmask, locus_mask=lmask, pair_rel=pr)
         loss, parts = train_scorer.scorer_locus_loss(
             raw_logit, y, lmask, sample_weights=sw, token_mask=tmask, global_feats=gf
         )
@@ -513,6 +527,10 @@ def test_train_scorer_dual_head_gradients_masked_loss_and_legacy_fallback(tmp_pa
         loss.backward()
         assert model.head.weight.grad is not None and torch.any(model.head.weight.grad != 0)
         assert model.se_head.out.weight.grad is not None and torch.any(model.se_head.out.weight.grad != 0)
+        assert (
+            model.locus_enc[0].pair_bias.weight.grad is not None
+            and torch.any(model.locus_enc[0].pair_bias.weight.grad != 0)
+        )
         assert "se_loss" in parts and "multi_loss" in parts
 
         # Check sample_weight == 0.0 contributes exact zero gradient!
@@ -634,10 +652,15 @@ def test_calibrate_and_export_dual_head_standalone_and_se_tau_sweep(tmp_path: Pa
     report = json.loads(rep_out.read_text(encoding="utf-8"))
     assert "path_scorer_net" in report["weights"]
     assert "boundary_net" not in report["weights"]
-    assert report["weights"]["path_scorer_net"]["tensors"] == 72
+    assert report["weights"]["path_scorer_net"]["tensors"] == 73
     assert "se_temperature" in report["scorer_val_calibrated_fp16"]
     assert "scorer_val_se_calibrated_fp16" in report
     assert "se_min_tau_sweep" in report
+    assert "bayes_ef1_alpha_sweep" in report
+    alpha_sw = report["bayes_ef1_alpha_sweep"]
+    assert 0.50 <= alpha_sw["best_alpha"] <= 1.00
+    assert len(alpha_sw["sweep"]) == 11
+    assert "best_expected_f1" in alpha_sw
     assert abs(
         report["scorer_val_calibrated_fp16"]["temperature"]
         - report["scorer_val_calibrated_fp16"]["se_temperature"]
@@ -646,10 +669,11 @@ def test_calibrate_and_export_dual_head_standalone_and_se_tau_sweep(tmp_path: Pa
     assert 0.15 <= sweep["best_se_min_tau"] <= 0.50
     assert "best_se_f1" in sweep and "best_se_pr" in sweep
 
-    # Verify CFLW reload matches eval_fp16_parity_mode within < 1e-3 on BOTH heads
+    # Verify CFLW reload matches eval_fp16_parity_mode within < 1e-3 on BOTH heads + pair_bias
     sd = load_cflw_fp16(scorer_out)
     assert "se_head.out.weight" in sd and "se_temperature" in sd
-    p_loaded = PathScorerNet(use_se_head=True)
+    assert "locus_enc.0.pair_bias.weight" in sd
+    p_loaded = PathScorerNet(use_se_head=True, use_pair_bias=True)
     p_loaded.load_state_dict(sd, strict=True)
     p_ref = eval_fp16_parity_mode(p_loaded)
     with torch.no_grad():
@@ -814,7 +838,7 @@ def test_process_real_cohorts_wires_rust_calib_total_rna_expansion_and_anti_leak
     assert len(coarse["train"]) == 2
     assert all("coarse_state_mask" in rec for rec in coarse["train"])
     assert len(scorer["train"]) == 1
-    assert float(scorer["train"][0]["sample_weight"]) == pytest.approx(2.0)
+    assert float(scorer["train"][0]["sample_weight"]) == pytest.approx(1.0)
 
     with pytest.raises(ValueError, match="ANTI-LEAKAGE"):
         prepare_shards.process_real_cohorts(
@@ -990,3 +1014,247 @@ def test_freeze_backbone_for_se_preserves_me_weights_and_updates_se_head(tmp_pat
     assert torch.equal(sd["head.weight"], orig_head_w)
     assert torch.equal(sd["tok_proj.weight"], orig_tok_w)
     assert "val_se_auc_pr" in best["val_metrics"]
+
+
+# ---------------------------------------------------------------------------
+# 9. PathScorerNet v9: tok[8] in [0,1], signed asinh g[6], g[29..36],
+#    exon_coords shards, pair_rel collation, ME dropout aug, Val alpha sweep
+# ---------------------------------------------------------------------------
+
+
+def test_v9_tok8_normalized_scale_in_synthetic_and_real_bam(tmp_path: Path):
+    # 1. Synthetic generator tok[8] strictly in [0.0, 1.0]
+    rng = np.random.default_rng(20261223)
+    pos_ent: List[float] = []
+    neg_ent: List[float] = []
+    for i in range(100):
+        _c, _f, s_list = prepare_shards._simulate_locus_boundary_and_paths(
+            rng, chrom=f"chr{(i % 6) + 2}", split="train", cohort_size=4, regime="matched_joint"
+        )
+        for rec in s_list:
+            toks = rec["tokens"]
+            assert rec["global_feats"].shape == (PATH_GLOBAL_DIM,)
+            assert "exon_coords" in rec and rec["exon_coords"].dtype == np.int32
+            assert rec["exon_coords"].shape == (toks.shape[0], 2)
+            for ei in range(toks.shape[0] - 1):
+                ent = float(toks[ei, 8])
+                assert 0.0 <= ent <= 1.0, f"Synthetic tok[8] out of [0, 1]: {ent}"
+                if float(rec["label"]) >= 0.5:
+                    pos_ent.append(ent)
+                else:
+                    neg_ent.append(ent)
+    assert len(pos_ent) >= 30 and len(neg_ent) >= 30
+    assert min(pos_ent) >= 0.35 - 1e-6 and max(pos_ent) <= 0.95 + 1e-6
+    assert min(neg_ent) >= 0.0 and max(neg_ent) <= 0.55 + 1e-6
+
+    # 2. Real BAM overhang entropy matches Rust H / ln(8) in [0.0, 1.0] across all 8 overhang buckets
+    import pysam
+
+    bam_path = tmp_path / "junc.bam"
+    unsorted = tmp_path / "junc.unsorted.bam"
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr2", "LN": 10000}]}
+    # Create 8 spliced reads spanning intron [1000, 1500) with distinct min-overhangs hitting all 8 buckets
+    ovhs = [1, 3, 5, 7, 10, 14, 20, 30]
+    with pysam.AlignmentFile(unsorted, "wb", header=header) as out:
+        for i, ov in enumerate(ovhs):
+            a = pysam.AlignedSegment()
+            a.query_name = f"s{i}"
+            a.query_sequence = "A" * (2 * ov)
+            a.flag = 0x1 | 0x10 | 0x40  # RF plus strand
+            a.reference_id = 0
+            a.reference_start = 1000 - ov
+            a.mapping_quality = 60
+            a.cigar = [(0, ov), (3, 500), (0, ov)]
+            a.query_qualities = pysam.qualitystring_to_array("I" * (2 * ov))
+            out.write(a)
+    pysam.sort("-o", str(bam_path), str(unsorted))
+    unsorted.unlink(missing_ok=True)
+    pysam.index(str(bam_path))
+
+    cand = {"chrom": "chr2", "strand": "+", "exons": [(900, 1000), (1500, 1600)], "introns": [(1000, 1500)]}
+    calibs = [{"strand_mode": "rf", "mu_bg": 0.05, "norm_factor": 10.0}]
+    res = real_data._measure_candidate_bam_stats(cand, [bam_path], calibs)
+    j_ent = res[4]
+    assert len(j_ent) == 1
+    # Uniform across all 8 buckets -> exact H / ln(8) = 1.0
+    assert j_ent[0] == pytest.approx(1.0, abs=1e-5)
+
+
+def test_v9_signed_asinh_g6_track_c_features_and_legacy_feat_padding(tmp_path: Path):
+    toks, gf = extract_path_scorer_features(
+        chrom="chr2",
+        strand="+",
+        exons=[(1000, 1200), (1600, 1800)],
+        exon_cov=np.array([[20.0], [20.0]], dtype=np.float32),
+        exon_cov_cv=np.array([[0.1], [0.1]], dtype=np.float32),
+        exon_adj_intron_cov=np.array([[0.5], [0.5]], dtype=np.float32),
+        junc_supports=[15.0],
+        junc_overhang_entropies=[1.8],  # >1.0 must clamp to 1.0
+        junc_phasing_ratios=[0.5],
+        junc_active_sample_fracs=[1.0],
+        weights_per_sample=[20.0],
+        present_prob_per_sample=[0.95],
+        tpm_per_sample=[100.0],
+        rna_norms=[10.0],
+        locus_bg_per_sample=[0.1],
+        delta_mdl_on_removal=12.0,  # positive -> negative asinh(-6.0)
+        p_tss=0.8,
+        p_tes=0.8,
+        has_nascent_locus=True,
+        identifiability_score=0.65,
+        safe_core_frac=0.75,
+        phased_bubbles=1,
+        total_bubbles=4,
+        long_read_support=9.0,
+        has_long_read_cohort=True,
+        cotx_splicing_eff=0.82,
+        relative_half_life=3.5,
+    )
+    assert toks[0, 8] == pytest.approx(1.0)
+    assert gf.shape == (PATH_GLOBAL_DIM,)
+    assert gf[6] == pytest.approx(math.asinh(-6.0), abs=1e-5)
+    assert gf[29] == pytest.approx(0.65, abs=1e-6)
+    assert gf[30] == pytest.approx(0.75, abs=1e-6)
+    assert gf[31] == pytest.approx(0.25, abs=1e-6)
+    assert gf[32] == pytest.approx(math.log1p(9.0), abs=1e-6)
+    assert gf[33] == pytest.approx(1.0)
+    assert gf[34] == pytest.approx(0.82, abs=1e-6)
+    assert gf[35] == pytest.approx(math.log1p(3.5), abs=1e-6)
+
+    # Legacy 29-dim #!feat pads Track C identifiability defaults (g[29:32]=1.0, g[32:36]=0.0)
+    gtf_leg = tmp_path / "leg29.gtf"
+    g29 = ",".join(["0.5"] * PATH_GLOBAL_V7_DIM)
+    t1 = ",".join(["0.1"] * PATH_TOKEN_DIM)
+    gtf_leg.write_text(f"#!feat\tT_LEG\t1.0\t{g29}\t{t1}\n", encoding="utf-8")
+    fmap = real_data.parse_gtf_feat_comments(gtf_leg)
+    _, g_padded, _ = fmap["T_LEG"]
+    assert g_padded.shape == (PATH_GLOBAL_DIM,)
+    assert np.allclose(g_padded[:PATH_GLOBAL_V7_DIM], 0.5)
+    assert np.allclose(g_padded[29:32], 1.0)
+    assert np.allclose(g_padded[32:36], 0.0)
+
+
+def test_v9_exon_coords_shard_pair_rel_collation_me_augment_and_val_alpha_sweep(tmp_path: Path):
+    # 1. write_scorer_shards persists exon_coords + 36-dim global_feats; collate_locus_batch matches compute_locus_pair_relations
+    ex0 = [(1000, 1200), (1500, 1700), (2000, 2200)]
+    ex1 = [(1500, 1700), (2000, 2200)]
+    ex2 = [(1520, 1680)]
+    g0 = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
+    g1 = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
+    g2 = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
+    g0[4], g1[4], g2[4] = 4.0, 2.0, 1.0
+    g2[19] = 1.0
+    recs = [
+        {
+            "tokens": np.ones((3, PATH_TOKEN_DIM), dtype=np.float32),
+            "global_feats": g0,
+            "locus_bg_ratio": np.float32(1.0),
+            "label": np.float32(1.0),
+            "sample_weight": np.float32(1.0),
+            "chrom": "chr8",
+            "exon_coords": np.asarray(ex0, dtype=np.int32),
+            "locus_id": 0,
+        },
+        {
+            "tokens": np.ones((2, PATH_TOKEN_DIM), dtype=np.float32),
+            "global_feats": g1,
+            "locus_bg_ratio": np.float32(1.0),
+            "label": np.float32(0.0),
+            "sample_weight": np.float32(1.0),
+            "chrom": "chr8",
+            "exon_coords": np.asarray(ex1, dtype=np.int32),
+            "locus_id": 0,
+        },
+        {
+            "tokens": np.ones((1, PATH_TOKEN_DIM), dtype=np.float32),
+            "global_feats": g2,
+            "locus_bg_ratio": np.float32(1.0),
+            "label": np.float32(0.0),
+            "sample_weight": np.float32(1.0),
+            "chrom": "chr8",
+            "exon_coords": np.asarray(ex2, dtype=np.int32),
+            "locus_id": 0,
+        },
+    ]
+    metas = prepare_shards.write_scorer_shards(tmp_path, "val", recs)
+    spath = tmp_path / metas[0]["path"]
+    with np.load(spath, allow_pickle=False) as d:
+        assert "exon_coords" in d
+        assert d["exon_coords"].shape == (3, 3, 2)
+        assert d["exon_coords"].dtype == np.int32
+        assert d["global_feats"].shape == (3, PATH_GLOBAL_DIM)
+
+    ds = train_scorer.ScorerShardDataset([spath], "val")
+    batch = train_scorer.collate_locus_batch([ds[0], ds[1], ds[2]])
+    pr_batch = batch[7][0].numpy()
+    pr_exp = compute_locus_pair_relations([ex0, ex1, ex2], [4.0, 2.0, 1.0])
+    assert np.allclose(pr_batch, pr_exp, atol=1e-6)
+    # Verify exact structural entries
+    assert pr_batch[1, 0, 0] == pytest.approx(0.5)  # 1 shared intron / 2 union introns
+    assert pr_batch[1, 0, 1] == pytest.approx(1.0)  # ex1 is subchain of ex0
+    assert pr_batch[0, 1, 2] == pytest.approx(1.0)  # ex0 is superchain of ex1
+    assert pr_batch[2, 0, 1] == pytest.approx(1.0)  # SE ex2 overlaps exon of ex0
+
+    # 2. Multi-exon sample-dropout augmentation (hetero 1-of-N and N=1 single-sample)
+    torch.manual_seed(17)
+    tok_me = torch.zeros((1, 3, 2, PATH_TOKEN_DIM), dtype=torch.float32)
+    tok_me[0, :, 0, 6] = 1.0  # has_next on exon 0 for ME
+    tok_me[0, 2, 0, 6] = 0.0  # SE has no next
+    tok_me[0, :, 0, 11] = 0.9
+    tok_me[0, :, 1, 11] = 0.0
+    tmask_me = torch.tensor([[[True, True], [True, True], [True, False]]], dtype=torch.bool)
+    gf_me = torch.zeros((1, 3, PATH_GLOBAL_DIM), dtype=torch.float32)
+    gf_me[0, :, 1] = 3.5
+    gf_me[0, :, 2] = 0.9
+    gf_me[0, :, 5] = 0.7
+    gf_me[0, :, 20] = 1.0  # multi-sample
+    gf_me[0, 1, 20] = 0.0  # candidate 1 is already single-sample -> must stay untouched
+    lmask_me = torch.ones((1, 3), dtype=torch.bool)
+    sw_me = torch.ones((1, 3), dtype=torch.float32)
+
+    tok_h, gf_h = train_scorer.augment_multi_exon_batch(
+        tok_me, tmask_me, gf_me, lmask_me, sw_me, hetero_drop_prob=1.0, single_sample_prob=0.0
+    )
+    assert gf_h[0, 0, 1].item() == pytest.approx(0.0)
+    assert 0.08 <= gf_h[0, 0, 2].item() <= 0.25
+    assert tok_h[0, 0, 0, 11].item() == pytest.approx(gf_h[0, 0, 2].item())
+    assert tok_h[0, 0, 1, 11].item() == pytest.approx(0.0)  # tok[6] == 0 untouched
+    assert torch.allclose(gf_h[0, 1], gf_me[0, 1])  # single-sample untouched
+    assert torch.allclose(gf_h[0, 2], gf_me[0, 2])  # SE untouched
+
+    tok_s, gf_s = train_scorer.augment_multi_exon_batch(
+        tok_me, tmask_me, gf_me, lmask_me, sw_me, hetero_drop_prob=0.0, single_sample_prob=1.0
+    )
+    assert gf_s[0, 0, 1].item() == pytest.approx(0.0)
+    assert gf_s[0, 0, 2].item() == pytest.approx(1.0)
+    assert gf_s[0, 0, 5].item() == pytest.approx(1.0)
+    assert gf_s[0, 0, 20].item() == pytest.approx(0.0)
+    assert tok_s[0, 0, 0, 11].item() == pytest.approx(1.0)
+    assert torch.allclose(gf_s[0, 2], gf_me[0, 2])  # SE untouched
+
+    # 3. Signed asinh g[6] monotonicity loss works with negative g[6] and pair_rel
+    with torch.enable_grad():
+        m_v9 = PathScorerNet(use_se_head=True, use_pair_bias=True)
+        gf_neg = gf_me.clone()
+        gf_neg[0, 2, 6] = -4.0
+        pr_m = torch.zeros((1, 3, 3, PAIR_REL_DIM), dtype=torch.float32)
+        pr_m[0, 0, 0, 0] = pr_m[0, 1, 1, 0] = pr_m[0, 2, 2, 0] = 1.0
+        raw_m, _ = m_v9(tok_me, gf_neg, token_mask=tmask_me, locus_mask=lmask_me, pair_rel=pr_m)
+        mloss = train_scorer.se_delta_mdl_monotonicity_loss(
+            m_v9, tok_me, tmask_me, gf_neg, lmask_me, sw_me, raw_m, pair_rel=pr_m
+        )
+        assert torch.isfinite(mloss) and float(mloss.item()) >= 0.0
+        mloss.backward()
+        assert m_v9.se_head.out.weight.grad is not None
+
+    # 4. Val Bayes Expected-F1 alpha sweep across [0.50 .. 1.00]
+    probs_v = np.array([0.95, 0.90, 0.85, 0.72, 0.61, 0.42, 0.36, 0.28, 0.18, 0.08, 0.05], dtype=np.float64)
+    labels_v = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    sw_res = calibrate_and_export.sweep_bayes_ef1_alpha_val(probs_v, labels_v)
+    assert [r["alpha"] for r in sw_res["sweep"]] == [
+        0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00
+    ]
+    assert 0.50 <= sw_res["best_alpha"] <= 1.00
+    assert sw_res["best_f1"] >= 0.80
+    assert sw_res["best_expected_f1"] > 0.0
+    assert sw_res["n_multi_val"] == len(labels_v) and sw_res["n_multi_pos"] == 6

@@ -2,8 +2,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::nn::{sigmoid, PathScorerNet};
-use crate::score::features::{partition_candidates_loci, populate_locus_relative_features_group};
+use crate::nn::{sigmoid, PathScorerNet, LOCUS_MAX_KEYS, PATH_GLOBAL_DIM_V9};
+use crate::score::features::{
+    compute_locus_pair_relations, compute_locus_pair_relations_subset, partition_candidates_loci,
+    populate_locus_relative_features_group,
+};
 use crate::types::{
     CandidateTranscript, CohortCalibration, NascentTu, ScoredTranscript, Strand, StrandMode,
     TuClass, PATH_TOKEN_DIM,
@@ -18,6 +21,7 @@ const HIGH_COV_MIN_ABS_COV: f32 = 20.0;
 const MAX_HIGH_COV_BG_LOGIT_PENALTY: f32 = 2.5;
 const MIN_STRATUM_SIZE: usize = 50;
 pub const SE_MIN_TAU: f32 = 0.31;
+pub const V9_BAYES_EF1_ALPHA: f64 = 0.75;
 const TWO_EXON_STRATUM_MIN_TAU: f32 = 0.19;
 const TWO_EXON_SPLICED_MAX_TAU: f32 = 0.18;
 const V8_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
@@ -133,8 +137,9 @@ pub fn refresh_cohort_tpm_features(
     }
 }
 
-/// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities.
-pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
+/// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities
+/// with explicit prevalence-scaling parameter `alpha`.
+pub fn bayes_expected_f1_threshold_with_alpha(probs: &[f32], alpha: f64) -> f32 {
     let mut clean: Vec<f32> = probs
         .iter()
         .copied()
@@ -149,8 +154,12 @@ pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
     if sum_p < 1.0 {
         return 0.50;
     }
-    let alpha = 0.5_f64 + 0.5_f64 / (1.0_f64 + (sum_p / 128.0_f64).powi(2));
-    let adj_sum_p = sum_p / alpha;
+    let alpha_eff = if alpha.is_finite() {
+        alpha.clamp(0.1, 2.0)
+    } else {
+        1.0
+    };
+    let adj_sum_p = sum_p / alpha_eff;
     let mut cum_p = 0.0_f64;
     let mut best_expected_f1 = 0.0_f64;
     for (idx, &p) in clean.iter().enumerate() {
@@ -162,6 +171,22 @@ pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
         }
     }
     ((best_expected_f1 * 0.5) as f32).clamp(0.15, 0.50)
+}
+
+/// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities
+/// using legacy prevalence scaling (for v6/v7/v8 weights).
+pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
+    let sum_p: f64 = probs
+        .iter()
+        .copied()
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 1.0) as f64)
+        .sum();
+    if sum_p < 1.0 {
+        return 0.50;
+    }
+    let alpha = 0.5_f64 + 0.5_f64 / (1.0_f64 + (sum_p / 128.0_f64).powi(2));
+    bayes_expected_f1_threshold_with_alpha(probs, alpha)
 }
 
 /// Evaluate `PathScorerNet` jointly per connected locus, apply Empirical Bayes locus-noise
@@ -277,7 +302,14 @@ pub fn score_candidates(
             probs_2ex.push(*p);
         }
     }
-    let tau_global = bayes_expected_f1_threshold(&non_guide_probs);
+    let calc_tau = |ps: &[f32]| -> f32 {
+        if net.global_dim() >= PATH_GLOBAL_DIM_V9 {
+            bayes_expected_f1_threshold_with_alpha(ps, V9_BAYES_EF1_ALPHA)
+        } else {
+            bayes_expected_f1_threshold(ps)
+        }
+    };
+    let tau_global = calc_tau(&non_guide_probs);
     let stratum_sum = |ps: &[f32]| -> f64 {
         ps.iter()
             .copied()
@@ -292,7 +324,7 @@ pub fn score_candidates(
         && probs_1ex.len() >= MIN_STRATUM_SIZE
         && stratum_sum(&probs_1ex) >= 1.0
     {
-        bayes_expected_f1_threshold(&probs_1ex).clamp(SE_MIN_TAU, 0.75)
+        calc_tau(&probs_1ex).clamp(SE_MIN_TAU, 0.75)
     } else {
         tau_global
     };
@@ -308,7 +340,7 @@ pub fn score_candidates(
         TWO_EXON_SPLICED_MAX_TAU
     };
     let tau_2ex = if probs_2ex.len() >= MIN_STRATUM_SIZE && stratum_sum(&probs_2ex) >= 1.0 {
-        let base_2ex = bayes_expected_f1_threshold(&probs_2ex).max(two_ex_min_tau);
+        let base_2ex = calc_tau(&probs_2ex).max(two_ex_min_tau);
         if net.has_se_head() {
             base_2ex
         } else {
@@ -596,8 +628,25 @@ fn eval_locus_group(
             (c.token_features.as_slice(), c.global_features.as_slice())
         })
         .collect();
-    net.forward_locus_batch(&batch)
-        .expect("PathScorerNet locus batch inference failed")
+    if !net.has_pair_bias() {
+        return net
+            .forward_locus_batch(&batch)
+            .expect("PathScorerNet locus batch inference failed");
+    }
+    if grp.len() <= LOCUS_MAX_KEYS {
+        let pair_rel = compute_locus_pair_relations(candidates, grp);
+        net.forward_locus_batch_with_relations(&batch, Some(&pair_rel))
+            .expect("PathScorerNet v9 locus batch inference failed")
+    } else {
+        let g0: Vec<f32> = grp
+            .iter()
+            .map(|&ci| candidates[ci].global_features[0])
+            .collect();
+        let key_indices = PathScorerNet::select_locus_key_indices(&g0);
+        let pair_rel = compute_locus_pair_relations_subset(candidates, grp, &key_indices);
+        net.forward_locus_batch_with_key_relations(&batch, &key_indices, Some(&pair_rel))
+            .expect("PathScorerNet v9 mega-locus batch inference failed")
+    }
 }
 
 fn sort_scored_deterministic(scored: &mut [ScoredTranscript]) {

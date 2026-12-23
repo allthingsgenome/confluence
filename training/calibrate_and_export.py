@@ -21,8 +21,14 @@ from torch.utils.data import DataLoader
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from training.features import PATH_GLOBAL_DIM, VAL_CHROMS
-from training.models import BoundaryNet, MIN_TEMPERATURE, PathScorerNet, eval_fp16_parity_mode
+from training.features import PAIR_REL_DIM, PATH_GLOBAL_DIM, VAL_CHROMS
+from training.models import (
+    BoundaryNet,
+    MIN_TEMPERATURE,
+    PathScorerNet,
+    SCORER_D_MODEL,
+    eval_fp16_parity_mode,
+)
 from training.train_boundary import BoundaryCoarseDataset, BoundaryFineDataset, evaluate_boundary
 from training.train_scorer import (
     LocusBatchSampler,
@@ -179,6 +185,103 @@ def sweep_se_min_tau_val(
         "min_se_precision_floor": float(min_se_precision),
         "n_se_val": int(len(labels_se)),
         "n_se_pos": n_pos,
+        "sweep": sweep_rows,
+    }
+
+
+def bayes_expected_f1_threshold_with_alpha(
+    probs: np.ndarray, alpha: float
+) -> Tuple[float, float]:
+    """Exact Python mirror of `src/score/scorer.rs::bayes_expected_f1_threshold_with_alpha`.
+
+    Returns `(tau, best_expected_f1)`.
+    """
+    arr = np.asarray(probs, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return 0.50, 0.0
+    clean = np.sort(np.clip(arr, 0.0, 1.0))[::-1]
+    sum_p = float(np.sum(clean))
+    if sum_p < 1.0:
+        return 0.50, 0.0
+    alpha_eff = max(0.1, min(2.0, float(alpha))) if math.isfinite(alpha) else 1.0
+    adj_sum_p = sum_p / alpha_eff
+    cum_p = np.cumsum(clean)
+    k = np.arange(1, clean.size + 1, dtype=np.float64)
+    ef1 = (2.0 * cum_p) / (k + adj_sum_p)
+    best_ef1 = float(np.max(ef1))
+    tau = float(max(0.15, min(0.50, best_ef1 * 0.5)))
+    return tau, best_ef1
+
+
+def sweep_bayes_ef1_alpha_val(
+    probs: np.ndarray,
+    labels: np.ndarray,
+    *,
+    grid: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Sweep `alpha in [0.50, 0.55, ..., 1.00]` strictly on Val (chr8, chr12) multi-exon
+    candidates to select the Val-optimal Bayes Expected-F1 prevalence scale `best_alpha`.
+    """
+    alpha_grid = (
+        [float(a) for a in grid]
+        if grid is not None
+        else [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00]
+    )
+    probs_arr = np.asarray(probs, dtype=np.float64)
+    labels_arr = np.asarray(labels, dtype=np.float64)
+    if probs_arr.size == 0:
+        return {
+            "best_alpha": 0.75,
+            "best_tau": 0.50,
+            "best_f1": 0.0,
+            "best_expected_f1": 0.0,
+            "best_precision": 0.0,
+            "best_recall": 0.0,
+            "n_multi_val": 0,
+            "n_multi_pos": 0,
+            "sweep": [],
+        }
+
+    gold = labels_arr >= 0.5
+    n_pos = int(np.sum(gold))
+    sweep_rows: List[Dict[str, Any]] = []
+    for alpha in alpha_grid:
+        tau, expected_f1 = bayes_expected_f1_threshold_with_alpha(probs_arr, alpha)
+        pred = probs_arr >= tau
+        tp = int(np.sum(pred & gold))
+        fp = int(np.sum(pred & ~gold))
+        fn = int(np.sum(~pred & gold))
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        f1 = (2.0 * tp) / max(1, 2 * tp + fp + fn)
+        sweep_rows.append(
+            {
+                "alpha": float(alpha),
+                "tau": float(tau),
+                "f1": float(f1),
+                "expected_f1": float(expected_f1),
+                "precision": float(prec),
+                "recall": float(rec),
+                "tp": tp,
+                "fp": fp,
+                "fn": fn,
+            }
+        )
+
+    best = max(
+        sweep_rows,
+        key=lambda r: (round(r["f1"], 6), round(r["precision"], 6), -abs(r["alpha"] - 0.75)),
+    )
+    return {
+        "best_alpha": float(best["alpha"]),
+        "best_tau": float(best["tau"]),
+        "best_f1": float(best["f1"]),
+        "best_expected_f1": float(best["expected_f1"]),
+        "best_precision": float(best["precision"]),
+        "best_recall": float(best["recall"]),
+        "n_multi_val": int(labels_arr.size),
+        "n_multi_pos": n_pos,
         "sweep": sweep_rows,
     }
 
@@ -404,11 +507,16 @@ def check_fp16_parity(
     if pnet is not None and scorer_bin is not None:
         p_fp16_ref = eval_fp16_parity_mode(pnet)
         p_sd = load_cflw_fp16(scorer_bin)
-        p_loaded = PathScorerNet(use_se_head=("se_head.out.weight" in p_sd))
+        p_gdim = int(p_sd["mlp_in.weight"].shape[1]) - SCORER_D_MODEL
+        p_loaded = PathScorerNet(
+            use_se_head=("se_head.out.weight" in p_sd),
+            use_pair_bias=("locus_enc.0.pair_bias.weight" in p_sd),
+            global_dim=p_gdim,
+        )
         p_loaded.load_state_dict(p_sd, strict=True)
         p_loaded.eval()
 
-        # Mixed K=1 (se_head) + K=5 (head) locus parity check
+        # Mixed K=1 (se_head) + K=5 (head) locus parity check with pairwise structural relations
         tmask_mix = torch.zeros((2, 4, 5), dtype=torch.bool)
         tmask_mix[:, 0:2, :1] = True
         tmask_mix[:, 2:4, :5] = True
@@ -418,16 +526,29 @@ def check_fp16_parity(
         tok_se = tok[:, :1, :].clone()
         gf_se = gf.clone()
         gf_se[:, 19] = 1.0
+        pr_np = rng.uniform(-1.0, 1.0, size=(2, 4, 4, PAIR_REL_DIM)).astype(np.float32)
+        for bi in range(2):
+            for mi in range(4):
+                pr_np[bi, mi, mi, :] = [1.0, 0.0, 0.0, 0.0]
+        pair_rel_loc = torch.from_numpy(pr_np)
 
         with torch.no_grad():
             pr_ref, ps_ref = p_fp16_ref(tok, gf)
             pr_cflw, ps_cflw = p_loaded(tok, gf)
             pr_se_ref, ps_se_ref = p_fp16_ref(tok_se, gf_se)
             pr_se_cflw, ps_se_cflw = p_loaded(tok_se, gf_se)
-            prl_ref, psl_ref = p_fp16_ref(tok_loc, gf_loc, token_mask=tmask_mix, locus_mask=lmask)
-            prl_cflw, psl_cflw = p_loaded(tok_loc, gf_loc, token_mask=tmask_mix, locus_mask=lmask)
-            prm_ref, psm_ref = p_fp16_ref(tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask)
-            prm_cflw, psm_cflw = p_loaded(tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask)
+            prl_ref, psl_ref = p_fp16_ref(
+                tok_loc, gf_loc, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
+            prl_cflw, psl_cflw = p_loaded(
+                tok_loc, gf_loc, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
+            prm_ref, psm_ref = p_fp16_ref(
+                tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
+            prm_cflw, psm_cflw = p_loaded(
+                tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
             max_p_roundtrip = max(
                 float(torch.max(torch.abs(pr_ref - pr_cflw)).item()),
                 float(torch.max(torch.abs(ps_ref - ps_cflw)).item()),
@@ -439,7 +560,9 @@ def check_fp16_parity(
                 float(torch.max(torch.abs(psm_ref - psm_cflw)).item()),
             )
             pnet.eval()
-            pr_32, ps_32 = pnet(tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask)
+            pr_32, ps_32 = pnet(
+                tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
             max_p_fp32_vs_fp16 = max(
                 float(torch.max(torch.abs(pr_32 - prm_cflw)).item()),
                 float(torch.max(torch.abs(ps_32 - psm_cflw)).item()),
@@ -512,7 +635,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p_ckpt = torch.load(args.scorer_ckpt, map_location="cpu", weights_only=True)
         p_state = p_ckpt["model_state"] if isinstance(p_ckpt, dict) and "model_state" in p_ckpt else p_ckpt
         use_se_head = "se_head.out.weight" in p_state
-        pnet = PathScorerNet(use_se_head=use_se_head)
+        use_pair_bias = "locus_enc.0.pair_bias.weight" in p_state
+        p_global_dim = int(p_state["mlp_in.weight"].shape[1]) - SCORER_D_MODEL
+        pnet = PathScorerNet(
+            use_se_head=use_se_head,
+            use_pair_bias=use_pair_bias,
+            global_dim=p_global_dim,
+        )
         pnet.load_state_dict(p_state, strict=True)
         pnet.eval()
 
@@ -621,7 +750,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verify_cflw_fp16(args.scorer_out, {k: tuple(v.shape) for k, v in pnet_cpu.state_dict().items()})
 
         p_sd = load_cflw_fp16(args.scorer_out)
-        p_fp16 = PathScorerNet(use_se_head=("se_head.out.weight" in p_sd))
+        p_fp16 = PathScorerNet(
+            use_se_head=("se_head.out.weight" in p_sd),
+            use_pair_bias=("locus_enc.0.pair_bias.weight" in p_sd),
+            global_dim=int(p_sd["mlp_in.weight"].shape[1]) - SCORER_D_MODEL,
+        )
         p_fp16.load_state_dict(p_sd, strict=True)
         p_fp16.to(device).eval()
 
@@ -672,16 +805,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), min_se_precision=args.min_se_precision
             )
 
+        if np.any(multi_q):
+            adj_multi = raw_q[multi_q] / max(MIN_TEMPERATURE, t_eff) - np.log(
+                np.maximum(1.0, bgr_q[multi_q])
+            )
+            probs_multi = 1.0 / (1.0 + np.exp(-np.clip(adj_multi, -40.0, 40.0)))
+            bayes_alpha_sweep = sweep_bayes_ef1_alpha_val(probs_multi, y_q[multi_q])
+        else:
+            bayes_alpha_sweep = sweep_bayes_ef1_alpha_val(
+                np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+            )
+
         report_weights["path_scorer_net"] = {"path": str(args.scorer_out), "tensors": p_cnt, "bytes": p_bytes}
         report["scorer_val_uncalibrated_T1"] = uncalib_metrics
         report["scorer_val_calibrated_fp16"] = calib_fp16_metrics
         report["scorer_val_multi_calibrated_fp16"] = multi_fp16_metrics
         report["scorer_val_se_calibrated_fp16"] = se_fp16_metrics
         report["se_min_tau_sweep"] = se_tau_sweep
+        report["bayes_ef1_alpha_sweep"] = bayes_alpha_sweep
         summary_parts.append(
             f"T*={t_eff:.4f} se_T*={se_t_eff:.4f} delta_b={delta_b_multi:+.4f} se_delta_b={delta_b_se:+.4f} "
             f"val_nll={calib_fp16_metrics['nll']:.4f} ece10={calib_fp16_metrics['ece_10']:.4f} "
             f"val_f1={calib_fp16_metrics['val_f1_at_0_5']:.4f} "
+            f"alpha*={bayes_alpha_sweep['best_alpha']:.2f}(tau={bayes_alpha_sweep['best_tau']:.3f},me_f1={bayes_alpha_sweep['best_f1']:.4f}) "
             f"SE_MIN_TAU={se_tau_sweep['best_se_min_tau']:.2f}(se_f1={se_tau_sweep['best_se_f1']:.4f},se_pr={se_tau_sweep['best_se_pr']:.4f})"
         )
 
