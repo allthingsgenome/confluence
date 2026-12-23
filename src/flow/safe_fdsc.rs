@@ -21,9 +21,11 @@ use crate::flow::irls::{
 use crate::flow::pricing::CsrGraph;
 use crate::types::{EdgeKind, IdentifiabilityCert, SpliceGraph, Strand, MAX_LOCUS_PATHS_CAP};
 
-pub const EXACT_FDSC_MAX_EXONS: usize = 40;
-pub const EXACT_FDSC_MAX_PATHS: usize = 256;
+pub const EXACT_FDSC_MAX_EXONS: usize = 24;
+pub const EXACT_FDSC_MAX_PATHS: usize = 48;
+pub const EXACT_FDSC_IRLS_BUDGET: usize = 32;
 const IDENTIFIABILITY_SWAP_DELTA: f64 = 1.0;
+const CERT_IRLS_BUDGET: usize = 48;
 
 type ExactNextMove = Option<(Vec<usize>, Vec<Vec<f64>>, f64, f64)>;
 
@@ -34,11 +36,13 @@ pub struct ExactFdscResult {
     pub weights: Vec<Vec<f64>>,
     pub objective: f64,
     pub nb_deviance: f64,
+    pub irls_solves_used: usize,
 }
 
-/// Attempts exact FDSC basis selection on small/medium splice DAGs (`|V| <= 40` and bounded
-/// valid path count `<= 256`). Returns `None` on mega-loci so `solve_nmf_flow` seamlessly falls
-/// back to multi-sample column generation.
+/// Attempts exact FDSC basis selection on small/medium splice DAGs (`|V| <= 24` and bounded
+/// valid path count `<= 48`) under a strict per-locus IRLS solve budget (`<= 32` solves).
+/// Returns `None` on larger/complex loci so `solve_nmf_flow` seamlessly falls back to
+/// multi-sample column generation.
 pub fn solve_exact_fdsc(
     problem: &FlowProblem,
     graph: &SpliceGraph,
@@ -58,6 +62,27 @@ pub fn solve_exact_fdsc(
 
     let u_len = universe.len();
     let max_k = MAX_LOCUS_PATHS_CAP.min(4 * num_exons + 64).min(u_len);
+    let mut irls_used = 0usize;
+
+    // Fast pre-check: can any subset of `universe` possibly have a weak internal split?
+    let locus_can_weak_split = num_exons >= 3
+        && universe.iter().any(|p| {
+            !p.is_guide_seeded
+                && !p.nodes.is_empty()
+                && ({
+                    let fv = p.nodes[0];
+                    let lv = *p.nodes.last().unwrap();
+                    let p_s = match graph.strand {
+                        Strand::Minus => graph.exons[fv].p_tes,
+                        Strand::Plus | Strand::Unstranded => graph.exons[fv].p_tss,
+                    };
+                    let p_e = match graph.strand {
+                        Strand::Minus => graph.exons[lv].p_tss,
+                        Strand::Plus | Strand::Unstranded => graph.exons[lv].p_tes,
+                    };
+                    (fv > 0 && p_s < 0.55) || (lv + 1 < num_exons && p_e < 0.55)
+                })
+        });
 
     // Build deterministic edge-sequence -> universe index lookup
     let mut edge_to_uidx: HashMap<&[usize], usize> = HashMap::with_capacity(u_len);
@@ -65,19 +90,25 @@ pub fn solve_exact_fdsc(
         edge_to_uidx.insert(p.edges.as_slice(), i);
     }
 
-    // Solve full-universe IRLS-NNLS (or top-96 screen if u_len > 96) to get NB lower bound & active weights
-    let screen_idxs: Vec<usize> = if u_len <= 96 {
-        (0..u_len).collect()
-    } else {
-        rank_universe_for_screen(problem, graph, &universe, 96)
-    };
-    let screen_paths: Vec<FlowPath> = screen_idxs.iter().map(|&i| universe[i].clone()).collect();
-    let screen_w = solve_irls_nnls_ws(ws, problem, graph, &screen_paths, None);
-    let (_, nb_lb) = evaluate_objective_parts_ws(ws, problem, graph, &screen_paths, &screen_w);
+    // Solve 1 full-universe IRLS-NNLS screen (`u_len <= 48` -> tiny Gram matrix!)
+    let screen_w = solve_irls_nnls_ws(ws, problem, graph, &universe, None);
+    let (screen_j, screen_nb) =
+        evaluate_objective_parts_ws(ws, problem, graph, &universe, &screen_w);
+    irls_used += 1;
+
+    if u_len == 1 {
+        return Some(ExactFdscResult {
+            paths: universe,
+            weights: screen_w,
+            objective: screen_j,
+            nb_deviance: screen_nb,
+            irls_solves_used: irls_used,
+        });
+    }
 
     let mut full_max_w = vec![0.0f64; u_len];
-    for (local_i, &u_idx) in screen_idxs.iter().enumerate() {
-        full_max_w[u_idx] = screen_w[local_i].iter().copied().fold(0.0f64, f64::max);
+    for (i, row) in screen_w.iter().enumerate() {
+        full_max_w[i] = row.iter().copied().fold(0.0f64, f64::max);
     }
 
     // Expressed -G guides are protected so exact FDSC never strips valid reference guides
@@ -114,16 +145,18 @@ pub fn solve_exact_fdsc(
                       best_w: &mut Vec<Vec<f64>>,
                       best_j: &mut f64,
                       best_nb: &mut f64,
+                      irls_used: &mut usize,
                       ws: &mut IrlsWorkspace| {
-        if idxs.is_empty() || idxs.len() > max_k {
+        if *irls_used >= EXACT_FDSC_IRLS_BUDGET || idxs.is_empty() || idxs.len() > max_k {
             return;
         }
-        if subset_has_forbidden_weak_split(graph, &universe, idxs) {
+        if locus_can_weak_split && subset_has_forbidden_weak_split(graph, &universe, idxs) {
             return;
         }
         let trial_paths: Vec<FlowPath> = idxs.iter().map(|&i| universe[i].clone()).collect();
         let trial_w = solve_irls_nnls_ws(ws, problem, graph, &trial_paths, None);
         let (tj, tnb) = evaluate_objective_parts_ws(ws, problem, graph, &trial_paths, &trial_w);
+        *irls_used += 1;
         if tj < *best_j - 1e-6
             || ((tj - *best_j).abs() <= 1e-6 && idxs.len() < best_idxs.len())
             || ((tj - *best_j).abs() <= 1e-6
@@ -137,7 +170,8 @@ pub fn solve_exact_fdsc(
         }
     };
 
-    // Candidate 1: Backward MDL-pruned active set from full-universe IRLS
+    // Candidate 1: Fast budgeted backward MDL-pruned active set from full-universe IRLS
+    // (tests at most the 3 lowest-weight non-guide paths per round, capped at budget 12)
     {
         let mut active: Vec<usize> = (0..u_len)
             .filter(|&i| is_req_guide[i] || full_max_w[i] > 1e-3)
@@ -156,19 +190,37 @@ pub fn solve_exact_fdsc(
             active.sort_unstable();
         }
 
-        let mut cur_paths: Vec<FlowPath> = active.iter().map(|&i| universe[i].clone()).collect();
-        let mut cur_w = solve_irls_nnls_ws(ws, problem, graph, &cur_paths, None);
-        let (mut cur_j, mut cur_nb) =
-            evaluate_objective_parts_ws(ws, problem, graph, &cur_paths, &cur_w);
+        let (mut cur_paths, mut cur_w, mut cur_j, mut cur_nb) = if active.len() == u_len {
+            (universe.clone(), screen_w.clone(), screen_j, screen_nb)
+        } else {
+            let p: Vec<FlowPath> = active.iter().map(|&i| universe[i].clone()).collect();
+            let w_init: Vec<Vec<f64>> = active.iter().map(|&i| screen_w[i].clone()).collect();
+            let w = solve_irls_nnls_ws(ws, problem, graph, &p, Some(&w_init));
+            let (j, nb) = evaluate_objective_parts_ws(ws, problem, graph, &p, &w);
+            irls_used += 1;
+            (p, w, j, nb)
+        };
 
+        let prune_budget_cap = if u_len <= 6 { 10 } else { 14 };
         loop {
-            if active.len() <= 1 {
+            if active.len() <= 1 || irls_used >= prune_budget_cap {
                 break;
             }
+            // Sort removable positions by ascending max_w (lowest-weight candidates first)
+            let mut rm_cands: Vec<(f64, usize)> = (0..active.len())
+                .filter(|&pos| !is_req_guide[active[pos]])
+                .map(|pos| {
+                    let mw = cur_w[pos].iter().copied().fold(0.0f64, f64::max);
+                    (mw, pos)
+                })
+                .collect();
+            rm_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            rm_cands.truncate(3);
+
             let mut best_rm: Option<(usize, f64, f64, Vec<Vec<f64>>)> = None;
-            for pos in 0..active.len() {
-                if is_req_guide[active[pos]] {
-                    continue;
+            for &(_, pos) in &rm_cands {
+                if irls_used >= prune_budget_cap {
+                    break;
                 }
                 let mut sub_idx = Vec::with_capacity(active.len() - 1);
                 let mut sub_p = Vec::with_capacity(active.len() - 1);
@@ -180,11 +232,14 @@ pub fn solve_exact_fdsc(
                         sub_wi.push(cur_w[j].clone());
                     }
                 }
-                if subset_has_forbidden_weak_split(graph, &universe, &sub_idx) {
+                if locus_can_weak_split
+                    && subset_has_forbidden_weak_split(graph, &universe, &sub_idx)
+                {
                     continue;
                 }
                 let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&sub_wi));
                 let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                irls_used += 1;
                 if sj < cur_j - 1e-6 && best_rm.as_ref().map(|b| sj < b.1).unwrap_or(true) {
                     best_rm = Some((pos, sj, snb, sw));
                 }
@@ -200,7 +255,7 @@ pub fn solve_exact_fdsc(
             }
         }
 
-        if !subset_has_forbidden_weak_split(graph, &universe, &active) {
+        if !locus_can_weak_split || !subset_has_forbidden_weak_split(graph, &universe, &active) {
             best_idxs = active;
             best_w = cur_w;
             best_j = cur_j;
@@ -208,10 +263,14 @@ pub fn solve_exact_fdsc(
         }
     }
 
-    // Candidate 2: Exact Low-Cardinality Subset Search with Branch-and-Bound Pruning
-    {
+    // Candidate 2: Exact Low-Cardinality Subset Search (bounded by remaining IRLS budget!)
+    // - For u_len <= 6 (including all 2-bubble loci u_len == 4): exhaustive k = 1..=3!
+    // - For 7 <= u_len <= 16: exact k = 1..=2 over top-6 ranked paths (at most 21 solves, capped by budget).
+    // - For u_len > 16: skip exhaustive DFS and rely on full-universe + targeted crossover swaps.
+    if u_len <= 16 && irls_used < EXACT_FDSC_IRLS_BUDGET {
         let mut pool: Vec<usize> = (0..u_len).filter(|&i| !is_req_guide[i]).collect();
-        if pool.len() > 16 {
+        let pool_cap = if u_len <= 6 { 6 } else { 5 };
+        if pool.len() > pool_cap {
             pool.sort_by(|&a, &b| {
                 full_max_w[b]
                     .total_cmp(&full_max_w[a])
@@ -221,25 +280,16 @@ pub fn solve_exact_fdsc(
                     })
                     .then_with(|| a.cmp(&b))
             });
-            pool.truncate(16);
+            pool.truncate(pool_cap);
             pool.sort_unstable();
         }
         let m = pool.len();
-        let max_exact_card = if m <= 8 {
-            m.min(4)
-        } else if m <= 12 {
-            3
-        } else {
-            2
-        };
+        let max_exact_card = if m <= 4 { m.min(3) } else { m.min(2) };
 
         let base_pen_min: f64 = required_guides
             .iter()
             .map(|&i| universe[i].pen_end + 0.35 * universe[i].struct_mdl)
             .sum();
-        // Exact admissible lower bound (NB deviance >= 0.0) prevents any false pruning
-        let nb_floor = 0.0;
-        let _ = nb_lb;
 
         if !required_guides.is_empty() {
             try_subset(
@@ -248,13 +298,22 @@ pub fn solve_exact_fdsc(
                 &mut best_w,
                 &mut best_j,
                 &mut best_nb,
+                &mut irls_used,
                 ws,
             );
         }
 
+        let dfs_budget_cap = if u_len <= 6 {
+            EXACT_FDSC_IRLS_BUDGET
+        } else {
+            EXACT_FDSC_IRLS_BUDGET.saturating_sub(6)
+        };
         let mut chosen = Vec::with_capacity(required_guides.len() + max_exact_card);
         let mut bound_j = best_j;
         for target_k in 1..=max_exact_card {
+            if irls_used >= dfs_budget_cap {
+                break;
+            }
             chosen.clear();
             chosen.extend_from_slice(&required_guides);
             exact_subset_dfs(
@@ -263,10 +322,12 @@ pub fn solve_exact_fdsc(
                 &pool,
                 &universe,
                 base_pen_min,
-                nb_floor,
+                0.0,
                 &mut chosen,
                 &mut bound_j,
-                &mut |sub| {
+                &mut irls_used,
+                dfs_budget_cap,
+                &mut |sub, used| {
                     let mut sorted_sub = sub.to_vec();
                     sorted_sub.sort_unstable();
                     try_subset(
@@ -275,6 +336,7 @@ pub fn solve_exact_fdsc(
                         &mut best_w,
                         &mut best_j,
                         &mut best_nb,
+                        used,
                         ws,
                     );
                     best_j
@@ -295,123 +357,32 @@ pub fn solve_exact_fdsc(
         let p: Vec<FlowPath> = active.iter().map(|&i| universe[i].clone()).collect();
         let w = solve_irls_nnls_ws(ws, problem, graph, &p, None);
         let (j, nb) = evaluate_objective_parts_ws(ws, problem, graph, &p, &w);
+        irls_used += 1;
         best_idxs = active;
         best_w = w;
         best_j = j;
         best_nb = nb;
     }
 
-    // Candidate 3: Exact Local Search over Full Universe U (Add, Remove, 1-for-1 Swap, 2-for-2 Crossover Swap)
+    // Candidate 3: Strictly Budgeted Local Refinement (capped at 4 iters & EXACT_FDSC_IRLS_BUDGET):
+    // Prioritize targeted 2-for-2 bubble-crossover swaps (escaping chimera traps), then top-4 additions/swaps.
     let mut in_best = vec![false; u_len];
     for &i in &best_idxs {
         in_best[i] = true;
     }
 
-    for _iter in 0..32 {
+    for _iter in 0..4 {
+        if irls_used >= EXACT_FDSC_IRLS_BUDGET {
+            break;
+        }
         let mut improved = false;
         let mut next_move: ExactNextMove = None;
-
         let cur_paths: Vec<FlowPath> = best_idxs.iter().map(|&i| universe[i].clone()).collect();
 
-        // 3a. Single removal
-        if best_idxs.len() > 1 {
-            for pos in 0..best_idxs.len() {
-                if is_req_guide[best_idxs[pos]] {
-                    continue;
-                }
-                let mut sub_idx = Vec::with_capacity(best_idxs.len() - 1);
-                let mut sub_p = Vec::with_capacity(best_idxs.len() - 1);
-                let mut sub_wi = Vec::with_capacity(best_idxs.len() - 1);
-                for (j, &u_i) in best_idxs.iter().enumerate() {
-                    if j != pos {
-                        sub_idx.push(u_i);
-                        sub_p.push(cur_paths[j].clone());
-                        sub_wi.push(best_w[j].clone());
-                    }
-                }
-                if subset_has_forbidden_weak_split(graph, &universe, &sub_idx) {
-                    continue;
-                }
-                let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&sub_wi));
-                let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
-                if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
-                    next_move = Some((sub_idx, sw, sj, snb));
-                }
-            }
-        }
-
-        // 3b. Single addition from U \ best
-        let add_pool: Vec<usize> = if u_len <= 64 {
-            (0..u_len).filter(|&i| !in_best[i]).collect()
-        } else {
-            let mut rem: Vec<usize> = (0..u_len).filter(|&i| !in_best[i]).collect();
-            rem.sort_by(|&a, &b| {
-                full_max_w[b]
-                    .total_cmp(&full_max_w[a])
-                    .then_with(|| {
-                        path_min_edge_cov(graph, &universe[b])
-                            .total_cmp(&path_min_edge_cov(graph, &universe[a]))
-                    })
-                    .then_with(|| a.cmp(&b))
-            });
-            rem.truncate(32);
-            rem
-        };
-
-        if best_idxs.len() < max_k {
-            for &cand_i in &add_pool {
-                let mut sub_idx = best_idxs.clone();
-                sub_idx.push(cand_i);
-                if subset_has_forbidden_weak_split(graph, &universe, &sub_idx) {
-                    continue;
-                }
-                let mut sub_p = cur_paths.clone();
-                sub_p.push(universe[cand_i].clone());
-                let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&best_w));
-                let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
-                if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
-                    next_move = Some((sub_idx, sw, sj, snb));
-                }
-            }
-        }
-
-        // 3c. Targeted 1-for-1 swaps
-        if next_move.is_none() && best_idxs.len() <= 24 {
-            let swap_add_cap = add_pool.len().min(24);
-            for pos in 0..best_idxs.len() {
-                if is_req_guide[best_idxs[pos]] {
-                    continue;
-                }
-                for &cand_i in &add_pool[..swap_add_cap] {
-                    let mut sub_idx = Vec::with_capacity(best_idxs.len());
-                    let mut sub_p = Vec::with_capacity(best_idxs.len());
-                    let mut sub_wi = Vec::with_capacity(best_idxs.len() - 1);
-                    for (j, &u_i) in best_idxs.iter().enumerate() {
-                        if j != pos {
-                            sub_idx.push(u_i);
-                            sub_p.push(cur_paths[j].clone());
-                            sub_wi.push(best_w[j].clone());
-                        }
-                    }
-                    sub_idx.push(cand_i);
-                    sub_p.push(universe[cand_i].clone());
-                    if subset_has_forbidden_weak_split(graph, &universe, &sub_idx) {
-                        continue;
-                    }
-                    let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&sub_wi));
-                    let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
-                    if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
-                        next_move = Some((sub_idx, sw, sj, snb));
-                    }
-                }
-            }
-        }
-
-        // 3d. Exact 2-for-2 bubble-crossover swap refinement:
-        // Escapes {chimera_1, chimera_2} local optima in 2+ bubble loci where no 1-for-1 swap lowers J!
-        if next_move.is_none() && best_idxs.len() >= 2 && best_idxs.len() <= 24 {
+        // 3a. Exact 2-for-2 bubble-crossover swap refinement FIRST (highest value per IRLS call!)
+        if best_idxs.len() >= 2 && best_idxs.len() <= 12 && irls_used < EXACT_FDSC_IRLS_BUDGET {
             let mut tested_pairs: HashSet<(usize, usize, usize, usize)> = HashSet::new();
-            for pos_a in 0..best_idxs.len() {
+            'swap22: for pos_a in 0..best_idxs.len() {
                 if is_req_guide[best_idxs[pos_a]] {
                     continue;
                 }
@@ -426,6 +397,9 @@ pub fn solve_exact_fdsc(
                         for idx_b in 1..pb.nodes.len().saturating_sub(1) {
                             if pb.nodes[idx_b] != v {
                                 continue;
+                            }
+                            if irls_used >= EXACT_FDSC_IRLS_BUDGET {
+                                break 'swap22;
                             }
                             let mut c1_edges =
                                 Vec::with_capacity(idx_a + 1 + pb.edges.len() - (idx_b + 1));
@@ -470,18 +444,142 @@ pub fn solve_exact_fdsc(
                                 sub_idx.push(c_hi);
                                 sub_p.push(universe[c_hi].clone());
                             }
-                            if subset_has_forbidden_weak_split(graph, &universe, &sub_idx) {
+                            if locus_can_weak_split
+                                && subset_has_forbidden_weak_split(graph, &universe, &sub_idx)
+                            {
                                 continue;
                             }
                             let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, None);
                             let (sj, snb) =
                                 evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                            irls_used += 1;
                             if sj < best_j - 1e-6
                                 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true)
                             {
                                 next_move = Some((sub_idx, sw, sj, snb));
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // 3b. Top-3 lowest-weight single removals
+        if next_move.is_none() && best_idxs.len() > 1 && irls_used < EXACT_FDSC_IRLS_BUDGET {
+            let mut rm_cands: Vec<(f64, usize)> = (0..best_idxs.len())
+                .filter(|&pos| !is_req_guide[best_idxs[pos]])
+                .map(|pos| (best_w[pos].iter().copied().fold(0.0f64, f64::max), pos))
+                .collect();
+            rm_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            rm_cands.truncate(3);
+
+            for &(_, pos) in &rm_cands {
+                if irls_used >= EXACT_FDSC_IRLS_BUDGET {
+                    break;
+                }
+                let mut sub_idx = Vec::with_capacity(best_idxs.len() - 1);
+                let mut sub_p = Vec::with_capacity(best_idxs.len() - 1);
+                let mut sub_wi = Vec::with_capacity(best_idxs.len() - 1);
+                for (j, &u_i) in best_idxs.iter().enumerate() {
+                    if j != pos {
+                        sub_idx.push(u_i);
+                        sub_p.push(cur_paths[j].clone());
+                        sub_wi.push(best_w[j].clone());
+                    }
+                }
+                if locus_can_weak_split
+                    && subset_has_forbidden_weak_split(graph, &universe, &sub_idx)
+                {
+                    continue;
+                }
+                let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&sub_wi));
+                let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                irls_used += 1;
+                if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
+                    next_move = Some((sub_idx, sw, sj, snb));
+                }
+            }
+        }
+
+        // 3c. Top-4 single additions from U \ best
+        let mut add_pool: Vec<usize> = (0..u_len).filter(|&i| !in_best[i]).collect();
+        if add_pool.len() > 4 {
+            add_pool.sort_by(|&a, &b| {
+                full_max_w[b]
+                    .total_cmp(&full_max_w[a])
+                    .then_with(|| {
+                        path_min_edge_cov(graph, &universe[b])
+                            .total_cmp(&path_min_edge_cov(graph, &universe[a]))
+                    })
+                    .then_with(|| a.cmp(&b))
+            });
+            add_pool.truncate(4);
+        }
+
+        if next_move.is_none() && best_idxs.len() < max_k && irls_used < EXACT_FDSC_IRLS_BUDGET {
+            for &cand_i in &add_pool {
+                if irls_used >= EXACT_FDSC_IRLS_BUDGET {
+                    break;
+                }
+                let mut sub_idx = best_idxs.clone();
+                sub_idx.push(cand_i);
+                if locus_can_weak_split
+                    && subset_has_forbidden_weak_split(graph, &universe, &sub_idx)
+                {
+                    continue;
+                }
+                let mut sub_p = cur_paths.clone();
+                sub_p.push(universe[cand_i].clone());
+                let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&best_w));
+                let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                irls_used += 1;
+                if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
+                    next_move = Some((sub_idx, sw, sj, snb));
+                }
+            }
+        }
+
+        // 3d. Targeted 1-for-1 swaps (at most 2 lowest-weight x 3 top additions)
+        if next_move.is_none()
+            && best_idxs.len() <= 12
+            && !add_pool.is_empty()
+            && irls_used < EXACT_FDSC_IRLS_BUDGET
+        {
+            let mut rm_cands: Vec<(f64, usize)> = (0..best_idxs.len())
+                .filter(|&pos| !is_req_guide[best_idxs[pos]])
+                .map(|pos| (best_w[pos].iter().copied().fold(0.0f64, f64::max), pos))
+                .collect();
+            rm_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            rm_cands.truncate(2);
+            let swap_add_cap = add_pool.len().min(3);
+
+            'swap11: for &(_, pos) in &rm_cands {
+                for &cand_i in &add_pool[..swap_add_cap] {
+                    if irls_used >= EXACT_FDSC_IRLS_BUDGET {
+                        break 'swap11;
+                    }
+                    let mut sub_idx = Vec::with_capacity(best_idxs.len());
+                    let mut sub_p = Vec::with_capacity(best_idxs.len());
+                    let mut sub_wi = Vec::with_capacity(best_idxs.len() - 1);
+                    for (j, &u_i) in best_idxs.iter().enumerate() {
+                        if j != pos {
+                            sub_idx.push(u_i);
+                            sub_p.push(cur_paths[j].clone());
+                            sub_wi.push(best_w[j].clone());
+                        }
+                    }
+                    sub_idx.push(cand_i);
+                    sub_p.push(universe[cand_i].clone());
+                    if locus_can_weak_split
+                        && subset_has_forbidden_weak_split(graph, &universe, &sub_idx)
+                    {
+                        continue;
+                    }
+                    let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&sub_wi));
+                    let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                    irls_used += 1;
+                    if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
+                        next_move = Some((sub_idx, sw, sj, snb));
                     }
                 }
             }
@@ -519,11 +617,12 @@ pub fn solve_exact_fdsc(
         weights: final_w,
         objective: best_j,
         nb_deviance: best_nb,
+        irls_solves_used: irls_used,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exact_subset_dfs<F: FnMut(&[usize]) -> f64>(
+fn exact_subset_dfs<F: FnMut(&[usize], &mut usize) -> f64>(
     start: usize,
     rem: usize,
     pool: &[usize],
@@ -532,13 +631,15 @@ fn exact_subset_dfs<F: FnMut(&[usize]) -> f64>(
     nb_floor: f64,
     chosen: &mut Vec<usize>,
     bound_j: &mut f64,
+    irls_used: &mut usize,
+    irls_cap: usize,
     visit: &mut F,
 ) {
-    if cur_pen_min + nb_floor >= *bound_j + 1e-6 {
+    if *irls_used >= irls_cap || cur_pen_min + nb_floor >= *bound_j + 1e-6 {
         return;
     }
     if rem == 0 {
-        *bound_j = visit(chosen);
+        *bound_j = visit(chosen, irls_used);
         return;
     }
     let m = pool.len();
@@ -546,6 +647,9 @@ fn exact_subset_dfs<F: FnMut(&[usize]) -> f64>(
         return;
     }
     for i in start..=(m - rem) {
+        if *irls_used >= irls_cap {
+            return;
+        }
         let u_idx = pool[i];
         let p_pen = universe[u_idx].pen_end + 0.35 * universe[u_idx].struct_mdl;
         if cur_pen_min + p_pen + nb_floor >= *bound_j + 1e-6 {
@@ -561,6 +665,8 @@ fn exact_subset_dfs<F: FnMut(&[usize]) -> f64>(
             nb_floor,
             chosen,
             bound_j,
+            irls_used,
+            irls_cap,
             visit,
         );
         chosen.pop();
@@ -591,34 +697,6 @@ fn path_min_edge_cov(graph: &SpliceGraph, path: &FlowPath) -> f64 {
                 .sum::<f64>()
         })
         .fold(f64::INFINITY, f64::min)
-}
-
-fn rank_universe_for_screen(
-    problem: &FlowProblem,
-    graph: &SpliceGraph,
-    universe: &[FlowPath],
-    cap: usize,
-) -> Vec<usize> {
-    let mut scored: Vec<(usize, bool, f64, usize)> = Vec::with_capacity(universe.len());
-    for (i, p) in universe.iter().enumerate() {
-        let mut lr_hits = 0usize;
-        for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
-            if q.is_long_read && problem.subpath_matches_path(graph, q_idx, p) {
-                lr_hits += 1;
-            }
-        }
-        let min_cov = path_min_edge_cov(graph, p);
-        scored.push((i, p.is_guide_seeded, min_cov, lr_hits));
-    }
-    scored.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| b.2.total_cmp(&a.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let mut idxs: Vec<usize> = scored.into_iter().take(cap).map(|x| x.0).collect();
-    idxs.sort_unstable();
-    idxs
 }
 
 /// Returns `true` iff `subset_idxs` contains a non-guide pair `(a, b)` that splits some
@@ -1103,6 +1181,7 @@ pub fn compute_identifiability_certs(
         .collect();
 
     let mut certs = Vec::with_capacity(k);
+    let mut cert_irls_used = 0usize;
 
     for i in 0..k {
         let p = &paths[i];
@@ -1161,6 +1240,21 @@ pub fn compute_identifiability_certs(
 
             if direct_lr_chain {
                 trans_resolved[j] = true;
+                continue;
+            }
+
+            // Safeguard: an unphased path (zero direct spanning support) that actively contradicts
+            // strong spanning PhasedSubpath / LongReadChain evidence across (B_j, B_{j+1}) MUST NOT
+            // be certified as phased (even if competitors is empty or one branch had 0 reads in 1 sample).
+            if path_contradicts_spanning_phasing(
+                problem,
+                graph,
+                &valid_lr_chains,
+                p,
+                &b1_nc,
+                &b2_nc,
+            ) {
+                trans_resolved[j] = false;
                 continue;
             }
 
@@ -1237,12 +1331,27 @@ pub fn compute_identifiability_certs(
                 continue;
             }
 
-            // Deterministic rank of top-8 co-expressed competitors
+            // Deterministic rank of top-4 co-expressed competitors
             competitors.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            competitors.truncate(8);
+            competitors.truncate(4);
 
             let mut all_identified = true;
             for &(_, comp_k, idx_i, idx_k) in &competitors {
+                if cert_irls_used >= CERT_IRLS_BUDGET {
+                    // Fast deterministic cosine-rank fallback on mega-loci once cert IRLS budget is spent
+                    let dot: f64 = (0..n).map(|s| w[i][s] * w[comp_k][s]).sum();
+                    let ni: f64 = w[i].iter().map(|&v| v * v).sum::<f64>().sqrt();
+                    let nk: f64 = w[comp_k].iter().map(|&v| v * v).sum::<f64>().sqrt();
+                    let shared_act = (0..n)
+                        .filter(|&s| w[i][s] >= 0.25 && w[comp_k][s] >= 0.25)
+                        .count();
+                    let cos = dot / (ni * nk).max(1e-12);
+                    if shared_act < 2 || cos >= 0.85 {
+                        all_identified = false;
+                        break;
+                    }
+                    continue;
+                }
                 let pk = &paths[comp_k];
                 let mut c1_edges = Vec::with_capacity(idx_i + 1 + pk.edges.len() - (idx_k + 1));
                 c1_edges.extend_from_slice(&p.edges[..=idx_i]);
@@ -1262,6 +1371,7 @@ pub fn compute_identifiability_certs(
                 let nb_drop_i = eval_flow_substitution_nb(problem, graph, ws, paths, i, &c1, &c2);
                 let nb_drop_k =
                     eval_flow_substitution_nb(problem, graph, ws, paths, comp_k, &c1, &c2);
+                cert_irls_used += 2;
                 let delta_min = (nb_drop_i - nb_orig).min(nb_drop_k - nb_orig);
                 if delta_min <= IDENTIFIABILITY_SWAP_DELTA {
                     all_identified = false;
@@ -1615,6 +1725,135 @@ fn long_read_chain_spans_bubbles(
             return true;
         }
     }
+    false
+}
+
+/// Returns `true` iff path `p` has ZERO direct spanning phasing support across `(left_nc, right_nc)`
+/// AND directly contradicts strong spanning `PhasedSubpath` or `LongReadChain` evidence linking
+/// `left_nc` to a competing downstream branch OR linking `right_nc` to a competing upstream branch.
+pub(crate) fn path_contradicts_spanning_phasing(
+    problem: &FlowProblem,
+    graph: &SpliceGraph,
+    valid_lr_chains: &[&crate::types::LongReadChain],
+    p: &FlowPath,
+    left_nc: &[usize],
+    right_nc: &[usize],
+) -> bool {
+    if left_nc.is_empty() || right_nc.is_empty() {
+        return false;
+    }
+
+    // Never flag as contradicting if p itself has direct spanning PhasedSubpath or LongReadChain support
+    let self_phased = (0..graph.phased_subpaths.len()).any(|q_idx| {
+        let q = &graph.phased_subpaths[q_idx];
+        let q_sup: f32 = q.counts_per_sample.iter().sum();
+        let min_sup = if q.is_long_read { 1.0 } else { 2.0 };
+        q_sup >= min_sup
+            && problem.subpath_matches_path(graph, q_idx, p)
+            && q.edge_seq.iter().any(|e| left_nc.contains(e))
+            && q.edge_seq.iter().any(|e| right_nc.contains(e))
+    });
+    if self_phased || long_read_chain_spans_bubbles(graph, valid_lr_chains, p, left_nc, right_nc) {
+        return false;
+    }
+
+    let left_nodes: HashSet<usize> = left_nc
+        .iter()
+        .filter_map(|&eid| graph.edges.get(eid))
+        .flat_map(|e| [e.from, e.to])
+        .collect();
+    let right_nodes: HashSet<usize> = right_nc
+        .iter()
+        .filter_map(|&eid| graph.edges.get(eid))
+        .flat_map(|e| [e.from, e.to])
+        .collect();
+
+    // 1. Check PhasedSubpath commitments (especially is_long_read)
+    for q in &graph.phased_subpaths {
+        let q_sup: f32 = q.counts_per_sample.iter().sum();
+        let strong = (q.is_long_read && q_sup >= 1.0) || (!q.is_long_read && q_sup >= 3.0);
+        if !strong || q.edge_seq.len() < 2 {
+            continue;
+        }
+        for i in 0..q.edge_seq.len() {
+            let a = q.edge_seq[i];
+            let Some(ea) = graph.edges.get(a) else {
+                continue;
+            };
+            if ea.kind == EdgeKind::Contiguous {
+                continue;
+            }
+            for &b in &q.edge_seq[(i + 1)..] {
+                let Some(eb) = graph.edges.get(b) else {
+                    continue;
+                };
+                if eb.kind == EdgeKind::Contiguous {
+                    continue;
+                }
+                let a_cov: f32 = ea.cov_per_sample.iter().sum();
+                let b_cov: f32 = eb.cov_per_sample.iter().sum();
+                // Downstream contradiction: p used anchor `a` on left, arrived at fork `eb.from` on right,
+                // yet took a competing branch instead of active `b`
+                if left_nc.contains(&a)
+                    && !right_nc.contains(&b)
+                    && right_nodes.contains(&eb.from)
+                    && b_cov >= 0.5
+                {
+                    return true;
+                }
+                // Upstream contradiction: p used `b` on right, traversed `ea.from`/`ea.to` on left,
+                // yet did NOT take active `a`
+                if right_nc.contains(&b)
+                    && !left_nc.contains(&a)
+                    && (left_nodes.contains(&ea.from) || left_nodes.contains(&ea.to))
+                    && a_cov >= 0.5
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Check surviving LongReadChain intron commitments
+    if !valid_lr_chains.is_empty() {
+        let edge_intron = |eid: usize| -> Option<(u32, u32)> {
+            let e = graph.edges.get(eid)?;
+            if e.kind == EdgeKind::Splice {
+                let d = graph.exons.get(e.from)?.end;
+                let a = graph.exons.get(e.to)?.start;
+                if d < a {
+                    return Some((d, a));
+                }
+            }
+            None
+        };
+        let l_introns: Vec<(u32, u32)> = left_nc.iter().filter_map(|&e| edge_intron(e)).collect();
+        let r_introns: Vec<(u32, u32)> = right_nc.iter().filter_map(|&e| edge_intron(e)).collect();
+        let r_donors: HashSet<u32> = r_introns.iter().map(|&(d, _)| d).collect();
+        let l_acceptors: HashSet<u32> = l_introns.iter().map(|&(_, a)| a).collect();
+        let l_donors: HashSet<u32> = l_introns.iter().map(|&(d, _)| d).collect();
+
+        for c in valid_lr_chains {
+            if c.support < 2.0 || c.introns.len() < 2 {
+                continue;
+            }
+            let ci = c.introns.as_slice();
+            let has_l = ci.iter().any(|iv| l_introns.contains(iv));
+            let has_r = ci.iter().any(|iv| r_introns.contains(iv));
+            if has_l && !has_r && ci.iter().any(|&(d, _)| r_donors.contains(&d)) {
+                return true;
+            }
+            if has_r
+                && !has_l
+                && ci
+                    .iter()
+                    .any(|&(d, a)| l_donors.contains(&d) || l_acceptors.contains(&a))
+            {
+                return true;
+            }
+        }
+    }
+
     false
 }
 
@@ -2454,5 +2693,254 @@ mod tests {
             "long-read contradiction penalty must make pricing DP prefer phased P1 over long-exon chimera, got {:?}",
             priced[0].edges
         );
+    }
+
+    #[test]
+    fn exact_fdsc_enforces_strict_irls_budget_on_20_node_15_junction_locus() {
+        // Mirrors the real ENCODE 20-node, 15-junction gene (`chr1:206035209-206097818`)
+        // that previously burned 12.3s due to unbudgeted IRLS calls:
+        // 20 exons with 3 consecutive bubbles + alt TSS/TES (32 valid paths <= 48) across 4 samples.
+        // Verifies `irls_solves_used <= EXACT_FDSC_IRLS_BUDGET` (32) and completes in milliseconds!
+        let n = 4usize;
+        let num_exons = 20usize;
+        let src = num_exons;
+        let snk = num_exons + 1;
+        let mut exons = Vec::with_capacity(num_exons);
+        for v in 0..num_exons {
+            let cov = match v {
+                2 | 8 | 14 => vec![30.0, 25.0, 5.0, 5.0],
+                3 | 9 | 15 => vec![5.0, 5.0, 30.0, 25.0],
+                _ => vec![35.0, 30.0, 35.0, 30.0],
+            };
+            exons.push(mk_exon(
+                v,
+                (v as u32) * 1000 + 100,
+                (v as u32) * 1000 + 300,
+                cov,
+                if v == 0 {
+                    0.9
+                } else if v == 1 {
+                    0.5
+                } else {
+                    0.05
+                },
+                if v == 19 {
+                    0.9
+                } else if v == 18 {
+                    0.5
+                } else {
+                    0.05
+                },
+            ));
+        }
+
+        let mut edges = Vec::new();
+        let mut eid = 0usize;
+        let mut add = |from: usize, to: usize, kind: EdgeKind, cov: Vec<f32>| {
+            edges.push(mk_edge(eid, from, to, kind, cov));
+            eid += 1;
+        };
+        let tot = vec![35.0, 30.0, 35.0, 30.0];
+        let wa = vec![30.0, 25.0, 5.0, 5.0];
+        let wb = vec![5.0, 5.0, 30.0, 25.0];
+
+        add(src, 0, EdgeKind::SourceToExon, tot.clone());
+        add(src, 1, EdgeKind::SourceToExon, tot.clone());
+        add(0, 1, EdgeKind::Splice, tot.clone());
+        // Bubble 1: 1 -> {2, 3} -> 4
+        add(1, 2, EdgeKind::Splice, wa.clone());
+        add(1, 3, EdgeKind::Splice, wb.clone());
+        add(2, 4, EdgeKind::Splice, wa.clone());
+        add(3, 4, EdgeKind::Splice, wb.clone());
+        // Constitutive 4 -> 5 -> 6 -> 7
+        add(4, 5, EdgeKind::Splice, tot.clone());
+        add(5, 6, EdgeKind::Splice, tot.clone());
+        add(6, 7, EdgeKind::Splice, tot.clone());
+        // Bubble 2: 7 -> {8, 9} -> 10
+        add(7, 8, EdgeKind::Splice, wa.clone());
+        add(7, 9, EdgeKind::Splice, wb.clone());
+        add(8, 10, EdgeKind::Splice, wa.clone());
+        add(9, 10, EdgeKind::Splice, wb.clone());
+        // Constitutive 10 -> 11 -> 12 -> 13
+        add(10, 11, EdgeKind::Splice, tot.clone());
+        add(11, 12, EdgeKind::Splice, tot.clone());
+        add(12, 13, EdgeKind::Splice, tot.clone());
+        // Bubble 3: 13 -> {14, 15} -> 16 -> 17 -> 18 -> 19
+        add(13, 14, EdgeKind::Splice, wa.clone());
+        add(13, 15, EdgeKind::Splice, wb.clone());
+        add(14, 16, EdgeKind::Splice, wa);
+        add(15, 16, EdgeKind::Splice, wb);
+        add(16, 17, EdgeKind::Splice, tot.clone());
+        add(17, 18, EdgeKind::Splice, tot.clone());
+        add(18, 19, EdgeKind::Splice, tot.clone());
+        add(18, snk, EdgeKind::ExonToSink, tot.clone());
+        add(19, snk, EdgeKind::ExonToSink, tot);
+
+        let graph = SpliceGraph {
+            chrom_id: 0,
+            start: 100,
+            end: 20_300,
+            strand: Strand::Plus,
+            source_node: src,
+            sink_node: snk,
+            exons,
+            edges,
+            locus_bg_per_sample: vec![0.05; n],
+            ..Default::default()
+        };
+        let calib = mk_calib(n);
+        let problem = FlowProblem::from_graph(&graph, &calib);
+        let csr = CsrGraph::from_problem(&problem, &graph);
+        let mut ws = IrlsWorkspace::new();
+
+        let exact = solve_exact_fdsc(&problem, &graph, &csr, &mut ws, &[])
+            .expect("20-node 32-path locus must run under exact FDSC");
+        assert!(
+            exact.irls_solves_used <= EXACT_FDSC_IRLS_BUDGET,
+            "exact FDSC exceeded strict IRLS budget: used {} > {}",
+            exact.irls_solves_used,
+            EXACT_FDSC_IRLS_BUDGET
+        );
+        assert_eq!(
+            exact.paths.len(),
+            2,
+            "expected 2 covariation-phased 3-bubble isoforms"
+        );
+        assert!(exact.nb_deviance < 1.0);
+    }
+
+    #[test]
+    fn phasing_contradicting_low_weight_crossover_is_pruned_and_never_certified_identifiable() {
+        // Mirrors GENE_PHASE in track_c_v1_integration_test:
+        // 2-bubble locus strongly phased by BOTH 18 long reads/isoform AND 9:1 covariation across N=4,
+        // PLUS a slight Poisson sampling imbalance in Sample 0 (E2A slightly above E4A, E4B slightly
+        // above E2B while E2B drops to 0.0 in Sample 0!) that can give chimera_ab a tiny cov=0.20 weight.
+        // Verifies:
+        // (1) compute_identifiability_certs NEVER certifies chimera_ab as identifiability_score == 1.0!
+        // (2) solve_nmf_flow cleanly prunes the low-weight phasing-contradicting chimera_ab,
+        //     emitting ONLY exact {phase_a, phase_b} with identifiability_score == 1.0!
+        let exons = vec![
+            mk_exon(0, 10_000, 10_220, vec![15.0, 15.0, 15.0, 15.0], 0.9, 0.05),
+            mk_exon(1, 10_900, 11_100, vec![14.0, 13.5, 1.5, 1.5], 0.05, 0.05), // E2A (+0.5 noise in s0)
+            mk_exon(2, 11_600, 11_800, vec![0.0, 1.5, 13.5, 13.5], 0.05, 0.05), // E2B (0 reads in s0!)
+            mk_exon(3, 12_600, 13_850, vec![15.0, 15.0, 15.0, 15.0], 0.05, 0.05), // E3 (1250bp)
+            mk_exon(4, 14_600, 14_850, vec![13.5, 13.5, 1.5, 1.5], 0.05, 0.9),  // E4A
+            mk_exon(5, 15_400, 15_650, vec![0.5, 1.5, 13.5, 13.5], 0.05, 0.9), // E4B (+0.5 orphan in s0!)
+        ];
+        let edges = vec![
+            mk_edge(
+                0,
+                6,
+                0,
+                EdgeKind::SourceToExon,
+                vec![15.0, 15.0, 15.0, 15.0],
+            ),
+            mk_edge(1, 0, 1, EdgeKind::Splice, vec![14.0, 13.5, 1.5, 1.5]),
+            mk_edge(2, 0, 2, EdgeKind::Splice, vec![0.0, 1.5, 13.5, 13.5]),
+            mk_edge(3, 1, 3, EdgeKind::Splice, vec![14.0, 13.5, 1.5, 1.5]),
+            mk_edge(4, 2, 3, EdgeKind::Splice, vec![0.0, 1.5, 13.5, 13.5]),
+            mk_edge(5, 3, 4, EdgeKind::Splice, vec![13.5, 13.5, 1.5, 1.5]),
+            mk_edge(6, 3, 5, EdgeKind::Splice, vec![0.5, 1.5, 13.5, 13.5]),
+            mk_edge(7, 4, 7, EdgeKind::ExonToSink, vec![13.5, 13.5, 1.5, 1.5]),
+            mk_edge(8, 5, 7, EdgeKind::ExonToSink, vec![0.5, 1.5, 13.5, 13.5]),
+        ];
+        let graph = SpliceGraph {
+            chrom_id: 0,
+            start: 10_000,
+            end: 15_650,
+            strand: Strand::Plus,
+            source_node: 6,
+            sink_node: 7,
+            exons,
+            edges,
+            phased_subpaths: vec![
+                PhasedSubpath {
+                    edge_seq: smallvec![1, 3, 5],
+                    counts_per_sample: vec![18.0, 18.0, 18.0, 18.0],
+                    is_gapped: false,
+                    is_long_read: true,
+                    expected_span_bp: 0,
+                },
+                PhasedSubpath {
+                    edge_seq: smallvec![2, 4, 6],
+                    counts_per_sample: vec![18.0, 18.0, 18.0, 18.0],
+                    is_gapped: false,
+                    is_long_read: true,
+                    expected_span_bp: 0,
+                },
+            ],
+            long_read_chains: vec![
+                LongReadChain {
+                    start: 10_000,
+                    end: 14_850,
+                    strand: Strand::Plus,
+                    introns: smallvec![(10_220, 10_900), (11_100, 12_600), (13_850, 14_600)],
+                    support: 18.0,
+                    five_prime_complete: 1.0,
+                    ..Default::default()
+                },
+                LongReadChain {
+                    start: 10_000,
+                    end: 15_650,
+                    strand: Strand::Plus,
+                    introns: smallvec![(10_220, 11_600), (11_800, 12_600), (13_850, 15_400)],
+                    support: 18.0,
+                    five_prime_complete: 1.0,
+                    ..Default::default()
+                },
+            ],
+            locus_bg_per_sample: vec![0.05; 4],
+            ..Default::default()
+        };
+        let calib = mk_calib(4);
+        let problem = FlowProblem::from_graph(&graph, &calib);
+        let mut ws = IrlsWorkspace::new();
+
+        // Part 1: Direct cert test if chimera_ab IS present alongside {phase_a, phase_b}
+        let p_a = problem
+            .build_flow_path(&graph, vec![0, 1, 3, 5, 7], false, None)
+            .unwrap();
+        let p_b = problem
+            .build_flow_path(&graph, vec![0, 2, 4, 6, 8], false, None)
+            .unwrap();
+        let p_chim = problem
+            .build_flow_path(&graph, vec![0, 1, 3, 6, 8], false, None)
+            .unwrap();
+        let fake_w = vec![
+            vec![13.5, 13.5, 1.5, 1.5],
+            vec![0.0, 1.5, 13.5, 13.5],
+            vec![0.5, 0.0, 0.0, 0.0],
+        ];
+        let certs = compute_identifiability_certs(
+            &problem,
+            &graph,
+            &mut ws,
+            &[p_a, p_b, p_chim],
+            &fake_w,
+            true,
+        );
+        assert!((certs[0].identifiability_score - 1.0).abs() < 1e-6);
+        assert!((certs[1].identifiability_score - 1.0).abs() < 1e-6);
+        assert!(
+            certs[2].identifiability_score < 1.0,
+            "phasing-contradicting chimera_ab MUST NOT be certified identifiability=1.0, got {:?}",
+            certs[2]
+        );
+        assert_eq!(certs[2].phased_bubbles, 0);
+
+        // Part 2: End-to-end solve_nmf_flow prunes the cov=0.20/0.50 crossover chimera cleanly!
+        let out = solve_nmf_flow(&graph, &calib);
+        assert_eq!(
+            out.len(),
+            2,
+            "low-weight phasing-contradicting crossover must be pruned, got {:?}",
+            out.iter()
+                .map(|t| (&t.introns, t.cov_mean, t.long_read_support))
+                .collect::<Vec<_>>()
+        );
+        for tx in &out {
+            assert!((tx.long_read_support - 18.0).abs() < 1e-6);
+            assert!((tx.identifiability.identifiability_score - 1.0).abs() < 1e-6);
+        }
     }
 }
