@@ -2,6 +2,7 @@
 
 pub mod features;
 pub mod hsmm;
+pub mod hsmm_joint;
 pub mod infer;
 pub mod priors;
 pub mod split;
@@ -13,6 +14,7 @@ pub use features::{
 pub use hsmm::{
     decode_nascent_tus, decode_nascent_tus_with_loci, decode_nascent_tus_with_mature, MatureGeneRef,
 };
+pub use hsmm_joint::{decode_joint_two_strand_hsmm, JointNascentState};
 pub use infer::{predict_strand_boundaries, predict_tile_boundaries};
 pub use priors::FastaPriors;
 pub use split::{
@@ -1328,5 +1330,169 @@ mod tests {
             "cached fine ch[7] must activate at cov=1.5 > 0.5; got {}",
             cached_fine[7 * FINE_WINDOW_LEN + 256]
         );
+    }
+
+    #[test]
+    fn b8a_single_nt_coalesces_600bp_repeat_dropout_and_respects_tandem_and_opp_tss_vetoes() {
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 80_000);
+        let mut store = SketchStore::new(0, 1).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        let mut nasc = NascentTileBuilder::new(0);
+        // 1. Plus PRO-seq gene [5_000, 8_000) with a 600-bp zero-signal internal repeat dropout [6_000, 6_600)
+        //    and a 30-bp shifted TSS peak at 5_030 (testing ±50 bp pooled p_tss + 600-bp coalescing!)
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 5_020, 5_070, 5.0);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 5_070, 6_000, 0.85);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 6_600, 8_000, 0.85);
+
+        // 2. Tandem Plus PRO-seq genes [15_000, 16_000) & [16_600, 18_000) separated by 600-bp gap
+        //    WITH tandem TTZ (at 16_100) + downstream TSS (at 16_620) -> MUST STAY SPLIT!
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 15_020, 15_070, 5.0);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 15_070, 16_000, 0.90);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 16_620, 16_670, 5.0);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 16_670, 18_000, 0.90);
+
+        // 3. Plus PRO-seq chunks [25_000, 26_000) & [26_600, 28_000) separated by 600-bp gap
+        //    WITH opposite-strand TSS peak at 26_300 -> MUST STAY SPLIT!
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 25_020, 25_070, 5.0);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 25_070, 26_000, 0.90);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 26_620, 26_670, 5.0);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Plus, 26_670, 28_000, 0.90);
+
+        // 4. Compact 580-bp Minus PROMPT [34_300, 34_880) with state switch (Pause -> Unstable)
+        //    at 34_700 (no internal TSS) and 30-bp offset TSS peak at 34_850 -> MUST stay intact!
+        nasc.ingest_nascent_track_interval(chr1, Strand::Minus, 34_800, 34_860, 4.5);
+        nasc.ingest_nascent_track_interval(chr1, Strand::Minus, 34_300, 34_800, 0.30);
+        nasc.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.nascent.push(NascentCalibration {
+            sample_name: "pro0".into(),
+            polarity: NascentPolarity::PairedTrack,
+            resolution: NascentResolution::SingleNt3Prime,
+            noise_floor: 0.02,
+            active_uq_norm: 1.0,
+            total_signal: 5000.0,
+        });
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+
+        let n_bins = 4000;
+        let mut p_states = vec![[0.95, 0.02, 0.02, 0.01]; n_bins];
+        let mut p_tss = vec![0.02; n_bins];
+        let mut p_ttz = vec![0.0; n_bins];
+
+        // Gene 1 (repeat dropout)
+        p_states[500..515].fill([0.03, 0.85, 0.10, 0.02]);
+        p_states[515..600].fill([0.03, 0.04, 0.91, 0.02]);
+        p_states[660..800].fill([0.03, 0.04, 0.91, 0.02]);
+        p_tss[503] = 0.85; // 30-bp offset from bin 500!
+
+        // Gene 2a & 2b (tandem TTZ + TSS)
+        p_states[1500..1515].fill([0.03, 0.85, 0.10, 0.02]);
+        p_states[1515..1600].fill([0.03, 0.04, 0.91, 0.02]);
+        p_tss[1502] = 0.85;
+        p_ttz[1610] = 0.80;
+        p_states[1660..1675].fill([0.03, 0.85, 0.10, 0.02]);
+        p_states[1675..1800].fill([0.03, 0.04, 0.91, 0.02]);
+        p_tss[1662] = 0.85;
+
+        // Gene 3a & 3b (opposite-strand TSS veto)
+        p_states[2500..2515].fill([0.03, 0.85, 0.10, 0.02]);
+        p_states[2515..2600].fill([0.03, 0.04, 0.91, 0.02]);
+        p_tss[2502] = 0.85;
+        p_states[2660..2675].fill([0.03, 0.85, 0.10, 0.02]);
+        p_states[2675..2800].fill([0.03, 0.04, 0.91, 0.02]);
+        p_tss[2662] = 0.85;
+
+        let mut m_states = vec![[0.95, 0.02, 0.02, 0.01]; n_bins];
+        let mut m_tss = vec![0.02; n_bins];
+        // Opposite-strand TSS inside Gene 3 gap
+        m_tss[2630] = 0.80;
+        // PROMPT 4 with Pause -> Unstable internal transition at 34_700 (no internal TSS)
+        m_states[3470..3488].fill([0.04, 0.84, 0.08, 0.04]);
+        m_states[3430..3470].fill([0.04, 0.05, 0.06, 0.85]);
+        m_tss[3485] = 0.75; // 30-bp offset inside Minus TSS 3488!
+
+        let boundary = BoundaryOutput {
+            plus: Some(BoundaryStrandPreds {
+                strand: Strand::Plus,
+                start: 0,
+                end: 40_000,
+                bin_size: 10,
+                p_tss_coarse: p_tss,
+                p_tes_coarse: vec![0.0; n_bins],
+                p_ttz_coarse: p_ttz,
+                p_split_coarse: vec![0.0; n_bins],
+                state_probs_coarse: p_states,
+                refined_tss: Vec::new(),
+                refined_tes: Vec::new(),
+                refined_split: Vec::new(),
+            }),
+            minus: Some(BoundaryStrandPreds {
+                strand: Strand::Minus,
+                start: 0,
+                end: 40_000,
+                bin_size: 10,
+                p_tss_coarse: m_tss,
+                p_tes_coarse: vec![0.0; n_bins],
+                p_ttz_coarse: vec![0.0; n_bins],
+                p_split_coarse: vec![0.0; n_bins],
+                state_probs_coarse: m_states,
+                refined_tss: Vec::new(),
+                refined_tes: Vec::new(),
+                refined_split: Vec::new(),
+            }),
+            ..Default::default()
+        };
+
+        let tus = decode_nascent_tus(&tg, &calib, &boundary);
+
+        // 1. Repeat dropout coalesced into single intact [5_000, 8_000) gene body (classified NascentTu!)
+        let g1: Vec<_> = tus
+            .iter()
+            .filter(|t| t.strand == Strand::Plus && t.start >= 4_950 && t.end <= 8_050)
+            .collect();
+        assert_eq!(
+            g1.len(),
+            1,
+            "600-bp PRO-seq repeat dropout must coalesce into 1 intact TU; got {g1:?}"
+        );
+        assert_eq!((g1[0].start, g1[0].end), (5_000, 8_000));
+        assert_eq!(g1[0].tu_class, TuClass::NascentTu);
+
+        // 2. Tandem TTZ + TSS stays split into 2 TUs
+        let g2: Vec<_> = tus
+            .iter()
+            .filter(|t| t.strand == Strand::Plus && t.start >= 14_950 && t.end <= 18_050)
+            .collect();
+        assert_eq!(
+            g2.len(),
+            2,
+            "tandem TTZ + TSS across 600-bp gap must stay split; got {g2:?}"
+        );
+
+        // 3. Opposite-strand TSS veto stays split into 2 TUs
+        let g3: Vec<_> = tus
+            .iter()
+            .filter(|t| t.strand == Strand::Plus && t.start >= 24_950 && t.end <= 28_050)
+            .collect();
+        assert_eq!(
+            g3.len(),
+            2,
+            "opposite-strand TSS inside 600-bp gap must veto coalescing; got {g3:?}"
+        );
+
+        // 4. Compact 580-bp Minus PROMPT with Pause->Unstable switch & 30-bp offset TSS recovered intact
+        let p4: Vec<_> = tus
+            .iter()
+            .filter(|t| t.strand == Strand::Minus && t.start >= 34_250 && t.end <= 34_920)
+            .collect();
+        assert_eq!(
+            p4.len(),
+            1,
+            "compact PRO-seq PROMPT with Pause->Unstable transition must be recovered intact; got {p4:?}"
+        );
+        assert_eq!((p4[0].start, p4[0].end), (34_300, 34_880));
     }
 }
