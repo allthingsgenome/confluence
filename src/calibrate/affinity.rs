@@ -23,7 +23,7 @@ pub fn compute_sample_affinity(
     let n_nasc = nascent_len(nasc_summaries);
     let mut mat = SampleAffinityMatrix::new(n_rna, n_nasc);
 
-    if n_rna == 0 || n_nasc == 0 {
+    if n_rna == 0 || (n_nasc == 0 && n_rna < 2) {
         return mat;
     }
 
@@ -72,6 +72,25 @@ pub fn compute_sample_affinity(
         }
     }
 
+    let x_raw_ranks: Vec<Vec<f64>> = x_res.iter().map(|v| average_ranks(v)).collect();
+    let mut min_pair_corr = 1.0f64;
+    if n_rna > 1 {
+        for s1 in 0..n_rna {
+            mat.rna_rna_corr[s1][s1] = 1.0;
+            for s2 in (s1 + 1)..n_rna {
+                let c = pearson_f64(&x_raw_ranks[s1], &x_raw_ranks[s2]);
+                let c_f32 = if c.is_finite() { c as f32 } else { 0.0 };
+                mat.rna_rna_corr[s1][s2] = c_f32;
+                mat.rna_rna_corr[s2][s1] = c_f32;
+                min_pair_corr = min_pair_corr.min(c);
+            }
+        }
+    }
+
+    if n_nasc == 0 {
+        return mat;
+    }
+
     let mut y_res: Vec<Vec<f64>> = vec![vec![0.0; k]; n_nasc];
     for m in 0..n_nasc {
         let norm_m = nasc_summaries[m].calibration.active_uq_norm.max(1e-3) as f64;
@@ -80,16 +99,8 @@ pub fn compute_sample_affinity(
         }
     }
 
-    let x_raw_ranks: Vec<Vec<f64>> = x_res.iter().map(|v| average_ranks(v)).collect();
-    let mut min_pair_corr = 1.0f64;
     let mut all_active_min_corr = 1.0f64;
     let is_homogeneous_cohort = if n_rna > 1 {
-        for s1 in 0..n_rna {
-            for s2 in (s1 + 1)..n_rna {
-                let c = pearson_f64(&x_raw_ranks[s1], &x_raw_ranks[s2]);
-                min_pair_corr = min_pair_corr.min(c);
-            }
-        }
         let mut all_x: Vec<Vec<f64>> = vec![Vec::new(); n_rna];
         for g in 0..g_total {
             let is_act = rna_exon_cov
@@ -542,4 +553,84 @@ fn splitmix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibrate::rna::RnaCalibAccumulator;
+    use crate::types::{AlignedRead, RawOrient};
+    use smallvec::smallvec;
+
+    fn make_rna_summary(
+        name: &str,
+        locus_depths: &[usize],
+        reg: &ChromRegistry,
+    ) -> RnaCalibSummary {
+        let mut acc = RnaCalibAccumulator::new(name);
+        for (g_idx, &depth) in locus_depths.iter().enumerate() {
+            let base = (g_idx as u32 + 1) * 10_000;
+            for _ in 0..depth {
+                acc.observe_read(&AlignedRead {
+                    chrom_id: 0,
+                    start: base + 100,
+                    end: base + 900,
+                    blocks: smallvec![(base + 100, base + 300), (base + 700, base + 900)],
+                    introns: smallvec![(base + 300, base + 700)],
+                    left_overhangs: smallvec![50],
+                    right_overhangs: smallvec![50],
+                    raw_orient: RawOrient::R1Rev,
+                    xs_strand: Some(Strand::Plus),
+                    ..Default::default()
+                });
+            }
+        }
+        acc.finalize(reg)
+    }
+
+    #[test]
+    fn preserves_symmetric_rna_rna_corr_matrix_for_replicates_and_distinct_tissues() {
+        let mut reg = ChromRegistry::new();
+        reg.get_or_insert("chr1", 200_000);
+
+        // 4 samples: (s0, s1) are biological replicates of Tissue A; (s2, s3) of Tissue B.
+        let s0 = make_rna_summary("A_rep1", &[80, 60, 40, 20, 4, 2, 1, 1], &reg);
+        let s1 = make_rna_summary("A_rep2", &[75, 58, 42, 18, 3, 2, 1, 1], &reg);
+        let s2 = make_rna_summary("B_rep1", &[1, 1, 2, 4, 20, 40, 60, 80], &reg);
+        let s3 = make_rna_summary("B_rep2", &[1, 1, 3, 5, 22, 38, 62, 76], &reg);
+
+        // Verify RNA-only mode (n_nasc == 0) STILL computes and preserves rna_rna_corr!
+        let mat = compute_sample_affinity(&[s0, s1, s2, s3], &[], &reg);
+        assert_eq!(mat.rna_rna_corr.len(), 4);
+        for i in 0..4 {
+            assert_eq!(mat.rna_rna_corr[i].len(), 4);
+            assert!((mat.rna_rna_corr[i][i] - 1.0).abs() < 1e-6);
+            for j in 0..4 {
+                assert!(
+                    (mat.rna_rna_corr[i][j] - mat.rna_rna_corr[j][i]).abs() < 1e-6,
+                    "rna_rna_corr must be symmetric at ({i}, {j})"
+                );
+            }
+        }
+        assert!(
+            mat.rna_rna_corr[0][1] > 0.85,
+            "Tissue A replicates must correlate > 0.85, got {}",
+            mat.rna_rna_corr[0][1]
+        );
+        assert!(
+            mat.rna_rna_corr[2][3] > 0.85,
+            "Tissue B replicates must correlate > 0.85, got {}",
+            mat.rna_rna_corr[2][3]
+        );
+        assert!(
+            mat.rna_rna_corr[0][2] < 0.0,
+            "Distinct tissues must have low/negative correlation, got {}",
+            mat.rna_rna_corr[0][2]
+        );
+        assert!(
+            mat.rna_rna_corr[1][3] < 0.0,
+            "Distinct tissues must have low/negative correlation, got {}",
+            mat.rna_rna_corr[1][3]
+        );
+    }
 }

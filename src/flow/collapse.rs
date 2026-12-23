@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::flow::irls::{
     evaluate_objective_parts_ws, solve_irls_nnls_ws, FlowPath, FlowProblem, IrlsWorkspace,
 };
+use crate::flow::safe_fdsc::compute_identifiability_certs;
 use crate::graph::builder::{
     compute_cohort_polya_weights, is_polya_sample_active, CohortPolyaWeights,
 };
 use crate::graph::filters::nb_loglik_core;
 use crate::types::{
-    CandidateTranscript, CohortCalibration, EdgeKind, RnaCalibration, SpliceGraph, Strand,
-    TssSupport,
+    CandidateTranscript, CohortCalibration, EdgeKind, IdentifiabilityCert, RnaCalibration,
+    SpliceGraph, Strand, TssSupport,
 };
 
 #[derive(Clone, Debug)]
@@ -20,6 +21,7 @@ struct SurvivingPath {
     exons: Vec<(u32, u32)>,
     p_tss: f32,
     p_tes: f32,
+    identifiability: IdentifiabilityCert,
 }
 
 #[inline]
@@ -139,28 +141,26 @@ fn crossover_respects_phasing(
     {
         return true;
     }
-    let in_e = cand.edges[cross_node_idx];
-    let out_e = cand.edges[cross_node_idx + 1];
-
-    // Also find nearest non-contiguous edges immediately before and after crossover node v
-    let cross_v = cand.nodes[cross_node_idx];
-    let mut nc_in: Option<usize> = None;
-    let mut nc_out: Option<usize> = None;
-    for &eid in &cand.non_contig_edges {
-        let e = &graph.edges[eid];
-        if e.to <= cross_v {
-            nc_in = Some(eid);
-        } else if e.from >= cross_v && nc_out.is_none() {
-            nc_out = Some(eid);
-        }
+    let left_edges = &cand.edges[1..=cross_node_idx];
+    let right_edges = &cand.edges[(cross_node_idx + 1)..cand.edges.len().saturating_sub(1)];
+    if left_edges.is_empty() || right_edges.is_empty() {
+        return true;
     }
 
-    let edge_pair_supported = |el: usize, er: usize| -> bool {
-        graph.phased_subpaths.iter().any(|q| {
-            let cnt: f32 = q.counts_per_sample.iter().sum();
-            cnt >= 1.0 && q.edge_seq.windows(2).any(|w| w[0] == el && w[1] == er)
-        })
-    };
+    // 1. Direct positive support across crossover (supports contiguous, gapped, and long-read subpaths)
+    for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
+        let cnt: f32 = q.counts_per_sample.iter().sum();
+        if cnt < 1.0 || q.edge_seq.len() < 2 {
+            continue;
+        }
+        if problem.subpath_matches_path(graph, q_idx, cand) {
+            let hits_l = q.edge_seq.iter().any(|e| left_edges.contains(e));
+            let hits_r = q.edge_seq.iter().any(|e| right_edges.contains(e));
+            if hits_l && hits_r {
+                return true;
+            }
+        }
+    }
 
     let min_cov_pair = |el: usize, er: usize| -> f32 {
         let cl: f32 = graph.edges[el].cov_per_sample.iter().sum();
@@ -168,36 +168,53 @@ fn crossover_respects_phasing(
         cl.min(cr).max(1.0)
     };
 
-    let direct_supported = edge_pair_supported(in_e, out_e);
-    let nc_supported = match (nc_in, nc_out) {
-        (Some(l), Some(r)) => edge_pair_supported(l, r),
-        _ => false,
-    };
-    if direct_supported || nc_supported {
-        return true;
-    }
+    let left_nodes = &cand.nodes[..=cross_node_idx];
+    let right_nodes = &cand.nodes[cross_node_idx..];
 
-    for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
+    // 2. Reject crossover if it contradicts any strongly supported contiguous, gapped, or long-read subpath
+    for q in &graph.phased_subpaths {
         let q_cnt: f32 = q.counts_per_sample.iter().sum();
-        if q_cnt < 2.0 || q.edge_seq.len() < 2 {
+        if q.edge_seq.len() < 2 {
             continue;
         }
-        if !problem.phased_is_non_contig_only[q_idx] {
-            let thr = 0.15 * min_cov_pair(in_e, out_e);
-            if q_cnt >= thr {
-                for w in q.edge_seq.windows(2) {
-                    if (w[0] == in_e && w[1] != out_e) || (w[1] == out_e && w[0] != in_e) {
-                        return false;
-                    }
-                }
+        let min_abs = if q.is_long_read { 1.0 } else { 2.0 };
+        if q_cnt < min_abs {
+            continue;
+        }
+        for i in 0..q.edge_seq.len() {
+            let a = q.edge_seq[i];
+            let Some(ea) = graph.edges.get(a) else {
+                continue;
+            };
+            if ea.kind == EdgeKind::Contiguous {
+                continue;
             }
-        } else if let (Some(l), Some(r)) = (nc_in, nc_out) {
-            let thr = 0.15 * min_cov_pair(l, r);
-            if q_cnt >= thr {
-                for w in q.edge_seq.windows(2) {
-                    if (w[0] == l && w[1] != r) || (w[1] == r && w[0] != l) {
-                        return false;
-                    }
+            for &b in &q.edge_seq[(i + 1)..] {
+                let Some(eb) = graph.edges.get(b) else {
+                    continue;
+                };
+                if eb.kind == EdgeKind::Contiguous {
+                    continue;
+                }
+                let strong = q.is_long_read || q_cnt >= 0.15 * min_cov_pair(a, b);
+                if !strong {
+                    continue;
+                }
+                // Downstream contradiction: cand took anchor `a` on left, arrived at fork `eb.from` on right,
+                // yet did NOT take `b`!
+                if left_edges.contains(&a)
+                    && !right_edges.contains(&b)
+                    && right_nodes.contains(&eb.from)
+                {
+                    return false;
+                }
+                // Upstream contradiction: cand took `b` on right, traversed `ea.to` on left,
+                // yet did NOT take `a`!
+                if right_edges.contains(&b)
+                    && !left_edges.contains(&a)
+                    && left_nodes.contains(&ea.to)
+                {
+                    return false;
                 }
             }
         }
@@ -278,6 +295,11 @@ fn expand_rank_degenerate_crossovers(
             let nb: f64 = w[b].iter().map(|&v| v * v).sum::<f64>().sqrt();
             let cos = dot / (na * nb).max(1e-12);
             let is_rank_degenerate = shared_active <= 1 || cos >= 0.85;
+            // Do NOT inject crossover chimeras between paths already separated by
+            // non-degenerate multi-sample covariation (shared_active >= 2 && cos < 0.85).
+            if !is_rank_degenerate {
+                continue;
+            }
 
             for idx_a in 1..paths[a].nodes.len() - 1 {
                 let v = paths[a].nodes[idx_a];
@@ -322,12 +344,9 @@ fn expand_rank_degenerate_crossovers(
                         .map(|&eid| graph.edges[eid].cov_per_sample.iter().sum::<f32>())
                         .fold(f32::INFINITY, f32::min);
                     let mut seed_w = vec![0.0f64; n];
-                    if is_rank_degenerate || k >= 6 {
-                        let scale = if is_rank_degenerate { 0.35 } else { 0.25 };
-                        for s in 0..n {
-                            if w[a][s] >= 0.20 && w[b][s] >= 0.20 {
-                                seed_w[s] = scale * w[a][s].min(w[b][s]);
-                            }
+                    for s in 0..n {
+                        if w[a][s] >= 0.20 && w[b][s] >= 0.20 {
+                            seed_w[s] = 0.35 * w[a][s].min(w[b][s]);
                         }
                     }
                     cands.push((min_sup, cand, seed_w));
@@ -521,9 +540,23 @@ pub fn prune_and_collapse_ws(
     problem: &FlowProblem,
     graph: &SpliceGraph,
     ws: &mut IrlsWorkspace,
+    paths: Vec<FlowPath>,
+    w: Vec<Vec<f64>>,
+    calib: &CohortCalibration,
+) -> Vec<CandidateTranscript> {
+    prune_and_collapse_with_certs_ws(problem, graph, ws, paths, w, calib, false)
+}
+
+/// Workspace-reusing `prune_and_collapse` that also computes deterministic `IdentifiabilityCert`
+/// certificates (with `solver_exact`) and propagates `long_read_support` onto candidates.
+pub fn prune_and_collapse_with_certs_ws(
+    problem: &FlowProblem,
+    graph: &SpliceGraph,
+    ws: &mut IrlsWorkspace,
     mut paths: Vec<FlowPath>,
     mut w: Vec<Vec<f64>>,
     calib: &CohortCalibration,
+    solver_exact: bool,
 ) -> Vec<CandidateTranscript> {
     if paths.is_empty() {
         return Vec::new();
@@ -740,7 +773,11 @@ pub fn prune_and_collapse_ws(
     );
 
     // Drop any path whose weights collapsed to 0 after pruning
-    let mut surviving: Vec<SurvivingPath> = Vec::with_capacity(paths.len());
+    let mut active_paths: Vec<FlowPath> = Vec::with_capacity(paths.len());
+    let mut active_w: Vec<Vec<f64>> = Vec::with_capacity(paths.len());
+    let mut active_deltas: Vec<f64> = Vec::with_capacity(paths.len());
+    let mut active_exons: Vec<Vec<(u32, u32)>> = Vec::with_capacity(paths.len());
+
     for (i, path) in paths.into_iter().enumerate() {
         let weights = w[i].clone();
         if !weights.iter().any(|&v| v > 1e-4) {
@@ -750,19 +787,32 @@ pub fn prune_and_collapse_ws(
         if exons.is_empty() {
             continue;
         }
+        active_paths.push(path);
+        active_w.push(weights);
+        active_deltas.push(last_deltas[i]);
+        active_exons.push(exons);
+    }
+
+    if active_paths.is_empty() {
+        return Vec::new();
+    }
+
+    // 2c. Compute deterministic bubble safety & covariation identifiability certificates
+    let certs =
+        compute_identifiability_certs(problem, graph, ws, &active_paths, &active_w, solver_exact);
+
+    let mut surviving: Vec<SurvivingPath> = Vec::with_capacity(active_paths.len());
+    for (i, path) in active_paths.into_iter().enumerate() {
         let (p_tss, p_tes) = path_boundary_probs(graph, &path);
         surviving.push(SurvivingPath {
             path,
-            weights,
-            delta_mdl_on_removal: last_deltas[i],
-            exons,
+            weights: active_w[i].clone(),
+            delta_mdl_on_removal: active_deltas[i],
+            exons: active_exons[i].clone(),
             p_tss,
             p_tes,
+            identifiability: certs[i].clone(),
         });
-    }
-
-    if surviving.is_empty() {
-        return Vec::new();
     }
 
     // 3. Separate multi-exon vs single-exon surviving paths
@@ -941,6 +991,7 @@ fn collapse_multi_exon_group(
                 true,
                 guide_meta.map(|g| g.reference_id.clone()),
                 guide_meta.map(|g| g.ref_gene_name.clone()),
+                gp.identifiability,
             ));
         }
         return;
@@ -1025,6 +1076,7 @@ fn collapse_multi_exon_group(
             true,
             Some(mg.reference_id.clone()),
             Some(mg.ref_gene_name.clone()),
+            rep.identifiability.clone(),
         ));
         return;
     }
@@ -1067,6 +1119,7 @@ fn collapse_multi_exon_group(
         false,
         None,
         None,
+        rep.identifiability.clone(),
     ));
 }
 
@@ -1140,6 +1193,7 @@ fn collapse_single_exon_paths(
                 true,
                 guide_meta.map(|g| g.reference_id.clone()),
                 guide_meta.map(|g| g.ref_gene_name.clone()),
+                gp.identifiability,
             ));
         }
     } else {
@@ -1228,6 +1282,7 @@ fn collapse_single_exon_paths(
                 true,
                 Some(mg.reference_id.clone()),
                 Some(mg.ref_gene_name.clone()),
+                rep.identifiability.clone(),
             ));
             continue;
         }
@@ -1264,6 +1319,7 @@ fn collapse_single_exon_paths(
             false,
             None,
             None,
+            rep.identifiability.clone(),
         ));
     }
 }
@@ -1360,6 +1416,42 @@ fn collect_node_alt_boundaries(
     }
 }
 
+fn compute_long_read_support(
+    graph: &SpliceGraph,
+    start: u32,
+    end: u32,
+    introns: &[(u32, u32)],
+) -> f32 {
+    if graph.long_read_chains.is_empty() {
+        return 0.0;
+    }
+    let tx_len = end.saturating_sub(start).max(1) as f32;
+    let mut sup = 0.0f32;
+    for c in &graph.long_read_chains {
+        if c.is_internal_priming_suspect || c.support <= 0.0 {
+            continue;
+        }
+        if graph.strand != Strand::Unstranded
+            && c.strand != Strand::Unstranded
+            && c.strand != graph.strand
+        {
+            continue;
+        }
+        if !introns.is_empty() {
+            if c.introns.as_slice() == introns {
+                sup += c.support;
+            }
+        } else if c.introns.is_empty() {
+            let ov = end.min(c.end).saturating_sub(start.max(c.start)) as f32;
+            let clen = c.end.saturating_sub(c.start).max(1) as f32;
+            if ov / tx_len >= 0.5 && ov / clen >= 0.5 {
+                sup += c.support;
+            }
+        }
+    }
+    sup
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_candidate(
     graph: &SpliceGraph,
@@ -1375,6 +1467,7 @@ fn finalize_candidate(
     is_guide_seeded: bool,
     reference_id: Option<String>,
     ref_gene_name: Option<String>,
+    identifiability: IdentifiabilityCert,
 ) -> CandidateTranscript {
     let start = exons.first().map(|e| e.0).unwrap_or(graph.start);
     let end = exons.last().map(|e| e.1).unwrap_or(graph.end);
@@ -1492,6 +1585,8 @@ fn finalize_candidate(
         (0.0, 0.0, None, None, TssSupport::RnaOnly)
     };
 
+    let long_read_support = compute_long_read_support(graph, start, end, &introns);
+
     CandidateTranscript {
         chrom_id: graph.chrom_id,
         start,
@@ -1523,6 +1618,8 @@ fn finalize_candidate(
         fpkm: 0.0,
         tpm_mean: 0.0,
         tpm_per_sample: Vec::new(),
+        identifiability,
+        long_read_support,
         ..Default::default()
     }
 }

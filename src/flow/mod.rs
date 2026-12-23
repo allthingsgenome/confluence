@@ -4,11 +4,13 @@ pub mod collapse;
 pub mod irls;
 pub mod kinetics;
 pub mod pricing;
+pub mod safe_fdsc;
 
-pub use collapse::{prune_and_collapse, prune_and_collapse_ws};
+pub use collapse::{prune_and_collapse, prune_and_collapse_with_certs_ws, prune_and_collapse_ws};
 pub use irls::{
     build_initial_paths, evaluate_objective, evaluate_objective_parts, evaluate_objective_parts_ws,
-    solve_irls_nnls, solve_irls_nnls_ws, FlowPath, FlowProblem, IrlsWorkspace,
+    fragment_spanning_fraction, map_long_read_chain_to_edges, solve_irls_nnls, solve_irls_nnls_ws,
+    FlowPath, FlowProblem, IrlsWorkspace,
 };
 pub use kinetics::{
     effective_transcript_length, normalize_cohort_half_lives, refit_post_cutoff_quantification,
@@ -20,6 +22,7 @@ pub use pricing::{
     price_next_path_ws, price_unexplained_splice_paths, price_unexplained_splice_paths_ws,
     rescue_uncovered_splice_paths_ws, CsrGraph, PricingWorkspace,
 };
+pub use safe_fdsc::{compute_identifiability_certs, solve_exact_fdsc, ExactFdscResult};
 
 use std::collections::HashSet;
 
@@ -59,40 +62,26 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
     let mut price_ws = PricingWorkspace::new(&problem, graph);
     let mut irls_ws = IrlsWorkspace::new();
 
-    let mut w = solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &paths, None);
-    let (mut j_cur, mut nb_cur) =
-        evaluate_objective_parts_ws(&mut irls_ws, &problem, graph, &paths, &w);
+    // Exact Small/Medium-Locus FDSC Solver (|V| <= 40 & bounded DAG path count <= 256):
+    // Escapes greedy column-generation local optima via exact subpath-consistent enumeration,
+    // low-cardinality subset selection, and 2-for-2 bubble-crossover swap refinement.
+    let mut solver_exact = false;
+    let mut w: Vec<Vec<f64>>;
 
-    // Round 0: Bottleneck-capacity flow peeling seeds (up to 12 distinct spliced isoforms)
-    // so high-depth direct-splice paths enter cand_pool before cryptic detours or chimeras.
-    if paths.len() < max_k {
-        for cand in peel_bottleneck_spliced_paths_ws(&problem, graph, &csr, &paths, 12) {
-            if paths.len() >= max_k {
-                break;
-            }
-            let mut trial_paths = paths.clone();
-            trial_paths.push(cand);
-            let trial_w = solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &trial_paths, Some(&w));
-            let (trial_j, trial_nb) =
-                evaluate_objective_parts_ws(&mut irls_ws, &problem, graph, &trial_paths, &trial_w);
-            if trial_j < j_cur - 1e-6 {
-                paths = trial_paths;
-                w = trial_w;
-                j_cur = trial_j;
-                nb_cur = trial_nb;
-            }
-        }
-    }
+    if let Some(exact_res) = solve_exact_fdsc(&problem, graph, &csr, &mut irls_ws, &paths) {
+        paths = exact_res.paths;
+        w = exact_res.weights;
+        solver_exact = true;
+    } else {
+        w = solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &paths, None);
+        let (mut j_cur, mut nb_cur) =
+            evaluate_objective_parts_ws(&mut irls_ws, &problem, graph, &paths, &w);
 
-    // Seed top unexplained splice-edge paths early if initial_paths leaves high-support splice edges uncovered
-    if paths.len() < max_k {
-        compute_resid_flat_ws(&problem, graph, &mut price_ws, &paths, &w);
-        if has_uncovered_splice_edges_ws(&csr, &mut price_ws, &paths) {
-            for cand in
-                price_unexplained_splice_paths_ws(&problem, graph, &csr, &mut price_ws, &paths)
-                    .into_iter()
-                    .take(4)
-            {
+        // Round 0: Bottleneck-capacity flow peeling seeds (scaling budget with cohort size N)
+        // so high-depth direct-splice & 1-of-N sample-specific paths enter cand_pool early.
+        if paths.len() < max_k {
+            let bn_seeds = 12usize.max(problem.n_samples.min(32));
+            for cand in peel_bottleneck_spliced_paths_ws(&problem, graph, &csr, &paths, bn_seeds) {
                 if paths.len() >= max_k {
                     break;
                 }
@@ -115,145 +104,115 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                 }
             }
         }
-    }
 
-    let mut swap_paths: Vec<FlowPath> = Vec::new();
-    let mut w_swap: Vec<Vec<f64>> = Vec::new();
-
-    while paths.len() < max_k {
-        let mut candidates: Vec<FlowPath> =
-            price_next_path_ws(&problem, graph, &csr, &mut price_ws, &paths, &w)
-                .into_iter()
-                .take(10)
-                .collect();
-
-        compute_resid_flat_ws(&problem, graph, &mut price_ws, &paths, &w);
-        let has_uncov = has_uncovered_splice_edges_ws(&csr, &mut price_ws, &paths);
-        let mut unexp_cands: Vec<FlowPath> = Vec::new();
-        if has_uncov {
-            unexp_cands =
-                price_unexplained_splice_paths_ws(&problem, graph, &csr, &mut price_ws, &paths);
-            let mut seen_edges: HashSet<Vec<usize>> =
-                candidates.iter().map(|p| p.edges.clone()).collect();
-            for uc in &unexp_cands {
-                if seen_edges.insert(uc.edges.clone()) {
-                    candidates.push(uc.clone());
-                }
-            }
-        }
-
-        if candidates.is_empty() {
-            break;
-        }
-
-        // Best move: first check pure insertions (P U {cand}); only if no pure insertion lowers J,
-        // evaluate targeted 1-for-1 swaps with overlapping non-guide paths (warm-started) and 2-for-1 splits.
-        let mut best_move: BestFlowMove = None;
-        let mut nb_reducing_cands: Vec<FlowPath> = Vec::new();
-
-        for cand in candidates.into_iter().take(14) {
-            let mut trial_paths = paths.clone();
-            trial_paths.push(cand.clone());
-            let trial_w = solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &trial_paths, Some(&w));
-            let (trial_j, trial_nb) =
-                evaluate_objective_parts_ws(&mut irls_ws, &problem, graph, &trial_paths, &trial_w);
-
-            if trial_j < j_cur - 1e-6 {
-                if best_move
-                    .as_ref()
-                    .map(|(bj, _, _, _)| trial_j < *bj)
-                    .unwrap_or(true)
+        // Seed top unexplained splice-edge paths early if initial_paths leaves high-support splice edges uncovered
+        if paths.len() < max_k {
+            compute_resid_flat_ws(&problem, graph, &mut price_ws, &paths, &w);
+            if has_uncovered_splice_edges_ws(&csr, &mut price_ws, &paths) {
+                for cand in
+                    price_unexplained_splice_paths_ws(&problem, graph, &csr, &mut price_ws, &paths)
+                        .into_iter()
+                        .take(4)
                 {
-                    best_move = Some((trial_j, trial_nb, trial_paths, trial_w));
-                }
-            } else if trial_nb < nb_cur - 0.5 {
-                nb_reducing_cands.push(cand);
-            }
-        }
-
-        if best_move.is_none() && paths.len() <= 64 {
-            let mut path_node_sets: Vec<HashSet<usize>> = paths
-                .iter()
-                .map(|p| p.nodes.iter().copied().collect())
-                .collect();
-            for cand in nb_reducing_cands.into_iter().take(4) {
-                let min_shared = cand.nodes.len().min(2);
-                for (rm, rm_nodes) in path_node_sets.iter_mut().enumerate() {
-                    if paths[rm].is_guide_seeded {
-                        continue;
+                    if paths.len() >= max_k {
+                        break;
                     }
-                    let shared = cand.nodes.iter().filter(|n| rm_nodes.contains(n)).count();
-                    if shared < min_shared {
-                        continue;
-                    }
-                    swap_paths.clear();
-                    w_swap.clear();
-                    for (i, p) in paths.iter().enumerate() {
-                        if i != rm {
-                            swap_paths.push(p.clone());
-                            w_swap.push(w[i].clone());
-                        }
-                    }
-                    swap_paths.push(cand.clone());
-                    let swap_w = solve_irls_nnls_ws(
+                    let mut trial_paths = paths.clone();
+                    trial_paths.push(cand);
+                    let trial_w =
+                        solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &trial_paths, Some(&w));
+                    let (trial_j, trial_nb) = evaluate_objective_parts_ws(
                         &mut irls_ws,
                         &problem,
                         graph,
-                        &swap_paths,
-                        Some(&w_swap),
+                        &trial_paths,
+                        &trial_w,
                     );
-                    let (swap_j, swap_nb) = evaluate_objective_parts_ws(
-                        &mut irls_ws,
-                        &problem,
-                        graph,
-                        &swap_paths,
-                        &swap_w,
-                    );
-                    if swap_j < j_cur - 1e-6
-                        && best_move
-                            .as_ref()
-                            .map(|(bj, _, _, _)| swap_j < *bj)
-                            .unwrap_or(true)
-                    {
-                        best_move = Some((swap_j, swap_nb, swap_paths.clone(), swap_w));
+                    if trial_j < j_cur - 1e-6 {
+                        paths = trial_paths;
+                        w = trial_w;
+                        j_cur = trial_j;
+                        nb_cur = trial_nb;
                     }
                 }
             }
         }
 
-        // Fallback 2-for-1 chimera/super-path split if 1-for-1 failed and uncovered splice paths remain
-        if best_move.is_none() && unexp_cands.len() >= 2 && paths.len() <= 48 {
-            let top_u: Vec<FlowPath> = unexp_cands.into_iter().take(4).collect();
-            'chimera: for rm in 0..paths.len() {
-                if paths[rm].is_guide_seeded {
-                    continue;
-                }
-                let rm_nodes: HashSet<usize> = paths[rm].nodes.iter().copied().collect();
-                for a in 0..top_u.len() {
-                    let min_a = top_u[a].nodes.len().min(2);
-                    if top_u[a]
-                        .nodes
-                        .iter()
-                        .filter(|n| rm_nodes.contains(n))
-                        .count()
-                        < min_a
-                    {
-                        continue;
+        let mut swap_paths: Vec<FlowPath> = Vec::new();
+        let mut w_swap: Vec<Vec<f64>> = Vec::new();
+        let colgen_cand_cap = 10usize.max(problem.n_samples.min(32));
+        let colgen_eval_cap = (colgen_cand_cap + 4).min(36);
+
+        while paths.len() < max_k {
+            let mut candidates: Vec<FlowPath> =
+                price_next_path_ws(&problem, graph, &csr, &mut price_ws, &paths, &w)
+                    .into_iter()
+                    .take(colgen_cand_cap)
+                    .collect();
+
+            compute_resid_flat_ws(&problem, graph, &mut price_ws, &paths, &w);
+            let has_uncov = has_uncovered_splice_edges_ws(&csr, &mut price_ws, &paths);
+            let mut unexp_cands: Vec<FlowPath> = Vec::new();
+            if has_uncov {
+                unexp_cands =
+                    price_unexplained_splice_paths_ws(&problem, graph, &csr, &mut price_ws, &paths);
+                let mut seen_edges: HashSet<Vec<usize>> =
+                    candidates.iter().map(|p| p.edges.clone()).collect();
+                for uc in &unexp_cands {
+                    if seen_edges.insert(uc.edges.clone()) {
+                        candidates.push(uc.clone());
                     }
-                    for b in (a + 1)..top_u.len() {
-                        let min_b = top_u[b].nodes.len().min(2);
-                        if top_u[b]
-                            .nodes
-                            .iter()
-                            .filter(|n| rm_nodes.contains(n))
-                            .count()
-                            < min_b
-                        {
+                }
+            }
+
+            if candidates.is_empty() {
+                break;
+            }
+
+            // Best move: first check pure insertions (P U {cand}); only if no pure insertion lowers J,
+            // evaluate targeted 1-for-1 swaps with overlapping non-guide paths (warm-started) and 2-for-1 splits.
+            let mut best_move: BestFlowMove = None;
+            let mut nb_reducing_cands: Vec<FlowPath> = Vec::new();
+
+            for cand in candidates.into_iter().take(colgen_eval_cap) {
+                let mut trial_paths = paths.clone();
+                trial_paths.push(cand.clone());
+                let trial_w =
+                    solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &trial_paths, Some(&w));
+                let (trial_j, trial_nb) = evaluate_objective_parts_ws(
+                    &mut irls_ws,
+                    &problem,
+                    graph,
+                    &trial_paths,
+                    &trial_w,
+                );
+
+                if trial_j < j_cur - 1e-6 {
+                    if best_move
+                        .as_ref()
+                        .map(|(bj, _, _, _)| trial_j < *bj)
+                        .unwrap_or(true)
+                    {
+                        best_move = Some((trial_j, trial_nb, trial_paths, trial_w));
+                    }
+                } else if trial_nb < nb_cur - 0.5 {
+                    nb_reducing_cands.push(cand);
+                }
+            }
+
+            if best_move.is_none() && paths.len() <= 64 {
+                let mut path_node_sets: Vec<HashSet<usize>> = paths
+                    .iter()
+                    .map(|p| p.nodes.iter().copied().collect())
+                    .collect();
+                for cand in nb_reducing_cands.into_iter().take(4) {
+                    let min_shared = cand.nodes.len().min(2);
+                    for (rm, rm_nodes) in path_node_sets.iter_mut().enumerate() {
+                        if paths[rm].is_guide_seeded {
                             continue;
                         }
-                        if collapse::path_pair_splits_weak_internal(
-                            graph, &paths[rm], &top_u[a], &top_u[b],
-                        ) {
+                        let shared = cand.nodes.iter().filter(|n| rm_nodes.contains(n)).count();
+                        if shared < min_shared {
                             continue;
                         }
                         swap_paths.clear();
@@ -264,8 +223,7 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                                 w_swap.push(w[i].clone());
                             }
                         }
-                        swap_paths.push(top_u[a].clone());
-                        swap_paths.push(top_u[b].clone());
+                        swap_paths.push(cand.clone());
                         let swap_w = solve_irls_nnls_ws(
                             &mut irls_ws,
                             &problem,
@@ -280,28 +238,100 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                             &swap_paths,
                             &swap_w,
                         );
-                        if swap_j < j_cur - 1e-6 {
-                            if best_move
+                        if swap_j < j_cur - 1e-6
+                            && best_move
                                 .as_ref()
                                 .map(|(bj, _, _, _)| swap_j < *bj)
                                 .unwrap_or(true)
-                            {
-                                best_move = Some((swap_j, swap_nb, swap_paths.clone(), swap_w));
-                            }
-                            break 'chimera;
+                        {
+                            best_move = Some((swap_j, swap_nb, swap_paths.clone(), swap_w));
                         }
                     }
                 }
             }
-        }
 
-        if let Some((new_j, new_nb, new_paths, new_w)) = best_move {
-            paths = new_paths;
-            w = new_w;
-            j_cur = new_j;
-            nb_cur = new_nb;
-        } else {
-            break;
+            // Fallback 2-for-1 chimera/super-path split if 1-for-1 failed and uncovered splice paths remain
+            if best_move.is_none() && unexp_cands.len() >= 2 && paths.len() <= 48 {
+                let top_u: Vec<FlowPath> = unexp_cands.into_iter().take(4).collect();
+                'chimera: for rm in 0..paths.len() {
+                    if paths[rm].is_guide_seeded {
+                        continue;
+                    }
+                    let rm_nodes: HashSet<usize> = paths[rm].nodes.iter().copied().collect();
+                    for a in 0..top_u.len() {
+                        let min_a = top_u[a].nodes.len().min(2);
+                        if top_u[a]
+                            .nodes
+                            .iter()
+                            .filter(|n| rm_nodes.contains(n))
+                            .count()
+                            < min_a
+                        {
+                            continue;
+                        }
+                        for b in (a + 1)..top_u.len() {
+                            let min_b = top_u[b].nodes.len().min(2);
+                            if top_u[b]
+                                .nodes
+                                .iter()
+                                .filter(|n| rm_nodes.contains(n))
+                                .count()
+                                < min_b
+                            {
+                                continue;
+                            }
+                            if collapse::path_pair_splits_weak_internal(
+                                graph, &paths[rm], &top_u[a], &top_u[b],
+                            ) {
+                                continue;
+                            }
+                            swap_paths.clear();
+                            w_swap.clear();
+                            for (i, p) in paths.iter().enumerate() {
+                                if i != rm {
+                                    swap_paths.push(p.clone());
+                                    w_swap.push(w[i].clone());
+                                }
+                            }
+                            swap_paths.push(top_u[a].clone());
+                            swap_paths.push(top_u[b].clone());
+                            let swap_w = solve_irls_nnls_ws(
+                                &mut irls_ws,
+                                &problem,
+                                graph,
+                                &swap_paths,
+                                Some(&w_swap),
+                            );
+                            let (swap_j, swap_nb) = evaluate_objective_parts_ws(
+                                &mut irls_ws,
+                                &problem,
+                                graph,
+                                &swap_paths,
+                                &swap_w,
+                            );
+                            if swap_j < j_cur - 1e-6 {
+                                if best_move
+                                    .as_ref()
+                                    .map(|(bj, _, _, _)| swap_j < *bj)
+                                    .unwrap_or(true)
+                                {
+                                    best_move = Some((swap_j, swap_nb, swap_paths.clone(), swap_w));
+                                }
+                                break 'chimera;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((new_j, new_nb, new_paths, new_w)) = best_move {
+                paths = new_paths;
+                w = new_w;
+                j_cur = new_j;
+                nb_cur = new_nb;
+            } else {
+                break;
+            }
         }
     }
 
@@ -372,7 +402,7 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
         }
     }
 
-    prune_and_collapse_ws(&problem, graph, &mut irls_ws, paths, w, calib)
+    prune_and_collapse_with_certs_ws(&problem, graph, &mut irls_ws, paths, w, calib, solver_exact)
 }
 
 #[cfg(test)]

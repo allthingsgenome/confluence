@@ -3,7 +3,21 @@ use std::collections::{HashMap, HashSet};
 use smallvec::SmallVec;
 
 use crate::flow::irls::{dot_f64, FlowPath, FlowProblem};
-use crate::types::{EdgeKind, SpliceGraph, Strand, BEAM_WIDTH, MAX_PHASING_SPAN_EXONS};
+use crate::types::{
+    EdgeKind, SpliceGraph, Strand, BEAM_WIDTH, MAX_LOCUS_PATHS_CAP, MAX_PHASING_SPAN_EXONS,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct PhasingCommitment {
+    pub anchor_eid: usize,
+    pub expected_out_eid: usize,
+    pub q_idx: usize,
+    pub is_long_read: bool,
+    pub is_gapped: bool,
+    pub max_gap_bp: u32,
+    pub q_total: f64,
+    pub q_max_sample: f64,
+}
 
 #[derive(Clone)]
 struct BeamState {
@@ -90,13 +104,22 @@ pub struct CsrGraph {
     pub exon_cov_sum: Vec<f64>,
     pub in_edge_cov: Vec<f64>,
     pub out_edge_cov: Vec<f64>,
+    pub in_edge_cov_per_sample: Vec<f64>,
+    pub out_edge_cov_per_sample: Vec<f64>,
+    pub min_in_frac: Vec<f64>,
+    pub min_out_frac: Vec<f64>,
     pub in_spliced_deg: Vec<usize>,
     pub out_spliced_deg: Vec<usize>,
     pub in_non_src_deg: Vec<usize>,
     pub out_non_snk_deg: Vec<usize>,
     pub exon_cov_per_sample: Vec<f64>,
+    pub edge_cov_per_sample_by_eid: Vec<f64>,
+    pub phased_counts_flat: Vec<f64>,
     pub phased_head: Vec<usize>,
     pub phased_list: Vec<usize>,
+    pub phased_pair_support: HashMap<(usize, usize), f64>,
+    pub phased_commit_at_node: Vec<Vec<PhasingCommitment>>,
+    pub phased_upstream_for_edge: Vec<Vec<PhasingCommitment>>,
     pub splice_eids: Vec<usize>,
     pub splice_rows: Vec<usize>,
 }
@@ -108,7 +131,8 @@ impl CsrGraph {
         let num_nodes_total = problem.out_edges.len();
         let total_edges_in_csr: usize = problem.out_edges.iter().map(|v| v.len()).sum();
 
-        let (exon_cov, in_edge_cov, out_edge_cov) = compute_node_edge_covs(graph);
+        let (exon_cov, in_edge_cov, out_edge_cov, in_edge_cov_per_sample, out_edge_cov_per_sample) =
+            compute_node_edge_covs(graph, n_samples);
         let eps = 1e-4f64;
 
         let mut v_mdl = Vec::with_capacity(num_exons);
@@ -118,6 +142,8 @@ impl CsrGraph {
         let mut node_p_end = Vec::with_capacity(num_exons);
         let mut node_is_weak_start = Vec::with_capacity(num_exons);
         let mut node_is_weak_end = Vec::with_capacity(num_exons);
+        let mut min_in_frac = Vec::with_capacity(num_exons);
+        let mut min_out_frac = Vec::with_capacity(num_exons);
         let mut exon_cov_per_sample = Vec::with_capacity(num_exons * n_samples);
 
         for v in 0..num_exons {
@@ -128,43 +154,50 @@ impl CsrGraph {
             };
             node_p_start.push(p_start as f64);
             node_p_end.push(p_end as f64);
-            node_is_weak_start
-                .push(in_edge_cov[v] > 0.25 * exon_cov[v].max(1e-6) && p_start < 0.45);
-            node_is_weak_end.push(out_edge_cov[v] > 0.25 * exon_cov[v].max(1e-6) && p_end < 0.45);
-            let pen_s = -(p_start as f64).max(eps).ln();
-            let in_frac = in_edge_cov[v] / exon_cov[v].max(1e-6);
-            let int_s = if (p_start as f64) < 0.55 {
-                if in_frac > 0.65 {
-                    8.0 * (1.0 - p_start as f64)
-                } else if in_frac > 0.20 {
-                    3.0 * (1.0 - p_start as f64)
-                } else {
-                    0.0
+
+            // Max-over-sample flow surplus (equivalently min incoming/outgoing edge fraction
+            // across active samples) so 1-of-N shorter nested isoforms are not buried by
+            // cohort-summed internal-boundary penalties.
+            let mut best_in_frac = f64::INFINITY;
+            let mut best_out_frac = f64::INFINITY;
+            for s in 0..n_samples {
+                let ec_s = graph.exons[v]
+                    .cov_per_sample
+                    .get(s)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .max(0.0) as f64;
+                exon_cov_per_sample.push(ec_s);
+                let active_thr = (2.0 * problem.mu_bgs[s]).max(1.0);
+                if ec_s >= active_thr {
+                    let inf_s = in_edge_cov_per_sample[v * n_samples + s] / ec_s.max(1e-6);
+                    let outf_s = out_edge_cov_per_sample[v * n_samples + s] / ec_s.max(1e-6);
+                    best_in_frac = best_in_frac.min(inf_s);
+                    best_out_frac = best_out_frac.min(outf_s);
                 }
+            }
+            let in_frac = if best_in_frac.is_finite() {
+                best_in_frac
             } else {
-                0.0
+                in_edge_cov[v] / exon_cov[v].max(1e-6)
             };
+            let out_frac = if best_out_frac.is_finite() {
+                best_out_frac
+            } else {
+                out_edge_cov[v] / exon_cov[v].max(1e-6)
+            };
+            min_in_frac.push(in_frac);
+            min_out_frac.push(out_frac);
+
+            node_is_weak_start.push(in_frac > 0.25 && p_start < 0.45);
+            node_is_weak_end.push(out_frac > 0.25 && p_end < 0.45);
+            let pen_s = -(p_start as f64).max(eps).ln();
+            let int_s = internal_boundary_pen(p_start as f64, in_frac);
             source_pen_start.push(pen_s + int_s);
 
             let pen_e = -(p_end as f64).max(eps).ln();
-            let out_frac = out_edge_cov[v] / exon_cov[v].max(1e-6);
-            let int_e = if (p_end as f64) < 0.55 {
-                if out_frac > 0.65 {
-                    8.0 * (1.0 - p_end as f64)
-                } else if out_frac > 0.20 {
-                    3.0 * (1.0 - p_end as f64)
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
+            let int_e = internal_boundary_pen(p_end as f64, out_frac);
             sink_pen_end.push(pen_e + int_e);
-
-            for s in 0..n_samples {
-                exon_cov_per_sample
-                    .push(graph.exons[v].cov_per_sample.get(s).copied().unwrap_or(0.0) as f64);
-            }
         }
 
         let mut splice_pairs: HashSet<(usize, usize)> = HashSet::new();
@@ -250,6 +283,78 @@ impl CsrGraph {
         in_head.push(in_eid.len());
 
         let num_edges = graph.edges.len();
+        let mut edge_cov_per_sample_by_eid = vec![0.0f64; num_edges * n_samples];
+        for (eid, e) in graph.edges.iter().enumerate() {
+            for s in 0..n_samples {
+                edge_cov_per_sample_by_eid[eid * n_samples + s] =
+                    e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
+            }
+        }
+
+        let num_phased = graph.phased_subpaths.len();
+        let mut phased_counts_flat = vec![0.0f64; num_phased * n_samples];
+        let mut phased_pair_support: HashMap<(usize, usize), f64> = HashMap::new();
+        let mut phased_commit_at_node: Vec<Vec<PhasingCommitment>> = vec![Vec::new(); num_exons];
+        let mut phased_upstream_for_edge: Vec<Vec<PhasingCommitment>> = vec![Vec::new(); num_edges];
+
+        for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
+            let mut q_total = 0.0f64;
+            let mut q_max_sample = 0.0f64;
+            for s in 0..n_samples {
+                let c = q.counts_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
+                phased_counts_flat[q_idx * n_samples + s] = c;
+                q_total += c;
+                q_max_sample = q_max_sample.max(c);
+            }
+            if q.edge_seq.len() < 2 || q_total <= 0.0 {
+                continue;
+            }
+            let max_gap_bp = problem.phased_max_gap_bp[q_idx];
+            let strong = (q.is_long_read && q_total >= 1.0) || (!q.is_long_read && q_total >= 2.0);
+            for i in 0..q.edge_seq.len() {
+                let a = q.edge_seq[i];
+                let Some(ea) = graph.edges.get(a) else {
+                    continue;
+                };
+                if ea.kind == EdgeKind::Contiguous {
+                    continue;
+                }
+                for &b in &q.edge_seq[(i + 1)..] {
+                    let Some(eb) = graph.edges.get(b) else {
+                        continue;
+                    };
+                    if eb.kind == EdgeKind::Contiguous {
+                        continue;
+                    }
+                    *phased_pair_support.entry((a, b)).or_insert(0.0) += q_total;
+                    if strong {
+                        let v_fork = eb.from;
+                        let commit = PhasingCommitment {
+                            anchor_eid: a,
+                            expected_out_eid: b,
+                            q_idx,
+                            is_long_read: q.is_long_read,
+                            is_gapped: q.is_gapped,
+                            max_gap_bp,
+                            q_total,
+                            q_max_sample,
+                        };
+                        if v_fork < num_exons && out_non_snk_deg[v_fork] >= 2 {
+                            phased_commit_at_node[v_fork].push(commit);
+                        }
+                        if b < num_edges {
+                            let has_competing_up = (ea.from < num_exons
+                                && out_non_snk_deg[ea.from] >= 2)
+                                || (ea.to < num_exons && in_non_src_deg[ea.to] >= 2);
+                            if has_competing_up {
+                                phased_upstream_for_edge[b].push(commit);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut phased_head = Vec::with_capacity(num_edges + 1);
         let mut phased_list = Vec::new();
         for eid in 0..num_edges {
@@ -305,16 +410,96 @@ impl CsrGraph {
             exon_cov_sum: exon_cov,
             in_edge_cov,
             out_edge_cov,
+            in_edge_cov_per_sample,
+            out_edge_cov_per_sample,
+            min_in_frac,
+            min_out_frac,
             in_spliced_deg,
             out_spliced_deg,
             in_non_src_deg,
             out_non_snk_deg,
             exon_cov_per_sample,
+            edge_cov_per_sample_by_eid,
+            phased_counts_flat,
             phased_head,
             phased_list,
+            phased_pair_support,
+            phased_commit_at_node,
+            phased_upstream_for_edge,
             splice_eids,
             splice_rows,
         }
+    }
+
+    /// Direction-projected start boundary penalty using active-sample flow surplus in direction `u_dir`.
+    #[inline]
+    pub fn dir_source_pen_start(&self, v: usize, u_dir: &[f64]) -> f64 {
+        let n = self.n_samples;
+        let ex_u = dot_f64(u_dir, &self.exon_cov_per_sample[v * n..(v + 1) * n]);
+        let in_frac = if ex_u > 1e-6 {
+            let in_u = dot_f64(u_dir, &self.in_edge_cov_per_sample[v * n..(v + 1) * n]);
+            in_u / ex_u
+        } else {
+            self.min_in_frac[v]
+        };
+        let p_s = self.node_p_start[v];
+        -p_s.max(1e-4).ln() + internal_boundary_pen(p_s, in_frac)
+    }
+
+    /// Direction-projected end boundary penalty using active-sample flow surplus in direction `u_dir`.
+    #[inline]
+    pub fn dir_sink_pen_end(&self, v: usize, u_dir: &[f64]) -> f64 {
+        let n = self.n_samples;
+        let ex_u = dot_f64(u_dir, &self.exon_cov_per_sample[v * n..(v + 1) * n]);
+        let out_frac = if ex_u > 1e-6 {
+            let out_u = dot_f64(u_dir, &self.out_edge_cov_per_sample[v * n..(v + 1) * n]);
+            out_u / ex_u
+        } else {
+            self.min_out_frac[v]
+        };
+        let p_e = self.node_p_end[v];
+        -p_e.max(1e-4).ln() + internal_boundary_pen(p_e, out_frac)
+    }
+
+    /// Per-sample weak-start check for sample `s` (protects 1-of-N nested shorter isoforms).
+    #[inline]
+    pub fn sample_is_weak_start(&self, v: usize, s: usize) -> bool {
+        let n = self.n_samples;
+        let ec = self.exon_cov_per_sample[v * n + s];
+        let inf = if ec > 1e-6 {
+            self.in_edge_cov_per_sample[v * n + s] / ec
+        } else {
+            self.min_in_frac[v]
+        };
+        inf > 0.25 && self.node_p_start[v] < 0.45
+    }
+
+    /// Per-sample weak-end check for sample `s` (protects 1-of-N proximal TES isoforms).
+    #[inline]
+    pub fn sample_is_weak_end(&self, v: usize, s: usize) -> bool {
+        let n = self.n_samples;
+        let ec = self.exon_cov_per_sample[v * n + s];
+        let outf = if ec > 1e-6 {
+            self.out_edge_cov_per_sample[v * n + s] / ec
+        } else {
+            self.min_out_frac[v]
+        };
+        outf > 0.25 && self.node_p_end[v] < 0.45
+    }
+}
+
+#[inline]
+fn internal_boundary_pen(p_bound: f64, adj_frac: f64) -> f64 {
+    if p_bound < 0.55 {
+        if adj_frac > 0.65 {
+            8.0 * (1.0 - p_bound)
+        } else if adj_frac > 0.20 {
+            3.0 * (1.0 - p_bound)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
     }
 }
 
@@ -322,6 +507,7 @@ impl CsrGraph {
 pub struct PricingWorkspace {
     pub resid_flat: Vec<f64>,
     grad_flat: Vec<f64>,
+    overpred_flat: Vec<f64>,
     m_res_flat: Vec<f64>,
     mu: Vec<f64>,
     row_gain: Vec<f64>,
@@ -352,6 +538,7 @@ impl PricingWorkspace {
         Self {
             resid_flat: vec![0.0; r_count * n],
             grad_flat: vec![0.0; r_count * n],
+            overpred_flat: vec![0.0; r_count * n],
             m_res_flat: vec![0.0; r_count * n],
             mu: vec![0.0; r_count],
             row_gain: vec![0.0; r_count],
@@ -432,11 +619,13 @@ pub fn price_next_path_ws(
         return Vec::new();
     }
 
-    // 1. Compute resid_flat and grad_flat using reusable mu / temp_rows
+    // 1. Compute resid_flat, grad_flat (positive), and mild signed overpred_flat (m > c)
     ws.resid_flat.resize(r_count * n, 0.0);
     ws.resid_flat.fill(0.0);
     ws.grad_flat.resize(r_count * n, 0.0);
     ws.grad_flat.fill(0.0);
+    ws.overpred_flat.resize(r_count * n, 0.0);
+    ws.overpred_flat.fill(0.0);
     ws.mu.resize(r_count, 0.0);
 
     for s in 0..n {
@@ -446,7 +635,7 @@ pub fn price_next_path_ws(
             if wks > 0.0 {
                 problem.path_rows_into(graph, p, &mut ws.temp_rows);
                 for &r in &ws.temp_rows {
-                    ws.mu[r] += wks;
+                    ws.mu[r] += wks * problem.row_scale(s, r);
                 }
             }
         }
@@ -457,13 +646,22 @@ pub fn price_next_path_ws(
         for r in 0..r_count {
             let c = target[r];
             let m = ws.mu[r];
+            let omega = problem.weights_omega[r];
+            let a_r = problem.row_scale(s, r);
             if c > m {
                 let resid = c - m;
-                let omega = problem.weights_omega[r];
-                ws.resid_flat[r * n + s] = resid * omega;
+                ws.resid_flat[r * n + s] = resid * omega * a_r;
                 let m_tilde = m.max(mu_bg).max(0.25);
                 let var = m_tilde + alpha * m_tilde * m_tilde;
-                ws.grad_flat[r * n + s] = (resid / var.max(1e-6)) * omega;
+                ws.grad_flat[r * n + s] = (resid / var.max(1e-6)) * omega * a_r;
+            } else if m > c && r < problem.phased_row_start {
+                // Mild signed over-prediction penalty on exon/edge rows deterring DP from
+                // hoarding already-saturated exons/edges into chimeric superchains, scaled by
+                // sqrt(var_lin) so it balances low-variance weak bridges without blocking real shared exons.
+                let over = m - c;
+                let m_tilde = m.max(mu_bg).max(0.25);
+                let denom = (0.25 + alpha * m_tilde).sqrt().max(0.5);
+                ws.overpred_flat[r * n + s] = -2.5 * (over / denom) * omega * a_r;
             }
         }
     }
@@ -512,7 +710,9 @@ pub fn price_next_path_ws(
     ws.sample_energy
         .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    for &(s_star, _) in ws.sample_energy.iter().take(12) {
+    // Guarantee every active residual sample s in 0..N gets an individual pricing direction
+    // (removing the old `.take(12)` cap that starved rare 1-of-N isoforms in large cohorts).
+    for &(s_star, _) in &ws.sample_energy {
         let mut e_vec = vec![0.0f64; n];
         e_vec[s_star] = 1.0;
         if !ws.directions.iter().any(|d| dot_f64(d, &e_vec) > 0.999) {
@@ -528,18 +728,20 @@ pub fn price_next_path_ws(
     let mut candidates: Vec<(f64, FlowPath)> = Vec::new();
 
     for dir_idx in 0..ws.directions.len() {
-        let u_ptr = &ws.directions[dir_idx];
+        let u_vec = ws.directions[dir_idx].clone();
         ws.row_gain.resize(r_count, 0.0);
         let mut num_step = 0.0f64;
         let mut den_step = 0.0f64;
         for r in 0..r_count {
             let g_row = &ws.grad_flat[r * n..(r + 1) * n];
+            let neg_row = &ws.overpred_flat[r * n..(r + 1) * n];
             let r_row = &ws.resid_flat[r * n..(r + 1) * n];
-            let g_proj = dot_f64(u_ptr, g_row);
-            let r_proj = dot_f64(u_ptr, r_row);
-            ws.row_gain[r] = g_proj;
-            num_step += r_proj * g_proj;
-            den_step += g_proj;
+            let g_pos = dot_f64(&u_vec, g_row);
+            let g_neg = dot_f64(&u_vec, neg_row);
+            let r_proj = dot_f64(&u_vec, r_row);
+            ws.row_gain[r] = g_pos + g_neg;
+            num_step += r_proj * g_pos;
+            den_step += g_pos;
         }
         if den_step <= 1e-12 {
             continue;
@@ -549,9 +751,20 @@ pub fn price_next_path_ws(
             *g *= step_scale;
         }
 
-        let dp_paths = dag_beam_dp_ws(problem, graph, csr, ws, existing_paths, true);
+        let dp_paths = dag_beam_dp_ws(
+            problem,
+            graph,
+            csr,
+            ws,
+            existing_paths,
+            &u_vec,
+            step_scale,
+            true,
+        );
         for (dp_score, edge_seq) in dp_paths {
-            if let Some(ext_seq) = extend_to_full_length_backbone(graph, csr, &edge_seq) {
+            if let Some(ext_seq) =
+                extend_to_full_length_backbone_dir(graph, csr, &edge_seq, Some(&u_vec))
+            {
                 let eh = hash_edge_seq(&ext_seq);
                 let chain_ok = hash_non_contig_chain(graph, &ext_seq)
                     .map(|ch| ws.seen_intron_chains.get(&ch).copied().unwrap_or(0) < 2)
@@ -583,9 +796,20 @@ pub fn price_next_path_ws(
         }
 
         if csr.has_any_retained && csr.has_any_splice && dir_idx < 3 {
-            let spliced_paths = dag_beam_dp_ws(problem, graph, csr, ws, existing_paths, false);
+            let spliced_paths = dag_beam_dp_ws(
+                problem,
+                graph,
+                csr,
+                ws,
+                existing_paths,
+                &u_vec,
+                step_scale,
+                false,
+            );
             for (dp_score, edge_seq) in spliced_paths {
-                if let Some(ext_seq) = extend_to_full_length_backbone(graph, csr, &edge_seq) {
+                if let Some(ext_seq) =
+                    extend_to_full_length_backbone_dir(graph, csr, &edge_seq, Some(&u_vec))
+                {
                     let eh = hash_edge_seq(&ext_seq);
                     let chain_ok = hash_non_contig_chain(graph, &ext_seq)
                         .map(|ch| ws.seen_intron_chains.get(&ch).copied().unwrap_or(0) < 2)
@@ -709,7 +933,9 @@ fn normalize_nonneg(u: &mut [f64]) -> bool {
     true
 }
 
-fn compute_node_edge_covs(graph: &SpliceGraph) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+type NodeEdgeCovs = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn compute_node_edge_covs(graph: &SpliceGraph, n_samples: usize) -> NodeEdgeCovs {
     let num_exons = graph.exons.len();
     let exon_cov: Vec<f64> = graph
         .exons
@@ -718,8 +944,20 @@ fn compute_node_edge_covs(graph: &SpliceGraph) -> (Vec<f64>, Vec<f64>, Vec<f64>)
         .collect();
     let mut in_edge_cov = vec![0.0f64; num_exons];
     let mut out_edge_cov = vec![0.0f64; num_exons];
+    let mut in_edge_cov_per_sample = vec![0.0f64; num_exons * n_samples];
+    let mut out_edge_cov_per_sample = vec![0.0f64; num_exons * n_samples];
     for e in &graph.edges {
-        let ecov: f64 = e.cov_per_sample.iter().map(|&c| c.max(0.0) as f64).sum();
+        let mut ecov = 0.0f64;
+        for s in 0..n_samples {
+            let cs = e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
+            ecov += cs;
+            if e.kind != EdgeKind::SourceToExon && e.to < num_exons {
+                in_edge_cov_per_sample[e.to * n_samples + s] += cs;
+            }
+            if e.kind != EdgeKind::ExonToSink && e.from < num_exons {
+                out_edge_cov_per_sample[e.from * n_samples + s] += cs;
+            }
+        }
         if e.kind != EdgeKind::SourceToExon && e.to < num_exons {
             in_edge_cov[e.to] += ecov;
         }
@@ -727,15 +965,24 @@ fn compute_node_edge_covs(graph: &SpliceGraph) -> (Vec<f64>, Vec<f64>, Vec<f64>)
             out_edge_cov[e.from] += ecov;
         }
     }
-    (exon_cov, in_edge_cov, out_edge_cov)
+    (
+        exon_cov,
+        in_edge_cov,
+        out_edge_cov,
+        in_edge_cov_per_sample,
+        out_edge_cov_per_sample,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dag_beam_dp_ws(
     problem: &FlowProblem,
     graph: &SpliceGraph,
     csr: &CsrGraph,
     ws: &mut PricingWorkspace,
     existing_paths: &[FlowPath],
+    u_dir: &[f64],
+    step_scale: f64,
     allow_retained: bool,
 ) -> Vec<(f64, Vec<usize>)> {
     let num_exons = csr.num_exons;
@@ -744,7 +991,7 @@ fn dag_beam_dp_ws(
     }
     ws.sink_cands.clear();
 
-    // Seed SourceToExon transitions
+    // Seed SourceToExon transitions using direction-projected flow surplus
     let src_s = csr.out_head[csr.source_node];
     let src_e = csr.out_head[csr.source_node + 1];
     for epos in src_s..src_e {
@@ -756,7 +1003,8 @@ fn dag_beam_dp_ws(
             continue;
         }
         let eid = csr.out_eid[epos];
-        let score = 0.25 * ws.row_gain[v] - csr.source_mdl - csr.source_pen_start[v];
+        let start_pen = csr.dir_source_pen_start(v, u_dir);
+        let score = 0.25 * ws.row_gain[v] - csr.source_mdl - start_pen;
         ws.beams[v].push(BeamState {
             score,
             recent_non_contig: SmallVec::new(),
@@ -780,7 +1028,7 @@ fn dag_beam_dp_ws(
             let eid = csr.out_eid[epos];
             match kind {
                 EdgeKind::ExonToSink => {
-                    let pen_end_total = csr.sink_pen_end[v];
+                    let pen_end_total = csr.dir_sink_pen_end(v, u_dir);
                     for (b_idx, st) in ws.beams[v].iter().enumerate() {
                         ws.sink_cands.push(SinkCandidate {
                             score: st.score - v_mdl - pen_end_total,
@@ -820,6 +1068,9 @@ fn dag_beam_dp_ws(
                     let ph_s = csr.phased_head[eid];
                     let ph_e = csr.phased_head[eid + 1];
                     let matching_qs = &csr.phased_list[ph_s..ph_e];
+                    let check_contra = kind != EdgeKind::Contiguous
+                        && (!csr.phased_commit_at_node[v].is_empty()
+                            || !csr.phased_upstream_for_edge[eid].is_empty());
 
                     ws.to_push.clear();
                     for (b_idx, st) in ws.beams[v].iter().enumerate() {
@@ -834,25 +1085,45 @@ fn dag_beam_dp_ws(
                         }
 
                         for &q_idx in matching_qs {
-                            let q = &graph.phased_subpaths[q_idx];
-                            let matched = if problem.phased_is_non_contig_only[q_idx] {
-                                new_recent.ends_with(q.edge_seq.as_slice())
-                            } else {
-                                matches_full_edge_suffix(
-                                    &ws.beams,
-                                    v,
-                                    b_idx,
-                                    eid,
-                                    q.edge_seq.as_slice(),
-                                )
-                            };
+                            let matched = matches_beam_subpath(
+                                problem,
+                                graph,
+                                csr.source_node,
+                                &ws.beams,
+                                v,
+                                b_idx,
+                                eid,
+                                &new_recent,
+                                q_idx,
+                            );
                             if matched {
                                 phased_bonus += ws.row_gain[problem.phased_row_start + q_idx];
                             }
                         }
 
+                        let contra_pen = if check_contra {
+                            phasing_contradiction_penalty_beam(
+                                problem,
+                                graph,
+                                csr,
+                                &ws.beams,
+                                &ws.resid_flat,
+                                Some(&ws.row_gain),
+                                v,
+                                b_idx,
+                                eid,
+                                &st.recent_non_contig,
+                                u_dir,
+                                step_scale,
+                            )
+                        } else {
+                            0.0
+                        };
+
                         ws.to_push.push(BeamState {
-                            score: st.score + e_gain + u_gain + phased_bonus - trans_pen,
+                            score: st.score + e_gain + u_gain + phased_bonus
+                                - trans_pen
+                                - contra_pen,
                             recent_non_contig: new_recent,
                             prev: Some((v, b_idx, eid)),
                         });
@@ -942,7 +1213,7 @@ pub fn compute_resid_mat(
             let wks = w.get(k).and_then(|row| row.get(s)).copied().unwrap_or(0.0);
             if wks > 0.0 {
                 for &r in p_rows {
-                    mu[r] += wks;
+                    mu[r] += wks * problem.row_scale(s, r);
                 }
             }
         }
@@ -951,7 +1222,7 @@ pub fn compute_resid_mat(
             let c = target[r] as f64;
             let m = mu[r];
             if c > m {
-                resid_mat[r][s] = (c - m) * problem.weights_omega[r];
+                resid_mat[r][s] = (c - m) * problem.weights_omega[r] * problem.row_scale(s, r);
             }
         }
     }
@@ -982,7 +1253,7 @@ pub fn compute_resid_flat_ws(
             if wks > 0.0 {
                 problem.path_rows_into(graph, p, &mut ws.temp_rows);
                 for &r in &ws.temp_rows {
-                    ws.mu[r] += wks;
+                    ws.mu[r] += wks * problem.row_scale(s, r);
                 }
             }
         }
@@ -991,7 +1262,8 @@ pub fn compute_resid_flat_ws(
             let c = target[r];
             let m = ws.mu[r];
             if c > m {
-                ws.resid_flat[r * n + s] = (c - m) * problem.weights_omega[r];
+                ws.resid_flat[r * n + s] =
+                    (c - m) * problem.weights_omega[r] * problem.row_scale(s, r);
             }
         }
     }
@@ -1144,7 +1416,9 @@ pub fn price_unexplained_splice_paths_ws(
                 });
 
         if let Some((score, edge_seq)) = dp_res {
-            if let Some(ext_seq) = extend_to_full_length_backbone(graph, csr, &edge_seq) {
+            if let Some(ext_seq) =
+                extend_to_full_length_backbone_dir(graph, csr, &edge_seq, Some(&ws.u_dir))
+            {
                 let eh = hash_edge_seq(&ext_seq);
                 if !ws.contains_existing(existing_paths, &ext_seq) && ws.seen_new_hashes.insert(eh)
                 {
@@ -1263,7 +1537,9 @@ pub fn rescue_uncovered_splice_paths_ws(
                 });
 
         if let Some((_, edge_seq)) = dp_res {
-            if let Some(ext_seq) = extend_to_full_length_backbone(graph, csr, &edge_seq) {
+            if let Some(ext_seq) =
+                extend_to_full_length_backbone_dir(graph, csr, &edge_seq, Some(&ws.u_dir))
+            {
                 let eh = hash_edge_seq(&ext_seq);
                 if !ws.contains_existing(existing_paths, &ext_seq) && ws.seen_new_hashes.insert(eh)
                 {
@@ -1363,6 +1639,8 @@ fn constrained_edge_dp_ws(
     }
 
     // Phase 1: Forward beam DP over 0..=u0 from SourceToExon to u0
+    let u_dir_local = ws.u_dir.clone();
+    let contra_scale = ref_cov.clamp(1.0, 20.0);
     let src_s = csr.out_head[csr.source_node];
     let src_e = csr.out_head[csr.source_node + 1];
     for epos in src_s..src_e {
@@ -1374,7 +1652,8 @@ fn constrained_edge_dp_ws(
             continue;
         }
         let eid = csr.out_eid[epos];
-        let score = ws.node_scores[v] - csr.source_mdl - csr.source_pen_start[v];
+        let start_pen = csr.dir_source_pen_start(v, &u_dir_local);
+        let score = ws.node_scores[v] - csr.source_mdl - start_pen;
         ws.beams[v].push(BeamState {
             score,
             recent_non_contig: SmallVec::new(),
@@ -1422,6 +1701,9 @@ fn constrained_edge_dp_ws(
             let ph_s = csr.phased_head[eid];
             let ph_e = csr.phased_head[eid + 1];
             let matching_qs = &csr.phased_list[ph_s..ph_e];
+            let check_contra = kind != EdgeKind::Contiguous
+                && (!csr.phased_commit_at_node[v].is_empty()
+                    || !csr.phased_upstream_for_edge[eid].is_empty());
 
             ws.to_push.clear();
             for (b_idx, st) in ws.beams[v].iter().enumerate() {
@@ -1434,20 +1716,48 @@ fn constrained_edge_dp_ws(
                     }
                 }
                 for &q_idx in matching_qs {
-                    let q = &graph.phased_subpaths[q_idx];
-                    let matched = if problem.phased_is_non_contig_only[q_idx] {
-                        new_recent.ends_with(q.edge_seq.as_slice())
-                    } else {
-                        matches_full_edge_suffix(&ws.beams, v, b_idx, eid, q.edge_seq.as_slice())
-                    };
+                    let matched = matches_beam_subpath(
+                        problem,
+                        graph,
+                        csr.source_node,
+                        &ws.beams,
+                        v,
+                        b_idx,
+                        eid,
+                        &new_recent,
+                        q_idx,
+                    );
                     if matched {
                         let rq = problem.phased_row_start + q_idx;
-                        let q_res = dot_f64(&ws.u_dir, &ws.resid_flat[rq * n..(rq + 1) * n]);
-                        phased_bonus += q_res.min(ref_cov);
+                        let q_res = dot_f64(&u_dir_local, &ws.resid_flat[rq * n..(rq + 1) * n]);
+                        let q_bonus = if graph.phased_subpaths[q_idx].is_long_read {
+                            q_res.max(0.5 * ref_cov).min(2.0 * ref_cov)
+                        } else {
+                            q_res.min(ref_cov)
+                        };
+                        phased_bonus += q_bonus;
                     }
                 }
+                let contra_pen = if check_contra {
+                    phasing_contradiction_penalty_beam(
+                        problem,
+                        graph,
+                        csr,
+                        &ws.beams,
+                        &ws.resid_flat,
+                        None,
+                        v,
+                        b_idx,
+                        eid,
+                        &st.recent_non_contig,
+                        &u_dir_local,
+                        contra_scale,
+                    )
+                } else {
+                    0.0
+                };
                 ws.to_push.push(BeamState {
-                    score: st.score + es + ns + phased_bonus - trans_pen,
+                    score: st.score + es + ns + phased_bonus - trans_pen - contra_pen,
                     recent_non_contig: new_recent,
                     prev: Some((v, b_idx, eid)),
                 });
@@ -1468,6 +1778,8 @@ fn constrained_edge_dp_ws(
     let ph_s = csr.phased_head[target_eid];
     let ph_e = csr.phased_head[target_eid + 1];
     let matching_qs_target = &csr.phased_list[ph_s..ph_e];
+    let check_contra_target = !csr.phased_commit_at_node[u0].is_empty()
+        || !csr.phased_upstream_for_edge[target_eid].is_empty();
 
     ws.to_push.clear();
     for (b_idx, st) in ws.beams[u0].iter().enumerate() {
@@ -1478,20 +1790,48 @@ fn constrained_edge_dp_ws(
         }
         let mut phased_bonus = 0.0f64;
         for &q_idx in matching_qs_target {
-            let q = &graph.phased_subpaths[q_idx];
-            let matched = if problem.phased_is_non_contig_only[q_idx] {
-                new_recent.ends_with(q.edge_seq.as_slice())
-            } else {
-                matches_full_edge_suffix(&ws.beams, u0, b_idx, target_eid, q.edge_seq.as_slice())
-            };
+            let matched = matches_beam_subpath(
+                problem,
+                graph,
+                csr.source_node,
+                &ws.beams,
+                u0,
+                b_idx,
+                target_eid,
+                &new_recent,
+                q_idx,
+            );
             if matched {
                 let rq = problem.phased_row_start + q_idx;
-                let q_res = dot_f64(&ws.u_dir, &ws.resid_flat[rq * n..(rq + 1) * n]);
-                phased_bonus += q_res.min(ref_cov);
+                let q_res = dot_f64(&u_dir_local, &ws.resid_flat[rq * n..(rq + 1) * n]);
+                let q_bonus = if graph.phased_subpaths[q_idx].is_long_read {
+                    q_res.max(0.5 * ref_cov).min(2.0 * ref_cov)
+                } else {
+                    q_res.min(ref_cov)
+                };
+                phased_bonus += q_bonus;
             }
         }
+        let contra_pen = if check_contra_target {
+            phasing_contradiction_penalty_beam(
+                problem,
+                graph,
+                csr,
+                &ws.beams,
+                &ws.resid_flat,
+                None,
+                u0,
+                b_idx,
+                target_eid,
+                &st.recent_non_contig,
+                &u_dir_local,
+                contra_scale,
+            )
+        } else {
+            0.0
+        };
         ws.to_push.push(BeamState {
-            score: st.score + es_target + ns_v0 + phased_bonus - u0_mdl,
+            score: st.score + es_target + ns_v0 + phased_bonus - u0_mdl - contra_pen,
             recent_non_contig: new_recent,
             prev: Some((u0, b_idx, target_eid)),
         });
@@ -1513,7 +1853,7 @@ fn constrained_edge_dp_ws(
             let eid = csr.out_eid[epos];
             match kind {
                 EdgeKind::ExonToSink => {
-                    let pen_end_total = csr.sink_pen_end[v];
+                    let pen_end_total = csr.dir_sink_pen_end(v, &u_dir_local);
                     for (b_idx, st) in ws.beams[v].iter().enumerate() {
                         ws.sink_cands.push(SinkCandidate {
                             score: st.score - v_mdl - pen_end_total,
@@ -1548,6 +1888,9 @@ fn constrained_edge_dp_ws(
                     let ph_s = csr.phased_head[eid];
                     let ph_e = csr.phased_head[eid + 1];
                     let matching_qs = &csr.phased_list[ph_s..ph_e];
+                    let check_contra = kind != EdgeKind::Contiguous
+                        && (!csr.phased_commit_at_node[v].is_empty()
+                            || !csr.phased_upstream_for_edge[eid].is_empty());
 
                     ws.to_push.clear();
                     for (b_idx, st) in ws.beams[v].iter().enumerate() {
@@ -1560,27 +1903,49 @@ fn constrained_edge_dp_ws(
                             }
                         }
                         for &q_idx in matching_qs {
-                            let q = &graph.phased_subpaths[q_idx];
-                            let matched = if problem.phased_is_non_contig_only[q_idx] {
-                                new_recent.ends_with(q.edge_seq.as_slice())
-                            } else {
-                                matches_full_edge_suffix(
-                                    &ws.beams,
-                                    v,
-                                    b_idx,
-                                    eid,
-                                    q.edge_seq.as_slice(),
-                                )
-                            };
+                            let matched = matches_beam_subpath(
+                                problem,
+                                graph,
+                                csr.source_node,
+                                &ws.beams,
+                                v,
+                                b_idx,
+                                eid,
+                                &new_recent,
+                                q_idx,
+                            );
                             if matched {
                                 let rq = problem.phased_row_start + q_idx;
                                 let q_res =
-                                    dot_f64(&ws.u_dir, &ws.resid_flat[rq * n..(rq + 1) * n]);
-                                phased_bonus += q_res.min(ref_cov);
+                                    dot_f64(&u_dir_local, &ws.resid_flat[rq * n..(rq + 1) * n]);
+                                let q_bonus = if graph.phased_subpaths[q_idx].is_long_read {
+                                    q_res.max(0.5 * ref_cov).min(2.0 * ref_cov)
+                                } else {
+                                    q_res.min(ref_cov)
+                                };
+                                phased_bonus += q_bonus;
                             }
                         }
+                        let contra_pen = if check_contra {
+                            phasing_contradiction_penalty_beam(
+                                problem,
+                                graph,
+                                csr,
+                                &ws.beams,
+                                &ws.resid_flat,
+                                None,
+                                v,
+                                b_idx,
+                                eid,
+                                &st.recent_non_contig,
+                                &u_dir_local,
+                                contra_scale,
+                            )
+                        } else {
+                            0.0
+                        };
                         ws.to_push.push(BeamState {
-                            score: st.score + es + ns + phased_bonus - trans_pen,
+                            score: st.score + es + ns + phased_bonus - trans_pen - contra_pen,
                             recent_non_contig: new_recent,
                             prev: Some((v, b_idx, eid)),
                         });
@@ -1622,6 +1987,436 @@ fn prune_beam_ws(beam: &mut Vec<BeamState>, deduped: &mut Vec<BeamState>, width:
     deduped.sort_by(|a, b| b.score.total_cmp(&a.score));
     deduped.truncate(width);
     std::mem::swap(beam, deduped);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_beam_subpath(
+    problem: &FlowProblem,
+    graph: &SpliceGraph,
+    source_node: usize,
+    beams: &[Vec<BeamState>],
+    prev_node: usize,
+    prev_beam_idx: usize,
+    last_eid: usize,
+    new_recent: &[usize],
+    q_idx: usize,
+) -> bool {
+    let q = &graph.phased_subpaths[q_idx];
+    let seq = q.edge_seq.as_slice();
+    if seq.is_empty() || *seq.last().unwrap() != last_eid {
+        return false;
+    }
+    if q.is_gapped {
+        return matches_gapped_suffix(
+            graph,
+            beams,
+            source_node,
+            prev_node,
+            prev_beam_idx,
+            last_eid,
+            seq,
+            problem.phased_max_gap_bp[q_idx],
+        );
+    }
+    if problem.phased_is_non_contig_only[q_idx] {
+        if seq.len() <= MAX_PHASING_SPAN_EXONS {
+            new_recent.ends_with(seq)
+        } else {
+            matches_non_contig_suffix(
+                graph,
+                beams,
+                source_node,
+                prev_node,
+                prev_beam_idx,
+                last_eid,
+                seq,
+            )
+        }
+    } else {
+        matches_full_edge_suffix(beams, prev_node, prev_beam_idx, last_eid, seq)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_gapped_suffix(
+    graph: &SpliceGraph,
+    beams: &[Vec<BeamState>],
+    source_node: usize,
+    prev_node: usize,
+    prev_beam_idx: usize,
+    last_eid: usize,
+    needle: &[usize],
+    max_gap_bp: u32,
+) -> bool {
+    if needle.is_empty() || *needle.last().unwrap() != last_eid {
+        return false;
+    }
+    if needle.len() == 1 {
+        return true;
+    }
+    let mut need_idx = needle.len() - 2;
+    let mut cur_node = prev_node;
+    let mut cur_bidx = prev_beam_idx;
+    let mut acc_bp = 0u32;
+    while cur_node != source_node {
+        if let Some(ex) = graph.exons.get(cur_node) {
+            acc_bp = acc_bp.saturating_add(ex.end.saturating_sub(ex.start));
+            if max_gap_bp != u32::MAX && acc_bp > max_gap_bp {
+                return false;
+            }
+        }
+        let Some(st) = beams.get(cur_node).and_then(|b| b.get(cur_bidx)) else {
+            return false;
+        };
+        let Some((pn, pb, peid)) = st.prev else {
+            return false;
+        };
+        if peid == needle[need_idx] {
+            if need_idx == 0 {
+                return true;
+            }
+            need_idx -= 1;
+        } else if let Some(e) = graph.edges.get(peid) {
+            if e.kind == EdgeKind::RetainedIntron {
+                acc_bp = acc_bp.saturating_add(e.eff_len.round().max(0.0) as u32);
+                if max_gap_bp != u32::MAX && acc_bp > max_gap_bp {
+                    return false;
+                }
+            }
+        }
+        cur_node = pn;
+        cur_bidx = pb;
+    }
+    false
+}
+
+fn matches_non_contig_suffix(
+    graph: &SpliceGraph,
+    beams: &[Vec<BeamState>],
+    source_node: usize,
+    prev_node: usize,
+    prev_beam_idx: usize,
+    last_eid: usize,
+    needle: &[usize],
+) -> bool {
+    if needle.is_empty() || *needle.last().unwrap() != last_eid {
+        return false;
+    }
+    if needle.len() == 1 {
+        return true;
+    }
+    let mut need_idx = needle.len() - 2;
+    let mut cur_node = prev_node;
+    let mut cur_bidx = prev_beam_idx;
+    while cur_node != source_node {
+        let Some(st) = beams.get(cur_node).and_then(|b| b.get(cur_bidx)) else {
+            return false;
+        };
+        let Some((pn, pb, peid)) = st.prev else {
+            return false;
+        };
+        if let Some(e) = graph.edges.get(peid) {
+            if e.kind != EdgeKind::Contiguous && e.kind != EdgeKind::SourceToExon {
+                if peid != needle[need_idx] {
+                    return false;
+                }
+                if need_idx == 0 {
+                    return true;
+                }
+                need_idx -= 1;
+            }
+        }
+        cur_node = pn;
+        cur_bidx = pb;
+    }
+    false
+}
+
+/// Checks if `anchor_eid` appears in the beam path ending at `(prev_node, prev_beam_idx)`
+/// within intervening exonic span `<= max_gap_bp`.
+#[allow(clippy::too_many_arguments)]
+fn beam_has_anchor_within_gap(
+    graph: &SpliceGraph,
+    beams: &[Vec<BeamState>],
+    source_node: usize,
+    prev_node: usize,
+    prev_beam_idx: usize,
+    recent_non_contig: &[usize],
+    anchor_eid: usize,
+    max_gap_bp: u32,
+) -> bool {
+    if max_gap_bp == u32::MAX && recent_non_contig.contains(&anchor_eid) {
+        return true;
+    }
+    let mut cur_node = prev_node;
+    let mut cur_bidx = prev_beam_idx;
+    let mut acc_bp = 0u32;
+    while cur_node != source_node {
+        if let Some(ex) = graph.exons.get(cur_node) {
+            acc_bp = acc_bp.saturating_add(ex.end.saturating_sub(ex.start));
+            if max_gap_bp != u32::MAX && acc_bp > max_gap_bp {
+                return false;
+            }
+        }
+        let Some(st) = beams.get(cur_node).and_then(|b| b.get(cur_bidx)) else {
+            return false;
+        };
+        let Some((pn, pb, peid)) = st.prev else {
+            return false;
+        };
+        if peid == anchor_eid {
+            return true;
+        }
+        if let Some(e) = graph.edges.get(peid) {
+            if e.kind == EdgeKind::RetainedIntron {
+                acc_bp = acc_bp.saturating_add(e.eff_len.round().max(0.0) as u32);
+                if max_gap_bp != u32::MAX && acc_bp > max_gap_bp {
+                    return false;
+                }
+            }
+        }
+        cur_node = pn;
+        cur_bidx = pb;
+    }
+    false
+}
+
+/// Walks beam backpointers to detect a competing upstream branch sharing `anchor_eid.from`
+/// or `anchor_eid.to` for long-read subpaths spanning `> MAX_PHASING_SPAN_EXONS` exons.
+fn beam_has_competing_upstream(
+    graph: &SpliceGraph,
+    csr: &CsrGraph,
+    beams: &[Vec<BeamState>],
+    prev_node: usize,
+    prev_beam_idx: usize,
+    anchor_eid: usize,
+    target_eid: usize,
+) -> bool {
+    let anc_edge = &graph.edges[anchor_eid];
+    let mut cur_node = prev_node;
+    let mut cur_bidx = prev_beam_idx;
+    while cur_node != csr.source_node {
+        let Some(st) = beams.get(cur_node).and_then(|b| b.get(cur_bidx)) else {
+            return false;
+        };
+        let Some((pn, pb, peid)) = st.prev else {
+            return false;
+        };
+        if peid != anchor_eid {
+            if let Some(ae) = graph.edges.get(peid) {
+                if ae.kind != EdgeKind::Contiguous
+                    && ae.kind != EdgeKind::SourceToExon
+                    && (ae.from == anc_edge.from || ae.to == anc_edge.to)
+                    && csr
+                        .phased_pair_support
+                        .get(&(peid, target_eid))
+                        .copied()
+                        .unwrap_or(0.0)
+                        < 1.0
+                {
+                    return true;
+                }
+            }
+        }
+        cur_node = pn;
+        cur_bidx = pb;
+    }
+    false
+}
+
+/// Explicit phasing contradiction penalty when a beam transition `(v -> eid)` violates a
+/// strongly supported `PhasedSubpath` (especially `is_long_read == true`), either downstream
+/// (beam traversed `anchor_eid` committed to `expected_out_eid != eid`) or upstream (`eid`
+/// is committed to `anchor_eid` while beam took a competing unsupported upstream edge).
+#[allow(clippy::too_many_arguments)]
+fn phasing_contradiction_penalty_beam(
+    problem: &FlowProblem,
+    graph: &SpliceGraph,
+    csr: &CsrGraph,
+    beams: &[Vec<BeamState>],
+    resid_flat: &[f64],
+    row_gain: Option<&[f64]>,
+    v: usize,
+    b_idx: usize,
+    eid: usize,
+    recent_non_contig: &[usize],
+    u_dir: &[f64],
+    step_scale: f64,
+) -> f64 {
+    let n = csr.n_samples;
+    let scale_fac = step_scale.clamp(1.0, 20.0);
+    let mut max_pen = 0.0f64;
+
+    // 1. Downstream contradiction: beam traversed anchor_eid committed to expected_out != eid at fork v
+    for c in &csr.phased_commit_at_node[v] {
+        if c.expected_out_eid == eid {
+            continue;
+        }
+        if csr
+            .phased_pair_support
+            .get(&(c.anchor_eid, eid))
+            .copied()
+            .unwrap_or(0.0)
+            >= 1.0
+        {
+            continue;
+        }
+        let exp_cov_u = dot_f64(
+            u_dir,
+            &csr.edge_cov_per_sample_by_eid[c.expected_out_eid * n..(c.expected_out_eid + 1) * n],
+        );
+        if exp_cov_u < 0.5 {
+            continue;
+        }
+        let q_proj = dot_f64(
+            u_dir,
+            &csr.phased_counts_flat[c.q_idx * n..(c.q_idx + 1) * n],
+        );
+        let q_eff = if c.is_long_read {
+            q_proj.max(c.q_max_sample)
+        } else {
+            q_proj
+        };
+        let strong_dir = (c.is_long_read && q_eff >= 1.0) || (!c.is_long_read && q_eff >= 1.5);
+        if !strong_dir {
+            continue;
+        }
+        let max_gap = if c.is_gapped { c.max_gap_bp } else { u32::MAX };
+        if !beam_has_anchor_within_gap(
+            graph,
+            beams,
+            csr.source_node,
+            v,
+            b_idx,
+            recent_non_contig,
+            c.anchor_eid,
+            max_gap,
+        ) {
+            continue;
+        }
+        let exp_res_u = if let Some(r_exp) = problem.edge_row_idx[c.expected_out_eid] {
+            if !resid_flat.is_empty() {
+                dot_f64(u_dir, &resid_flat[r_exp * n..(r_exp + 1) * n])
+            } else {
+                exp_cov_u
+            }
+        } else {
+            exp_cov_u
+        };
+        let q_gain = row_gain
+            .and_then(|rg| rg.get(problem.phased_row_start + c.q_idx).copied())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let exp_gain = row_gain
+            .and_then(|rg| {
+                problem.edge_row_idx[c.expected_out_eid].and_then(|r| rg.get(r).copied())
+            })
+            .unwrap_or(0.0)
+            .max(0.0);
+        let base = if c.is_long_read {
+            if exp_res_u > 0.25 {
+                (16.0 * q_eff.ln_1p() * scale_fac).max(1.5 * q_gain + 0.75 * exp_gain)
+            } else {
+                (4.0 * q_eff.ln_1p() * scale_fac).max(0.5 * q_gain)
+            }
+        } else if exp_res_u > 0.25 {
+            (5.0 * q_eff.ln_1p() * scale_fac).max(1.0 * q_gain + 0.35 * exp_gain)
+        } else {
+            (0.75 * q_eff.ln_1p() * scale_fac).max(0.25 * q_gain)
+        };
+        max_pen = max_pen.max(base);
+    }
+
+    // 2. Upstream contradiction: eid is strongly committed to anchor_eid, yet beam traversed
+    //    a competing upstream branch alt_a without anchor_eid and without (alt_a, eid) support
+    if !csr.phased_upstream_for_edge[eid].is_empty() && !recent_non_contig.is_empty() {
+        for c in &csr.phased_upstream_for_edge[eid] {
+            let max_gap = if c.is_gapped { c.max_gap_bp } else { u32::MAX };
+            if beam_has_anchor_within_gap(
+                graph,
+                beams,
+                csr.source_node,
+                v,
+                b_idx,
+                recent_non_contig,
+                c.anchor_eid,
+                max_gap,
+            ) {
+                continue;
+            }
+            let anc_edge = &graph.edges[c.anchor_eid];
+            let has_competing_recent = recent_non_contig.iter().any(|&alt_a| {
+                if alt_a == c.anchor_eid {
+                    return false;
+                }
+                let ae = &graph.edges[alt_a];
+                (ae.from == anc_edge.from || ae.to == anc_edge.to)
+                    && csr
+                        .phased_pair_support
+                        .get(&(alt_a, eid))
+                        .copied()
+                        .unwrap_or(0.0)
+                        < 1.0
+            });
+            let has_competing = has_competing_recent
+                || (c.is_long_read
+                    && beam_has_competing_upstream(graph, csr, beams, v, b_idx, c.anchor_eid, eid));
+            if !has_competing {
+                continue;
+            }
+            let anc_cov_u = dot_f64(
+                u_dir,
+                &csr.edge_cov_per_sample_by_eid[c.anchor_eid * n..(c.anchor_eid + 1) * n],
+            );
+            if anc_cov_u < 0.5 {
+                continue;
+            }
+            let q_proj = dot_f64(
+                u_dir,
+                &csr.phased_counts_flat[c.q_idx * n..(c.q_idx + 1) * n],
+            );
+            let q_eff = if c.is_long_read {
+                q_proj.max(c.q_max_sample)
+            } else {
+                q_proj
+            };
+            let strong_dir = (c.is_long_read && q_eff >= 1.0) || (!c.is_long_read && q_eff >= 1.5);
+            if !strong_dir {
+                continue;
+            }
+            let anc_res_u = if let Some(r_anc) = problem.edge_row_idx[c.anchor_eid] {
+                if !resid_flat.is_empty() {
+                    dot_f64(u_dir, &resid_flat[r_anc * n..(r_anc + 1) * n])
+                } else {
+                    anc_cov_u
+                }
+            } else {
+                anc_cov_u
+            };
+            let q_gain = row_gain
+                .and_then(|rg| rg.get(problem.phased_row_start + c.q_idx).copied())
+                .unwrap_or(0.0)
+                .max(0.0);
+            let anc_gain = row_gain
+                .and_then(|rg| problem.edge_row_idx[c.anchor_eid].and_then(|r| rg.get(r).copied()))
+                .unwrap_or(0.0)
+                .max(0.0);
+            let base = if c.is_long_read {
+                if anc_res_u > 0.25 {
+                    (16.0 * q_eff.ln_1p() * scale_fac).max(1.5 * q_gain + 0.75 * anc_gain)
+                } else {
+                    (4.0 * q_eff.ln_1p() * scale_fac).max(0.5 * q_gain)
+                }
+            } else if anc_res_u > 0.25 {
+                (5.0 * q_eff.ln_1p() * scale_fac).max(1.0 * q_gain + 0.35 * anc_gain)
+            } else {
+                (0.75 * q_eff.ln_1p() * scale_fac).max(0.25 * q_gain)
+            };
+            max_pen = max_pen.max(base);
+        }
+    }
+
+    max_pen
 }
 
 fn matches_full_edge_suffix(
@@ -1718,8 +2513,10 @@ pub fn peel_bottleneck_spliced_paths_ws(
             .push(idx);
     }
     let mut seen_hashes: HashSet<u64> = HashSet::new();
+    // Scale bottleneck seed budget with cohort size N so every active sample s in 0..N
+    // gets guaranteed per-sample bottleneck seeds (fixing old total_budget=24 starvation for s >= 3).
     let total_budget = if n > 1 && max_seeds > 1 {
-        max_seeds.max(24)
+        (max_seeds + 2 * n).clamp(24, MAX_LOCUS_PATHS_CAP)
     } else {
         max_seeds
     };
@@ -1750,18 +2547,20 @@ pub fn peel_bottleneck_spliced_paths_ws(
         &mut rem_edge_cap,
         allow_retained,
         max_seeds,
+        None,
         &mut beams,
         &mut deduped,
         &mut to_push,
         &mut out_seeds,
     );
 
-    // 2. Hybrid per-sample bottleneck peeling for N > 1 cohorts (recovers 1-of-N & sample-specific isoforms)
+    // 2. Fair per-sample bottleneck peeling for N > 1 cohorts:
+    //    Rank active samples by descending unexplained residual energy (deterministic tie-break by s)
+    //    and reserve >= 1 seed slot per active sample so 1-of-N rare isoforms in late samples (e.g. s=11)
+    //    are never starved by earlier samples.
     if n > 1 && max_seeds > 1 && out_seeds.len() < total_budget {
+        let mut active_samples: Vec<(f64, usize, Vec<f64>, Vec<f64>)> = Vec::with_capacity(n);
         for s in 0..n {
-            if out_seeds.len() >= total_budget {
-                break;
-            }
             let sample_has_splice = !csr.has_any_splice
                 || graph.edges.iter().any(|e| {
                     e.kind == EdgeKind::Splice
@@ -1770,37 +2569,85 @@ pub fn peel_bottleneck_spliced_paths_ws(
             if !sample_has_splice {
                 continue;
             }
+            let mut s_node_cap = vec![0.0f64; num_exons];
             for v in 0..num_exons {
-                rem_node_cap[v] = csr.exon_cov_per_sample[v * n + s];
+                s_node_cap[v] = csr.exon_cov_per_sample[v * n + s];
             }
+            let mut s_edge_cap = vec![0.0f64; graph.edges.len()];
             for (eid, e) in graph.edges.iter().enumerate() {
-                rem_edge_cap[eid] = e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
+                s_edge_cap[eid] = e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
             }
             // Peel off capacities already represented by existing_paths or cohort seeds in sample s
-            for path_list in [existing_paths, out_seeds.as_slice()] {
-                for p in path_list {
-                    if p.edges.len() < 2 {
-                        continue;
-                    }
-                    let mut p_bn = f64::INFINITY;
+            // in longest-first order, capping internal-start / internal-end paths by local flow surplus
+            // so shorter nested seeds never steal incoming/outgoing flow from full-length rare isoforms!
+            let mut pre_paths: Vec<&FlowPath> = existing_paths
+                .iter()
+                .chain(out_seeds.iter())
+                .filter(|p| p.edges.len() >= 2 && !p.nodes.is_empty())
+                .collect();
+            pre_paths.sort_by(|a, b| {
+                b.nodes
+                    .len()
+                    .cmp(&a.nodes.len())
+                    .then_with(|| a.edges.cmp(&b.edges))
+            });
+
+            for p in pre_paths {
+                let mut p_bn = f64::INFINITY;
+                for &nid in &p.nodes {
+                    p_bn = p_bn.min(s_node_cap[nid]);
+                }
+                for &eid in &p.edges[1..p.edges.len() - 1] {
+                    p_bn = p_bn.min(s_edge_cap[eid]);
+                }
+                // Cap internal-start subtraction by remaining start flow surplus
+                let first_v = p.nodes[0];
+                if csr.in_non_src_deg[first_v] > 0 {
+                    let in_rem: f64 = (csr.in_head[first_v]..csr.in_head[first_v + 1])
+                        .map(|ipos| s_edge_cap[csr.in_eid[ipos]])
+                        .sum();
+                    p_bn = p_bn.min((s_node_cap[first_v] - in_rem).max(0.0));
+                }
+                // Cap internal-end subtraction by remaining end flow surplus
+                let last_v = *p.nodes.last().unwrap();
+                if csr.out_non_snk_deg[last_v] > 0 {
+                    let out_rem: f64 = (csr.out_head[last_v]..csr.out_head[last_v + 1])
+                        .filter(|&epos| csr.out_kind[epos] != EdgeKind::ExonToSink)
+                        .map(|epos| s_edge_cap[csr.out_eid[epos]])
+                        .sum();
+                    p_bn = p_bn.min((s_node_cap[last_v] - out_rem).max(0.0));
+                }
+                if p_bn.is_finite() && p_bn >= 1.0 {
                     for &nid in &p.nodes {
-                        p_bn = p_bn.min(rem_node_cap[nid]);
+                        s_node_cap[nid] = (s_node_cap[nid] - p_bn).max(0.0);
                     }
                     for &eid in &p.edges[1..p.edges.len() - 1] {
-                        p_bn = p_bn.min(rem_edge_cap[eid]);
-                    }
-                    if p_bn.is_finite() && p_bn >= 1.0 {
-                        for &nid in &p.nodes {
-                            rem_node_cap[nid] = (rem_node_cap[nid] - p_bn).max(0.0);
-                        }
-                        for &eid in &p.edges[1..p.edges.len() - 1] {
-                            rem_edge_cap[eid] = (rem_edge_cap[eid] - p_bn).max(0.0);
-                        }
+                        s_edge_cap[eid] = (s_edge_cap[eid] - p_bn).max(0.0);
                     }
                 }
             }
+            let residual_energy: f64 = if csr.has_any_splice {
+                csr.splice_eids.iter().map(|&eid| s_edge_cap[eid]).sum()
+            } else {
+                s_node_cap.iter().sum()
+            };
+            if residual_energy >= 1.0 {
+                active_samples.push((residual_energy, s, s_node_cap, s_edge_cap));
+            }
+        }
 
-            let per_sample_cap = 4.min(total_budget - out_seeds.len());
+        // Prioritize high residual-energy samples deterministically
+        active_samples.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let num_active = active_samples.len();
+        for (idx, (_, s, mut s_node_cap, mut s_edge_cap)) in active_samples.into_iter().enumerate()
+        {
+            let budget_left = total_budget.saturating_sub(out_seeds.len());
+            if budget_left == 0 {
+                break;
+            }
+            let remaining_after = num_active - idx - 1;
+            let per_sample_cap = budget_left.saturating_sub(remaining_after).clamp(1, 4);
             peel_bottleneck_with_caps(
                 problem,
                 graph,
@@ -1808,10 +2655,11 @@ pub fn peel_bottleneck_spliced_paths_ws(
                 existing_paths,
                 &existing_hashes,
                 &mut seen_hashes,
-                &mut rem_node_cap,
-                &mut rem_edge_cap,
+                &mut s_node_cap,
+                &mut s_edge_cap,
                 allow_retained,
                 per_sample_cap,
+                Some(s),
                 &mut beams,
                 &mut deduped,
                 &mut to_push,
@@ -1835,12 +2683,20 @@ fn peel_bottleneck_with_caps(
     rem_edge_cap: &mut [f64],
     allow_retained: bool,
     rounds: usize,
+    sample_idx: Option<usize>,
     beams: &mut [Vec<BnState>],
     deduped: &mut Vec<BnState>,
     to_push: &mut Vec<BnState>,
     out_seeds: &mut Vec<FlowPath>,
 ) {
     let num_exons = csr.num_exons;
+    let sample_unit_dir: Option<Vec<f64>> = sample_idx.map(|s| {
+        let mut d = vec![0.0f64; csr.n_samples];
+        if s < d.len() {
+            d[s] = 1.0;
+        }
+        d
+    });
     for _round in 0..rounds {
         for b in beams.iter_mut() {
             b.clear();
@@ -1858,7 +2714,10 @@ fn peel_bottleneck_with_caps(
             }
             let eid = csr.out_eid[epos];
             let bn = rem_node_cap[v];
-            let weak_s = csr.node_is_weak_start[v];
+            let weak_s = match sample_idx {
+                Some(s) => csr.sample_is_weak_start(v, s),
+                None => csr.node_is_weak_start[v],
+            };
             let eff_bn = if weak_s { 0.25 * bn } else { bn };
             beams[v].push(BnState {
                 score: eff_bn,
@@ -1907,7 +2766,10 @@ fn peel_bottleneck_with_caps(
                 let eid = csr.out_eid[epos];
                 match kind {
                     EdgeKind::ExonToSink => {
-                        let weak_e = csr.node_is_weak_end[v];
+                        let weak_e = match sample_idx {
+                            Some(s) => csr.sample_is_weak_end(v, s),
+                            None => csr.node_is_weak_end[v],
+                        };
                         let p_end = csr.node_p_end[v];
                         for (b_idx, st) in beams[v].iter().enumerate() {
                             if st.raw_bn < 1.0 {
@@ -1953,6 +2815,8 @@ fn peel_bottleneck_with_caps(
                         let ph_s = csr.phased_head[eid];
                         let ph_e = csr.phased_head[eid + 1];
                         let matching_qs = &csr.phased_list[ph_s..ph_e];
+                        let check_contra = kind != EdgeKind::Contiguous
+                            && !csr.phased_commit_at_node[v].is_empty();
 
                         to_push.clear();
                         for (b_idx, st) in beams[v].iter().enumerate() {
@@ -1967,8 +2831,31 @@ fn peel_bottleneck_with_caps(
                             }
                             for &q_idx in matching_qs {
                                 let q = &graph.phased_subpaths[q_idx];
-                                let matched = if problem.phased_is_non_contig_only[q_idx] {
-                                    new_recent.ends_with(q.edge_seq.as_slice())
+                                let matched = if q.is_gapped {
+                                    matches_bn_gapped_suffix(
+                                        graph,
+                                        beams,
+                                        csr.source_node,
+                                        v,
+                                        b_idx,
+                                        eid,
+                                        q.edge_seq.as_slice(),
+                                        problem.phased_max_gap_bp[q_idx],
+                                    )
+                                } else if problem.phased_is_non_contig_only[q_idx] {
+                                    if q.edge_seq.len() <= MAX_PHASING_SPAN_EXONS {
+                                        new_recent.ends_with(q.edge_seq.as_slice())
+                                    } else {
+                                        matches_bn_non_contig_suffix(
+                                            graph,
+                                            beams,
+                                            csr.source_node,
+                                            v,
+                                            b_idx,
+                                            eid,
+                                            q.edge_seq.as_slice(),
+                                        )
+                                    }
                                 } else {
                                     let mut idx = q.edge_seq.len();
                                     let mut ok = idx > 0 && q.edge_seq[idx - 1] == eid;
@@ -1996,16 +2883,51 @@ fn peel_bottleneck_with_caps(
                                     ok
                                 };
                                 if matched {
-                                    new_phased += 1;
+                                    new_phased += if q.is_long_read { 3 } else { 1 };
                                 }
                             }
+
+                            let mut contra_discount = 1.0f64;
+                            if check_contra {
+                                for c in &csr.phased_commit_at_node[v] {
+                                    if c.expected_out_eid == eid
+                                        || rem_edge_cap[c.expected_out_eid] < 1.0
+                                    {
+                                        continue;
+                                    }
+                                    if csr
+                                        .phased_pair_support
+                                        .get(&(c.anchor_eid, eid))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        >= 1.0
+                                    {
+                                        continue;
+                                    }
+                                    let max_gap = if c.is_gapped { c.max_gap_bp } else { u32::MAX };
+                                    if bn_has_anchor_within_gap(
+                                        graph,
+                                        beams,
+                                        csr.source_node,
+                                        v,
+                                        b_idx,
+                                        &st.recent_non_contig,
+                                        c.anchor_eid,
+                                        max_gap,
+                                    ) {
+                                        let disc = if c.is_long_read { 0.15 } else { 0.35 };
+                                        contra_discount = contra_discount.min(disc);
+                                    }
+                                }
+                            }
+
                             let new_steps = st.step_cnt + 1;
                             let new_sum = st.sum_cap + edge_cap + node_cap;
-                            let eff = if st.weak_start {
+                            let eff = (if st.weak_start {
                                 0.25 * new_raw_bn
                             } else {
                                 new_raw_bn
-                            };
+                            }) * contra_discount;
                             let mean_cap = new_sum / (new_steps as f64);
                             let sc = eff * (1.0 + 0.25 * (new_phased as f64))
                                 - 0.01 * (new_steps as f64)
@@ -2063,7 +2985,9 @@ fn peel_bottleneck_with_caps(
             }
         }
 
-        if let Some(ext_seq) = extend_to_full_length_backbone(graph, csr, &rev_edges) {
+        if let Some(ext_seq) =
+            extend_to_full_length_backbone_dir(graph, csr, &rev_edges, sample_unit_dir.as_deref())
+        {
             let eh = hash_edge_seq(&ext_seq);
             let ext_exists = existing_hashes
                 .get(&eh)
@@ -2092,15 +3016,170 @@ fn peel_bottleneck_with_caps(
     }
 }
 
-/// Extends a mid-gene path starting/ending at a weak internal node (where `in_spliced_deg > 0`
-/// and `in_edge_cov > 0.70 * exon_cov`, or `out_spliced_deg > 0` and `out_edge_cov > 0.70 * exon_cov`)
-/// along the highest-support spliced/contiguous upstream/downstream backbone to a genuine terminal.
+#[allow(clippy::too_many_arguments)]
+fn matches_bn_gapped_suffix(
+    graph: &SpliceGraph,
+    beams: &[Vec<BnState>],
+    source_node: usize,
+    prev_node: usize,
+    prev_beam_idx: usize,
+    last_eid: usize,
+    needle: &[usize],
+    max_gap_bp: u32,
+) -> bool {
+    if needle.is_empty() || *needle.last().unwrap() != last_eid {
+        return false;
+    }
+    if needle.len() == 1 {
+        return true;
+    }
+    let mut need_idx = needle.len() - 2;
+    let mut cur_node = prev_node;
+    let mut cur_bidx = prev_beam_idx;
+    let mut acc_bp = 0u32;
+    while cur_node != source_node {
+        if let Some(ex) = graph.exons.get(cur_node) {
+            acc_bp = acc_bp.saturating_add(ex.end.saturating_sub(ex.start));
+            if max_gap_bp != u32::MAX && acc_bp > max_gap_bp {
+                return false;
+            }
+        }
+        let Some(st) = beams.get(cur_node).and_then(|b| b.get(cur_bidx)) else {
+            return false;
+        };
+        let Some((pn, pb, peid)) = st.prev else {
+            return false;
+        };
+        if peid == needle[need_idx] {
+            if need_idx == 0 {
+                return true;
+            }
+            need_idx -= 1;
+        } else if let Some(e) = graph.edges.get(peid) {
+            if e.kind == EdgeKind::RetainedIntron {
+                acc_bp = acc_bp.saturating_add(e.eff_len.round().max(0.0) as u32);
+                if max_gap_bp != u32::MAX && acc_bp > max_gap_bp {
+                    return false;
+                }
+            }
+        }
+        cur_node = pn;
+        cur_bidx = pb;
+    }
+    false
+}
+
+fn matches_bn_non_contig_suffix(
+    graph: &SpliceGraph,
+    beams: &[Vec<BnState>],
+    source_node: usize,
+    prev_node: usize,
+    prev_beam_idx: usize,
+    last_eid: usize,
+    needle: &[usize],
+) -> bool {
+    if needle.is_empty() || *needle.last().unwrap() != last_eid {
+        return false;
+    }
+    if needle.len() == 1 {
+        return true;
+    }
+    let mut need_idx = needle.len() - 2;
+    let mut cur_node = prev_node;
+    let mut cur_bidx = prev_beam_idx;
+    while cur_node != source_node {
+        let Some(st) = beams.get(cur_node).and_then(|b| b.get(cur_bidx)) else {
+            return false;
+        };
+        let Some((pn, pb, peid)) = st.prev else {
+            return false;
+        };
+        if let Some(e) = graph.edges.get(peid) {
+            if e.kind != EdgeKind::Contiguous && e.kind != EdgeKind::SourceToExon {
+                if peid != needle[need_idx] {
+                    return false;
+                }
+                if need_idx == 0 {
+                    return true;
+                }
+                need_idx -= 1;
+            }
+        }
+        cur_node = pn;
+        cur_bidx = pb;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bn_has_anchor_within_gap(
+    graph: &SpliceGraph,
+    beams: &[Vec<BnState>],
+    source_node: usize,
+    prev_node: usize,
+    prev_beam_idx: usize,
+    recent_non_contig: &[usize],
+    anchor_eid: usize,
+    max_gap_bp: u32,
+) -> bool {
+    if max_gap_bp == u32::MAX && recent_non_contig.contains(&anchor_eid) {
+        return true;
+    }
+    let mut cur_node = prev_node;
+    let mut cur_bidx = prev_beam_idx;
+    let mut acc_bp = 0u32;
+    while cur_node != source_node {
+        if let Some(ex) = graph.exons.get(cur_node) {
+            acc_bp = acc_bp.saturating_add(ex.end.saturating_sub(ex.start));
+            if max_gap_bp != u32::MAX && acc_bp > max_gap_bp {
+                return false;
+            }
+        }
+        let Some(st) = beams.get(cur_node).and_then(|b| b.get(cur_bidx)) else {
+            return false;
+        };
+        let Some((pn, pb, peid)) = st.prev else {
+            return false;
+        };
+        if peid == anchor_eid {
+            return true;
+        }
+        if let Some(e) = graph.edges.get(peid) {
+            if e.kind == EdgeKind::RetainedIntron {
+                acc_bp = acc_bp.saturating_add(e.eff_len.round().max(0.0) as u32);
+                if max_gap_bp != u32::MAX && acc_bp > max_gap_bp {
+                    return false;
+                }
+            }
+        }
+        cur_node = pn;
+        cur_bidx = pb;
+    }
+    false
+}
+
+/// Extends a mid-gene path starting/ending at a weak internal node along the highest-support
+/// spliced/contiguous upstream/downstream backbone to a genuine terminal.
+#[allow(dead_code)]
 fn extend_to_full_length_backbone(
     graph: &SpliceGraph,
     csr: &CsrGraph,
     edge_seq: &[usize],
 ) -> Option<Vec<usize>> {
+    extend_to_full_length_backbone_dir(graph, csr, edge_seq, None)
+}
+
+/// Direction-aware backbone extension: uses active-sample flow surplus in `u_dir` when provided
+/// (or max-over-sample `min_in_frac`/`min_out_frac` when `u_dir` is `None`), preventing 1-of-N
+/// shorter nested isoforms from being forced into longer superchains.
+fn extend_to_full_length_backbone_dir(
+    graph: &SpliceGraph,
+    csr: &CsrGraph,
+    edge_seq: &[usize],
+    u_dir: Option<&[f64]>,
+) -> Option<Vec<usize>> {
     let num_exons = csr.num_exons;
+    let n = csr.n_samples;
     if edge_seq.len() < 2 || num_exons == 0 {
         return None;
     }
@@ -2112,8 +3191,33 @@ fn extend_to_full_length_backbone(
         return None;
     }
 
-    let mut need_left = csr.in_non_src_deg[start_v] > 0
-        && csr.in_edge_cov[start_v] > 0.70 * csr.exon_cov_sum[start_v].max(1e-6);
+    let start_in_frac = match u_dir {
+        Some(u) => {
+            let ex_u = dot_f64(u, &csr.exon_cov_per_sample[start_v * n..(start_v + 1) * n]);
+            if ex_u > 1e-6 {
+                dot_f64(
+                    u,
+                    &csr.in_edge_cov_per_sample[start_v * n..(start_v + 1) * n],
+                ) / ex_u
+            } else {
+                csr.min_in_frac[start_v]
+            }
+        }
+        None => csr.min_in_frac[start_v],
+    };
+    let end_out_frac = match u_dir {
+        Some(u) => {
+            let ex_u = dot_f64(u, &csr.exon_cov_per_sample[end_v * n..(end_v + 1) * n]);
+            if ex_u > 1e-6 {
+                dot_f64(u, &csr.out_edge_cov_per_sample[end_v * n..(end_v + 1) * n]) / ex_u
+            } else {
+                csr.min_out_frac[end_v]
+            }
+        }
+        None => csr.min_out_frac[end_v],
+    };
+
+    let mut need_left = csr.in_non_src_deg[start_v] > 0 && start_in_frac > 0.70;
     let mut effective_start_pos = 0usize; // index in edge_seq whose `.to` is extended left
     let mut effective_start_v = start_v;
 
@@ -2125,15 +3229,25 @@ fn extend_to_full_length_backbone(
                 break;
             }
             let m = graph.edges[eid].to;
-            let contig_cov: f64 = graph.edges[eid]
-                .cov_per_sample
-                .iter()
-                .map(|&c| c.max(0.0) as f64)
-                .sum();
+            let contig_cov: f64 = match u_dir {
+                Some(u) => dot_f64(u, &csr.edge_cov_per_sample_by_eid[eid * n..(eid + 1) * n]),
+                None => graph.edges[eid]
+                    .cov_per_sample
+                    .iter()
+                    .map(|&c| c.max(0.0) as f64)
+                    .sum(),
+            };
             let mut max_in_splice_cov = 0.0f64;
             for ipos in csr.in_head[m]..csr.in_head[m + 1] {
                 if csr.in_kind[ipos] == EdgeKind::Splice {
-                    max_in_splice_cov = max_in_splice_cov.max(csr.in_cov_sum[ipos]);
+                    let ieid = csr.in_eid[ipos];
+                    let icov = match u_dir {
+                        Some(u) => {
+                            dot_f64(u, &csr.edge_cov_per_sample_by_eid[ieid * n..(ieid + 1) * n])
+                        }
+                        None => csr.in_cov_sum[ipos],
+                    };
+                    max_in_splice_cov = max_in_splice_cov.max(icov);
                 }
             }
             if max_in_splice_cov >= 2.0 * contig_cov.max(1.0) && m > 0 {
@@ -2145,8 +3259,7 @@ fn extend_to_full_length_backbone(
         }
     }
 
-    let need_right = csr.out_non_snk_deg[end_v] > 0
-        && csr.out_edge_cov[end_v] > 0.70 * csr.exon_cov_sum[end_v].max(1e-6);
+    let need_right = csr.out_non_snk_deg[end_v] > 0 && end_out_frac > 0.70;
     if !need_left && !need_right {
         return None;
     }
@@ -2216,12 +3329,16 @@ fn extend_to_full_length_backbone(
             }
             let term_bonus = if csr.in_spliced_deg[v] == 0 {
                 5.0
-            } else if csr.in_edge_cov[v] <= 0.65 * csr.exon_cov_sum[v].max(1e-6) {
+            } else if csr.min_in_frac[v] <= 0.65 {
                 2.5
             } else {
                 0.0
             };
-            let total_sc = sc_v - csr.source_pen_start[v] + term_bonus;
+            let start_pen = match u_dir {
+                Some(u) => csr.dir_source_pen_start(v, u),
+                None => csr.source_pen_start[v],
+            };
+            let total_sc = sc_v - start_pen + term_bonus;
             if best_src.as_ref().map(|b| total_sc > b.0).unwrap_or(true) {
                 best_src = Some((total_sc, v, csr.out_eid[epos]));
             }
@@ -2309,12 +3426,16 @@ fn extend_to_full_length_backbone(
                 }
                 let term_bonus = if csr.out_spliced_deg[v] == 0 {
                     5.0
-                } else if csr.out_edge_cov[v] <= 0.65 * csr.exon_cov_sum[v].max(1e-6) {
+                } else if csr.min_out_frac[v] <= 0.65 {
                     2.5
                 } else {
                     0.0
                 };
-                let total_sc = sc_v - csr.sink_pen_end[v] + term_bonus;
+                let end_pen = match u_dir {
+                    Some(u) => csr.dir_sink_pen_end(v, u),
+                    None => csr.sink_pen_end[v],
+                };
+                let total_sc = sc_v - end_pen + term_bonus;
                 if best_sink.as_ref().map(|b| total_sc > b.0).unwrap_or(true) {
                     best_sink = Some((total_sc, v, csr.out_eid[epos]));
                 }
