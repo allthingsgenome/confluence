@@ -31,11 +31,15 @@ pub const FIVE_PRIME_TRUNCATED_THRESH: f32 = 0.45;
 /// Minimum intron length (bp) enforced during FASTA motif-guided snapping.
 const MIN_SNAP_INTRON_LEN: u32 = 20;
 
+/// Minimum support to add a canonical (`GT-AG`/`GC-AG`) long-read intron missing from short reads
+/// in hybrid mode (eliminating 1-2 read PacBio/ONT splicing artifacts while preserving real rescue).
+const MIN_NOVEL_CANONICAL_LR_JUNC_SUPPORT: f32 = 3.0;
+
 /// Minimum support to add a novel long-read junction missing from short reads when no FASTA is given.
-const MIN_NOVEL_LR_JUNC_SUPPORT_NO_FASTA: f32 = 2.0;
+const MIN_NOVEL_LR_JUNC_SUPPORT_NO_FASTA: f32 = 4.0;
 
 /// Minimum support to add a novel non-canonical long-read junction when FASTA is supplied.
-const MIN_NOVEL_NONCANONICAL_LR_JUNC_SUPPORT: f32 = 5.0;
+const MIN_NOVEL_NONCANONICAL_LR_JUNC_SUPPORT: f32 = 8.0;
 
 /// Canonical mammalian PAS hexamers in transcript 5'->3' orientation (excluding A-homopolymers).
 const CANONICAL_PAS_PLUS: [&[u8; 6]; 9] = [
@@ -53,12 +57,203 @@ const CANONICAL_PAS_MINUS: [&[u8; 6]; 9] = [
 // Public Entry Points
 // ---------------------------------------------------------------------------
 
+/// Match quality between a `LongReadChain` and a hybrid `SpliceGraph`.
+#[derive(Copy, Clone, Debug, Default)]
+struct ChainGraphMatch {
+    shared_juncs: usize,
+    exon_ov_bp: u32,
+    exact_strand: bool,
+}
+
+/// Computes exact exon-block and splice-junction match between `chain` and an existing hybrid
+/// `graph`. Returns `None` if the chain only spans across an intronic gap (0 shared junctions AND
+/// 0 exon-block overlap) or is strand-incompatible.
+fn match_chain_to_hybrid_graph(
+    chain: &LongReadChain,
+    graph: &SpliceGraph,
+    sr_junctions: &[(u32, u32, f32)],
+) -> Option<ChainGraphMatch> {
+    if graph.exons.is_empty()
+        || chain.start >= chain.end
+        || chain.support <= 0.0
+        || !chain.support.is_finite()
+        || !strands_compatible(chain.strand, graph.strand)
+    {
+        return None;
+    }
+    if graph.start < graph.end && (chain.end <= graph.start || chain.start >= graph.end) {
+        return None;
+    }
+
+    let mut shared_juncs = 0usize;
+    if !sr_junctions.is_empty() && !chain.introns.is_empty() {
+        for &(d, a) in &chain.introns {
+            let hits = sr_junctions.iter().any(|&(sd, sa, _)| {
+                d.abs_diff(sd) <= ONT_SPLICE_SNAP_TOL_BP && a.abs_diff(sa) <= ONT_SPLICE_SNAP_TOL_BP
+            });
+            if hits {
+                shared_juncs += 1;
+            }
+        }
+    }
+
+    // Two-pointer exact base-pair overlap between chain exon blocks and `graph.exons`.
+    let c_exons = chain_exons(chain);
+    let mut exon_ov_bp = 0u32;
+    let mut ci = 0usize;
+    let mut gi = 0usize;
+    while ci < c_exons.len() && gi < graph.exons.len() {
+        let (cs, ce) = c_exons[ci];
+        let gs = graph.exons[gi].start;
+        let ge = graph.exons[gi].end;
+        let ov_s = cs.max(gs);
+        let ov_e = ce.min(ge);
+        if ov_e > ov_s {
+            exon_ov_bp = exon_ov_bp.saturating_add(ov_e - ov_s);
+        }
+        if ce <= ge {
+            ci += 1;
+        } else {
+            gi += 1;
+        }
+    }
+
+    // Never match a chain solely because an unspliced intronic island lies inside its intron gap.
+    if shared_juncs == 0 && exon_ov_bp == 0 {
+        return None;
+    }
+
+    // Prevent low-support multi-exon long reads from hijacking tiny unspliced single-exon islands.
+    if sr_junctions.is_empty()
+        && !chain.introns.is_empty()
+        && (exon_ov_bp < 50 || chain.support < MIN_NOVEL_CANONICAL_LR_JUNC_SUPPORT)
+    {
+        return None;
+    }
+
+    let exact_strand = chain.strand != Strand::Unstranded && chain.strand == graph.strand;
+    Some(ChainGraphMatch {
+        shared_juncs,
+        exon_ov_bp,
+        exact_strand,
+    })
+}
+
+/// Fuses overlapping long-read chains from `tile_group` across all `SpliceGraph`s in a `TileGroup`,
+/// assigning each `LongReadChain` to **at most ONE** best-matching `SpliceGraph` using deterministic
+/// ranking (`shared splice junctions > exon-block overlap bp > exact strand match > earliest
+/// graph.start`). Eliminates cross-locus and intronic-island duplicate chain cloning.
+pub fn fuse_long_reads_into_graphs(
+    graphs: &mut [SpliceGraph],
+    tile_group: &TileGroup,
+    calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
+    chrom_id: usize,
+) {
+    if tile_group.long_read_samples.is_empty() || graphs.is_empty() {
+        return;
+    }
+
+    let sr_juncs_per_graph: Vec<Vec<(u32, u32, f32)>> = graphs
+        .iter()
+        .map(collect_graph_splice_junctions)
+        .collect();
+
+    // Build start-sorted interval index with prefix max_end for fast O(log G + overlap) lookup.
+    let mut order: Vec<usize> = (0..graphs.len()).collect();
+    order.sort_unstable_by_key(|&gi| (graphs[gi].start, graphs[gi].end, gi));
+    let mut prefix_max_end: Vec<u32> = Vec::with_capacity(order.len());
+    let mut run_max = 0u32;
+    for &gi in &order {
+        run_max = run_max.max(graphs[gi].end);
+        prefix_max_end.push(run_max);
+    }
+
+    let mut assigned: Vec<Vec<LongReadChain>> = vec![Vec::new(); graphs.len()];
+
+    for lr_sample in &tile_group.long_read_samples {
+        for c in &lr_sample.chains {
+            if c.start >= c.end || c.support <= 0.0 || !c.support.is_finite() {
+                continue;
+            }
+            // All graphs with `graph.start < c.end` lie in `order[..hi]`.
+            let hi = order.partition_point(|&gi| graphs[gi].start < c.end);
+            if hi == 0 || prefix_max_end[hi - 1] <= c.start {
+                continue;
+            }
+
+            let mut best: Option<(usize, ChainGraphMatch)> = None;
+            // Walk backward while `prefix_max_end[pos] > c.start` to skip disjoint earlier loci.
+            let mut pos = hi;
+            while pos > 0 {
+                pos -= 1;
+                if prefix_max_end[pos] <= c.start {
+                    break;
+                }
+                let gi = order[pos];
+                let g = &graphs[gi];
+                if g.end <= c.start {
+                    continue;
+                }
+                let Some(m) = match_chain_to_hybrid_graph(c, g, &sr_juncs_per_graph[gi]) else {
+                    continue;
+                };
+                let is_better = match best {
+                    None => true,
+                    Some((b_gi, bm)) => {
+                        (
+                            m.shared_juncs,
+                            m.exon_ov_bp,
+                            m.exact_strand,
+                            std::cmp::Reverse(g.start),
+                            std::cmp::Reverse(gi),
+                        ) > (
+                            bm.shared_juncs,
+                            bm.exon_ov_bp,
+                            bm.exact_strand,
+                            std::cmp::Reverse(graphs[b_gi].start),
+                            std::cmp::Reverse(b_gi),
+                        )
+                    }
+                };
+                if is_better {
+                    best = Some((gi, m));
+                }
+            }
+
+            if let Some((best_gi, _)) = best {
+                let mut copy = c.clone();
+                let target_strand = graphs[best_gi].strand;
+                if copy.strand == Strand::Unstranded && target_strand != Strand::Unstranded {
+                    copy.strand = target_strand;
+                }
+                assigned[best_gi].push(copy);
+            }
+        }
+    }
+
+    for (gi, raw_chains) in assigned.into_iter().enumerate() {
+        if !raw_chains.is_empty() {
+            fuse_chains_into_single_graph(
+                &mut graphs[gi],
+                raw_chains,
+                &sr_juncs_per_graph[gi],
+                tile_group,
+                calib,
+                fasta,
+                chrom_id,
+            );
+        }
+    }
+}
+
 /// Fuses overlapping long-read chains from `tile_group` into `graph` using short-read & FASTA
 /// splice snapping, nascent-physics 5' truncation scoring, nascent-TTZ-gated internal poly(A)
 /// priming rejection, and high-confidence `PhasedSubpath` integration.
 ///
 /// Works seamlessly in both hybrid (`--rna + --long [+ --nascent]`) and pure long-read
-/// (`--long [+ --nascent]` where `graph.exons` starts empty) modes.
+/// (`--long [+ --nascent]` where `graph.exons` starts empty) modes. In hybrid mode, requires
+/// actual exon-block overlap or a shared splice junction so intronic islands never clone chains.
 pub fn fuse_long_reads_into_graph(
     graph: &mut SpliceGraph,
     tile_group: &TileGroup,
@@ -72,6 +267,11 @@ pub fn fuse_long_reads_into_graph(
 
     let is_pure_long_read = graph.exons.is_empty();
     let target_strand = graph.strand;
+    let sr_junctions = if is_pure_long_read {
+        Vec::new()
+    } else {
+        collect_graph_splice_junctions(graph)
+    };
 
     // 1. Collect strand-compatible overlapping chains deterministically across all long-read samples.
     let mut raw_chains: Vec<LongReadChain> = Vec::new();
@@ -81,10 +281,14 @@ pub fn fuse_long_reads_into_graph(
             if c.start >= c.end || c.support <= 0.0 || !c.support.is_finite() {
                 continue;
             }
-            if has_bounds && (c.end <= graph.start || c.start >= graph.end) {
-                continue;
-            }
-            if !strands_compatible(c.strand, target_strand) {
+            if is_pure_long_read {
+                if has_bounds && (c.end <= graph.start || c.start >= graph.end) {
+                    continue;
+                }
+                if !strands_compatible(c.strand, target_strand) {
+                    continue;
+                }
+            } else if match_chain_to_hybrid_graph(c, graph, &sr_junctions).is_none() {
                 continue;
             }
             let mut copy = c.clone();
@@ -99,17 +303,37 @@ pub fn fuse_long_reads_into_graph(
         return;
     }
 
-    // 2. Gather existing short-read splice junctions from `graph` for priority-1 ONT snapping.
-    let sr_junctions = collect_graph_splice_junctions(graph);
+    fuse_chains_into_single_graph(
+        graph,
+        raw_chains,
+        &sr_junctions,
+        tile_group,
+        calib,
+        fasta,
+        chrom_id,
+    );
+}
 
-    // 3. Snap each long-read chain's introns (±12 bp to short-read edges or FASTA GT-AG/GC-AG)
+fn fuse_chains_into_single_graph(
+    graph: &mut SpliceGraph,
+    raw_chains: Vec<LongReadChain>,
+    sr_junctions: &[(u32, u32, f32)],
+    tile_group: &TileGroup,
+    calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
+    chrom_id: usize,
+) {
+    let is_pure_long_read = graph.exons.is_empty();
+    let target_strand = graph.strand;
+
+    // 2. Snap each long-read chain's introns (±12 bp to short-read edges or FASTA GT-AG/GC-AG)
     //    and re-collapse jittered chains whose snapped introns become identical.
-    let mut snapped_chains = snap_and_collapse_chains(raw_chains, &sr_junctions, fasta, chrom_id);
+    let mut snapped_chains = snap_and_collapse_chains(raw_chains, sr_junctions, fasta, chrom_id);
     if snapped_chains.is_empty() {
         return;
     }
 
-    // 4. Score 5' completeness (nascent TSS pause + BoundaryNet p_tss + sibling/graph nesting)
+    // 3. Score 5' completeness (nascent TSS pause + BoundaryNet p_tss + sibling/graph nesting)
     //    and detect internal poly(A) priming (genomic A-tract + no PAS + no nascent TTZ drop).
     let sibling_nested = compute_5p_sibling_nesting(&snapped_chains, target_strand);
     let mut is_5p_truncated_flags = vec![false; snapped_chains.len()];
@@ -155,7 +379,7 @@ pub fn fuse_long_reads_into_graph(
         .max(calib.num_rna())
         .max(1);
 
-    // 5. Augment the SpliceGraph structure:
+    // 4. Augment the SpliceGraph structure:
     //    - In pure long-read mode, build exons, contiguous edges, splice edges, and valid TSS/TES.
     //    - In hybrid mode, add high-support canonical missing junctions/exons and valid TSS/TES.
     if is_pure_long_read {
@@ -173,17 +397,19 @@ pub fn fuse_long_reads_into_graph(
             &snapped_chains,
             &is_5p_truncated_flags,
             n_samples,
+            tile_group,
+            calib,
             fasta,
             chrom_id,
         );
     }
 
-    // 6. Emit high-confidence `PhasedSubpath { is_long_read: true, is_gapped: false }` entries
+    // 5. Emit high-confidence `PhasedSubpath { is_long_read: true, is_gapped: false }` entries
     //    for all mapped multi-intron chains (including 5'-truncated and multi-exon internal-primed
     //    chains so their real internal splice junctions still phase distant bubbles!).
     emit_long_read_phased_subpaths(graph, &snapped_chains, n_samples, calib);
 
-    // 7. Store deterministically sorted snapped + scored chains on `graph.long_read_chains`.
+    // 6. Store deterministically sorted snapped + scored chains on `graph.long_read_chains`.
     if graph.long_read_chains.is_empty() {
         graph.long_read_chains = snapped_chains;
     } else {
@@ -1436,11 +1662,14 @@ fn build_pure_long_read_graph_topology(
     graph.edges = edges;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn augment_hybrid_graph_topology(
     graph: &mut SpliceGraph,
     chains: &[LongReadChain],
     is_5p_truncated: &[bool],
     n_samples: usize,
+    tile_group: &TileGroup,
+    calib: &CohortCalibration,
     fasta: Option<&FastaStore>,
     chrom_id: usize,
 ) {
@@ -1464,18 +1693,32 @@ fn augment_hybrid_graph_topology(
         }
     }
 
-    // Filter missing long-read junctions by canonical motif + support criteria.
+    // Filter missing long-read junctions by strict hybrid canonical + support + anti-fragmentation
+    // criteria (blocking 1-2 read PacBio artifacts and low-fraction internal exon splits).
     let mut novel_juncs: Vec<(u32, u32, f32, f32)> = Vec::new();
     for ((d, a), supp) in missing_junc_supp {
         let canon = splice_dinucleotide_logodds(fasta, chrom_id, d, a, strand);
-        let admit = if fasta.is_some() {
-            (canon >= 1.0 && supp >= 1.0) || supp >= MIN_NOVEL_NONCANONICAL_LR_JUNC_SUPPORT
+        let base_admit = if fasta.is_some() {
+            (canon >= 1.0 && supp >= MIN_NOVEL_CANONICAL_LR_JUNC_SUPPORT)
+                || supp >= MIN_NOVEL_NONCANONICAL_LR_JUNC_SUPPORT
         } else {
             supp >= MIN_NOVEL_LR_JUNC_SUPPORT_NO_FASTA
         };
-        if admit {
-            novel_juncs.push((d, a, supp, canon));
+        if !base_admit {
+            continue;
         }
+        // Guard against fragmenting a high-depth existing short-read exon with a low-fraction
+        // cryptic splice site (`< 2%` of that exon's short-read depth).
+        let split_depth: f32 = graph
+            .exons
+            .iter()
+            .filter(|ex| (ex.start < d && d < ex.end) || (ex.start < a && a < ex.end))
+            .map(|ex| ex.cov_per_sample.iter().copied().sum::<f32>())
+            .fold(0.0f32, f32::max);
+        if split_depth > 0.0 && supp < 0.02 * split_depth {
+            continue;
+        }
+        novel_juncs.push((d, a, supp, canon));
     }
 
     // If any novel high-support junction needs an exon block inserted or split, remap exons cleanly.
@@ -1588,7 +1831,9 @@ fn augment_hybrid_graph_topology(
             }
         }
 
-        // 3' TES nomination (strictly blocked for internal poly(A)-priming suspect chains!).
+        // 3' TES nomination (strictly blocked for internal poly(A)-priming suspect chains,
+        // and requiring genuine cleavage support on non-terminal internal exons so 3'-broken
+        // pre-trimmed PacBio reads never punch spurious internal ExonToSink holes in RNA graphs).
         if !prime_3p {
             if let Some(tes_nid) = find_node_for_tes(graph, tes_pos, strand) {
                 let is_terminal_tes = !graph.edges.iter().any(|e| {
@@ -1602,17 +1847,30 @@ fn augment_hybrid_graph_topology(
                     Strand::Minus => graph.exons[tes_nid].start,
                     Strand::Plus | Strand::Unstranded => graph.exons[tes_nid].end,
                 };
-                if ex_tes.abs_diff(tes_pos) <= 100
-                    && (c.polya_support >= 1.0 || c.support >= 2.0 || (is_terminal_tes && c.support >= 1.0))
-                {
-                    graph.exons[tes_nid].is_tes_candidate = true;
-                    if c.polya_support >= 1.0 {
-                        graph.exons[tes_nid].p_tes = graph.exons[tes_nid].p_tes.max(0.70);
-                    }
-                    match strand {
-                        Strand::Minus => ensure_source_to_exon_edge(graph, tes_nid),
-                        Strand::Plus | Strand::Unstranded => {
-                            ensure_exit_to_sink_edge(graph, tes_nid)
+                if ex_tes.abs_diff(tes_pos) <= 100 {
+                    let allow_tes = if is_terminal_tes {
+                        c.polya_support >= 1.0 || c.support >= 1.0
+                    } else {
+                        let (_, local_ttz_drop) =
+                            eval_local_nascent_ttz_drop(tes_pos, strand, graph, tile_group, calib);
+                        let has_pas = fasta.is_some_and(|fa| {
+                            has_upstream_pas_hexamer(fa, chrom_id, tes_pos, strand)
+                        });
+                        c.polya_support >= 1.0
+                            || local_ttz_drop >= 0.40
+                            || has_pas
+                            || graph.exons[tes_nid].p_tes >= 0.50
+                    };
+                    if allow_tes {
+                        graph.exons[tes_nid].is_tes_candidate = true;
+                        if c.polya_support >= 1.0 {
+                            graph.exons[tes_nid].p_tes = graph.exons[tes_nid].p_tes.max(0.70);
+                        }
+                        match strand {
+                            Strand::Minus => ensure_source_to_exon_edge(graph, tes_nid),
+                            Strand::Plus | Strand::Unstranded => {
+                                ensure_exit_to_sink_edge(graph, tes_nid)
+                            }
                         }
                     }
                 }
@@ -2788,5 +3046,222 @@ mod tests {
         let pure_cands = solve_nmf_flow(pg, &pure_calib);
         assert_eq!(pure_cands.len(), 1);
         assert_eq!(pure_cands[0].introns, vec![(200, 400), (500, 800)]);
+    }
+
+    #[test]
+    fn intronic_island_receives_zero_clones_and_multi_graph_assigns_each_chain_once() {
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration::default());
+        calib.long_reads.push(LongReadCalibration::default());
+
+        // Main 3-exon gene: E0[100..200) -> E1[1000..1100) -> E2[2000..2100)
+        let main_graph = || {
+            let exons = vec![
+                make_exon(0, 100, 200, vec![25.0], 0.9, 0.1),
+                make_exon(1, 1000, 1100, vec![25.0], 0.1, 0.1),
+                make_exon(2, 2000, 2100, vec![25.0], 0.1, 0.9),
+            ];
+            let edges = vec![
+                make_edge(0, 3, 0, EdgeKind::SourceToExon, vec![25.0]),
+                make_edge(1, 0, 1, EdgeKind::Splice, vec![25.0]),
+                make_edge(2, 1, 2, EdgeKind::Splice, vec![25.0]),
+                make_edge(3, 2, 4, EdgeKind::ExonToSink, vec![25.0]),
+            ];
+            SpliceGraph {
+                chrom_id: 0,
+                start: 100,
+                end: 2100,
+                strand: Strand::Plus,
+                source_node: 3,
+                sink_node: 4,
+                exons,
+                edges,
+                locus_bg_per_sample: vec![0.05],
+                ..Default::default()
+            }
+        };
+
+        // Tiny unspliced intronic pre-mRNA island [400..650) deep inside intron (200, 1000)!
+        let intronic_island = || SpliceGraph {
+            chrom_id: 0,
+            start: 400,
+            end: 650,
+            strand: Strand::Plus,
+            source_node: 1,
+            sink_node: 2,
+            exons: vec![make_exon(0, 400, 650, vec![2.0], 0.2, 0.2)],
+            edges: vec![
+                make_edge(0, 1, 0, EdgeKind::SourceToExon, vec![2.0]),
+                make_edge(1, 0, 2, EdgeKind::ExonToSink, vec![2.0]),
+            ],
+            locus_bg_per_sample: vec![0.05],
+            ..Default::default()
+        };
+
+        // Overlapping neighbor spliced locus sharing exon [2000..2100) only (0 shared introns).
+        let neighbor_graph = || {
+            let exons = vec![
+                make_exon(0, 2000, 2100, vec![10.0], 0.8, 0.1),
+                make_exon(1, 2500, 2600, vec![10.0], 0.1, 0.8),
+            ];
+            let edges = vec![
+                make_edge(0, 2, 0, EdgeKind::SourceToExon, vec![10.0]),
+                make_edge(1, 0, 1, EdgeKind::Splice, vec![10.0]),
+                make_edge(2, 1, 3, EdgeKind::ExonToSink, vec![10.0]),
+            ];
+            SpliceGraph {
+                chrom_id: 0,
+                start: 2000,
+                end: 2600,
+                strand: Strand::Plus,
+                source_node: 2,
+                sink_node: 3,
+                exons,
+                edges,
+                locus_bg_per_sample: vec![0.05],
+                ..Default::default()
+            }
+        };
+
+        let tg = TileGroup {
+            chrom_id: 0,
+            start: 0,
+            end: 3000,
+            tile_indices: vec![0],
+            long_read_samples: vec![LongReadTileSketch {
+                chains: vec![LongReadChain {
+                    start: 100,
+                    end: 2100,
+                    strand: Strand::Plus,
+                    introns: smallvec![(200, 1000), (1100, 2000)],
+                    support: 10.0,
+                    polya_support: 0.0,
+                    five_prime_complete: 1.0,
+                    is_internal_priming_suspect: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // 1) Direct single-graph call on intronic island must inject 0 chains and 0 exons!
+        let mut island_only = intronic_island();
+        fuse_long_reads_into_graph(&mut island_only, &tg, &calib, None, 0);
+        assert!(
+            island_only.long_read_chains.is_empty(),
+            "intronic island must receive 0 long-read chains"
+        );
+        assert_eq!(island_only.exons.len(), 1);
+        assert_eq!(island_only.edges.len(), 2);
+
+        // 2) Cohort multi-graph fusion must assign the chain EXCLUSIVELY to `main_graph` (0 clones!).
+        let mut graphs = vec![intronic_island(), main_graph(), neighbor_graph()];
+        fuse_long_reads_into_graphs(&mut graphs, &tg, &calib, None, 0);
+
+        assert!(graphs[0].long_read_chains.is_empty());
+        assert_eq!(graphs[0].exons.len(), 1);
+        assert_eq!(graphs[1].long_read_chains.len(), 1);
+        assert_eq!(graphs[1].phased_subpaths.len(), 1);
+        assert!(
+            graphs[2].long_read_chains.is_empty(),
+            "neighbor graph with 0 shared introns must not receive a duplicate clone"
+        );
+        let total_chains: usize = graphs.iter().map(|g| g.long_read_chains.len()).sum();
+        assert_eq!(total_chains, 1);
+    }
+
+    #[test]
+    fn hybrid_novel_intron_threshold_blocks_low_support_artifacts_and_admits_3read_canonical() {
+        // Reference with canonical GT-AG for exon [400..500) and non-canonical AA-TT for exon [600..660).
+        let mut seq = vec![b'C'; 1500];
+        seq[200..202].copy_from_slice(b"GT");
+        seq[398..400].copy_from_slice(b"AG");
+        seq[500..502].copy_from_slice(b"GT");
+        seq[798..800].copy_from_slice(b"AG");
+        seq[600..602].copy_from_slice(b"AA");
+        seq[658..660].copy_from_slice(b"TT");
+        let (_dir, fa) = make_fasta_store(&seq);
+
+        let make_sr_graph = || {
+            let exons = vec![
+                make_exon(0, 100, 200, vec![20.0], 0.9, 0.1),
+                make_exon(1, 800, 900, vec![20.0], 0.1, 0.9),
+            ];
+            let edges = vec![
+                make_edge(0, 2, 0, EdgeKind::SourceToExon, vec![20.0]),
+                make_edge(1, 0, 1, EdgeKind::Splice, vec![20.0]),
+                make_edge(2, 1, 3, EdgeKind::ExonToSink, vec![20.0]),
+            ];
+            SpliceGraph {
+                chrom_id: 0,
+                start: 100,
+                end: 900,
+                strand: Strand::Plus,
+                source_node: 2,
+                sink_node: 3,
+                exons,
+                edges,
+                locus_bg_per_sample: vec![0.05],
+                ..Default::default()
+            }
+        };
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration::default());
+        calib.long_reads.push(LongReadCalibration::default());
+
+        let run_with_chain = |introns: SmallVec<[(u32, u32); 6]>, supp: f32| -> SpliceGraph {
+            let mut g = make_sr_graph();
+            let tg = TileGroup {
+                chrom_id: 0,
+                start: 0,
+                end: 1500,
+                tile_indices: vec![0],
+                long_read_samples: vec![LongReadTileSketch {
+                    chains: vec![LongReadChain {
+                        start: 100,
+                        end: 900,
+                        strand: Strand::Plus,
+                        introns,
+                        support: supp,
+                        polya_support: 0.0,
+                        five_prime_complete: 1.0,
+                        is_internal_priming_suspect: false,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            fuse_long_reads_into_graph(&mut g, &tg, &calib, Some(&fa), 0);
+            g
+        };
+
+        // 1-read and 2-read canonical novel introns must NOT fragment or inject into short-read graph!
+        let g1 = run_with_chain(smallvec![(200, 400), (500, 800)], 1.0);
+        assert_eq!(g1.exons.len(), 2, "1-read novel intron must NOT be injected");
+        let g2 = run_with_chain(smallvec![(200, 400), (500, 800)], 2.0);
+        assert_eq!(g2.exons.len(), 2, "2-read novel intron must NOT be injected");
+
+        // >= 3-read canonical GT-AG novel intron IS admitted!
+        let g3 = run_with_chain(smallvec![(200, 400), (500, 800)], 3.0);
+        assert_eq!(g3.exons.len(), 3, "3-read canonical novel intron must be admitted");
+        assert!(g3
+            .phased_subpaths
+            .iter()
+            .any(|ps| ps.is_long_read && ps.edge_seq.len() == 2));
+
+        // 5-read non-canonical novel intron is REJECTED (< 8.0), while 8-read non-canonical IS admitted!
+        let g_nc5 = run_with_chain(smallvec![(200, 600), (660, 800)], 5.0);
+        assert_eq!(
+            g_nc5.exons.len(),
+            2,
+            "5-read non-canonical novel intron must be rejected (< 8.0)"
+        );
+        let g_nc8 = run_with_chain(smallvec![(200, 600), (660, 800)], 8.0);
+        assert_eq!(
+            g_nc8.exons.len(),
+            3,
+            "8-read non-canonical novel intron must be admitted (>= 8.0)"
+        );
     }
 }

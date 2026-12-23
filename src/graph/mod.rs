@@ -13,7 +13,9 @@ pub use filters::{
     filter_retained_introns, nb_loglik_core, rle_mean, rle_mean_and_cv,
     splice_dinucleotide_logodds, FilteredJunction, RetainedIntronCandidate,
 };
-pub use hybrid::{build_long_read_splice_graphs, fuse_long_reads_into_graph};
+pub use hybrid::{
+    build_long_read_splice_graphs, fuse_long_reads_into_graph, fuse_long_reads_into_graphs,
+};
 
 #[cfg(test)]
 mod tests {
