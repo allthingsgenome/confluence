@@ -11,6 +11,133 @@ const NASC_BIN_BP: u32 = 10;
 const ROLLING_WIN_LEN: usize = 2048;
 const MAX_PEAK_SAMPLES: usize = 200;
 const MAX_BG_SAMPLE_BINS_PER_STRAND: usize = 250_000;
+const INITIAL_BG_STRIDE_SHIFT: u32 = 4; // 1-in-16 spatial stride
+const MAX_BG_STRIDE_SHIFT: u32 = 20;
+
+/// Bounded-memory, spatially uniform, 100% deterministic background 10-bp bin sampler.
+///
+/// Instead of truncating downstream chromosomes when `cap_per_strand` is reached, doubles
+/// the spatial stride (`16 -> 32 -> 64 -> ...`) and retains only bins satisfying
+/// `(bin_idx & ((1 << stride_shift) - 1)) == 0` across BOTH strands, guaranteeing uniform
+/// genome-wide representation across all chromosomes and exact effective stride accounting.
+#[derive(Clone, Debug)]
+struct StrideBgPair {
+    fwd: HashMap<u64, f32>,
+    rev: HashMap<u64, f32>,
+    stride_shift: u32,
+    cap_per_strand: usize,
+}
+
+impl StrideBgPair {
+    fn new(cap_per_strand: usize) -> Self {
+        Self {
+            fwd: HashMap::new(),
+            rev: HashMap::new(),
+            stride_shift: INITIAL_BG_STRIDE_SHIFT,
+            cap_per_strand: cap_per_strand.max(1),
+        }
+    }
+
+    #[inline]
+    fn stride(&self) -> u64 {
+        1u64 << self.stride_shift
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.fwd.is_empty() && self.rev.is_empty()
+    }
+
+    #[inline]
+    fn observe_bin(&mut self, is_fwd: bool, chrom_id: usize, b: u32, add_val: f32) {
+        if add_val <= 0.0 || !add_val.is_finite() {
+            return;
+        }
+        let mut mask = (1u32 << self.stride_shift) - 1;
+        if (b & mask) != 0 {
+            return;
+        }
+        let key = pack_bin_key(chrom_id, b);
+        {
+            let map = if is_fwd { &mut self.fwd } else { &mut self.rev };
+            if let Some(slot) = map.get_mut(&key) {
+                *slot += add_val;
+                return;
+            }
+            if map.len() < self.cap_per_strand {
+                map.insert(key, add_val);
+                return;
+            }
+        }
+        // Capacity reached: double deterministic power-of-2 stride across both strands
+        while self.stride_shift < MAX_BG_STRIDE_SHIFT {
+            self.stride_shift += 1;
+            mask = (1u32 << self.stride_shift) - 1;
+            self.fwd.retain(|&k, _| (unpack_bin_key(k).1 & mask) == 0);
+            self.rev.retain(|&k, _| (unpack_bin_key(k).1 & mask) == 0);
+            let len_now = if is_fwd {
+                self.fwd.len()
+            } else {
+                self.rev.len()
+            };
+            if len_now < self.cap_per_strand {
+                break;
+            }
+        }
+        if (b & mask) == 0 {
+            let map = if is_fwd { &mut self.fwd } else { &mut self.rev };
+            if map.len() < self.cap_per_strand || map.contains_key(&key) {
+                *map.entry(key).or_insert(0.0) += add_val;
+            }
+        }
+    }
+
+    fn observe_span(&mut self, is_fwd: bool, chrom_id: usize, start: u32, end: u32, weight: f32) {
+        if end <= start || weight <= 0.0 || !weight.is_finite() {
+            return;
+        }
+        let b0 = start / NASC_BIN_BP;
+        let b1 = (end - 1) / NASC_BIN_BP;
+        let stride0 = 1u32 << self.stride_shift;
+        let rem = b0 & (stride0 - 1);
+        let mut b = if rem == 0 {
+            b0
+        } else {
+            match b0.checked_add(stride0 - rem) {
+                Some(v) => v,
+                None => return,
+            }
+        };
+        while b <= b1 {
+            let ws = b * NASC_BIN_BP;
+            let we = ws.saturating_add(NASC_BIN_BP);
+            let ov = end.min(we).saturating_sub(start.max(ws));
+            if ov > 0 {
+                let add_val = (ov as f32) * weight / (NASC_BIN_BP as f32);
+                self.observe_bin(is_fwd, chrom_id, b, add_val);
+            }
+            let step = 1u32 << self.stride_shift;
+            let next_rem = b & (step - 1);
+            let delta = if next_rem == 0 { step } else { step - next_rem };
+            match b.checked_add(delta) {
+                Some(nb) => b = nb,
+                None => break,
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn into_oriented(self, flip: bool) -> (Vec<(u64, f32)>, Vec<(u64, f32)>, u64) {
+        let stride = self.stride();
+        let fwd_vec: Vec<(u64, f32)> = self.fwd.into_iter().collect();
+        let rev_vec: Vec<(u64, f32)> = self.rev.into_iter().collect();
+        if flip {
+            (rev_vec, fwd_vec, stride)
+        } else {
+            (fwd_vec, rev_vec, stride)
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct Peak1bpStats {
@@ -171,15 +298,25 @@ pub struct NascentCalibAccumulator {
     sample_name: String,
     is_paired_track: bool,
     total_signal: f64,
+    point_total_signal: f64,
     // Optional merged RNA target intervals per chrom_id for bounded-memory Pass-1 calibration
     rna_targets: Option<Vec<Vec<(u32, u32)>>>,
+    // Body 10-bp bin means:
     // For BAM/CRAM: fwd = R1Fwd | R2Rev, rev = R1Rev | R2Fwd
     // For PairedTrack: fwd = Plus, rev = Minus
     fwd_10bp: HashMap<u64, f32>,
     rev_10bp: HashMap<u64, f32>,
-    // Uniform 1-in-16 strided background bin maps across all genomic tiles (independent of rna_targets)
-    bg_fwd_10bp: HashMap<u64, f32>,
-    bg_rev_10bp: HashMap<u64, f32>,
+    // 1-nt endpoint 10-bp bin means (endpoint sum / 10, matching Pass-2 NascentTileSketch::resolved_signal_10bp):
+    // fwd_5p = read.start on fwd; fwd_3p = read.end - 1 on fwd
+    // rev_5p = read.end - 1 on rev; rev_3p = read.start on rev
+    fwd_5p_10bp: HashMap<u64, f32>,
+    rev_5p_10bp: HashMap<u64, f32>,
+    fwd_3p_10bp: HashMap<u64, f32>,
+    rev_3p_10bp: HashMap<u64, f32>,
+    // Uniform adaptive-stride background bin samplers across all genomic tiles (independent of rna_targets)
+    bg_body: StrideBgPair,
+    bg_5p: StrideBgPair,
+    bg_3p: StrideBgPair,
     // Track interval-width statistics (PairedTrack)
     width1_signal: f64,
     multi_bp_signal: f64,
@@ -197,11 +334,17 @@ impl NascentCalibAccumulator {
             sample_name: sample_name.into(),
             is_paired_track,
             total_signal: 0.0,
+            point_total_signal: 0.0,
             rna_targets: None,
             fwd_10bp: HashMap::new(),
             rev_10bp: HashMap::new(),
-            bg_fwd_10bp: HashMap::new(),
-            bg_rev_10bp: HashMap::new(),
+            fwd_5p_10bp: HashMap::new(),
+            rev_5p_10bp: HashMap::new(),
+            fwd_3p_10bp: HashMap::new(),
+            rev_3p_10bp: HashMap::new(),
+            bg_body: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
+            bg_5p: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
+            bg_3p: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
             width1_signal: 0.0,
             multi_bp_signal: 0.0,
             rolling_fwd: Rolling1bpWindow::new(),
@@ -215,8 +358,8 @@ impl NascentCalibAccumulator {
     /// Construct a bounded-memory nascent accumulator guided by RNA calibration loci.
     ///
     /// Retains full 10-bp resolution inside `rna_summaries` target loci (`+-500 bp`),
-    /// plus a bounded `1-in-16` background sample (`<= 250,000` bins/strand) for
-    /// `active_uq_norm` and `noise_floor` estimation.
+    /// plus a bounded adaptive-stride background sample (`<= 250,000` bins/strand) for
+    /// `active_uq_norm` and `noise_floor` estimation without truncating downstream chromosomes.
     pub fn new_with_rna_targets(
         sample_name: impl Into<String>,
         is_paired_track: bool,
@@ -226,11 +369,17 @@ impl NascentCalibAccumulator {
             sample_name: sample_name.into(),
             is_paired_track,
             total_signal: 0.0,
+            point_total_signal: 0.0,
             rna_targets: build_merged_rna_targets(rna_summaries),
             fwd_10bp: HashMap::new(),
             rev_10bp: HashMap::new(),
-            bg_fwd_10bp: HashMap::new(),
-            bg_rev_10bp: HashMap::new(),
+            fwd_5p_10bp: HashMap::new(),
+            rev_5p_10bp: HashMap::new(),
+            fwd_3p_10bp: HashMap::new(),
+            rev_3p_10bp: HashMap::new(),
+            bg_body: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
+            bg_5p: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
+            bg_3p: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
             width1_signal: 0.0,
             multi_bp_signal: 0.0,
             rolling_fwd: Rolling1bpWindow::new(),
@@ -239,6 +388,14 @@ impl NascentCalibAccumulator {
             stats_3p: Peak1bpStats::default(),
             stats_body: Peak1bpStats::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_bg_cap_for_test(mut self, cap_per_strand: usize) -> Self {
+        self.bg_body = StrideBgPair::new(cap_per_strand);
+        self.bg_5p = StrideBgPair::new(cap_per_strand);
+        self.bg_3p = StrideBgPair::new(cap_per_strand);
+        self
     }
 
     #[inline]
@@ -250,31 +407,13 @@ impl NascentCalibAccumulator {
         end: u32,
         weight: f32,
     ) {
-        let (map, bg_map) = if is_fwd {
-            (&mut self.fwd_10bp, &mut self.bg_fwd_10bp)
-        } else {
-            (&mut self.rev_10bp, &mut self.bg_rev_10bp)
-        };
         let b0 = start / NASC_BIN_BP;
         let b1 = (end - 1) / NASC_BIN_BP;
 
         if let Some(targets_by_chrom) = &self.rna_targets {
-            // Uniform 1-in-16 strided background sample across ALL tiles (independent of rna_targets)
-            let first_bg = (b0 + 15) & !15;
-            for b in (first_bg..=b1).step_by(16) {
-                let key = pack_bin_key(chrom_id, b);
-                if bg_map.len() < MAX_BG_SAMPLE_BINS_PER_STRAND || bg_map.contains_key(&key) {
-                    let ws = b * NASC_BIN_BP;
-                    let we = ws + NASC_BIN_BP;
-                    let ov = end.min(we).saturating_sub(start.max(ws));
-                    if ov > 0 {
-                        *bg_map.entry(key).or_insert(0.0) +=
-                            (ov as f32) * weight / (NASC_BIN_BP as f32);
-                    }
-                } else {
-                    break;
-                }
-            }
+            // Spatially uniform adaptive-stride background sample across ALL chromosomes
+            self.bg_body
+                .observe_span(is_fwd, chrom_id, start, end, weight);
 
             let overlaps_target = targets_by_chrom
                 .get(chrom_id)
@@ -282,13 +421,16 @@ impl NascentCalibAccumulator {
                 .unwrap_or(false);
 
             if overlaps_target {
+                let map = if is_fwd {
+                    &mut self.fwd_10bp
+                } else {
+                    &mut self.rev_10bp
+                };
                 let intervals = &targets_by_chrom[chrom_id];
                 for b in b0..=b1 {
                     let ws = b * NASC_BIN_BP;
-                    let we = ws + NASC_BIN_BP;
-                    let keep = span_overlaps_targets(intervals, ws, we)
-                        || ((b & 15) == 0 && map.len() < MAX_BG_SAMPLE_BINS_PER_STRAND);
-                    if keep {
+                    let we = ws.saturating_add(NASC_BIN_BP);
+                    if span_overlaps_targets(intervals, ws, we) {
                         let ov = end.min(we).saturating_sub(start.max(ws));
                         if ov > 0 {
                             let key = pack_bin_key(chrom_id, b);
@@ -297,26 +439,16 @@ impl NascentCalibAccumulator {
                         }
                     }
                 }
-            } else if map.len() < MAX_BG_SAMPLE_BINS_PER_STRAND {
-                let first = (b0 + 15) & !15;
-                for b in (first..=b1).step_by(16) {
-                    if map.len() >= MAX_BG_SAMPLE_BINS_PER_STRAND {
-                        break;
-                    }
-                    let ws = b * NASC_BIN_BP;
-                    let we = ws + NASC_BIN_BP;
-                    let ov = end.min(we).saturating_sub(start.max(ws));
-                    if ov > 0 {
-                        let key = pack_bin_key(chrom_id, b);
-                        *map.entry(key).or_insert(0.0) +=
-                            (ov as f32) * weight / (NASC_BIN_BP as f32);
-                    }
-                }
             }
         } else {
+            let map = if is_fwd {
+                &mut self.fwd_10bp
+            } else {
+                &mut self.rev_10bp
+            };
             for b in b0..=b1 {
                 let ws = b * NASC_BIN_BP;
-                let we = ws + NASC_BIN_BP;
+                let we = ws.saturating_add(NASC_BIN_BP);
                 let ov = end.min(we).saturating_sub(start.max(ws));
                 if ov > 0 {
                     let key = pack_bin_key(chrom_id, b);
@@ -326,9 +458,57 @@ impl NascentCalibAccumulator {
         }
     }
 
+    #[inline]
+    fn observe_point_10bp(
+        &mut self,
+        is_5p: bool,
+        is_fwd: bool,
+        chrom_id: usize,
+        pos: u32,
+        weight: f32,
+    ) {
+        let b = pos / NASC_BIN_BP;
+        let add_val = weight / (NASC_BIN_BP as f32);
+
+        if let Some(targets_by_chrom) = &self.rna_targets {
+            if is_5p {
+                self.bg_5p.observe_bin(is_fwd, chrom_id, b, add_val);
+            } else {
+                self.bg_3p.observe_bin(is_fwd, chrom_id, b, add_val);
+            }
+
+            let ws = b * NASC_BIN_BP;
+            let we = ws.saturating_add(NASC_BIN_BP);
+            let overlaps_target = targets_by_chrom
+                .get(chrom_id)
+                .map(|intervals| span_overlaps_targets(intervals, ws, we))
+                .unwrap_or(false);
+            if overlaps_target {
+                let map = match (is_5p, is_fwd) {
+                    (true, true) => &mut self.fwd_5p_10bp,
+                    (true, false) => &mut self.rev_5p_10bp,
+                    (false, true) => &mut self.fwd_3p_10bp,
+                    (false, false) => &mut self.rev_3p_10bp,
+                };
+                *map.entry(pack_bin_key(chrom_id, b)).or_insert(0.0) += add_val;
+            }
+        } else {
+            let map = match (is_5p, is_fwd) {
+                (true, true) => &mut self.fwd_5p_10bp,
+                (true, false) => &mut self.rev_5p_10bp,
+                (false, true) => &mut self.fwd_3p_10bp,
+                (false, false) => &mut self.rev_3p_10bp,
+            };
+            *map.entry(pack_bin_key(chrom_id, b)).or_insert(0.0) += add_val;
+        }
+    }
+
     /// Observe one primary alignment from a nascent BAM/CRAM.
     pub fn observe_read(&mut self, read: &AlignedRead) {
         let w = read.weight();
+        if w <= 0.0 || !w.is_finite() || read.end <= read.start {
+            return;
+        }
         let is_fwd = matches!(read.raw_orient, RawOrient::R1Fwd | RawOrient::R2Rev);
 
         for &(bs, be) in &read.blocks {
@@ -339,11 +519,23 @@ impl NascentCalibAccumulator {
             self.observe_span_10bp(is_fwd, read.chrom_id, bs, be, w);
         }
 
+        // Track 1-nt 5'-end and 3'-end 10-bp bin means matching NascentTileBuilder::ingest_nascent_bam_read
+        // and NascentTileSketch::resolved_signal_10bp (endpoint sum / 10).
+        let right_base = read.end - 1;
+        let (pt_5p, pt_3p) = if is_fwd {
+            (read.start, right_base)
+        } else {
+            (right_base, read.start)
+        };
+        self.point_total_signal += w as f64;
+        self.observe_point_10bp(true, is_fwd, read.chrom_id, pt_5p, w);
+        self.observe_point_10bp(false, is_fwd, read.chrom_id, pt_3p, w);
+
         // Update 1-bp rolling window for peak kurtosis & lag-1 autocorrelation
-        if self.stats_body.count < MAX_PEAK_SAMPLES && read.end > read.start {
+        if self.stats_body.count < MAX_PEAK_SAMPLES {
             let (read_5p, read_3p) = match read.raw_orient {
-                RawOrient::R1Fwd | RawOrient::R2Fwd => (read.start, read.end - 1),
-                RawOrient::R1Rev | RawOrient::R2Rev => (read.end - 1, read.start),
+                RawOrient::R1Fwd | RawOrient::R2Fwd => (read.start, right_base),
+                RawOrient::R1Rev | RawOrient::R2Rev => (right_base, read.start),
             };
             let rolling = if is_fwd {
                 &mut self.rolling_fwd
@@ -490,23 +682,49 @@ impl NascentCalibAccumulator {
             }
         };
 
-        let (plus_10bp_sorted, minus_10bp_sorted) = match polarity {
-            NascentPolarity::Sense | NascentPolarity::PairedTrack => (fwd_sorted, rev_sorted),
-            NascentPolarity::AntisenseR1 => (rev_sorted, fwd_sorted),
+        // Select the exact Pass-2-consistent 10-bp bin representation (B1 fix):
+        // - BAM/CRAM + SingleNt3Prime:
+        //     Sense       => plus = fwd_3p/10, minus = rev_3p/10
+        //     AntisenseR1 => plus = rev_5p/10, minus = fwd_5p/10
+        // - FragmentBody or PairedTrack:
+        //     Sense/PairedTrack => plus = fwd_body, minus = rev_body
+        //     AntisenseR1       => plus = rev_body, minus = fwd_body
+        let use_single_nt_bam =
+            !self.is_paired_track && resolution == NascentResolution::SingleNt3Prime;
+        let flip_polarity = polarity == NascentPolarity::AntisenseR1;
+
+        let (plus_10bp_sorted, minus_10bp_sorted, selected_bg) = if use_single_nt_bam {
+            let (raw_plus, raw_minus, bg_pair) = if flip_polarity {
+                (
+                    std::mem::take(&mut self.rev_5p_10bp),
+                    std::mem::take(&mut self.fwd_5p_10bp),
+                    self.bg_5p,
+                )
+            } else {
+                (
+                    std::mem::take(&mut self.fwd_3p_10bp),
+                    std::mem::take(&mut self.rev_3p_10bp),
+                    self.bg_3p,
+                )
+            };
+            let mut p_sorted: Vec<(u64, f32)> = raw_plus.into_iter().collect();
+            p_sorted.sort_unstable_by_key(|&(k, _)| k);
+            let mut m_sorted: Vec<(u64, f32)> = raw_minus.into_iter().collect();
+            m_sorted.sort_unstable_by_key(|&(k, _)| k);
+            (p_sorted, m_sorted, bg_pair)
+        } else {
+            let (p_sorted, m_sorted) = if flip_polarity {
+                (rev_sorted, fwd_sorted)
+            } else {
+                (fwd_sorted, rev_sorted)
+            };
+            (p_sorted, m_sorted, self.bg_body)
         };
 
-        let (noise_floor, active_uq_norm) = if self.rna_targets.is_some()
-            && (!self.bg_fwd_10bp.is_empty() || !self.bg_rev_10bp.is_empty())
+        let (noise_floor, active_uq_norm) = if self.rna_targets.is_some() && !selected_bg.is_empty()
         {
-            let bg_fwd: Vec<(u64, f32)> =
-                std::mem::take(&mut self.bg_fwd_10bp).into_iter().collect();
-            let bg_rev: Vec<(u64, f32)> =
-                std::mem::take(&mut self.bg_rev_10bp).into_iter().collect();
-            let (bg_plus, bg_minus) = match polarity {
-                NascentPolarity::Sense | NascentPolarity::PairedTrack => (bg_fwd, bg_rev),
-                NascentPolarity::AntisenseR1 => (bg_rev, bg_fwd),
-            };
-            compute_nascent_depth_stats_with_stride(&bg_plus, &bg_minus, chrom_registry, 16)
+            let (bg_plus, bg_minus, eff_stride) = selected_bg.into_oriented(flip_polarity);
+            compute_nascent_depth_stats_with_stride(&bg_plus, &bg_minus, chrom_registry, eff_stride)
         } else {
             compute_nascent_depth_stats_with_stride(
                 &plus_10bp_sorted,
@@ -516,13 +734,19 @@ impl NascentCalibAccumulator {
             )
         };
 
+        let resolved_total_signal = if use_single_nt_bam && self.point_total_signal > 0.0 {
+            self.point_total_signal
+        } else {
+            self.total_signal
+        };
+
         let calibration = NascentCalibration {
             sample_name: self.sample_name,
             polarity,
             resolution,
             noise_floor,
             active_uq_norm,
-            total_signal: self.total_signal,
+            total_signal: resolved_total_signal,
         };
 
         NascentCalibSummary {
@@ -980,5 +1204,200 @@ mod tests {
 
         let summary = acc.finalize(&[], &reg);
         assert_eq!(summary.calibration.polarity, NascentPolarity::AntisenseR1);
+    }
+
+    #[test]
+    fn b1_pass1_vs_pass2_single_nt_proseq_bam_unit_parity_and_beta_nasc() {
+        use crate::calibrate::{finalize_cohort_calibration, RnaCalibAccumulator};
+        use crate::graph::filters::bins_10bp_mean;
+        use crate::sketch::NascentTileBuilder;
+
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 300_000);
+
+        // Build 6 multi-exon RNA loci on + strand with known intronic RNA cov = 4.0
+        // and PRO-seq (AntisenseR1, SingleNt3Prime) 50-bp BAM reads whose 1-nt active site
+        // (read.end - 1 on R1Rev) produces Pass-2 resolved_signal_10bp = 0.2 per 10-bp bin
+        // (whereas naive body coverage would be 50x higher = 10.0 per 10-bp bin!).
+        let mut rna_acc = RnaCalibAccumulator::new("rna0");
+        let mut nasc_acc = NascentCalibAccumulator::new("proseq_bam", false);
+        let mut tile_builder = NascentTileBuilder::new(0);
+
+        for g in 0..6u32 {
+            let base = 10_000 + g * 20_000;
+            let exon_copies = 20 + (g as usize) * 8;
+            let intron_copies = 4 + (g as usize) * 2;
+
+            // Spliced junction reads + flanking exons
+            for _ in 0..exon_copies {
+                rna_acc.observe_read(&AlignedRead {
+                    chrom_id: chr1,
+                    start: base + 170,
+                    end: base + 1230,
+                    blocks: smallvec![(base + 170, base + 200), (base + 1200, base + 1230)],
+                    introns: smallvec![(base + 200, base + 1200)],
+                    left_overhangs: smallvec![30],
+                    right_overhangs: smallvec![30],
+                    raw_orient: RawOrient::R1Rev,
+                    xs_strand: Some(Strand::Plus),
+                    ..Default::default()
+                });
+                rna_acc.observe_read(&make_read(chr1, base, base + 200, RawOrient::R1Rev));
+                rna_acc.observe_read(&make_read(chr1, base + 1200, base + 1400, RawOrient::R1Rev));
+            }
+            for _ in 0..intron_copies {
+                rna_acc.observe_read(&make_read(chr1, base + 250, base + 1150, RawOrient::R1Rev));
+            }
+
+            // Sharp 1-nt PRO-seq pause peak (AntisenseR1: R1Rev maps to + strand; active site = read.end - 1)
+            // Varying read lengths 30..65 bp all ending at exact base+45 creates huge 5p kurtosis & low autocorr
+            let pause_copies = 60 + g * 15;
+            for i in 0..pause_copies {
+                let rlen = 30 + (i % 35);
+                let r = make_read(chr1, base + 45 - rlen, base + 45, RawOrient::R1Rev);
+                nasc_acc.observe_read(&r);
+                tile_builder.ingest_nascent_bam_read(&r);
+            }
+            // Intron body reads: 2 reads per 10-bp bin, each 50 bp long ->
+            //   Pass-2 SingleNt3Prime 10-bp bin mean = 2 / 10 = 0.2
+            //   Old Pass-1 FragmentBody 10-bp bin mean = 2 * 50 / 10 = 10.0 (50x mismatch!)
+            let copies_per_bin = (2 + g) as usize;
+            for p in (base + 250..base + 1150).step_by(10) {
+                for j in 0..copies_per_bin {
+                    let rlen = 50 + ((j as u32) % 7);
+                    let r = make_read(chr1, p + 6 - rlen, p + 6, RawOrient::R1Rev);
+                    nasc_acc.observe_read(&r);
+                    tile_builder.ingest_nascent_bam_read(&r);
+                }
+            }
+        }
+
+        let mut rna_sums = vec![rna_acc.finalize(&reg)];
+        let nasc_sum = nasc_acc.finalize(&rna_sums, &reg);
+
+        assert_eq!(nasc_sum.calibration.polarity, NascentPolarity::AntisenseR1);
+        assert_eq!(
+            nasc_sum.calibration.resolution,
+            NascentResolution::SingleNt3Prime
+        );
+
+        let (tiles, _) = tile_builder.finish();
+        assert_eq!(tiles.len(), 1);
+        let tile = &tiles[0].2;
+        let pass2_plus_10bp = tile.resolved_signal_10bp(
+            Strand::Plus,
+            nasc_sum.calibration.polarity,
+            nasc_sum.calibration.resolution,
+        );
+
+        // Verify exact Pass-1 vs Pass-2 10-bp unit parity across every gene intron!
+        for g in 0..6u32 {
+            let base = 10_000 + g * 20_000;
+            let p1 = nasc_sum.query_sense_signal(chr1, base + 250, base + 1150, Strand::Plus);
+            let p2 = bins_10bp_mean(&pass2_plus_10bp, base + 250, base + 1150);
+            assert!(
+                (p1 - p2).abs() < 1e-4,
+                "Pass-1 ({p1}) and Pass-2 ({p2}) SingleNt3Prime 10-bp signal must match within 1e-4 (gene {g})"
+            );
+            let expected = (2 + g) as f32 / 10.0;
+            assert!(
+                (p1 - expected).abs() < 1e-3,
+                "expected SingleNt3Prime signal {expected}, got {p1}"
+            );
+        }
+
+        // Verify beta_nasc computed by affinity.rs matches exact Pass-2 r_int / n_int ratio (~20.0, not ~0.4!)
+        let mut nasc_sums = vec![nasc_sum];
+        let cohort = finalize_cohort_calibration(&mut rna_sums, &mut nasc_sums, &reg);
+        assert!(cohort.affinity.is_matched(0, 0));
+        let beta = cohort.affinity.beta_nasc[0][0];
+        // r_int = 4 + 2g, n_int = (2 + g) / 10 => r_int / n_int = 20.0 identically for all 6 genes!
+        assert!(
+            (beta - 20.0).abs() < 0.5,
+            "expected Pass-2-scale beta_nasc ~20.0 (not 50x-deflated 0.4), got {beta}"
+        );
+    }
+
+    #[test]
+    fn b1_adaptive_stride_bg_preserves_downstream_chromosomes_deterministically() {
+        use crate::calibrate::RnaCalibAccumulator;
+
+        let mut reg = ChromRegistry::new();
+        let c0 = reg.get_or_insert("chr1", 500_000);
+        let c1 = reg.get_or_insert("chr2", 500_000);
+        let c2 = reg.get_or_insert("chr3", 500_000);
+        let c3 = reg.get_or_insert("chr4", 500_000);
+
+        // One small RNA target locus on chr1 so new_with_rna_targets activates bounded bg sampling
+        let mut rna_acc = RnaCalibAccumulator::new("rna");
+        for _ in 0..5 {
+            rna_acc.observe_read(&AlignedRead {
+                chrom_id: c0,
+                start: 1_000,
+                end: 2_000,
+                blocks: smallvec![(1_000, 1_200), (1_800, 2_000)],
+                introns: smallvec![(1_200, 1_800)],
+                left_overhangs: smallvec![20],
+                right_overhangs: smallvec![20],
+                raw_orient: RawOrient::R1Rev,
+                xs_strand: Some(Strand::Plus),
+                ..Default::default()
+            });
+        }
+        let rna_sums = vec![rna_acc.finalize(&reg)];
+
+        // Use a small bg cap (64 bins/strand) and stream 4 chromosomes:
+        // chr1 has low signal (1.0), chr2..chr4 have high signal (10.0).
+        // Old `else { break; }` would fill 64 bins on chr1 and completely drop chr2..chr4!
+        let run_once = || {
+            let mut acc = NascentCalibAccumulator::new_with_rna_targets("bw", true, &rna_sums)
+                .with_bg_cap_for_test(64);
+            for (ci, &(cid, val)) in [(c0, 1.0f32), (c1, 10.0), (c2, 10.0), (c3, 10.0)]
+                .iter()
+                .enumerate()
+            {
+                let _ = ci;
+                for pos in (0..400_000u32).step_by(160) {
+                    acc.observe_track_interval(&TrackInterval {
+                        chrom_id: cid,
+                        strand: Strand::Plus,
+                        start: pos,
+                        end: pos + 10,
+                        value: val,
+                    });
+                }
+            }
+            // Inspect bg_body chrom coverage before finalize
+            let mut chroms_seen = std::collections::BTreeSet::new();
+            for &k in acc.bg_body.fwd.keys() {
+                chroms_seen.insert(unpack_bin_key(k).0);
+            }
+            let stride = acc.bg_body.stride();
+            let sum = acc.finalize(&rna_sums, &reg);
+            (chroms_seen, stride, sum.calibration)
+        };
+
+        let (chroms_a, stride_a, cal_a) = run_once();
+        let (chroms_b, stride_b, cal_b) = run_once();
+
+        assert_eq!(chroms_a, chroms_b);
+        assert_eq!(stride_a, stride_b);
+        assert_eq!(cal_a, cal_b);
+        assert!(
+            stride_a > 16,
+            "expected adaptive stride doubling > 16, got {stride_a}"
+        );
+        for cid in [c0, c1, c2, c3] {
+            assert!(
+                chroms_a.contains(&cid),
+                "downstream chrom {cid} was dropped! seen={chroms_a:?}"
+            );
+        }
+        // Because chr2..chr4 (75% of bins) have signal 10.0, active_uq_norm must reflect 10.0, not 1.0!
+        assert!(
+            (cal_a.active_uq_norm - 10.0).abs() < 1e-3,
+            "expected active_uq_norm ~10.0 across all 4 chroms, got {}",
+            cal_a.active_uq_norm
+        );
     }
 }

@@ -2,12 +2,17 @@
 
 pub mod collapse;
 pub mod irls;
+pub mod kinetics;
 pub mod pricing;
 
 pub use collapse::{prune_and_collapse, prune_and_collapse_ws};
 pub use irls::{
     build_initial_paths, evaluate_objective, evaluate_objective_parts, evaluate_objective_parts_ws,
     solve_irls_nnls, solve_irls_nnls_ws, FlowPath, FlowProblem, IrlsWorkspace,
+};
+pub use kinetics::{
+    effective_transcript_length, normalize_cohort_half_lives, refit_post_cutoff_quantification,
+    solve_locus_kinetics,
 };
 pub use pricing::{
     compute_resid_flat_ws, compute_resid_mat, has_uncovered_splice_edges,

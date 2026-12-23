@@ -1,9 +1,11 @@
 //! Deterministic GTF2 and quantification TSV writers (<out>.gtf, <out>.nascent.gtf, <out>.quant.tsv, --write-candidates).
 
 pub mod gtf;
+pub mod kinetics;
 pub mod quant;
 
 pub use gtf::{write_candidates_gtf, write_mature_gtf, write_nascent_gtf};
+pub use kinetics::write_kinetics_tsv;
 pub use quant::{write_nascent_quant_tsv, write_quant_tsv};
 
 #[cfg(test)]

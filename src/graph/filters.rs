@@ -482,7 +482,9 @@ pub fn compute_intron_mu_pre_and_flank(
         }
 
         let mu_pre = if matched_cnt > 0 {
-            (matched_pre_sum / (matched_cnt as f32)) + rc.mu_bg
+            let nasc_pre = matched_pre_sum / (matched_cnt as f32);
+            let rna_floor = 0.5 * rc.pre_mrna_ratio * flank_mean;
+            nasc_pre.max(rna_floor) + rc.mu_bg
         } else {
             rc.pre_mrna_ratio * flank_mean + rc.mu_bg
         };
@@ -581,7 +583,9 @@ pub fn filter_retained_introns(
             }
 
             let mu_pre = if matched_cnt > 0 {
-                (matched_pre_sum / (matched_cnt as f32)) + rc.mu_bg
+                let nasc_pre = matched_pre_sum / (matched_cnt as f32);
+                let rna_floor = 0.5 * rc.pre_mrna_ratio * flank_mean;
+                nasc_pre.max(rna_floor) + rc.mu_bg
             } else {
                 rc.pre_mrna_ratio * flank_mean + rc.mu_bg
             };
@@ -590,9 +594,9 @@ pub fn filter_retained_introns(
             // Require:
             // 1) Signal well above background & locus pre-mRNA baseline (> 1.5 * mu_pre)
             // 2) Continuous uniform coverage across the intron (cv <= 0.90, and >= 8% on both ends)
-            // 3) Substantial retention fraction (>= 25% of flanking exon without nascent calibration,
-            //    or >= 15% when nascent-calibrated) so 10-25% total-RNA pre-mRNA cannot merge exons.
-            let min_frac = if matched_cnt > 0 { 0.15 } else { 0.25 };
+            // 3) Conservative retention fraction (>= 25% of flanking exon in BOTH RNA-only and Joint
+            //    modes) so 15-24% pre-mRNA with sparse nascent signal never spawns false RetainedIntron edges.
+            let min_frac = 0.25_f32;
             let min_frac_ok = flank_mean <= rc.mu_bg || c_intron >= min_frac * flank_mean;
             let ends_continuous = int_e - int_s < 50 || flank_mean <= rc.mu_bg || {
                 let l_in = rle_mean(rna_sense_cov[s], int_s, int_s + 25);
@@ -629,4 +633,81 @@ pub fn filter_retained_introns(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{NascentCalibration, SampleAffinityMatrix};
+
+    #[test]
+    fn b2_joint_mode_sparse_nascent_floors_mu_pre_and_keeps_conservative_min_frac() {
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "s0".into(),
+            mu_bg: 0.05,
+            alpha_bg: 0.25,
+            pre_mrna_ratio: 0.20,
+            ..Default::default()
+        });
+        calib.nascent.push(NascentCalibration {
+            sample_name: "n0".into(),
+            noise_floor: 0.01,
+            active_uq_norm: 1.0,
+            ..Default::default()
+        });
+        let mut aff = SampleAffinityMatrix::new(1, 1);
+        aff.matched[0][0] = true;
+        aff.beta_nasc[0][0] = 2.0;
+        calib.affinity = aff;
+
+        // Flanking exons = 200 bp at 100x each so ±200 bp flank_mean == 100.0 exactly.
+        // Intron A (300..800): 18x pre-mRNA (18% < 0.25) with ZERO nascent bins inside intron!
+        //   Old code: mu_pre = 0 + 0.05 = 0.05, min_frac = 0.15 -> false RetainedIntron!
+        //   B2 fix:   mu_pre = max(0, 0.5*0.20*100) + 0.05 = 10.05, min_frac = 0.25 -> REJECTED!
+        // Intron B (1000..1500): 14x pre-mRNA with sparse nascent 0.1 -> mu_pre = max(0.2, 10.0)+0.05 = 10.05 -> 14 < 1.5*10.05 -> REJECTED!
+        // Intron C (1700..2200): 40x true retained intron (40% >= 0.25, 40 > 1.5*10.05) -> KEPT!
+        let rna_cov = vec![
+            (100, 300, 100.0),
+            (300, 800, 18.0),
+            (800, 1000, 100.0),
+            (1000, 1500, 14.0),
+            (1500, 1700, 100.0),
+            (1700, 2200, 40.0),
+            (2200, 2400, 100.0),
+        ];
+        // Sparse nascent only in intron B at 0.1
+        let nasc_10bp = vec![(1100, 0.1), (1200, 0.1)];
+
+        let (mu_a, _) = compute_intron_mu_pre_and_flank(
+            300,
+            800,
+            &[&rna_cov],
+            &[&nasc_10bp],
+            true,
+            &[true],
+            &calib,
+        );
+        assert!(
+            (mu_a[0] - 10.05).abs() < 1e-4,
+            "expected floored mu_pre=10.05 when nascent is 0 inside intron, got {}",
+            mu_a[0]
+        );
+
+        let retained = filter_retained_introns(
+            &[(300, 800), (1000, 1500), (1700, 2200)],
+            &[&rna_cov],
+            &[&nasc_10bp],
+            true,
+            &[true],
+            &calib,
+            8,
+        );
+        assert_eq!(
+            retained.len(),
+            1,
+            "expected only genuine 40% retained intron (1700, 2200), got {retained:?}"
+        );
+        assert_eq!((retained[0].donor, retained[0].acceptor), (1700, 2200));
+    }
 }
