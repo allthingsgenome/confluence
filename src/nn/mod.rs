@@ -122,12 +122,13 @@ mod tests {
     fn embedded_path_scorer_net_loads_and_runs() {
         let cflw =
             CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES).expect("parse path_scorer_net");
-        assert!(matches!(cflw.num_tensors(), 65 | 72));
+        assert!(matches!(cflw.num_tensors(), 65 | 72 | 73));
 
         let net = load_embedded_path_scorer_net().expect("load embedded PathScorerNet");
-        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_V7);
+        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_V9);
         assert!(net.has_locus_encoder());
-        assert_eq!(net.has_se_head(), cflw.num_tensors() == 72);
+        assert_eq!(net.has_se_head(), cflw.num_tensors() >= 72);
+        assert_eq!(net.has_pair_bias(), cflw.num_tensors() == 73);
         assert!(
             net.temperature().is_finite()
                 && net.temperature() >= MIN_TEMPERATURE

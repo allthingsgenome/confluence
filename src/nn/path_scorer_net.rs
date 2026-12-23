@@ -1068,13 +1068,17 @@ mod tests {
         assert_eq!(mega_out.len(), 140);
         assert!(mega_out.iter().all(|v| v.is_finite()));
 
-        // 6. Legacy v6 embedded weights accept 29-dim global slices seamlessly
-        let v6 = crate::nn::load_embedded_path_scorer_net().unwrap();
-        let v6_out = v6
-            .predict_locus_batch(&[(&tok_a, &g_a), (&tok_b, &g_b)])
+        // 6. Embedded PathScorerNet v9 weights accept 36-dim global slices seamlessly
+        let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
+        let mut g_a_emb = [0.0_f32; PATH_GLOBAL_DIM_V9];
+        g_a_emb[..PATH_GLOBAL_DIM_V7].copy_from_slice(&g_a);
+        let mut g_b_emb = [0.0_f32; PATH_GLOBAL_DIM_V9];
+        g_b_emb[..PATH_GLOBAL_DIM_V7].copy_from_slice(&g_b);
+        let emb_out = embedded
+            .predict_locus_batch(&[(&tok_a, &g_a_emb), (&tok_b, &g_b_emb)])
             .unwrap();
-        assert_eq!(v6_out.len(), 2);
-        assert!(v6_out.iter().all(|v| v.is_finite()));
+        assert_eq!(emb_out.len(), 2);
+        assert!(emb_out.iter().all(|v| v.is_finite()));
     }
 
     fn build_synthetic_v8_cflw_bytes(temp: f32, se_temp: f32, se_seed: usize) -> Vec<u8> {
@@ -1248,15 +1252,16 @@ mod tests {
             assert!((scaled - raw / net_v7.temperature()).abs() < 1e-5);
         }
 
-        // Embedded PathScorerNet v8 now carries se_head + distinct se_temperature
+        // Embedded PathScorerNet v9 carries se_head + distinct se_temperature + 36-dim globals
         let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
         assert!(embedded.has_se_head());
         assert!((embedded.se_temperature() - embedded.temperature()).abs() > 1e-3);
-        let out_v8 = embedded
-            .predict_locus_batch_with_raw(&[(&tok_se, &g), (&tok_me, &g)])
+        let g_emb = [0.2_f32; PATH_GLOBAL_DIM_V9];
+        let out_emb = embedded
+            .predict_locus_batch_with_raw(&[(&tok_se, &g_emb), (&tok_me, &g_emb)])
             .unwrap();
-        assert!((out_v8[0].1 - out_v8[0].0 / embedded.se_temperature()).abs() < 1e-5);
-        assert!((out_v8[1].1 - out_v8[1].0 / embedded.temperature()).abs() < 1e-5);
+        assert!((out_emb[0].1 - out_emb[0].0 / embedded.se_temperature()).abs() < 1e-5);
+        assert!((out_emb[1].1 - out_emb[1].0 / embedded.temperature()).abs() < 1e-5);
     }
 
     fn build_synthetic_v9_cflw_bytes(temp: f32, se_temp: f32, with_pair_bias: bool) -> Vec<u8> {

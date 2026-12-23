@@ -16,7 +16,7 @@ def test_pytorch_models_match_golden_fixture():
 def test_cflw_weights_all_f16_and_finite():
     repo_root = Path(__file__).resolve().parent.parent.parent
     b_tensors = gen_nn_parity.load_cflw_v1(repo_root / "weights" / "boundary_net.bin")
-    assert len(b_tensors) == 83
+    assert len(b_tensors) in (83, 120), f"Expected 83 (v4) or 120 (v5) tensors, got {len(b_tensors)}"
     for name, t in b_tensors.items():
         assert torch_is_finite(t), f"Non-finite values in boundary_net.bin:{name}"
 

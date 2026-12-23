@@ -25,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from training.models import (  # noqa: E402
     BoundaryNet,
+    NUM_BOUNDARY_CHANNELS,
     PAIR_REL_DIM,
     PATH_GLOBAL_DIM,
     PathScorerNet,
@@ -81,8 +82,8 @@ def fmt_floats(arr: np.ndarray) -> str:
     return " ".join(f"{float(v):.9g}" for v in flat)
 
 
+@torch.no_grad()
 def generate_golden_lines(repo_root: Path) -> List[str]:
-    torch.set_grad_enabled(False)
     bnet = BoundaryNet()
     load_into_module(bnet, load_cflw_v1(repo_root / "weights" / "boundary_net.bin"))
     bnet.eval()
@@ -105,14 +106,14 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
     # BoundaryNet coarse cases
     for name, length in [("coarse_structured_64", 64), ("coarse_random_137", 137)]:
         if "structured" in name:
-            x_np = np.zeros((1, 16, length), dtype=np.float32)
-            for c in range(16):
+            x_np = np.zeros((1, NUM_BOUNDARY_CHANNELS, length), dtype=np.float32)
+            for c in range(NUM_BOUNDARY_CHANNELS):
                 for t in range(length):
                     x_np[0, c, t] = math.sin(0.15 * c + 0.08 * t) + 0.3 * math.cos(0.2 * t)
             x_np[0, 13, :] = 1.0  # has_rna
             x_np[0, 14, :] = 1.0  # has_nascent
         else:
-            x_np = rng.normal(0.0, 1.5, size=(1, 16, length)).astype(np.float32)
+            x_np = rng.normal(0.0, 1.5, size=(1, NUM_BOUNDARY_CHANNELS, length)).astype(np.float32)
 
         x_t = torch.from_numpy(x_np)
         tss, tes, ttz, split, state_p = bnet.forward_coarse(x_t)
@@ -128,8 +129,8 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         lines.append(f"OUT_STATE_PROBS {fmt_floats(state_l4)}")
 
     # BoundaryNet fine case (513 bp)
-    fine_np = np.zeros((1, 16, 513), dtype=np.float32)
-    for c in range(16):
+    fine_np = np.zeros((1, NUM_BOUNDARY_CHANNELS, 513), dtype=np.float32)
+    for c in range(NUM_BOUNDARY_CHANNELS):
         for t in range(513):
             fine_np[0, c, t] = math.cos(0.11 * c - 0.04 * t) + 0.2 * rng.normal()
     ftss, ftes, fsplit = bnet.forward_fine(torch.from_numpy(fine_np))

@@ -1889,11 +1889,14 @@ mod tests {
         let mut probs = vec![0.85_f32; 40];
         probs.extend(vec![0.15_f32; 60]);
         let tau_low_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 0.50);
-        let tau_mid_alpha = bayes_expected_f1_threshold_with_alpha(&probs, V9_BAYES_EF1_ALPHA);
+        let tau_mid_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 0.75);
         let tau_hi_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 1.00);
+        let tau_v9_alpha = bayes_expected_f1_threshold_with_alpha(&probs, V9_BAYES_EF1_ALPHA);
         assert!(tau_low_alpha < tau_mid_alpha && tau_mid_alpha < tau_hi_alpha);
+        assert!((0.50..=1.00).contains(&V9_BAYES_EF1_ALPHA));
         assert!((0.15..=0.50).contains(&tau_low_alpha));
         assert!((0.15..=0.50).contains(&tau_mid_alpha));
         assert!((0.15..=0.50).contains(&tau_hi_alpha));
+        assert!((0.15..=0.50).contains(&tau_v9_alpha));
     }
 }
