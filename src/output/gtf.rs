@@ -89,6 +89,17 @@ pub fn write_nascent_gtf(
                 let _ = write!(attrs, " paired_gene_id \"{pgid_clean}\";");
             }
         }
+        if let Some(ref nm) = tu.ndr_meta {
+            if nm.is_paused_only {
+                let _ = write!(attrs, " paused_only \"true\";");
+            }
+            if let Some(center) = nm.ndr_center {
+                let _ = write!(attrs, " ndr_center \"{}\";", center.saturating_add(1));
+            }
+            if nm.symmetry_score.is_finite() && nm.symmetry_score > 0.0 {
+                let _ = write!(attrs, " symmetry_score \"{:.3}\";", nm.symmetry_score);
+            }
+        }
 
         writeln!(
             writer,
@@ -185,6 +196,41 @@ fn write_scored_gtf_inner(
                 ttz_str,
                 c.tss_support.as_str()
             );
+            if let Some(ref kin) = c.kinetics {
+                let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+                let _ = write!(
+                    attrs,
+                    " synthesis_rate \"{:.3}\"; relative_half_life \"{:.3}\"; cotx_splicing_eff \"{:.3}\"; pause_release_ratio \"{:.3}\";",
+                    clean(kin.synthesis_rate),
+                    clean(kin.relative_half_life),
+                    clean(kin.cotx_splicing_eff),
+                    clean(kin.pause_release_ratio),
+                );
+            }
+        }
+
+        // Safe-NMF-Flow mathematical identifiability certificate (always emitted)
+        {
+            let id = &c.identifiability;
+            let id_score = if id.identifiability_score.is_finite() {
+                id.identifiability_score.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let safe_frac = if id.safe_core_frac.is_finite() {
+                id.safe_core_frac.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let _ = write!(
+                attrs,
+                " identifiability \"{:.3}\"; safe_core_frac \"{:.3}\"; phased_bubbles \"{}/{}\";",
+                id_score, safe_frac, id.phased_bubbles, id.total_bubbles
+            );
+        }
+
+        if c.long_read_support.is_finite() && c.long_read_support > 0.0 {
+            let _ = write!(attrs, " long_read_support \"{:.1}\";", c.long_read_support);
         }
 
         let is_guide = c.is_guide_seeded || c.reference_id.is_some();

@@ -8,24 +8,33 @@ use confluence::calibrate::{
     finalize_cohort_calibration, NascentCalibAccumulator, NascentCalibSummary, RnaCalibAccumulator,
     RnaCalibSummary,
 };
-use confluence::flow::solve_nmf_flow;
-use confluence::graph::build_tile_group_splice_graphs;
+use confluence::flow::{
+    normalize_cohort_half_lives, refit_post_cutoff_quantification, solve_locus_kinetics,
+    solve_nmf_flow,
+};
+use confluence::graph::{
+    build_long_read_splice_graphs, build_tile_group_splice_graphs, fuse_long_reads_into_graph,
+};
 use confluence::io::spec::is_bigwig_path;
 use confluence::io::{
-    build_chrom_registry, load_guide_gtf, parse_nascent_specs, parse_rna_specs, AlignmentStream,
-    FastaStore, NascentTrackReader,
+    build_chrom_registry_with_long, load_guide_gtf, parse_long_specs, parse_nascent_specs,
+    parse_rna_specs, AlignmentStream, FastaStore, NascentTrackReader,
 };
 use confluence::nn::{load_embedded_boundary_net, load_embedded_path_scorer_net};
 use confluence::output::{
-    write_candidates_gtf, write_mature_gtf, write_nascent_gtf, write_nascent_quant_tsv,
-    write_quant_tsv,
+    infer_ep_regulatory_links, write_candidates_gtf, write_ep_links_tsv, write_kinetics_tsv,
+    write_mature_gtf, write_nascent_gtf, write_nascent_quant_tsv, write_quant_tsv,
+    DEFAULT_EP_MAX_DIST_BP,
 };
 use confluence::score::{populate_locus_path_features, score_candidates, score_nascent_tus};
-use confluence::sketch::{NascentTileBuilder, RnaTileBuilder, SketchStore};
+use confluence::sketch::{
+    LongReadCalibAccumulator, LongReadTileBuilder, NascentTileBuilder, RnaTileBuilder, SketchStore,
+};
 use confluence::types::{
     CandidateTranscript, ChromRegistry, CohortCalibration, EdgeKind, GuideTranscript,
-    NascentCalibration, NascentInputKind, NascentInputSpec, NascentPolarity, NascentResolution,
-    NascentTu, RnaCalibration, RnaInputSpec, Strand, StrandMode, TILE_SIZE,
+    LongReadCalibration, LongReadInputSpec, NascentCalibration, NascentInputKind, NascentInputSpec,
+    NascentPolarity, NascentResolution, NascentTu, RnaCalibration, RnaInputSpec, Strand,
+    StrandMode, TILE_SIZE,
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -48,6 +57,10 @@ struct Cli {
     /// RNA-seq BAM/CRAM path(s); repeatable, comma-separated, or @filelist.txt
     #[arg(long = "rna", value_name = "SPEC", num_args = 1..)]
     rna: Vec<String>,
+
+    /// Long-read RNA-seq (PacBio HiFi/Iso-Seq, ONT cDNA/dRNA) BAM/CRAM path(s); repeatable, comma-separated, or @filelist.txt
+    #[arg(long = "long", value_name = "SPEC", num_args = 1..)]
+    long_reads: Vec<String>,
 
     /// Nascent GRO/PRO-seq BAM/CRAM path(s), or <plus>,<minus> BigWig/bedGraph; repeatable or @filelist.txt
     #[arg(long = "nascent", value_name = "SPEC", num_args = 1..)]
@@ -214,16 +227,22 @@ fn run() -> Result<()> {
     };
 
     let rna_specs = parse_rna_specs(&cli.rna)?;
+    let long_specs = parse_long_specs(&cli.long_reads)?;
     let nascent_specs = parse_nascent_specs(&cli.nascent)?;
-    if rna_specs.is_empty() && nascent_specs.is_empty() {
-        bail!("At least one of --rna or --nascent must be provided");
+    if rna_specs.is_empty() && long_specs.is_empty() && nascent_specs.is_empty() {
+        bail!("At least one of --rna, --long, or --nascent must be provided");
     }
+
+    let n_rna = rna_specs.len();
+    let n_long = long_specs.len();
+    let n_nascent = nascent_specs.len();
+    let has_transcript_inputs = n_rna > 0 || n_long > 0;
 
     if let Some(ref guide_path) = cli.guide {
         if !guide_path.exists() {
             bail!("Guide GTF file does not exist: '{}'", guide_path.display());
         }
-        if rna_specs.is_empty() {
+        if !has_transcript_inputs {
             eprintln!("warning: -G/--guide is ignored in nascent-only mode");
         }
     }
@@ -238,17 +257,15 @@ fn run() -> Result<()> {
         None => None,
     };
 
-    let mut chrom_reg = build_chrom_registry(&rna_specs, &nascent_specs, fasta.as_deref())?;
+    let mut chrom_reg =
+        build_chrom_registry_with_long(&rna_specs, &long_specs, &nascent_specs, fasta.as_deref())?;
     if let Some(ref fa) = fasta {
         fa.bind_registry(&chrom_reg);
     }
 
-    let n_rna = rna_specs.len();
-    let n_nascent = nascent_specs.len();
-
-    // Fail fast on malformed guide GTF when RNA mode is active and contigs are already registered.
+    // Fail fast on malformed guide GTF when transcript assembly mode is active.
     let guides: Vec<GuideTranscript> = match cli.guide {
-        Some(ref guide_path) if n_rna > 0 => load_guide_gtf(guide_path, &chrom_reg)?,
+        Some(ref guide_path) if has_transcript_inputs => load_guide_gtf(guide_path, &chrom_reg)?,
         _ => Vec::new(),
     };
 
@@ -259,7 +276,9 @@ fn run() -> Result<()> {
     // Pass 1: Single-Pass Streaming Calibration + Orientation-Raw Fixed Tiles
     // -----------------------------------------------------------------------
     let t_p1_start = Instant::now();
-    let store_mtx = Arc::new(Mutex::new(SketchStore::new(n_rna, n_nascent)?));
+    let store_mtx = Arc::new(Mutex::new(
+        SketchStore::new(n_rna, n_nascent)?.with_long_reads(n_long),
+    ));
     {
         let mut guard = store_mtx
             .lock()
@@ -274,6 +293,18 @@ fn run() -> Result<()> {
             .par_iter()
             .enumerate()
             .map(|(s, spec)| stream_rna_sample(s, spec, &chrom_reg, fasta_ref, &store_mtx, &prof))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let long_calibs: Vec<LongReadCalibration> = if n_long > 0 {
+        let fasta_ref = fasta.as_deref();
+        long_specs
+            .par_iter()
+            .enumerate()
+            .map(|(l_idx, spec)| {
+                stream_long_read_sample(l_idx, spec, &chrom_reg, fasta_ref, &store_mtx)
+            })
             .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
@@ -367,7 +398,8 @@ fn run() -> Result<()> {
         Vec::new()
     };
 
-    let calib = finalize_cohort_calibration(&mut rna_summaries, &mut nasc_summaries, &chrom_reg);
+    let mut calib = finalize_cohort_calibration(&mut rna_summaries, &mut nasc_summaries, &chrom_reg);
+    calib.long_reads = long_calibs;
     drop(rna_summaries);
     drop(nasc_summaries);
 
@@ -392,6 +424,45 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    // For pure long-read mode (`--long` without `--rna`), attach a synthetic pooled sample
+    // calibration entry so NMF-Flow, PathScorerNet, and quant writers operate seamlessly.
+    if n_rna == 0 && n_long > 0 {
+        let total_lr_bp: f64 = calib
+            .long_reads
+            .iter()
+            .map(|lc| (lc.read_count as f64) * (lc.median_read_len.max(1.0) as f64))
+            .sum::<f64>()
+            .max(1.0);
+        let pooled_name = if n_long == 1 {
+            long_specs[0].sample_name.clone()
+        } else {
+            "long_reads_pooled".to_string()
+        };
+        calib.rna.push(RnaCalibration {
+            sample_name: pooled_name,
+            strand_mode: StrandMode::Rf,
+            is_paired_end: false,
+            insert_median: 200.0,
+            insert_mad: 50.0,
+            insert_p99: 400.0,
+            mu_bg: 0.01,
+            alpha_bg: 0.25,
+            pre_mrna_ratio: 0.02,
+            norm_factor: 1.0,
+            mapped_bp: total_lr_bp,
+            ..Default::default()
+        });
+        if n_nascent > 0 {
+            let mut aff = confluence::types::SampleAffinityMatrix::new(1, n_nascent);
+            for m in 0..n_nascent {
+                aff.matched[0][m] = true;
+                aff.affinity[0][m] = 1.0;
+                aff.beta_nasc[0][m] = 0.05;
+            }
+            calib.affinity = aff;
+        }
+    }
+
     let p1_calib_wall_ns = t_p1_calib_start.elapsed().as_nanos() as u64;
     prof.p1_nasc_calib_ns
         .fetch_add(p1_calib_wall_ns, Ordering::Relaxed);
@@ -403,7 +474,7 @@ fn run() -> Result<()> {
     store.register_chrom_lengths(&chrom_reg);
     let boundary_net =
         load_embedded_boundary_net().context("Failed to load embedded BoundaryNet weights")?;
-    let path_scorer_net = if n_rna > 0 {
+    let path_scorer_net = if has_transcript_inputs {
         Some(
             load_embedded_path_scorer_net()
                 .context("Failed to load embedded PathScorerNet weights")?,
@@ -494,41 +565,71 @@ fn run() -> Result<()> {
                 prof.p2_boundary_net_ns
                     .fetch_add(tg_bnet_ns, Ordering::Relaxed);
 
-                if n_rna > 0 {
-                    let t_split = Instant::now();
-                    let loci = partition_and_split_loci_mut(&tg, &calib, &mut boundary_out);
-                    let tg_split_ns = t_split.elapsed().as_nanos() as u64;
-                    prof.p2_gene_split_ns
-                        .fetch_add(tg_split_ns, Ordering::Relaxed);
+                if has_transcript_inputs {
+                    let (tg_split_ns, tg_hsmm_ns, graphs) = if n_rna > 0 {
+                        let t_split = Instant::now();
+                        let loci = partition_and_split_loci_mut(&tg, &calib, &mut boundary_out);
+                        let split_ns = t_split.elapsed().as_nanos() as u64;
+                        prof.p2_gene_split_ns.fetch_add(split_ns, Ordering::Relaxed);
 
-                    let tg_hsmm_ns = if n_nascent > 0 {
-                        let t_h = Instant::now();
-                        boundary_out.nascent_tus =
-                            decode_nascent_tus_with_loci(&tg, &calib, &boundary_out, &loci);
-                        let ns = t_h.elapsed().as_nanos() as u64;
-                        prof.p2_hsmm_ns.fetch_add(ns, Ordering::Relaxed);
-                        ns
+                        let hsmm_ns = if n_nascent > 0 {
+                            let t_h = Instant::now();
+                            boundary_out.nascent_tus =
+                                decode_nascent_tus_with_loci(&tg, &calib, &boundary_out, &loci);
+                            let ns = t_h.elapsed().as_nanos() as u64;
+                            prof.p2_hsmm_ns.fetch_add(ns, Ordering::Relaxed);
+                            ns
+                        } else {
+                            0
+                        };
+                        drop(loci);
+
+                        let local_guides = guides_by_chrom
+                            .get(chrom_id)
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]);
+
+                        let t_gr = Instant::now();
+                        let mut g_list = build_tile_group_splice_graphs(
+                            &tg,
+                            &boundary_out,
+                            local_guides,
+                            &calib,
+                            fasta.as_deref(),
+                        );
+                        if n_long > 0 {
+                            for g in &mut g_list {
+                                fuse_long_reads_into_graph(
+                                    g,
+                                    &tg,
+                                    &calib,
+                                    fasta.as_deref(),
+                                    *chrom_id,
+                                );
+                            }
+                        }
+                        let gr_ns = t_gr.elapsed().as_nanos() as u64;
+                        prof.p2_graph_build_ns.fetch_add(gr_ns, Ordering::Relaxed);
+                        (split_ns, hsmm_ns, (g_list, gr_ns))
                     } else {
-                        0
+                        let hsmm_ns = if n_nascent > 0 {
+                            let t_h = Instant::now();
+                            boundary_out.nascent_tus =
+                                decode_nascent_tus(&tg, &calib, &boundary_out);
+                            let ns = t_h.elapsed().as_nanos() as u64;
+                            prof.p2_hsmm_ns.fetch_add(ns, Ordering::Relaxed);
+                            ns
+                        } else {
+                            0
+                        };
+                        let t_gr = Instant::now();
+                        let g_list =
+                            build_long_read_splice_graphs(&tg, &calib, fasta.as_deref());
+                        let gr_ns = t_gr.elapsed().as_nanos() as u64;
+                        prof.p2_graph_build_ns.fetch_add(gr_ns, Ordering::Relaxed);
+                        (0u64, hsmm_ns, (g_list, gr_ns))
                     };
-                    drop(loci);
-
-                    let local_guides = guides_by_chrom
-                        .get(chrom_id)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
-
-                    let t_gr = Instant::now();
-                    let graphs = build_tile_group_splice_graphs(
-                        &tg,
-                        &boundary_out,
-                        local_guides,
-                        &calib,
-                        fasta.as_deref(),
-                    );
-                    let tg_graph_ns = t_gr.elapsed().as_nanos() as u64;
-                    prof.p2_graph_build_ns
-                        .fetch_add(tg_graph_ns, Ordering::Relaxed);
+                    let (graphs, tg_graph_ns) = graphs;
 
                     let nascent_tus = std::mem::take(&mut boundary_out.nascent_tus);
                     drop(boundary_out);
@@ -561,6 +662,9 @@ fn run() -> Result<()> {
 
                         let t_fl = Instant::now();
                         let mut locus_cands = solve_nmf_flow(&graph, &calib);
+                        if n_nascent > 0 && !locus_cands.is_empty() {
+                            solve_locus_kinetics(&graph, &calib, &mut locus_cands);
+                        }
                         let fl_ns = t_fl.elapsed().as_nanos() as u64;
 
                         let sc_ns = if !locus_cands.is_empty() {
@@ -753,32 +857,61 @@ fn run() -> Result<()> {
     let out_gtf = append_prefix_suffix(out_prefix, ".gtf");
     let out_quant = append_prefix_suffix(out_prefix, ".quant.tsv");
     let out_nascent_gtf = append_prefix_suffix(out_prefix, ".nascent.gtf");
+    let out_kinetics_tsv = append_prefix_suffix(out_prefix, ".kinetics.tsv");
+    let out_ep_links_tsv = append_prefix_suffix(out_prefix, ".ep_links.tsv");
 
-    let (p3_scorer_wall_ns, p3_output_wall_ns) = if n_rna > 0 {
+    let (p3_scorer_wall_ns, p3_output_wall_ns) = if has_transcript_inputs {
         let t_sc = Instant::now();
         let scorer_net = path_scorer_net.as_ref().unwrap();
-        let scored = score_candidates(all_candidates, scorer_net, &calib);
+        let mut scored = score_candidates(all_candidates, scorer_net, &calib);
         drop(path_scorer_net);
-        drop(calib);
+        refit_post_cutoff_quantification(&mut scored, &calib);
         let has_nascent = n_nascent > 0;
+        if has_nascent {
+            normalize_cohort_half_lives(&mut scored);
+        }
+        drop(calib);
         let scored_tus = if has_nascent {
             Some(score_nascent_tus(all_nascent_tus, &scored))
         } else {
             None
         };
+        let ep_links = scored_tus.as_ref().map(|stus| {
+            infer_ep_regulatory_links(stus, &scored, DEFAULT_EP_MAX_DIST_BP)
+        });
         let sc_ns = t_sc.elapsed().as_nanos() as u64;
 
         let t_wr = Instant::now();
-        let rna_names: Vec<String> = rna_specs.iter().map(|s| s.sample_name.clone()).collect();
+        let sample_names: Vec<String> = if n_rna > 0 {
+            rna_specs.iter().map(|s| s.sample_name.clone()).collect()
+        } else if n_long == 1 {
+            vec![long_specs[0].sample_name.clone()]
+        } else {
+            vec!["long_reads_pooled".to_string()]
+        };
         write_mature_gtf(&out_gtf, &scored, &chrom_reg, has_nascent)?;
-        write_quant_tsv(&out_quant, &scored, &chrom_reg, &rna_names)?;
+        write_quant_tsv(&out_quant, &scored, &chrom_reg, &sample_names)?;
 
         if let Some(ref cand_path) = cli.write_candidates {
             write_candidates_gtf(cand_path, &scored, &chrom_reg, has_nascent)?;
         }
 
         if let Some(ref stus) = scored_tus {
+            let nascent_names: Vec<String> = nascent_specs
+                .iter()
+                .map(|s| s.sample_name.clone())
+                .collect();
             write_nascent_gtf(&out_nascent_gtf, stus, &chrom_reg)?;
+            write_kinetics_tsv(
+                &out_kinetics_tsv,
+                &scored,
+                &chrom_reg,
+                &sample_names,
+                &nascent_names,
+            )?;
+            if let Some(ref links) = ep_links {
+                write_ep_links_tsv(&out_ep_links_tsv, links, &chrom_reg)?;
+            }
         }
         let wr_ns = t_wr.elapsed().as_nanos() as u64;
         (sc_ns, wr_ns)
@@ -980,6 +1113,43 @@ fn print_pipeline_profile(
             );
         }
     }
+}
+
+fn stream_long_read_sample(
+    sample_idx: usize,
+    spec: &LongReadInputSpec,
+    chrom_reg: &ChromRegistry,
+    fasta: Option<&FastaStore>,
+    store_mtx: &Arc<Mutex<SketchStore>>,
+) -> Result<LongReadCalibration> {
+    let mut stream = AlignmentStream::open_long_read_readonly(&spec.path, chrom_reg, fasta)?;
+    let mut cal = LongReadCalibAccumulator::new(&spec.sample_name);
+    let mut builder = LongReadTileBuilder::new(sample_idx);
+    let mut prev_tile: Option<(usize, u32)> = None;
+
+    while let Some(read) = stream.next_read()? {
+        cal.observe_read(&read);
+        let tile_idx = read.start / TILE_SIZE;
+        if let Some((pc, pt)) = prev_tile {
+            if (read.chrom_id, tile_idx) > (pc, pt) {
+                let mut guard = store_mtx
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
+                builder.flush_before(read.chrom_id, tile_idx, &mut guard)?;
+            }
+        }
+        prev_tile = Some((read.chrom_id, tile_idx));
+        builder.ingest_read(&read);
+    }
+
+    {
+        let mut guard = store_mtx
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
+        builder.finish_into_store(&mut guard)?;
+    }
+
+    Ok(cal.finalize())
 }
 
 fn stream_rna_sample(
@@ -1536,12 +1706,53 @@ fn cohort_calibration_to_pretty_json(calib: &CohortCalibration) -> Result<String
     write_f32_matrix_json(&mut out, "affinity", &calib.affinity.affinity, "    ");
     write_bool_matrix_json(&mut out, "matched", &calib.affinity.matched, "    ");
     write_f32_matrix_json(&mut out, "beta_nasc", &calib.affinity.beta_nasc, "    ");
+    write_f32_matrix_json(
+        &mut out,
+        "rna_rna_corr",
+        &calib.affinity.rna_rna_corr,
+        "    ",
+    );
     writeln!(
         out,
         "    \"null_p99\": {}",
         fmt_json_f32(calib.affinity.null_p99)
     )?;
-    writeln!(out, "  }}")?;
+    writeln!(out, "  }},")?;
+    if calib.long_reads.is_empty() {
+        writeln!(out, "  \"long_reads\": []")?;
+    } else {
+        writeln!(out, "  \"long_reads\": [")?;
+        for (i, lc) in calib.long_reads.iter().enumerate() {
+            let comma = if i + 1 < calib.long_reads.len() {
+                ","
+            } else {
+                ""
+            };
+            writeln!(out, "    {{")?;
+            write!(out, "      \"sample_name\": ")?;
+            push_json_str(&mut out, &lc.sample_name);
+            writeln!(out, ",")?;
+            writeln!(out, "      \"read_count\": {},", lc.read_count)?;
+            writeln!(
+                out,
+                "      \"median_read_len\": {},",
+                fmt_json_f32(lc.median_read_len)
+            )?;
+            writeln!(
+                out,
+                "      \"spliced_frac\": {},",
+                fmt_json_f32(lc.spliced_frac)
+            )?;
+            writeln!(
+                out,
+                "      \"polya_frac\": {},",
+                fmt_json_f32(lc.polya_frac)
+            )?;
+            writeln!(out, "      \"is_direct_rna\": {}", lc.is_direct_rna)?;
+            writeln!(out, "    }}{comma}")?;
+        }
+        writeln!(out, "  ]")?;
+    }
     writeln!(out, "}}")?;
     Ok(out)
 }

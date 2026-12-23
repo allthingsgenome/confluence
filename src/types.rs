@@ -24,10 +24,11 @@ pub const MAX_LOCUS_PATHS_CAP: usize = 512;
 // Core Enumerations
 // ---------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Strand {
     Plus,
     Minus,
+    #[default]
     Unstranded,
 }
 
@@ -614,12 +615,6 @@ pub struct LongReadChain {
     pub polya_support: f32,
     pub five_prime_complete: f32,
     pub is_internal_priming_suspect: bool,
-}
-
-impl Default for Strand {
-    fn default() -> Self {
-        Strand::Unstranded
-    }
 }
 
 /// Per-tile long-read alignment sketch (PacBio HiFi / ONT cDNA / Direct RNA).
