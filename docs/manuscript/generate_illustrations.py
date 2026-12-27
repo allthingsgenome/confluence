@@ -501,8 +501,8 @@ def build_illus1_nascent_biology(out_dir: Path) -> list[Path]:
 
     ax_out.text(
         50.0, 0.48,
-        "Gene-body nascent metrics (rate, pause index, TTZ end) annotated on mature isoforms;\nfull genome-wide gene-body TUs emitted in nascent-only mode",
-        fontsize=7.0, color=TEXT_SECONDARY, ha="center", va="center", style="italic", linespacing=1.24,
+        "Isoform kinetics (synthesis, relative half-life, co-tx splicing) → .kinetics.tsv;\n5-state NDR regulatory TUs & enhancer–promoter links → .nascent.gtf & .ep_links.tsv",
+        fontsize=6.9, color=TEXT_SECONDARY, ha="center", va="center", style="italic", linespacing=1.24,
     )
 
     ax_out.set_yticks([])
@@ -533,13 +533,13 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
 
     ax.text(
         50.0, 98.2,
-        "Confluence Overview: Two-Pass Self-Calibrating Transcriptome Assembly",
+        "Confluence v1.0 Overview: Two-Pass Self-Calibrating Transcriptome Assembly",
         fontsize=12.8, fontweight="bold", color=TEXT_PRIMARY, ha="center", va="top",
     )
     ax.text(
         50.0, 94.8,
-        "High-level workflow from raw RNA-seq and nascent tracks to phased mature isoforms and unstable regulatory RNAs",
-        fontsize=8.6, color=TEXT_SECONDARY, ha="center", va="top", style="italic",
+        "Tri-modal workflow from short-read RNA-seq, optional long reads, and nascent tracks to certified isoforms, kinetics, and regulatory links",
+        fontsize=8.4, color=TEXT_SECONDARY, ha="center", va="top", style="italic",
     )
 
     # ==================================================================
@@ -571,40 +571,46 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
         x_r = p1_xs[i + 1] - 0.25
         draw_arrow(ax, (x_l, p1_y + 0.5 * p1_h), (x_r, p1_y + 0.5 * p1_h), color=COBALT_DARK, lw=1.5, mutation_scale=10.5, zorder=5)
 
-    # --- Vignette a1: Multi-Sample Inputs ---
+    # --- Vignette a1: Multi-Sample Tri-Modal Inputs ---
     x0 = p1_xs[0]
-    ax.text(x0 + 1.2, 81.8, "N RNA-seq libraries", fontsize=7.3, fontweight="semibold", color=COBALT_DARK, ha="left", va="center", zorder=4)
+    ax.text(x0 + 1.2, 82.4, "N RNA-seq libraries (--rna)", fontsize=7.1, fontweight="semibold", color=COBALT_DARK, ha="left", va="center", zorder=4)
     rna_rows = [
-        (78.6, COBALT_MID, False, "PolyA+"),
-        (75.5, BASELINE_STRINGTIE3_TOTAL, True, "Total"),
-        (72.4, COBALT_MID, False, "PolyA+"),
+        (79.6, COBALT_MID, False, "PolyA+"),
+        (76.9, BASELINE_STRINGTIE3_TOTAL, True, "Total"),
     ]
     for ry, rcol, has_intron, rlbl in rna_rows:
         if has_intron:
-            ax.add_patch(mpatches.Rectangle((x0 + 1.4, ry - 0.45), 14.2, 0.9, facecolor=rcol, alpha=0.22, edgecolor="none", zorder=3))
-        ax.plot([x0 + 1.4, x0 + 15.6], [ry, ry], color=rcol, lw=0.9, alpha=0.75, zorder=3)
-        for ex_s, ex_w in [(1.4, 3.0), (6.5, 3.4), (12.0, 3.6)]:
-            ax.add_patch(mpatches.Rectangle((x0 + ex_s, ry - 0.85), ex_w, 1.7, facecolor=rcol, alpha=0.85, edgecolor="none", zorder=4))
-        draw_splice_arc(ax, x0 + 4.4, x0 + 6.5, ry + 0.85, 0.85, color=rcol, lw=0.85, zorder=4)
-        draw_splice_arc(ax, x0 + 9.9, x0 + 12.0, ry + 0.85, 0.85, color=rcol, lw=0.85, zorder=4)
-        ax.text(x0 + 16.4, ry, rlbl, fontsize=6.5, color=TEXT_MUTED, ha="left", va="center", zorder=4)
+            ax.add_patch(mpatches.Rectangle((x0 + 1.4, ry - 0.42), 14.0, 0.84, facecolor=rcol, alpha=0.22, edgecolor="none", zorder=3))
+        ax.plot([x0 + 1.4, x0 + 15.4], [ry, ry], color=rcol, lw=0.9, alpha=0.75, zorder=3)
+        for ex_s, ex_w in [(1.4, 2.9), (6.4, 3.3), (11.9, 3.5)]:
+            ax.add_patch(mpatches.Rectangle((x0 + ex_s, ry - 0.78), ex_w, 1.56, facecolor=rcol, alpha=0.85, edgecolor="none", zorder=4))
+        draw_splice_arc(ax, x0 + 4.3, x0 + 6.4, ry + 0.78, 0.75, color=rcol, lw=0.82, zorder=4)
+        draw_splice_arc(ax, x0 + 9.7, x0 + 11.9, ry + 0.78, 0.75, color=rcol, lw=0.82, zorder=4)
+        ax.text(x0 + 16.1, ry, rlbl, fontsize=6.3, color=TEXT_MUTED, ha="left", va="center", zorder=4)
 
-    ax.text(x0 + 1.2, 68.7, "M Nascent tracks (opt.)", fontsize=7.3, fontweight="semibold", color=COBALT_DARKEST, ha="left", va="center", zorder=4)
-    nx = np.linspace(x0 + 1.4, x0 + 15.6, 120)
-    ny_base = 64.5
-    n_pos = 2.3 * np.exp(-0.5 * ((nx - (x0 + 4.2)) / 0.42) ** 2) + 0.60 * np.clip((nx - (x0 + 4.2)) / 1.0, 0, 1) * np.exp(-np.maximum(0, nx - (x0 + 13.0)) / 1.2)
-    n_neg = 1.5 * np.exp(-0.5 * ((nx - (x0 + 3.0)) / 0.35) ** 2)
-    ax.plot([x0 + 1.4, x0 + 15.6], [ny_base, ny_base], color=GRID_COLOR, lw=0.7, zorder=3)
+    ax.text(x0 + 1.2, 73.7, "L Long reads (--long, opt.)", fontsize=7.1, fontweight="semibold", color=BASELINE_SCALLOP2, ha="left", va="center", zorder=4)
+    ly_lr = 70.9
+    ax.plot([x0 + 1.4, x0 + 15.4], [ly_lr, ly_lr], color=BASELINE_SCALLOP2, lw=1.15, alpha=0.85, zorder=3)
+    for ex_s, ex_w in [(1.4, 2.9), (6.4, 3.3), (11.9, 3.5)]:
+        ax.add_patch(mpatches.Rectangle((x0 + ex_s, ly_lr - 0.78), ex_w, 1.56, facecolor=BASELINE_SCALLOP2, alpha=0.88, edgecolor="none", zorder=4))
+    ax.text(x0 + 16.1, ly_lr, "HiFi/\nONT", fontsize=6.1, color=TEXT_MUTED, ha="left", va="center", linespacing=1.08, zorder=4)
+
+    ax.text(x0 + 1.2, 67.5, "M Nascent tracks (--nascent)", fontsize=7.1, fontweight="semibold", color=COBALT_DARKEST, ha="left", va="center", zorder=4)
+    nx = np.linspace(x0 + 1.4, x0 + 15.4, 120)
+    ny_base = 63.8
+    n_pos = 2.0 * np.exp(-0.5 * ((nx - (x0 + 4.2)) / 0.42) ** 2) + 0.52 * np.clip((nx - (x0 + 4.2)) / 1.0, 0, 1) * np.exp(-np.maximum(0, nx - (x0 + 13.0)) / 1.2)
+    n_neg = 1.3 * np.exp(-0.5 * ((nx - (x0 + 3.0)) / 0.35) ** 2)
+    ax.plot([x0 + 1.4, x0 + 15.4], [ny_base, ny_base], color=GRID_COLOR, lw=0.7, zorder=3)
     ax.fill_between(nx, ny_base, ny_base + n_pos, color=COBALT_DARKEST, alpha=0.25, edgecolor="none", zorder=3)
     ax.plot(nx, ny_base + n_pos, color=COBALT_DARKEST, lw=1.1, alpha=0.85, zorder=4)
     ax.fill_between(nx, ny_base, ny_base - n_neg, color=BASELINE_ALETSCH, alpha=0.24, edgecolor="none", zorder=3)
     ax.plot(nx, ny_base - n_neg, color=BASELINE_ALETSCH, lw=1.0, alpha=0.85, zorder=4)
-    ax.text(x0 + 16.4, ny_base + 0.3, "PRO/\nGRO", fontsize=6.4, color=TEXT_MUTED, ha="left", va="center", linespacing=1.1, zorder=4)
+    ax.text(x0 + 16.1, ny_base + 0.2, "PRO/\nGRO", fontsize=6.2, color=TEXT_MUTED, ha="left", va="center", linespacing=1.08, zorder=4)
 
-    draw_card(ax, x0 + 1.2, 56.8, 9.2, 4.1, facecolor=CARD_BG, edgecolor=SLATE_MID, lw=0.8, rounding=0.5, zorder=3)
-    ax.text(x0 + 5.8, 58.85, "FASTA (−f, opt.)", fontsize=6.5, fontweight="semibold", color=SLATE_DARK, ha="center", va="center", zorder=4)
-    draw_card(ax, x0 + 11.4, 56.8, 9.2, 4.1, facecolor="#F0FAF6", edgecolor=BASELINE_STRINGTIE3, lw=0.8, rounding=0.5, zorder=3)
-    ax.text(x0 + 16.0, 58.85, "Guide (−G, opt.)", fontsize=6.5, fontweight="semibold", color=BASELINE_STRINGTIE3_G, ha="center", va="center", zorder=4)
+    draw_card(ax, x0 + 1.2, 56.5, 9.2, 3.8, facecolor=CARD_BG, edgecolor=SLATE_MID, lw=0.8, rounding=0.5, zorder=3)
+    ax.text(x0 + 5.8, 58.4, "FASTA (−f, opt.)", fontsize=6.4, fontweight="semibold", color=SLATE_DARK, ha="center", va="center", zorder=4)
+    draw_card(ax, x0 + 11.4, 56.5, 9.2, 3.8, facecolor="#F0FAF6", edgecolor=BASELINE_STRINGTIE3, lw=0.8, rounding=0.5, zorder=3)
+    ax.text(x0 + 16.0, 58.4, "Guide (−G, opt.)", fontsize=6.4, fontweight="semibold", color=BASELINE_STRINGTIE3_G, ha="center", va="center", zorder=4)
 
     # --- Vignette a2: Automatic Library Calibration ---
     x0 = p1_xs[1]
@@ -632,7 +638,7 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     ax.text(x0 + 12.15, by0 - 0.8, "Total RNA", fontsize=6.5, color=BASELINE_STRINGTIE3_G, ha="center", va="top", fontweight="semibold", zorder=4)
     ax.text(x0 + 17.0, by0 + 4.0, "Exon vs.\nintron\nfloor", fontsize=6.2, color=TEXT_MUTED, ha="center", va="center", linespacing=1.15, zorder=4)
 
-    ax.text(x0 + 0.5 * p1_w, 56.3, "Infers strand, noise, pre-mRNA & assay mode", fontsize=6.4, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4)
+    ax.text(x0 + 0.5 * p1_w, 56.3, "Infers strand, noise, pre-mRNA, LR & Pol II scale", fontsize=6.2, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4)
 
     # --- Vignette a3: 2 Mb Genomic Tile Sketches ---
     x0 = p1_xs[2]
@@ -655,10 +661,10 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     ax.text(x0 + 14.5, gy_b + 0.2, "Cross-tile\nbridge", fontsize=6.4, color=BASELINE_ALETSCH, fontweight="semibold", ha="left", va="center", linespacing=1.1, zorder=5)
 
     draw_card(ax, x0 + 2.0, 59.8, 17.8, 3.0, facecolor=CARD_BG, edgecolor=CARD_BORDER, lw=0.8, rounding=0.5, zorder=3)
-    ax.add_patch(FancyBboxPatch((x0 + 2.2, 60.0), 11.8, 2.6, boxstyle="round,pad=0.0,rounding_size=0.4", facecolor=COBALT_BAR_LIGHT, alpha=0.9, edgecolor="none", zorder=4))
-    ax.text(x0 + 8.1, 61.3, "In-memory tiles", fontsize=6.3, fontweight="semibold", color=COBALT_DARKEST, ha="center", va="center", zorder=5)
-    ax.text(x0 + 16.9, 61.3, "Zstd spill", fontsize=6.2, color=TEXT_MUTED, ha="center", va="center", zorder=5)
-    ax.text(x0 + 0.5 * p1_w, 56.3, "Streamed coverage, junctions & read phasing", fontsize=6.4, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4)
+    ax.add_patch(FancyBboxPatch((x0 + 2.2, 60.0), 11.2, 2.6, boxstyle="round,pad=0.0,rounding_size=0.4", facecolor=COBALT_BAR_LIGHT, alpha=0.9, edgecolor="none", zorder=4))
+    ax.text(x0 + 7.8, 61.3, "256 MiB RAM", fontsize=6.3, fontweight="semibold", color=COBALT_DARKEST, ha="center", va="center", zorder=5)
+    ax.text(x0 + 16.6, 61.3, "Zstd spill", fontsize=6.2, color=TEXT_MUTED, ha="center", va="center", zorder=5)
+    ax.text(x0 + 0.5 * p1_w, 56.3, "Streamed RNA, long-read & nascent sketches", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4)
 
     # --- Vignette a4: Cross-Modality Sample Affinity Heatmap ---
     x0 = p1_xs[3]
@@ -697,7 +703,7 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     draw_card(ax, 52.0, 48.2, 46.6, 3.6, facecolor="white", edgecolor=COBALT_BAR_LIGHT, lw=0.85, rounding=0.6, zorder=4)
     ax.text(
         75.3, 50.0,
-        "Parallel longest-first tile workers → canonical order restored (bit-identical across threads)",
+        "Parallel heaviest-first tile workers → canonical order restored (bit-identical across threads)",
         fontsize=7.0, color=COBALT_DARK, ha="center", va="center", style="italic", zorder=5,
     )
 
@@ -716,11 +722,11 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     p2_w = 17.6
     p2_y, p2_h = 5.4, 38.6
     p2_titles = [
-        ("1. Boundary Detection", COBALT_DARK),
-        ("2. Split & Nascent TUs", COBALT_DARKEST),
-        ("3. Calibrated Splice Graph", COBALT_MID),
-        ("4. Covariation NMF-Flow", COBALT_MID_DARK),
-        ("5. Locus Gate & Outputs", COBALT_DARK),
+        ("1. BoundaryNet v5", COBALT_DARK),
+        ("2. Split & 5-State NDR", COBALT_DARKEST),
+        ("3. Hybrid Splice Graph", COBALT_MID),
+        ("4. Safe-NMF & Kinetics", COBALT_MID_DARK),
+        ("5. v9 Gate & Outputs", COBALT_DARK),
     ]
     for x0, (ttl, col) in zip(p2_xs, p2_titles):
         draw_card(ax, x0, p2_y, p2_w, p2_h, facecolor="white", edgecolor=CARD_BORDER, lw=0.95, rounding=1.0, zorder=2)
@@ -767,8 +773,8 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
         ax.plot([px_m, px_m], [18.5, max(36.8, y_dot + 0.5)], color=col_m, lw=0.85, ls="--", alpha=0.75, zorder=3)
         ax.scatter([px_m], [y_dot], s=32, marker="o", color=col_m, edgecolors="none", alpha=0.9, zorder=6)
         ax.text(lx_m, ly_m, lbl_m, fontsize=6.7, fontweight="bold", color=col_m, ha="center", va="center", zorder=6)
-    ax.text(x0 + 0.5 * p2_w, 13.8, "+ optional polyA prior", fontsize=6.3, color=COBALT_MID_DARK, ha="center", va="center", zorder=4)
-    ax.text(x0 + 0.5 * p2_w, 7.0, "Coarse-to-fine 1-bp starts,\ncleavage sites & split valleys", fontsize=6.4, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 13.8, "24-ch LN + FiLM · polyA prior", fontsize=6.2, color=COBALT_MID_DARK, ha="center", va="center", zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 7.0, "10.3 kb coarse → 1-bp TSS,\ncleavage TES & split valleys", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
 
     # --- Vignette b2: Fusion Splitting & Nascent TUs ---
     x0 = p2_xs[1]
@@ -784,18 +790,19 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     ax.text(x0 + 5.3, y_sp - 2.3, "Gene A", fontsize=6.6, fontweight="bold", color=COBALT_DARK, ha="center", va="top", zorder=4)
     ax.text(x0 + 13.8, y_sp - 2.3, "Gene B", fontsize=6.6, fontweight="bold", color=COBALT_MID, ha="center", va="top", zorder=4)
 
-    ax.text(x0 + 1.2, 25.5, "4-state nascent segmentation", fontsize=6.9, fontweight="semibold", color=COBALT_DARKEST, ha="left", va="center", zorder=4)
+    ax.text(x0 + 1.2, 25.5, "2-strand 5-state NDR HSMM", fontsize=6.7, fontweight="semibold", color=COBALT_DARKEST, ha="left", va="center", zorder=4)
     y_st = 19.0
     ax.plot([x0 + 1.2, x0 + p2_w - 1.2], [y_st, y_st], color=SPINE_COLOR, lw=0.7, zorder=3)
     ax.add_patch(mpatches.Rectangle((x0 + 4.4, y_st + 0.5), 1.6, 2.0, facecolor=COBALT_DARKEST, alpha=0.92, edgecolor="none", zorder=4))
-    ax.add_patch(mpatches.Rectangle((x0 + 6.0, y_st + 0.5), 5.2, 2.0, facecolor=COBALT_MID, alpha=0.75, edgecolor="none", zorder=4))
-    ax.text(x0 + 7.8, y_st + 2.9, "Pause → Body (+)", fontsize=6.3, color=COBALT_DARKEST, fontweight="semibold", ha="center", va="bottom", zorder=4)
-    ax.add_patch(mpatches.Rectangle((x0 + 1.5, y_st - 2.5), 2.6, 2.0, facecolor=BASELINE_ALETSCH, alpha=0.85, edgecolor="none", zorder=4))
-    ax.text(x0 + 2.8, y_st - 3.0, "PROMPT", fontsize=6.2, color=BASELINE_ALETSCH, fontweight="semibold", ha="center", va="top", zorder=4)
+    ax.add_patch(mpatches.Rectangle((x0 + 6.0, y_st + 0.5), 4.0, 2.0, facecolor=COBALT_MID, alpha=0.75, edgecolor="none", zorder=4))
+    ax.add_patch(mpatches.Rectangle((x0 + 10.0, y_st + 0.5), 1.4, 2.0, facecolor=COBALT_PALE, alpha=0.90, edgecolor="none", zorder=4))
+    ax.text(x0 + 7.9, y_st + 2.9, "Pause → Body → TTZ", fontsize=6.1, color=COBALT_DARKEST, fontweight="semibold", ha="center", va="bottom", zorder=4)
+    ax.add_patch(mpatches.Rectangle((x0 + 1.5, y_st - 2.5), 2.5, 2.0, facecolor=BASELINE_ALETSCH, alpha=0.85, edgecolor="none", zorder=4))
+    ax.text(x0 + 2.75, y_st - 3.0, "PROMPT", fontsize=6.1, color=BASELINE_ALETSCH, fontweight="semibold", ha="center", va="top", zorder=4)
     ax.add_patch(mpatches.Rectangle((x0 + 12.6, y_st - 2.5), 1.8, 2.0, facecolor=BASELINE_ALETSCH, alpha=0.85, edgecolor="none", zorder=4))
-    ax.add_patch(mpatches.Rectangle((x0 + 14.5, y_st + 0.5), 1.8, 2.0, facecolor=COBALT_DARKEST, alpha=0.85, edgecolor="none", zorder=4))
-    ax.text(x0 + 14.5, y_st - 3.0, "eRNA", fontsize=6.2, color=COBALT_DARKEST, fontweight="semibold", ha="center", va="top", zorder=4)
-    ax.text(x0 + 0.5 * p2_w, 7.0, "Prevents gene fusions &\ncalls unstable regulatory TUs", fontsize=6.4, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
+    ax.add_patch(mpatches.Rectangle((x0 + 14.7, y_st + 0.5), 1.8, 2.0, facecolor=COBALT_DARKEST, alpha=0.85, edgecolor="none", zorder=4))
+    ax.text(x0 + 14.55, y_st - 3.0, "NDR eRNA", fontsize=6.1, color=COBALT_DARKEST, fontweight="semibold", ha="center", va="top", zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 7.0, "Prevents gene fusions &\ncouples NDR regulatory TUs", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
 
     # --- Vignette b3: Nascent-Calibrated Splice Graph ---
     x0 = p2_xs[2]
@@ -804,17 +811,17 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
         ax.add_patch(mpatches.Rectangle((x0 + es, y_sg - 1.5), ew, 3.0, facecolor=COBALT_DARK, alpha=0.88, edgecolor="none", zorder=4))
     draw_splice_arc(ax, x0 + 4.2, x0 + 6.8, y_sg + 1.5, 4.2, color=COBALT_MID, lw=1.7, zorder=5)
     draw_splice_arc(ax, x0 + 10.0, x0 + 12.8, y_sg + 1.5, 4.2, color=COBALT_MID, lw=1.7, zorder=5)
-    draw_splice_arc(ax, x0 + 4.2, x0 + 12.8, y_sg + 1.5, 7.6, color=COBALT_DARKEST, lw=1.35, zorder=5)
-    ax.text(x0 + 8.8, y_sg + 9.4, "Canonical junctions", fontsize=6.6, fontweight="semibold", color=COBALT_DARK, ha="center", va="bottom", zorder=5)
+    draw_splice_arc(ax, x0 + 4.2, x0 + 12.8, y_sg + 1.5, 7.6, color=BASELINE_SCALLOP2, lw=1.4, zorder=5)
+    ax.text(x0 + 8.8, y_sg + 9.4, "SR + snapped LR anchors", fontsize=6.4, fontweight="semibold", color=COBALT_DARK, ha="center", va="bottom", zorder=5)
 
     draw_splice_arc(ax, x0 + 3.0, x0 + 13.8, y_sg - 1.5, -4.6, color=SLATE_LIGHT, lw=1.0, ls="--", zorder=3)
-    ax.text(x0 + 8.4, y_sg - 6.6, "× Noise edge pruned", fontsize=6.4, color=BASELINE_ALETSCH, fontweight="semibold", ha="center", va="top", zorder=5)
+    ax.text(x0 + 8.4, y_sg - 6.6, "× Noise / 5′-trunc pruned", fontsize=6.2, color=BASELINE_ALETSCH, fontweight="semibold", ha="center", va="top", zorder=5)
 
     ax.plot([x0 + 2.0, x0 + 15.6], [14.8, 14.8], color=SPINE_COLOR, lw=0.75, zorder=4)
     ax.add_patch(mpatches.Rectangle((x0 + 2.8, 14.8), 3.4, 2.0, facecolor=BASELINE_STRINGTIE3_TOTAL, alpha=0.32, edgecolor="none", zorder=3))
     ax.plot([x0 + 2.0, x0 + 15.6], [17.6, 17.6], color=BASELINE_STRINGTIE3_G, lw=1.0, ls="--", zorder=4)
     ax.text(x0 + 11.4, 16.1, "Pre-mRNA floor", fontsize=6.3, color=BASELINE_STRINGTIE3_G, fontweight="semibold", ha="center", va="center", zorder=4)
-    ax.text(x0 + 0.5 * p2_w, 7.0, "Filters pre-mRNA floor & noise;\nretains real junctions & guides", fontsize=6.4, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 7.0, "Snaps long reads (±12 bp),\nfilters pre-mRNA & noise", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
 
     # --- Vignette b4: Multi-Sample Covariation NMF-Flow ---
     x0 = p2_xs[3]
@@ -847,11 +854,11 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
             ax.add_patch(mpatches.Rectangle((bx_c, by_f), bw, bh, facecolor=bc, alpha=0.85, edgecolor="none", zorder=3))
         ax.text(x0 + sx, by_f - 0.9, f"S{s_idx + 1}", fontsize=6.3, color=BASELINE_ALETSCH if s_idx == 4 else TEXT_MUTED, fontweight="bold" if s_idx == 4 else "normal", ha="center", va="top", zorder=4)
     ax.text(x0 + 14.8, by_f + 7.2, "1-of-N", fontsize=6.3, fontweight="bold", color=BASELINE_ALETSCH, ha="center", va="bottom", zorder=5)
-    ax.text(x0 + 0.5 * p2_w, 7.0, "Covariation phases distant\nexons; residuals keep 1-of-N", fontsize=6.4, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 7.0, "Exact FDSC, safe certs,\n1-of-N phasing & kinetics", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
 
     # --- Vignette b5: Locus Gate & Final Outputs ---
     x0 = p2_xs[4]
-    ax.text(x0 + 1.2, 37.8, "Locus sibling scoring", fontsize=6.8, fontweight="semibold", color=COBALT_DARK, ha="left", va="center", zorder=4)
+    ax.text(x0 + 1.2, 37.8, "v9 + res-cal sibling gate", fontsize=6.7, fontweight="semibold", color=COBALT_DARK, ha="left", va="center", zorder=4)
     bar_x0 = x0 + 2.0
     bar_max = 12.6
     gate_x = bar_x0 + 0.45 * bar_max
@@ -866,9 +873,9 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     ax.text(gate_x, 26.2, "Expected-F1 τ*", fontsize=6.4, color=BASELINE_ALETSCH, fontweight="semibold", ha="center", va="top", zorder=5)
 
     outs = [
-        (18.8, COBALT_DARK, "Mature Isoforms (.gtf)", "Phased transcripts + nascent attrs"),
-        (12.8, COBALT_MID, "Cohort Expression (.quant.tsv)", "Post-cutoff per-sample TPM"),
-        (6.8, BASELINE_ALETSCH, "Regulatory TUs (.nascent.gtf)", "Non-mature PROMPTs & eRNAs"),
+        (18.8, COBALT_DARK, "Isoforms (.gtf)", "Phased + safe certs + kinetics"),
+        (12.8, COBALT_MID, "Quant & Kinetics (.tsv)", ".quant.tsv & .kinetics.tsv"),
+        (6.8, BASELINE_ALETSCH, "NDR TUs & E–P Links", ".nascent.gtf & .ep_links.tsv"),
     ]
     for oy, ocol, otitle, osub in outs:
         draw_card(ax, x0 + 0.9, oy, p2_w - 1.8, 5.0, facecolor=CARD_BG, edgecolor=ocol, lw=0.9, rounding=0.6, zorder=3)
@@ -896,7 +903,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
     ax_a.text(-0.02, 1.015, "a", transform=ax_a.transAxes, fontsize=13.0, fontweight="bold", color=TEXT_PRIMARY)
     ax_a.text(
         50.0, 99.0,
-        "Long-Range Phasing via Multi-Sample Covariation (NMF-Flow)",
+        "Safe-NMF-Flow: Exact Phasing, Identifiability & Kinetics",
         fontsize=10.2, fontweight="bold", color=TEXT_PRIMARY, ha="center", va="top",
     )
 
@@ -938,7 +945,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
         ax_a.plot([rx1, rx2], [ry_r, ry_r], color=rcol, lw=0.85, ls="--", alpha=0.65, zorder=3)
         ax_a.add_patch(mpatches.Rectangle((rx1, ry_r - 0.55), 4.2, 1.1, facecolor=rcol, alpha=0.82, edgecolor="none", zorder=4))
         ax_a.add_patch(mpatches.Rectangle((rx2 - 4.2, ry_r - 0.55), 4.2, 1.1, facecolor=rcol, alpha=0.82, edgecolor="none", zorder=4))
-    ax_a.text(50.0, 66.9, "Paired-end reads (≤ 300 bp) link Ex2↔Ex3 and Ex3↔Ex4, but cannot bridge across Ex3", fontsize=6.9, color=TEXT_MUTED, ha="center", va="bottom", style="italic", zorder=5)
+    ax_a.text(50.0, 66.9, "Short paired-end reads cannot bridge Ex3; cohort covariation or optional --long anchors resolve distant bubbles", fontsize=6.7, color=TEXT_MUTED, ha="center", va="bottom", style="italic", zorder=5)
 
     # ---- Step 2: Cohort Expression Covariation & Single-Sample Residual ----
     draw_card(ax_a, 1.2, 29.8, 97.6, 33.4, facecolor="white", edgecolor=CARD_BORDER, lw=0.95, rounding=1.3, zorder=1)
@@ -974,25 +981,30 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
 
     ax_a.text(
         50.0, 31.4,
-        "Cross-sample covariation (SVD) phases shared isoforms (S1–S4); single-sample residuals preserve rare isoforms (S5)",
-        fontsize=6.9, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
+        "SVD covariation + replicate Laplacian phase shared isoforms (S1–S4); per-sample seeds & residuals protect 1-of-N (S5)",
+        fontsize=6.7, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
     # ---- Step 3: Resolved Full-Length Isoform Catalog ----
     draw_card(ax_a, 1.2, 1.8, 97.6, 25.4, facecolor=COBALT_SOFT_BG, edgecolor=COBALT_MID, lw=1.05, rounding=1.3, alpha=0.72, zorder=1)
-    ax_a.text(3.6, 25.3, "3. Parsimonious Resolved Isoforms (NB Deviance + MDL Penalty)", fontsize=8.3, fontweight="bold", color=COBALT_DARKEST, ha="left", va="top", zorder=4)
+    ax_a.text(3.6, 25.3, "3. Exact FDSC, Identifiability Certificates & Two-Compartment Kinetics", fontsize=8.1, fontweight="bold", color=COBALT_DARKEST, ha="left", va="top", zorder=4)
 
     iso_rows = [
-        (18.6, "Isoform 1 (2a + 4a)", "Active in S1–S2", COBALT_DARK, [(26.0, 6.4, COBALT_DARKEST), (36.4, 6.4, COBALT_MID), (47.0, 9.6, COBALT_DARKEST), (60.6, 6.4, COBALT_MID), (71.0, 6.4, COBALT_DARKEST)]),
-        (12.2, "Isoform 2 (2b + 4b)", "Active in S3–S4", SLATE_DARK, [(26.0, 6.4, COBALT_DARKEST), (36.4, 6.4, SLATE_DARK), (47.0, 9.6, COBALT_DARKEST), (60.6, 6.4, SLATE_DARK), (71.0, 6.4, COBALT_DARKEST)]),
-        (5.8,  "Isoform 3 (2a + 4b)", "Unique to S5 (1-of-N)", BASELINE_ALETSCH, [(26.0, 6.4, COBALT_DARKEST), (36.4, 6.4, COBALT_MID), (47.0, 9.6, COBALT_DARKEST), (60.6, 6.4, SLATE_DARK), (71.0, 6.4, COBALT_DARKEST)]),
+        (19.2, "Isoform 1 (2a + 4a)", "S1–S2 · safe cert", COBALT_DARK, [(26.0, 6.4, COBALT_DARKEST), (36.4, 6.4, COBALT_MID), (47.0, 9.6, COBALT_DARKEST), (60.6, 6.4, COBALT_MID), (71.0, 6.4, COBALT_DARKEST)]),
+        (13.2, "Isoform 2 (2b + 4b)", "S3–S4 · safe cert", SLATE_DARK, [(26.0, 6.4, COBALT_DARKEST), (36.4, 6.4, SLATE_DARK), (47.0, 9.6, COBALT_DARKEST), (60.6, 6.4, SLATE_DARK), (71.0, 6.4, COBALT_DARKEST)]),
+        (7.2,  "Isoform 3 (2a + 4b)", "S5 (1-of-N) · safe", BASELINE_ALETSCH, [(26.0, 6.4, COBALT_DARKEST), (36.4, 6.4, COBALT_MID), (47.0, 9.6, COBALT_DARKEST), (60.6, 6.4, SLATE_DARK), (71.0, 6.4, COBALT_DARKEST)]),
     ]
     for iy, ilbl, itag, icol, iexs in iso_rows:
-        ax_a.text(3.8, iy, ilbl, fontsize=7.3, fontweight="bold", color=icol, ha="left", va="center", zorder=4)
+        ax_a.text(3.8, iy, ilbl, fontsize=7.2, fontweight="bold", color=icol, ha="left", va="center", zorder=4)
         ax_a.plot([26.0, 77.4], [iy, iy], color=icol, lw=1.45 if icol == BASELINE_ALETSCH else 1.25, alpha=0.85, zorder=3)
         for es, ew, ecol in iexs:
-            ax_a.add_patch(mpatches.Rectangle((es, iy - 1.25), ew, 2.5, facecolor=ecol, alpha=0.88, edgecolor="none", zorder=4))
-        ax_a.text(79.4, iy, itag, fontsize=6.9, fontweight="semibold", color=icol, ha="left", va="center", zorder=4)
+            ax_a.add_patch(mpatches.Rectangle((es, iy - 1.15), ew, 2.3, facecolor=ecol, alpha=0.88, edgecolor="none", zorder=4))
+        ax_a.text(79.0, iy, itag, fontsize=6.7, fontweight="semibold", color=icol, ha="left", va="center", zorder=4)
+    ax_a.text(
+        50.0, 2.9,
+        "Exact FDSC (|V| ≤ 24) + bubble safety rank certify phasing; coupled nascent flow deconvolves synthesis & relative half-life",
+        fontsize=6.5, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
+    )
 
     draw_arrow(ax_a, (50.0, 65.7), (50.0, 63.3), color=COBALT_DARK, lw=1.4, mutation_scale=9.5, zorder=5)
     draw_arrow(ax_a, (50.0, 29.7), (50.0, 27.3), color=COBALT_DARK, lw=1.4, mutation_scale=9.5, zorder=5)
@@ -1007,16 +1019,16 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
     ax_b.text(-0.02, 1.015, "b", transform=ax_b.transAxes, fontsize=13.0, fontweight="bold", color=TEXT_PRIMARY)
     ax_b.text(
         50.0, 99.0,
-        "Multi-Scale Boundary Sharpening & Locus-Level Competition",
+        "BoundaryNet v5, PathScorerNet v9 & Residual Calibration",
         fontsize=10.2, fontweight="bold", color=TEXT_PRIMARY, ha="center", va="top",
     )
 
-    # ---- Top Card: Coarse-to-Fine Zoom Loupe (BoundaryNet) ----
+    # ---- Top Card: Coarse-to-Fine Zoom Loupe (BoundaryNet v5) ----
     draw_card(ax_b, 1.2, 51.2, 97.6, 44.4, facecolor="white", edgecolor=COBALT_BAR_LIGHT, lw=1.1, rounding=1.3, zorder=1)
-    ax_b.text(3.6, 93.5, "1. Coarse-to-Fine Boundary Localization (BoundaryNet)", fontsize=8.3, fontweight="bold", color=COBALT_DARK, ha="left", va="top", zorder=4)
+    ax_b.text(3.6, 93.5, "1. Coarse-to-Fine FiLM Boundary Localization (BoundaryNet v5)", fontsize=8.2, fontweight="bold", color=COBALT_DARK, ha="left", va="top", zorder=4)
 
     draw_card(ax_b, 3.6, 58.2, 40.8, 31.2, facecolor=CARD_BG, edgecolor=CARD_BORDER, lw=0.85, rounding=0.9, zorder=2)
-    ax_b.text(24.0, 88.2, "Coarse 10-bp Scan (~2.6 kb context)", fontsize=7.3, fontweight="bold", color=COBALT_DARK, ha="center", va="top", zorder=4)
+    ax_b.text(24.0, 88.2, "Coarse 10-bp Scan (24-ch LN, 10.3 kb RF)", fontsize=7.1, fontweight="bold", color=COBALT_DARK, ha="center", va="top", zorder=4)
 
     cx = np.linspace(5.6, 42.4, 150)
     cy_sig = 71.0
@@ -1042,10 +1054,10 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
     ax_b.add_patch(zoom_poly)
     ax_b.plot([35.0, 52.4], [82.6, 89.4], color=COBALT_BAR_LIGHT, lw=0.95, ls="--", zorder=3)
     ax_b.plot([35.0, 52.4], [59.8, 58.2], color=COBALT_BAR_LIGHT, lw=0.95, ls="--", zorder=3)
-    ax_b.text(48.2, 74.0, "Zoom\n±256 bp", fontsize=6.5, fontweight="bold", color=COBALT_DARK, ha="center", va="center", zorder=5)
+    ax_b.text(48.2, 74.0, "FiLM ctx\n±256 bp", fontsize=6.4, fontweight="bold", color=COBALT_DARK, ha="center", va="center", zorder=5)
 
     draw_card(ax_b, 52.4, 58.2, 43.8, 31.2, facecolor=COBALT_SOFT_BG, edgecolor=COBALT_MID, lw=1.0, rounding=0.9, alpha=0.72, zorder=3)
-    ax_b.text(74.3, 88.2, "Fine 1-bp Refinement + Optional TES Priors", fontsize=7.3, fontweight="bold", color=COBALT_DARKEST, ha="center", va="top", zorder=5)
+    ax_b.text(74.3, 88.2, "Fine 1-bp FiLM Refiner (257 bp RF) + Priors", fontsize=7.0, fontweight="bold", color=COBALT_DARKEST, ha="center", va="top", zorder=5)
 
     fx = np.linspace(55.0, 93.6, 180)
     fy0 = 65.2
@@ -1074,13 +1086,13 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
 
     ax_b.text(
         50.0, 52.8,
-        "Scale-invariant signal scan (no raw DNA in neural weights) sharpens TSS, TES & split boundaries to 1-bp precision",
-        fontsize=6.9, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
+        "24-ch pointwise LayerNorm + FiLM (zero raw DNA in weights) sharpens TSS, TES & split peaks to 1 bp",
+        fontsize=6.8, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
-    # ---- Bottom Card: Sibling Competition Inside Each Locus (PathScorerNet) ----
+    # ---- Bottom Card: Sibling Competition Inside Each Locus (PathScorerNet v9) ----
     draw_card(ax_b, 1.2, 1.8, 97.6, 46.6, facecolor=COBALT_SOFT_BG, edgecolor=COBALT_MID, lw=1.1, rounding=1.3, alpha=0.72, zorder=1)
-    ax_b.text(3.6, 46.4, "2. Locus-Level Sibling Competition & Global Expected-F1 Gate (PathScorerNet)", fontsize=8.3, fontweight="bold", color=COBALT_DARKEST, ha="left", va="top", zorder=4)
+    ax_b.text(3.6, 46.4, "2. Pairwise-Biased Competition & Residual Gate (PathScorerNet v9)", fontsize=8.2, fontweight="bold", color=COBALT_DARKEST, ha="left", va="top", zorder=4)
 
     draw_card(ax_b, 3.6, 9.2, 50.6, 33.4, facecolor="white", edgecolor=CARD_BORDER, lw=0.9, rounding=0.9, zorder=2)
     ax_b.text(28.9, 41.3, "Competing Candidate Transcripts in One Locus", fontsize=7.4, fontweight="bold", color=COBALT_DARK, ha="center", va="top", zorder=4)
@@ -1108,11 +1120,11 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
                 ax_b, (x_arc, cands[i][0]), (x_arc, cands[j][0]),
                 color=COBALT_MID, lw=0.85, rad=rad, mutation_scale=5.6, arrowstyle="<->", zorder=5,
             )
-    ax_b.text(59.4, 28.0, "Sibling\nattention", fontsize=6.7, fontweight="bold", color=COBALT_DARK, ha="center", va="center", linespacing=1.16, zorder=5)
+    ax_b.text(59.4, 28.8, "Pairwise\nbias attn", fontsize=6.5, fontweight="bold", color=COBALT_DARK, ha="center", va="center", linespacing=1.14, zorder=5)
     draw_arrow(ax_b, (54.4, 23.0), (64.4, 23.0), color=COBALT_DARKEST, lw=1.4, mutation_scale=9.5, zorder=5)
 
     draw_card(ax_b, 64.6, 9.2, 31.6, 33.4, facecolor="white", edgecolor=COBALT_DARKEST, lw=0.95, rounding=0.9, zorder=2)
-    ax_b.text(80.4, 41.5, "Calibrated Prob. & Expected-F1", fontsize=6.9, fontweight="bold", color=COBALT_DARKEST, ha="center", va="top", zorder=4)
+    ax_b.text(80.4, 41.5, "v9 + Res-Cal & Expected-F1", fontsize=6.8, fontweight="bold", color=COBALT_DARKEST, ha="center", va="top", zorder=4)
 
     px0 = 66.0
     pmax = 19.6
@@ -1138,13 +1150,13 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
 
     ax_b.text(
         50.0, 3.6,
-        "Candidates compete directly against siblings in the same locus; calibrated probabilities select transcripts via Expected-F1 gating",
-        fontsize=6.9, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
+        "36-dim Track-C features + 4-dim pairwise structural attention bias & bounded residual MLPs feed Expected-F1 gating",
+        fontsize=6.7, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
     fig.suptitle(
-        "Core Algorithmic Concepts: Multi-Sample Covariation Phasing & Locus-Aware Scoring",
-        fontsize=12.4,
+        "Core Algorithmic Innovations in Confluence v1.0: Safe-NMF-Flow, BoundaryNet v5 & PathScorerNet v9",
+        fontsize=12.0,
         fontweight="bold",
         y=1.01,
     )

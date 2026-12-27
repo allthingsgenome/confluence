@@ -38,7 +38,7 @@ def _escape_typst_text(s: str) -> str:
     # Unescape common Markdown backslash-escaped punctuation before Typst escaping
     s = re.sub(r"\\([*_`\[\]()#+\-.!])", r"\1", s)
     s = s.replace("\\", "\\\\")
-    for ch in ("#", "$", "*", "_", "@", "<", ">", "~", "`", "[", "]"):
+    for ch in ("#", "$", "*", "_", "@", "<", ">", "~", "`", "[", "]", ";"):
         s = s.replace(ch, "\\" + ch)
     return s
 
@@ -84,6 +84,16 @@ def _latex_to_typst_math(tex: str, *, display: bool = False) -> str:
         (r"\;", " med "),
         (r"\,", " thin "),
         (r"\%", "%"),
+        (r"\lambda", "lambda "),
+        (r"\delta", "delta "),
+        (r"\sigma", "sigma "),
+        (r"\approx", "approx "),
+        (r"\cap", "sect "),
+        (r"\cup", "union "),
+        (r"\exp", "exp"),
+        (r"\tanh", "tanh"),
+        (r"\cos", "cos"),
+        (r"\|", "||"),
         (r"\Delta", "Delta "),
         (r"\nabla", "nabla "),
         (r"\alpha", "alpha "),
@@ -105,9 +115,11 @@ def _latex_to_typst_math(tex: str, *, display: bool = False) -> str:
         (r"\sum", "sum "),
         (r"\max", "max"),
         (r"\min", "min"),
+        (r"\leftarrow", "<- "),
+        (r"\log", "log"),
         (r"\ln", "ln"),
     ]
-    for old, new in replacements:
+    for old, new in sorted(replacements, key=lambda kv: len(kv[0]), reverse=True):
         s = s.replace(old, new)
 
     def _brace_group(src: str, prefix: str) -> str:
@@ -135,6 +147,34 @@ def _latex_to_typst_math(tex: str, *, display: bool = False) -> str:
     s = _brace_group(s, "_")
     s = _brace_group(s, "^")
 
+    while r"\frac{" in s:
+        idx = s.index(r"\frac{")
+        # Parse numerator {...}
+        depth = 1
+        j = idx + 6
+        while j < len(s) and depth > 0:
+            if s[j] == "{":
+                depth += 1
+            elif s[j] == "}":
+                depth -= 1
+            j += 1
+        num = s[idx + 6 : j - 1]
+        # Parse denominator {...}
+        while j < len(s) and s[j].isspace():
+            j += 1
+        if j >= len(s) or s[j] != "{":
+            raise ValueError(f"Malformed \\frac denominator in {tex!r}")
+        depth = 1
+        k = j + 1
+        while k < len(s) and depth > 0:
+            if s[k] == "{":
+                depth += 1
+            elif s[k] == "}":
+                depth -= 1
+            k += 1
+        den = s[j + 1 : k - 1]
+        s = s[:idx] + f"({num}) / ({den})" + s[k:]
+
     while r"\sqrt{" in s:
         idx = s.index(r"\sqrt{")
         depth = 1
@@ -149,7 +189,8 @@ def _latex_to_typst_math(tex: str, *, display: bool = False) -> str:
 
     s = re.sub(r"\s+", " ", s).strip()
     s = re.sub(r'(\d)(")', r'\1 \2', s)
-    s = re.sub(r"\|([^|]+)\|", r"abs(\1)", s)
+    # Only wrap single-pipe |...| as abs(...), preserving norm ||...||
+    s = re.sub(r"(?<!\|)\|(?!\|)([^|]+)(?<!\|)\|(?!\|)", r"abs(\1)", s)
     s = re.sub(r"\s+\)", ")", s)
     s = re.sub(r"\(\s+", "(", s)
 
@@ -256,14 +297,26 @@ def _render_typst_table(
     caption_md: str,
 ) -> str:
     ncols = len(headers)
-    if ncols == 13:
+    if "**Table 1" in caption_md or ncols == 13:
         font_sz = "6.2pt"
         col_widths = "(1.08fr, 1.40fr, 0.72fr, 0.85fr, 0.92fr, 0.92fr, 0.85fr, 0.92fr, 0.82fr, 0.82fr, 0.85fr, 0.85fr, 1.35fr)"
         inset = "(x: 2.4pt, y: 3.3pt)"
-    elif ncols == 8:
+    elif "**Table 2" in caption_md or ncols == 8:
         font_sz = "7.0pt"
         col_widths = "(1.04fr, 0.85fr, 1.25fr, 1.15fr, 1.05fr, 0.65fr, 1.34fr, 1.08fr)"
         inset = "(x: 3.2pt, y: 3.6pt)"
+    elif "**Table 3" in caption_md:
+        font_sz = "6.4pt"
+        col_widths = "(1.00fr, 1.66fr, 0.68fr, 1.00fr, 0.68fr, 0.62fr, 1.04fr, 1.40fr, 1.04fr, 0.96fr)"
+        inset = "(x: 2.5pt, y: 3.4pt)"
+    elif "**Table 4" in caption_md or ncols == 9:
+        font_sz = "6.4pt"
+        col_widths = "(1.42fr, 1.10fr, 0.70fr, 1.15fr, 1.00fr, 1.05fr, 1.24fr, 1.14fr, 0.88fr)"
+        inset = "(x: 2.5pt, y: 3.3pt)"
+    elif "**Table 5" in caption_md or ncols == 10:
+        font_sz = "6.4pt"
+        col_widths = "(1.28fr, 0.96fr, 1.16fr, 1.05fr, 0.90fr, 1.14fr, 0.88fr, 0.92fr, 0.94fr, 1.28fr)"
+        inset = "(x: 2.5pt, y: 3.3pt)"
     else:
         font_sz = "7.0pt"
         col_widths = f"({', '.join(['1fr'] * ncols)})"
@@ -322,6 +375,9 @@ def _render_typst_figure(img_rel: str, caption_md: str) -> str:
         max_w_frac = 1.00
     elif "fig_lncrna_benchmark" in img_rel:
         max_h_in = 6.15
+        max_w_frac = 1.00
+    elif any(k in img_rel for k in ("fig_trimodal_benchmark", "fig_track_c_mechanistic", "fig_depth_downsampling", "fig_library_benchmark", "fig_new_datasets")):
+        max_h_in = 6.05
         max_w_frac = 1.00
     elif "fig2_auc_pr_curves" in img_rel:
         max_h_in = 4.35
@@ -465,7 +521,7 @@ def markdown_to_typst(md_text: str) -> str:
   rect(width: 100%, height: 3.2pt, fill: rgb("#169873"), stroke: none),
 )
 #v(8pt)
-#text(size: 7.8pt, weight: "bold", tracking: 0.08em, fill: rgb("#169873"))[PREPRINT · COMPUTATIONAL TRANSCRIPTOMICS · CONFLUENCE v0.1.0]
+#text(size: 7.8pt, weight: "bold", tracking: 0.08em, fill: rgb("#169873"))[PREPRINT · COMPUTATIONAL TRANSCRIPTOMICS · CONFLUENCE v1.0]
 #v(4pt)
 #par(justify: false, leading: 0.40em)[
   #text(size: 16.5pt, weight: "bold", fill: rgb("#05294E"))[{_escape_typst_text(title)}]
@@ -666,7 +722,7 @@ def compile_pdf(md_path: Path = DEFAULT_MD, out_pdf: Path = DEFAULT_PDF) -> None
     typ_src = markdown_to_typst(md_text)
 
     leaks = re.findall(
-        r"\\(?:text|mathcal|mathbb|hat|bar|Delta|nabla|alpha|beta|gamma|epsilon|mu|omega|rho|tau|le|ge|times|pm|to|in|dots|cdot|sum|max|min|ln|sqrt)\b",
+        r"\\(?:text|mathcal|mathbb|hat|bar|Delta|nabla|alpha|beta|gamma|delta|epsilon|lambda|mu|omega|rho|sigma|tau|le|ge|times|pm|to|leftarrow|in|dots|cdot|sum|max|min|ln|log|exp|tanh|cos|sqrt|frac|approx|cap|cup)\b",
         typ_src,
     )
     if leaks:

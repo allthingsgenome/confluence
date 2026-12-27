@@ -43,12 +43,12 @@
       "se_pred_matched": 9
     },
     "confluence_joint": {
-      "pred_total": 4263,
+      "pred_total": 6429,
       "se_n_ref": 5787,
-      "se_n_pred": 837,
-      "se_sn": 0.6,
-      "se_pr": 3.7,
-      "se_f1": 1.03,
+      "se_n_pred": 4005,
+      "se_sn": 1.43,
+      "se_pr": 1.87,
+      "se_f1": 1.62,
       "biotype_stratification_available": false,
       "unannotated_pred_count": null,
       "lncrna_sn": null,
@@ -69,16 +69,16 @@
       "lnc_ctx_antisense_sn": null,
       "lnc_ctx_sense_sn": null,
       "lnc_ctx_proximal_other_sn": null,
-      "se_ref_matched": 35,
-      "se_pred_matched": 31
+      "se_ref_matched": 83,
+      "se_pred_matched": 75
     },
     "confluence_rna": {
-      "pred_total": 4634,
+      "pred_total": 7358,
       "se_n_ref": 5787,
-      "se_n_pred": 1163,
-      "se_sn": 0.47,
-      "se_pr": 2.06,
-      "se_f1": 0.77,
+      "se_n_pred": 5282,
+      "se_sn": 1.42,
+      "se_pr": 1.48,
+      "se_f1": 1.45,
       "biotype_stratification_available": false,
       "unannotated_pred_count": null,
       "lncrna_sn": null,
@@ -99,8 +99,8 @@
       "lnc_ctx_antisense_sn": null,
       "lnc_ctx_sense_sn": null,
       "lnc_ctx_proximal_other_sn": null,
-      "se_ref_matched": 27,
-      "se_pred_matched": 24
+      "se_ref_matched": 82,
+      "se_pred_matched": 78
     },
     "psiclass": {
       "pred_total": 10301,

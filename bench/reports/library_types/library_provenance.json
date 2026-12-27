@@ -1,0 +1,2399 @@
+{
+  "lib_polya_pe_rf_gm12878": {
+    "part": "library_types",
+    "label": "GM12878 PolyA+ (PE RF)",
+    "group": "PolyA+ vs Total",
+    "organism": "Homo sapiens",
+    "biosample": "GM12878",
+    "accessions": [
+      "ENCSR000COQ/ENCFF709IUX"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_rf_gm12878_ENCFF709IUX.chr1_chr10_chrX.bam",
+        "size_mb": 2421.0,
+        "mapped_primary_reads": 35658908,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 76,
+        "read_length_min": 76,
+        "read_length_max": 76,
+        "spliced_frac": 0.2044,
+        "exonic_frac": 0.8078,
+        "intronic_only_frac": 0.1671,
+        "intronic_of_genic_frac": 0.1714,
+        "intergenic_frac": 0.0252,
+        "pysam_n_strand_votes": 20429,
+        "pysam_rf_pct": 99.84,
+        "pysam_fr_pct": 0.16,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0096",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0095",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9809",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0096,
+          "fr_frac": 0.0095,
+          "rf_frac": 0.9809
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "polya_pe_rf_gm12878_ENCFF709IUX.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 154.0,
+          "insert_mad": 11.0,
+          "insert_p99": 1683.0,
+          "mu_bg": 0.0014423474,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.060680173,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.0027775334,
+              0.0017941688,
+              0.001188145,
+              0.0007074509,
+              0.0003515476,
+              0.0003515476,
+              0.000343358,
+              0.00032836356,
+              0.00032836356,
+              0.00031536844,
+              0.00030317457,
+              0.00030317457,
+              0.00030317457,
+              0.00030317457,
+              0.00030317457,
+              0.00030317457
+            ],
+            "mismatch_odds_slope": 0.36850172
+          },
+          "norm_factor": 33.84,
+          "mapped_bp": 2682410387.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_total_se_rf_gm12878": {
+    "part": "library_types",
+    "label": "GM12878 Total (SE RF)",
+    "group": "PolyA+ vs Total / SE",
+    "organism": "Homo sapiens",
+    "biosample": "GM12878",
+    "accessions": [
+      "ENCSR820PHH/ENCFF800HIP"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_se_rf_gm12878_ENCFF800HIP.chr1_chr10_chrX.bam",
+        "size_mb": 209.35,
+        "mapped_primary_reads": 5566894,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 100,
+        "read_length_min": 100,
+        "read_length_max": 100,
+        "spliced_frac": 0.2581,
+        "exonic_frac": 0.7968,
+        "intronic_only_frac": 0.1844,
+        "intronic_of_genic_frac": 0.1879,
+        "intergenic_frac": 0.0188,
+        "pysam_n_strand_votes": 25812,
+        "pysam_rf_pct": 99.87,
+        "pysam_fr_pct": 0.13,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0128",
+            "Fraction of reads explained by \"++,--\": 0.0092",
+            "Fraction of reads explained by \"+-,-+\": 0.9780",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0128,
+          "fr_frac": 0.0092,
+          "rf_frac": 0.978
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "total_se_rf_gm12878_ENCFF800HIP.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": false,
+          "insert_median": 200.0,
+          "insert_mad": 50.0,
+          "insert_p99": 400.0,
+          "mu_bg": 0.0008755796,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.045846622,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.015887154,
+              0.008589306,
+              0.005946901,
+              0.0037921078,
+              0.0026779014,
+              0.00194747,
+              0.00194747,
+              0.00194747,
+              0.00194747,
+              0.00194747,
+              0.00194747,
+              0.00194747,
+              0.00194747,
+              0.00194747,
+              0.00194747,
+              0.00194747
+            ],
+            "mismatch_odds_slope": 0.41990367
+          },
+          "norm_factor": 16.500004,
+          "mapped_bp": 550736159.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_polya_pe_rf_liver": {
+    "part": "library_types",
+    "label": "Liver PolyA+ (PE RF)",
+    "group": "Matched PolyA+ vs Total",
+    "organism": "Homo sapiens",
+    "biosample": "Liver",
+    "accessions": [
+      "ENCSR714KDG/ENCFF131MIC"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_rf_liver_ENCFF131MIC.chr1_chr10_chrX.bam",
+        "size_mb": 2836.02,
+        "mapped_primary_reads": 34779366,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 100,
+        "read_length_min": 100,
+        "read_length_max": 100,
+        "spliced_frac": 0.3319,
+        "exonic_frac": 0.9657,
+        "intronic_only_frac": 0.0284,
+        "intronic_of_genic_frac": 0.0285,
+        "intergenic_frac": 0.006,
+        "pysam_n_strand_votes": 33185,
+        "pysam_rf_pct": 96.88,
+        "pysam_fr_pct": 3.12,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0076",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0413",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9511",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0076,
+          "fr_frac": 0.0413,
+          "rf_frac": 0.9511
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "polya_pe_rf_liver_ENCFF131MIC.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 288.0,
+          "insert_mad": 38.0,
+          "insert_p99": 1914.0,
+          "mu_bg": 0.0007151411,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.023286108,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.0034176626,
+              0.0018253992,
+              0.0009991976,
+              0.0005755994,
+              0.0003108741,
+              0.00029012756,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185
+            ],
+            "mismatch_odds_slope": 0.16438128
+          },
+          "norm_factor": 42.90001,
+          "mapped_bp": 3429134406.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_total_pe_rf_liver": {
+    "part": "library_types",
+    "label": "Liver Total (PE RF)",
+    "group": "Matched PolyA+ vs Total",
+    "organism": "Homo sapiens",
+    "biosample": "Liver",
+    "accessions": [
+      "ENCSR000AEU/ENCFF584FBF"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_rf_liver_ENCFF584FBF.chr1_chr10_chrX.bam",
+        "size_mb": 3589.13,
+        "mapped_primary_reads": 46208128,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 101,
+        "read_length_min": 101,
+        "read_length_max": 101,
+        "spliced_frac": 0.1612,
+        "exonic_frac": 0.4972,
+        "intronic_only_frac": 0.4613,
+        "intronic_of_genic_frac": 0.4813,
+        "intergenic_frac": 0.0416,
+        "pysam_n_strand_votes": 16097,
+        "pysam_rf_pct": 99.75,
+        "pysam_fr_pct": 0.25,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0033",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0240",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9727",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0033,
+          "fr_frac": 0.024,
+          "rf_frac": 0.9727
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "total_pe_rf_liver_ENCFF584FBF.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 299.0,
+          "insert_mad": 25.0,
+          "insert_p99": 1586.0,
+          "mu_bg": 0.0021751148,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.12507418,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.004938006,
+              0.0025194641,
+              0.0011039294,
+              0.00090032286,
+              0.00030118888,
+              0.00030118888,
+              0.00029926532,
+              0.00025019332,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693
+            ],
+            "mismatch_odds_slope": 1.1128571
+          },
+          "norm_factor": 42.33999,
+          "mapped_bp": 4624711192.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_total_pe_rf_heart": {
+    "part": "library_types",
+    "label": "Heart Total (PE RF)",
+    "group": "PolyA+ vs Total",
+    "organism": "Homo sapiens",
+    "biosample": "Heart",
+    "accessions": [
+      "ENCSR000AHH/ENCFF331CGL"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_rf_heart_ENCFF331CGL.chr1_chr10_chrX.bam",
+        "size_mb": 3576.04,
+        "mapped_primary_reads": 47085880,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 101,
+        "read_length_min": 101,
+        "read_length_max": 101,
+        "spliced_frac": 0.2057,
+        "exonic_frac": 0.5378,
+        "intronic_only_frac": 0.4421,
+        "intronic_of_genic_frac": 0.4512,
+        "intergenic_frac": 0.0201,
+        "pysam_n_strand_votes": 20542,
+        "pysam_rf_pct": 99.83,
+        "pysam_fr_pct": 0.17,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0127",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0303",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9570",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0127,
+          "fr_frac": 0.0303,
+          "rf_frac": 0.957
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "total_pe_rf_heart_ENCFF331CGL.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 291.0,
+          "insert_mad": 24.0,
+          "insert_p99": 1621.0,
+          "mu_bg": 0.0020823271,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.09089035,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.0036259515,
+              0.001813149,
+              0.0009937319,
+              0.0006730822,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133
+            ],
+            "mismatch_odds_slope": 1.0656477
+          },
+          "norm_factor": 35.589977,
+          "mapped_bp": 4709032282.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_polya_se36_unstranded_heart": {
+    "part": "library_types",
+    "label": "Heart PolyA+ (SE 36bp Unstr.)",
+    "group": "Single-End & Short-Read",
+    "organism": "Homo sapiens",
+    "biosample": "Heart",
+    "accessions": [
+      "ENCSR047LLJ/ENCFF043IQL"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_se36_unstranded_heart_ENCFF043IQL.chr1_chr10_chrX.bam",
+        "size_mb": 710.67,
+        "mapped_primary_reads": 12988053,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 36,
+        "read_length_min": 36,
+        "read_length_max": 36,
+        "spliced_frac": 0.0835,
+        "exonic_frac": 0.8922,
+        "intronic_only_frac": 0.0857,
+        "intronic_of_genic_frac": 0.0876,
+        "intergenic_frac": 0.0221,
+        "pysam_n_strand_votes": 8353,
+        "pysam_rf_pct": 46.63,
+        "pysam_fr_pct": 53.37,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0348",
+            "Fraction of reads explained by \"++,--\": 0.4831",
+            "Fraction of reads explained by \"+-,-+\": 0.4822",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0348,
+          "fr_frac": 0.4831,
+          "rf_frac": 0.4822
+        },
+        "strand_mode": "unstranded"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "polya_se36_unstranded_heart_ENCFF043IQL.chr1_chr10_chrX",
+          "strand_mode": "Unstranded",
+          "is_paired_end": false,
+          "insert_median": 200.0,
+          "insert_mad": 50.0,
+          "insert_p99": 400.0,
+          "mu_bg": 0.0018464583,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.01686823,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.012809039,
+              0.0061732233,
+              0.005281383,
+              0.005084774,
+              0.0036251547,
+              0.003299561,
+              0.0032426326,
+              0.003194814,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873
+            ],
+            "mismatch_odds_slope": 0.1
+          },
+          "norm_factor": 11.960001,
+          "mapped_bp": 460293121.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_polya_pe_unstranded_gm12878": {
+    "part": "library_types",
+    "label": "GM12878 PolyA+ (PE Unstr.)",
+    "group": "Strand Polarity",
+    "organism": "Homo sapiens",
+    "biosample": "GM12878",
+    "accessions": [
+      "ENCSR077AZT/ENCFF277QKF"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_unstranded_gm12878_ENCFF277QKF.chr1_chr10_chrX.bam",
+        "size_mb": 691.0,
+        "mapped_primary_reads": 7414458,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 76,
+        "read_length_min": 75,
+        "read_length_max": 76,
+        "spliced_frac": 0.2306,
+        "exonic_frac": 0.8771,
+        "intronic_only_frac": 0.1092,
+        "intronic_of_genic_frac": 0.1108,
+        "intergenic_frac": 0.0137,
+        "pysam_n_strand_votes": 23046,
+        "pysam_rf_pct": 49.48,
+        "pysam_fr_pct": 50.52,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0103",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.5019",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.4879",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0103,
+          "fr_frac": 0.5019,
+          "rf_frac": 0.4879
+        },
+        "strand_mode": "unstranded"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "polya_pe_unstranded_gm12878_ENCFF277QKF.chr1_chr10_chrX",
+          "strand_mode": "Unstranded",
+          "is_paired_end": true,
+          "insert_median": 415.0,
+          "insert_mad": 21.0,
+          "insert_p99": 1929.0,
+          "mu_bg": 0.0033301678,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.04189306,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.01569295,
+              0.0076530613,
+              0.0064010834,
+              0.004197315,
+              0.002737019,
+              0.0022547478,
+              0.0019869858,
+              0.0019869858,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377
+            ],
+            "mismatch_odds_slope": 0.1
+          },
+          "norm_factor": 15.1,
+          "mapped_bp": 532455177.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_total_pe_fr_dc": {
+    "part": "library_types",
+    "label": "Dendritic Cell Total (PE FR)",
+    "group": "Strand Polarity",
+    "organism": "Homo sapiens",
+    "biosample": "Dendritic cell",
+    "accessions": [
+      "ENCSR519NFO/ENCFF199OVO"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_fr_dc_ENCFF199OVO.chr1_chr10_chrX.bam",
+        "size_mb": 315.74,
+        "mapped_primary_reads": 4385624,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 100,
+        "read_length_min": 100,
+        "read_length_max": 100,
+        "spliced_frac": 0.2646,
+        "exonic_frac": 0.9077,
+        "intronic_only_frac": 0.0803,
+        "intronic_of_genic_frac": 0.0813,
+        "intergenic_frac": 0.012,
+        "pysam_n_strand_votes": 26446,
+        "pysam_rf_pct": 0.21,
+        "pysam_fr_pct": 99.79,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0294",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.9596",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.0110",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0294,
+          "fr_frac": 0.9596,
+          "rf_frac": 0.011
+        },
+        "strand_mode": "fr"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "total_pe_fr_dc_ENCFF199OVO.chr1_chr10_chrX",
+          "strand_mode": "Fr",
+          "is_paired_end": true,
+          "insert_median": 187.0,
+          "insert_mad": 53.0,
+          "insert_p99": 1665.0,
+          "mu_bg": 0.0001,
+          "alpha_bg": 0.05,
+          "pre_mrna_ratio": 0.023857426,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.013810776,
+              0.0072434363,
+              0.0042699436,
+              0.0041673444,
+              0.0012740657,
+              0.0011480338,
+              0.0011480338,
+              0.0011480338,
+              0.0011293415,
+              0.0011293415,
+              0.0011293415,
+              0.0011293415,
+              0.0011293415,
+              0.0011293415,
+              0.0011293415,
+              0.0011293415
+            ],
+            "mismatch_odds_slope": 0.2859737
+          },
+          "norm_factor": 13.24,
+          "mapped_bp": 434366828.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_polya_se_fr_gm12878": {
+    "part": "library_types",
+    "label": "GM12878 PolyA+ (SE 76bp FR)",
+    "group": "Strand Polarity",
+    "organism": "Homo sapiens",
+    "biosample": "GM12878",
+    "accessions": [
+      "ENCSR297UBP/ENCFF494VHA"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_se_fr_gm12878_ENCFF494VHA.chr1_chr10_chrX.bam",
+        "size_mb": 356.81,
+        "mapped_primary_reads": 4334956,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 76,
+        "read_length_min": 76,
+        "read_length_max": 76,
+        "spliced_frac": 0.3176,
+        "exonic_frac": 0.9243,
+        "intronic_only_frac": 0.0653,
+        "intronic_of_genic_frac": 0.066,
+        "intergenic_frac": 0.0104,
+        "pysam_n_strand_votes": 31762,
+        "pysam_rf_pct": 0.02,
+        "pysam_fr_pct": 99.98,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0053",
+            "Fraction of reads explained by \"++,--\": 0.9909",
+            "Fraction of reads explained by \"+-,-+\": 0.0038",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0053,
+          "fr_frac": 0.9909,
+          "rf_frac": 0.0038
+        },
+        "strand_mode": "fr"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "polya_se_fr_gm12878_ENCFF494VHA.chr1_chr10_chrX",
+          "strand_mode": "Fr",
+          "is_paired_end": false,
+          "insert_median": 200.0,
+          "insert_mad": 50.0,
+          "insert_p99": 400.0,
+          "mu_bg": 0.0007165205,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.019235808,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.0141016925,
+              0.008766794,
+              0.0052614496,
+              0.004350332,
+              0.0024839155,
+              0.0024839155,
+              0.0023663102,
+              0.0023663102,
+              0.002318802,
+              0.002318802,
+              0.0018720127,
+              0.0018720127,
+              0.0018720127,
+              0.0018720127,
+              0.0018720127,
+              0.0018720127
+            ],
+            "mismatch_odds_slope": 0.1
+          },
+          "norm_factor": 12.08,
+          "mapped_bp": 323624114.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_nuclear_total_pe_rf_hepg2": {
+    "part": "library_types",
+    "label": "HepG2 Nuclear Total (PE RF)",
+    "group": "Subcellular Fraction",
+    "organism": "Homo sapiens",
+    "biosample": "HepG2 nucleus",
+    "accessions": [
+      "ENCSR061SFU/ENCFF552ETT"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/nuclear_total_pe_rf_hepg2_ENCFF552ETT.chr1_chr10_chrX.bam",
+        "size_mb": 451.85,
+        "mapped_primary_reads": 10310632,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 50,
+        "read_length_min": 50,
+        "read_length_max": 50,
+        "spliced_frac": 0.0617,
+        "exonic_frac": 0.4337,
+        "intronic_only_frac": 0.5329,
+        "intronic_of_genic_frac": 0.5513,
+        "intergenic_frac": 0.0333,
+        "pysam_n_strand_votes": 6174,
+        "pysam_rf_pct": 99.87,
+        "pysam_fr_pct": 0.13,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0109",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0213",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9678",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0109,
+          "fr_frac": 0.0213,
+          "rf_frac": 0.9678
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "nuclear_total_pe_rf_hepg2_ENCFF552ETT.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 162.0,
+          "insert_mad": 35.0,
+          "insert_p99": 1505.0,
+          "mu_bg": 0.0006910371,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.12926492,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.029816514,
+              0.013247812,
+              0.010980713,
+              0.00698324,
+              0.0055063576,
+              0.0055063576,
+              0.0049114423,
+              0.0043711048,
+              0.0043711048,
+              0.0043711048,
+              0.0042520086,
+              0.0042520086,
+              0.0042520086,
+              0.0042520086,
+              0.0042520086,
+              0.0042520086
+            ],
+            "mismatch_odds_slope": 0.1
+          },
+          "norm_factor": 10.000001,
+          "mapped_bp": 513677201.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_cytosolic_total_pe_rf_hepg2": {
+    "part": "library_types",
+    "label": "HepG2 Cytosolic Total (PE RF)",
+    "group": "Subcellular Fraction",
+    "organism": "Homo sapiens",
+    "biosample": "HepG2 cytosol",
+    "accessions": [
+      "ENCSR862HPO/ENCFF376ALQ"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/cytosolic_total_pe_rf_hepg2_ENCFF376ALQ.chr1_chr10_chrX.bam",
+        "size_mb": 145.67,
+        "mapped_primary_reads": 3054758,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 50,
+        "read_length_min": 50,
+        "read_length_max": 50,
+        "spliced_frac": 0.1524,
+        "exonic_frac": 0.7891,
+        "intronic_only_frac": 0.1699,
+        "intronic_of_genic_frac": 0.1772,
+        "intergenic_frac": 0.041,
+        "pysam_n_strand_votes": 15230,
+        "pysam_rf_pct": 99.91,
+        "pysam_fr_pct": 0.09,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0351",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0323",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9326",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0351,
+          "fr_frac": 0.0323,
+          "rf_frac": 0.9326
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "cytosolic_total_pe_rf_hepg2_ENCFF376ALQ.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 160.0,
+          "insert_mad": 38.0,
+          "insert_p99": 1786.0,
+          "mu_bg": 0.000521585,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.030378276,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.032170262,
+              0.022708321,
+              0.018726483,
+              0.015370349,
+              0.009154819,
+              0.007974011,
+              0.007974011,
+              0.007974011,
+              0.0072660446,
+              0.0072660446,
+              0.0072660446,
+              0.0072660446,
+              0.0072660446,
+              0.0072660446,
+              0.0072660446,
+              0.0072660446
+            ],
+            "mismatch_odds_slope": 0.13900068
+          },
+          "norm_factor": 5.5099998,
+          "mapped_bp": 151517678.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_scrna_30cell_gm12878": {
+    "part": "library_types",
+    "label": "GM12878 30-Cell scRNA Pool",
+    "group": "Low-Input / scRNA",
+    "organism": "Homo sapiens",
+    "biosample": "GM12878 (30-cell pool)",
+    "accessions": [
+      "ENCSR000AIZ/ENCFF315HXX"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/scrna_30cell_gm12878_ENCFF315HXX.chr1_chr10_chrX.bam",
+        "size_mb": 689.02,
+        "mapped_primary_reads": 8088743,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 101,
+        "read_length_min": 100,
+        "read_length_max": 101,
+        "spliced_frac": 0.2513,
+        "exonic_frac": 0.8637,
+        "intronic_only_frac": 0.1132,
+        "intronic_of_genic_frac": 0.1159,
+        "intergenic_frac": 0.0231,
+        "pysam_n_strand_votes": 25130,
+        "pysam_rf_pct": 47.1,
+        "pysam_fr_pct": 52.9,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0455",
+            "Fraction of reads explained by \"++,--\": 0.4990",
+            "Fraction of reads explained by \"+-,-+\": 0.4555",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0455,
+          "fr_frac": 0.499,
+          "rf_frac": 0.4555
+        },
+        "strand_mode": "unstranded"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "scrna_30cell_gm12878_ENCFF315HXX.chr1_chr10_chrX",
+          "strand_mode": "Unstranded",
+          "is_paired_end": false,
+          "insert_median": 200.0,
+          "insert_mad": 50.0,
+          "insert_p99": 400.0,
+          "mu_bg": 0.00043986153,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.04008493,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.010764012,
+              0.005044329,
+              0.0030357144,
+              0.0020845146,
+              0.001121445,
+              0.0009600114,
+              0.0006687158,
+              0.0006687158,
+              0.0006687158,
+              0.0006687158,
+              0.0006687158,
+              0.0006687158,
+              0.0006687158,
+              0.0006687158,
+              0.0006687158,
+              0.0006687158
+            ],
+            "mismatch_odds_slope": 0.5560572
+          },
+          "norm_factor": 12.5,
+          "mapped_bp": 765427232.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_lowinput_10pg_gm12878": {
+    "part": "library_types",
+    "label": "GM12878 10 pg SMART-seq",
+    "group": "Low-Input / scRNA",
+    "organism": "Homo sapiens",
+    "biosample": "GM12878 (10 pg)",
+    "accessions": [
+      "ENCSR889TRN/ENCFF053HTJ"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/lowinput_10pg_gm12878_ENCFF053HTJ.chr1_chr10_chrX.bam",
+        "size_mb": 426.15,
+        "mapped_primary_reads": 9794202,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 100,
+        "read_length_min": 100,
+        "read_length_max": 100,
+        "spliced_frac": 0.3397,
+        "exonic_frac": 0.9021,
+        "intronic_only_frac": 0.0865,
+        "intronic_of_genic_frac": 0.0875,
+        "intergenic_frac": 0.0115,
+        "pysam_n_strand_votes": 33969,
+        "pysam_rf_pct": 47.63,
+        "pysam_fr_pct": 52.37,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0233",
+            "Fraction of reads explained by \"++,--\": 0.4889",
+            "Fraction of reads explained by \"+-,-+\": 0.4878",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0233,
+          "fr_frac": 0.4889,
+          "rf_frac": 0.4878
+        },
+        "strand_mode": "unstranded"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "lowinput_10pg_gm12878_ENCFF053HTJ.chr1_chr10_chrX",
+          "strand_mode": "Unstranded",
+          "is_paired_end": false,
+          "insert_median": 200.0,
+          "insert_mad": 50.0,
+          "insert_p99": 400.0,
+          "mu_bg": 0.0021764038,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.03255188,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.0071733925,
+              0.0035672153,
+              0.0027139664,
+              0.0021962838,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735,
+              0.00042523735
+            ],
+            "mismatch_odds_slope": 0.39184523
+          },
+          "norm_factor": 24.880001,
+          "mapped_bp": 899997522.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "heart_test_chrs": {
+    "part": "new_datasets",
+    "label": "Human Heart (Primary)",
+    "group": "Unseen Human Tissue",
+    "organism": "Homo sapiens",
+    "biosample": "Heart (polyA+ + total + PacBio)",
+    "accessions": [
+      "ENCSR047LLJ/ENCFF043IQL",
+      "ENCSR000AHH/ENCFF331CGL",
+      "ENCSR746FEO/ENCFF158WQN"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_se36_unstranded_heart_ENCFF043IQL.chr1_chr10_chrX.bam",
+        "size_mb": 710.67,
+        "mapped_primary_reads": 12988053,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 36,
+        "read_length_min": 36,
+        "read_length_max": 36,
+        "spliced_frac": 0.0835,
+        "exonic_frac": 0.8922,
+        "intronic_only_frac": 0.0857,
+        "intronic_of_genic_frac": 0.0876,
+        "intergenic_frac": 0.0221,
+        "pysam_n_strand_votes": 8353,
+        "pysam_rf_pct": 46.63,
+        "pysam_fr_pct": 53.37,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0348",
+            "Fraction of reads explained by \"++,--\": 0.4831",
+            "Fraction of reads explained by \"+-,-+\": 0.4822",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0348,
+          "fr_frac": 0.4831,
+          "rf_frac": 0.4822
+        },
+        "strand_mode": "unstranded"
+      },
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_rf_heart_ENCFF331CGL.chr1_chr10_chrX.bam",
+        "size_mb": 3576.04,
+        "mapped_primary_reads": 47085880,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 101,
+        "read_length_min": 101,
+        "read_length_max": 101,
+        "spliced_frac": 0.2057,
+        "exonic_frac": 0.5378,
+        "intronic_only_frac": 0.4421,
+        "intronic_of_genic_frac": 0.4512,
+        "intergenic_frac": 0.0201,
+        "pysam_n_strand_votes": 20542,
+        "pysam_rf_pct": 99.83,
+        "pysam_fr_pct": 0.17,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0127",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0303",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9570",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0127,
+          "fr_frac": 0.0303,
+          "rf_frac": 0.957
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/heart_pacbio_ENCFF158WQN.chr1_chr10_chrX.bam",
+        "size_mb": 23.44,
+        "mapped_primary_reads": 109662,
+        "sampled_reads": 50000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 535,
+        "read_length_min": 80,
+        "read_length_max": 9259,
+        "spliced_frac": 0.4812,
+        "exonic_frac": 0.8672,
+        "intronic_only_frac": 0.1121,
+        "intronic_of_genic_frac": 0.1145,
+        "intergenic_frac": 0.0207,
+        "pysam_n_strand_votes": 23857,
+        "pysam_rf_pct": 49.09,
+        "pysam_fr_pct": 50.91,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0881",
+            "Fraction of reads explained by \"++,--\": 0.3401",
+            "Fraction of reads explained by \"+-,-+\": 0.5718",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Finished",
+            "Total 90310 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0881,
+          "fr_frac": 0.3401,
+          "rf_frac": 0.5718
+        },
+        "strand_mode": "unstranded"
+      }
+    ],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "polya_se36_unstranded_heart_ENCFF043IQL.chr1_chr10_chrX",
+          "strand_mode": "Unstranded",
+          "is_paired_end": false,
+          "insert_median": 200.0,
+          "insert_mad": 50.0,
+          "insert_p99": 400.0,
+          "mu_bg": 0.0018464583,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.01686823,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.012809039,
+              0.0061732233,
+              0.005281383,
+              0.005084774,
+              0.0036251547,
+              0.003299561,
+              0.0032426326,
+              0.003194814,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873,
+              0.003150873
+            ],
+            "mismatch_odds_slope": 0.1
+          },
+          "norm_factor": 11.960001,
+          "mapped_bp": 460293121.0
+        },
+        {
+          "sample_name": "total_pe_rf_heart_ENCFF331CGL.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 291.0,
+          "insert_mad": 24.0,
+          "insert_p99": 1621.0,
+          "mu_bg": 0.0020823271,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.09089035,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.0036259515,
+              0.001813149,
+              0.0009937319,
+              0.0006730822,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133,
+              0.0001877133
+            ],
+            "mismatch_odds_slope": 1.0656477
+          },
+          "norm_factor": 35.589977,
+          "mapped_bp": 4709032282.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 2,
+        "num_nascent": 0,
+        "affinity": [
+          [],
+          []
+        ],
+        "matched": [
+          [],
+          []
+        ],
+        "beta_nasc": [
+          [],
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0,
+            0.5329203
+          ],
+          [
+            0.5329203,
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "liver_test_chrs": {
+    "part": "new_datasets",
+    "label": "Human Liver (Primary)",
+    "group": "Unseen Human Tissue",
+    "organism": "Homo sapiens",
+    "biosample": "Liver (polyA+ + total)",
+    "accessions": [
+      "ENCSR714KDG/ENCFF131MIC",
+      "ENCSR000AEU/ENCFF584FBF"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_rf_liver_ENCFF131MIC.chr1_chr10_chrX.bam",
+        "size_mb": 2836.02,
+        "mapped_primary_reads": 34779366,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 100,
+        "read_length_min": 100,
+        "read_length_max": 100,
+        "spliced_frac": 0.3319,
+        "exonic_frac": 0.9657,
+        "intronic_only_frac": 0.0284,
+        "intronic_of_genic_frac": 0.0285,
+        "intergenic_frac": 0.006,
+        "pysam_n_strand_votes": 33185,
+        "pysam_rf_pct": 96.88,
+        "pysam_fr_pct": 3.12,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0076",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0413",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9511",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0076,
+          "fr_frac": 0.0413,
+          "rf_frac": 0.9511
+        },
+        "strand_mode": "rf"
+      },
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_rf_liver_ENCFF584FBF.chr1_chr10_chrX.bam",
+        "size_mb": 3589.13,
+        "mapped_primary_reads": 46208128,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 101,
+        "read_length_min": 101,
+        "read_length_max": 101,
+        "spliced_frac": 0.1612,
+        "exonic_frac": 0.4972,
+        "intronic_only_frac": 0.4613,
+        "intronic_of_genic_frac": 0.4813,
+        "intergenic_frac": 0.0416,
+        "pysam_n_strand_votes": 16097,
+        "pysam_rf_pct": 99.75,
+        "pysam_fr_pct": 0.25,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0033",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0240",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9727",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0033,
+          "fr_frac": 0.024,
+          "rf_frac": 0.9727
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "polya_pe_rf_liver_ENCFF131MIC.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 288.0,
+          "insert_mad": 38.0,
+          "insert_p99": 1914.0,
+          "mu_bg": 0.0007151411,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.023286108,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.0034176626,
+              0.0018253992,
+              0.0009991976,
+              0.0005755994,
+              0.0003108741,
+              0.00029012756,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185,
+              0.00025383185
+            ],
+            "mismatch_odds_slope": 0.16438128
+          },
+          "norm_factor": 42.90001,
+          "mapped_bp": 3429134406.0
+        },
+        {
+          "sample_name": "total_pe_rf_liver_ENCFF584FBF.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 299.0,
+          "insert_mad": 25.0,
+          "insert_p99": 1586.0,
+          "mu_bg": 0.0021751148,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.12507418,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.004938006,
+              0.0025194641,
+              0.0011039294,
+              0.00090032286,
+              0.00030118888,
+              0.00030118888,
+              0.00029926532,
+              0.00025019332,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693,
+              0.00024885693
+            ],
+            "mismatch_odds_slope": 1.1128571
+          },
+          "norm_factor": 42.33999,
+          "mapped_bp": 4624711192.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 2,
+        "num_nascent": 0,
+        "affinity": [
+          [],
+          []
+        ],
+        "matched": [
+          [],
+          []
+        ],
+        "beta_nasc": [
+          [],
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0,
+            0.66054994
+          ],
+          [
+            0.66054994,
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "h1_hesc_test_chrs": {
+    "part": "new_datasets",
+    "label": "Human H1-hESC (Stem Cell)",
+    "group": "Unseen Human Cell",
+    "organism": "Homo sapiens",
+    "biosample": "H1-hESC (polyA+ + total + PacBio)",
+    "accessions": [
+      "ENCSR670WQY/ENCFF365DFR",
+      "ENCSR712GOC/ENCFF729LDK",
+      "ENCSR049AYR/ENCFF627FKX"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/h1_hesc_polya_ENCFF365DFR.chr1_chr10_chrX.bam",
+        "size_mb": 3641.36,
+        "mapped_primary_reads": 51792830,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 101,
+        "read_length_min": 101,
+        "read_length_max": 101,
+        "spliced_frac": 0.2339,
+        "exonic_frac": 0.8494,
+        "intronic_only_frac": 0.0902,
+        "intronic_of_genic_frac": 0.096,
+        "intergenic_frac": 0.0605,
+        "pysam_n_strand_votes": 23365,
+        "pysam_rf_pct": 99.88,
+        "pysam_fr_pct": 0.12,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0247",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0053",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9701",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0247,
+          "fr_frac": 0.0053,
+          "rf_frac": 0.9701
+        },
+        "strand_mode": "rf"
+      },
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/h1_hesc_total_ENCFF729LDK.chr1_chr10_chrX.bam",
+        "size_mb": 275.35,
+        "mapped_primary_reads": 4766964,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 100,
+        "read_length_min": 100,
+        "read_length_max": 100,
+        "spliced_frac": 0.2406,
+        "exonic_frac": 0.7751,
+        "intronic_only_frac": 0.1886,
+        "intronic_of_genic_frac": 0.1957,
+        "intergenic_frac": 0.0363,
+        "pysam_n_strand_votes": 24059,
+        "pysam_rf_pct": 99.89,
+        "pysam_fr_pct": 0.11,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0301",
+            "Fraction of reads explained by \"++,--\": 0.0131",
+            "Fraction of reads explained by \"+-,-+\": 0.9568",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0301,
+          "fr_frac": 0.0131,
+          "rf_frac": 0.9568
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/h1_hesc_pacbio_ENCFF627FKX.chr1_chr10_chrX.bam",
+        "size_mb": 34.78,
+        "mapped_primary_reads": 171918,
+        "sampled_reads": 50000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 953,
+        "read_length_min": 90,
+        "read_length_max": 10457,
+        "spliced_frac": 0.661,
+        "exonic_frac": 0.9834,
+        "intronic_only_frac": 0.0065,
+        "intronic_of_genic_frac": 0.0066,
+        "intergenic_frac": 0.0101,
+        "pysam_n_strand_votes": 50000,
+        "pysam_rf_pct": 48.86,
+        "pysam_fr_pct": 51.14,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0959",
+            "Fraction of reads explained by \"++,--\": 0.8936",
+            "Fraction of reads explained by \"+-,-+\": 0.0105",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Finished",
+            "Total 142248 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0959,
+          "fr_frac": 0.8936,
+          "rf_frac": 0.0105
+        },
+        "strand_mode": "unstranded"
+      }
+    ],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "h1_hesc_polya_ENCFF365DFR.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 216.0,
+          "insert_mad": 54.0,
+          "insert_p99": 1613.0,
+          "mu_bg": 0.0021630663,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.047989793,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.0025201743,
+              0.0012787101,
+              0.0007277124,
+              0.00049189344,
+              0.00019858872,
+              0.00018120576,
+              0.00016864364,
+              0.00016864364,
+              0.000115214614,
+              0.000115214614,
+              0.000115214614,
+              0.000115214614,
+              0.000115214614,
+              0.000115214614,
+              0.000115214614,
+              0.000115214614
+            ],
+            "mismatch_odds_slope": 1.1321561
+          },
+          "norm_factor": 55.450047,
+          "mapped_bp": 5201989178.0
+        },
+        {
+          "sample_name": "h1_hesc_total_ENCFF729LDK.chr1_chr10_chrX",
+          "strand_mode": "Rf",
+          "is_paired_end": false,
+          "insert_median": 200.0,
+          "insert_mad": 50.0,
+          "insert_p99": 400.0,
+          "mu_bg": 0.002507768,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.040418804,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.023968155,
+              0.011770021,
+              0.008055781,
+              0.0057308585,
+              0.0038143538,
+              0.003325364,
+              0.003325364,
+              0.0032652894,
+              0.0031035098,
+              0.0031035098,
+              0.002313195,
+              0.002313195,
+              0.002313195,
+              0.002313195,
+              0.002313195,
+              0.002313195
+            ],
+            "mismatch_odds_slope": 0.53735054
+          },
+          "norm_factor": 12.48,
+          "mapped_bp": 456358414.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 2,
+        "num_nascent": 0,
+        "affinity": [
+          [],
+          []
+        ],
+        "matched": [
+          [],
+          []
+        ],
+        "beta_nasc": [
+          [],
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0,
+            0.88285005
+          ],
+          [
+            0.88285005,
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "celegans_n2_full": {
+    "part": "new_datasets",
+    "label": "C. elegans N2 (Full, 4th Species)",
+    "group": "Zero-Shot Cross-Phylum",
+    "organism": "Caenorhabditis elegans",
+    "biosample": "Wild-type N2 OP50 (RNA + GRO-seq)",
+    "accessions": [
+      "GSE153088/GSM4633950",
+      "GSE153088/GSM4633951",
+      "GSE155072/GSM4694757",
+      "GSE155072/GSM4694758"
+    ],
+    "chrs": "full_genome",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/bams/GSM4633950_rna.bam",
+        "size_mb": 1411.85,
+        "mapped_primary_reads": 38789968,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 76,
+        "read_length_min": 76,
+        "read_length_max": 76,
+        "spliced_frac": 0.1841,
+        "exonic_frac": 0.9966,
+        "intronic_only_frac": 0.0011,
+        "intronic_of_genic_frac": 0.0011,
+        "intergenic_frac": 0.0023,
+        "pysam_n_strand_votes": 30614,
+        "pysam_rf_pct": 97.72,
+        "pysam_fr_pct": 2.28,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0099",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0254",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9647",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0099,
+          "fr_frac": 0.0254,
+          "rf_frac": 0.9647
+        },
+        "strand_mode": "rf"
+      },
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/bams/GSM4633951_rna.bam",
+        "size_mb": 1960.34,
+        "mapped_primary_reads": 60532214,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 76,
+        "read_length_min": 76,
+        "read_length_max": 76,
+        "spliced_frac": 0.1971,
+        "exonic_frac": 0.9961,
+        "intronic_only_frac": 0.0013,
+        "intronic_of_genic_frac": 0.0013,
+        "intergenic_frac": 0.0026,
+        "pysam_n_strand_votes": 32361,
+        "pysam_rf_pct": 98.69,
+        "pysam_fr_pct": 1.31,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0045",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0198",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9757",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0045,
+          "fr_frac": 0.0198,
+          "rf_frac": 0.9757
+        },
+        "strand_mode": "rf"
+      }
+    ],
+    "nascent_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/bams/GSM4694757_groseq.bam",
+        "size_mb": 249.81,
+        "mapped_primary_reads": 4359664,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 76,
+        "read_length_min": 76,
+        "read_length_max": 76,
+        "spliced_frac": 0.0006,
+        "exonic_frac": 0.6998,
+        "intronic_only_frac": 0.1541,
+        "intronic_of_genic_frac": 0.1805,
+        "intergenic_frac": 0.1461,
+        "pysam_n_strand_votes": 63,
+        "pysam_rf_pct": 7.94,
+        "pysam_fr_pct": 92.06,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0385",
+            "Fraction of reads explained by \"++,--\": 0.8454",
+            "Fraction of reads explained by \"+-,-+\": 0.1161",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0385,
+          "fr_frac": 0.8454,
+          "rf_frac": 0.1161
+        },
+        "strand_mode": "fr"
+      },
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/bams/GSM4694758_groseq.bam",
+        "size_mb": 252.82,
+        "mapped_primary_reads": 4420714,
+        "sampled_reads": 100000,
+        "layout": "SE",
+        "paired_frac": 0.0,
+        "read_length_median": 76,
+        "read_length_min": 76,
+        "read_length_max": 76,
+        "spliced_frac": 0.0006,
+        "exonic_frac": 0.732,
+        "intronic_only_frac": 0.1292,
+        "intronic_of_genic_frac": 0.15,
+        "intergenic_frac": 0.1389,
+        "pysam_n_strand_votes": 58,
+        "pysam_rf_pct": 10.34,
+        "pysam_fr_pct": 89.66,
+        "rseqc": {
+          "raw_lines": [
+            "This is SingleEnd Data",
+            "Fraction of reads failed to determine: 0.0361",
+            "Fraction of reads explained by \"++,--\": 0.8441",
+            "Fraction of reads explained by \"+-,-+\": 0.1198",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "SE",
+          "failed_frac": 0.0361,
+          "fr_frac": 0.8441,
+          "rf_frac": 0.1198
+        },
+        "strand_mode": "fr"
+      }
+    ],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "GSM4633950_rna",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 160.0,
+          "insert_mad": 44.0,
+          "insert_p99": 1177.0,
+          "mu_bg": 0.45891953,
+          "alpha_bg": 4.1443915,
+          "pre_mrna_ratio": 0.15491906,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.1,
+              0.1,
+              0.0013876299,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096,
+              0.001297096
+            ],
+            "mismatch_odds_slope": 1.444283
+          },
+          "norm_factor": 31.34,
+          "mapped_bp": 2938996048.0
+        },
+        {
+          "sample_name": "GSM4633951_rna",
+          "strand_mode": "Rf",
+          "is_paired_end": true,
+          "insert_median": 149.0,
+          "insert_mad": 37.0,
+          "insert_p99": 1150.0,
+          "mu_bg": 0.5186254,
+          "alpha_bg": 3.7870274,
+          "pre_mrna_ratio": 0.18165252,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.1,
+              0.1,
+              0.00082973967,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547,
+              0.0008243547
+            ],
+            "mismatch_odds_slope": 1.8344071
+          },
+          "norm_factor": 45.3,
+          "mapped_bp": 4587052328.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 2,
+        "num_nascent": 0,
+        "affinity": [
+          [],
+          []
+        ],
+        "matched": [
+          [],
+          []
+        ],
+        "beta_nasc": [
+          [],
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0,
+            0.98881656
+          ],
+          [
+            0.98881656,
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  },
+  "lib_polya_pe_unstranded_xs_gm12878": {
+    "part": "library_types",
+    "label": "GM12878 PolyA+ (PE Unstr. +XS)",
+    "group": "Strand Polarity",
+    "organism": "Homo sapiens",
+    "biosample": "GM12878",
+    "accessions": [
+      "ENCSR077AZT/ENCFF277QKF(+XS)"
+    ],
+    "chrs": "chr1,chr10,chrX",
+    "rna_bams": [
+      {
+        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_unstranded_xs_gm12878_ENCFF277QKF.chr1_chr10_chrX.bam",
+        "size_mb": 692.07,
+        "mapped_primary_reads": 7414458,
+        "sampled_reads": 100000,
+        "layout": "PE",
+        "paired_frac": 1.0,
+        "read_length_median": 76,
+        "read_length_min": 75,
+        "read_length_max": 76,
+        "spliced_frac": 0.2306,
+        "exonic_frac": 0.8771,
+        "intronic_only_frac": 0.1092,
+        "intronic_of_genic_frac": 0.1108,
+        "intergenic_frac": 0.0137,
+        "pysam_n_strand_votes": 23046,
+        "pysam_rf_pct": 49.48,
+        "pysam_fr_pct": 50.52,
+        "rseqc": {
+          "raw_lines": [
+            "This is PairEnd Data",
+            "Fraction of reads failed to determine: 0.0103",
+            "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.5019",
+            "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.4879",
+            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
+          ],
+          "rseqc_layout": "PE",
+          "failed_frac": 0.0103,
+          "fr_frac": 0.5019,
+          "rf_frac": 0.4879
+        },
+        "strand_mode": "unstranded"
+      }
+    ],
+    "nascent_bams": [],
+    "long_bams": [],
+    "confluence_pass1_calib": {
+      "rna": [
+        {
+          "sample_name": "polya_pe_unstranded_xs_gm12878_ENCFF277QKF.chr1_chr10_chrX",
+          "strand_mode": "Unstranded",
+          "is_paired_end": true,
+          "insert_median": 415.0,
+          "insert_mad": 21.0,
+          "insert_p99": 1929.0,
+          "mu_bg": 0.0033301678,
+          "alpha_bg": 20.0,
+          "pre_mrna_ratio": 0.04189306,
+          "junction_error_model": {
+            "fpr_by_overhang": [
+              0.01569295,
+              0.0076530613,
+              0.0064010834,
+              0.004197315,
+              0.002737019,
+              0.0022547478,
+              0.0019869858,
+              0.0019869858,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377,
+              0.0016887377
+            ],
+            "mismatch_odds_slope": 0.1
+          },
+          "norm_factor": 15.1,
+          "mapped_bp": 532455177.0
+        }
+      ],
+      "nascent": [],
+      "affinity": {
+        "num_rna": 1,
+        "num_nascent": 0,
+        "affinity": [
+          []
+        ],
+        "matched": [
+          []
+        ],
+        "beta_nasc": [
+          []
+        ],
+        "rna_rna_corr": [
+          [
+            1.0
+          ]
+        ],
+        "null_p99": 0.0
+      },
+      "long_reads": []
+    }
+  }
+}

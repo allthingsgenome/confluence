@@ -1,0 +1,3384 @@
+{
+  "cohorts_evaluated": {
+    "pillar1": [
+      "gm12878_test_chrs",
+      "hct116_test_chrs",
+      "hetero_panel_n12"
+    ],
+    "pillar2": [
+      "gm12878_test_chrs",
+      "hct116_test_chrs",
+      "a549_test_chrs"
+    ],
+    "pillar3": [
+      "gm12878_test_chrs",
+      "hct116_test_chrs",
+      "a549_test_chrs"
+    ]
+  },
+  "pillar1_identifiability": {
+    "gm12878_test_chrs": {
+      "confluence_rna": {
+        "gtf": "bench/results/gm12878_test_chrs/confluence_rna/confluence.gtf",
+        "emitted": {
+          "total_me": 10438,
+          "certified_me_pct": 67.55,
+          "total_multi_bubble": 5505,
+          "certified_multi_bubble_pct": 38.47,
+          "all_me_certified": {
+            "n": 7051,
+            "gencode_tp": 2440,
+            "gencode_pr_pct": 34.61,
+            "pacbio_tp": 2624,
+            "pacbio_pr_pct": 37.21,
+            "union_tp": 2790,
+            "union_pr_pct": 39.57,
+            "median_exons": 5
+          },
+          "all_me_uncertified": {
+            "n": 3387,
+            "gencode_tp": 1265,
+            "gencode_pr_pct": 37.35,
+            "pacbio_tp": 1292,
+            "pacbio_pr_pct": 38.15,
+            "union_tp": 1410,
+            "union_pr_pct": 41.63,
+            "median_exons": 9
+          },
+          "multi_bubble_certified": {
+            "n": 2118,
+            "gencode_tp": 720,
+            "gencode_pr_pct": 33.99,
+            "pacbio_tp": 803,
+            "pacbio_pr_pct": 37.91,
+            "union_tp": 858,
+            "union_pr_pct": 40.51,
+            "median_exons": 5
+          },
+          "multi_bubble_uncertified": {
+            "n": 3387,
+            "gencode_tp": 1265,
+            "gencode_pr_pct": 37.35,
+            "pacbio_tp": 1292,
+            "pacbio_pr_pct": 38.15,
+            "union_tp": 1410,
+            "union_pr_pct": 41.63,
+            "median_exons": 9
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 2118,
+              "gencode_tp": 720,
+              "gencode_pr_pct": 33.99,
+              "pacbio_tp": 803,
+              "pacbio_pr_pct": 37.91,
+              "union_tp": 858,
+              "union_pr_pct": 40.51,
+              "median_exons": 5
+            },
+            "id_0.75_1.00": {
+              "n": 326,
+              "gencode_tp": 118,
+              "gencode_pr_pct": 36.2,
+              "pacbio_tp": 121,
+              "pacbio_pr_pct": 37.12,
+              "union_tp": 135,
+              "union_pr_pct": 41.41,
+              "median_exons": 9
+            },
+            "id_0.50_0.75": {
+              "n": 2503,
+              "gencode_tp": 936,
+              "gencode_pr_pct": 37.4,
+              "pacbio_tp": 956,
+              "pacbio_pr_pct": 38.19,
+              "union_tp": 1038,
+              "union_pr_pct": 41.47,
+              "median_exons": 8
+            },
+            "id_lt_0.50": {
+              "n": 558,
+              "gencode_tp": 211,
+              "gencode_pr_pct": 37.81,
+              "pacbio_tp": 215,
+              "pacbio_pr_pct": 38.53,
+              "union_tp": 237,
+              "union_pr_pct": 42.47,
+              "median_exons": 14
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 0.01208530360971342,
+          "multi_bubble_fisher_p_pacbio": 0.8641496062249412,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 957,
+                "gencode_tp": 307,
+                "gencode_pr_pct": 32.08,
+                "pacbio_tp": 343,
+                "pacbio_pr_pct": 35.84,
+                "union_tp": 365,
+                "union_pr_pct": 38.14,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 714,
+                "gencode_tp": 215,
+                "gencode_pr_pct": 30.11,
+                "pacbio_tp": 221,
+                "pacbio_pr_pct": 30.95,
+                "union_tp": 243,
+                "union_pr_pct": 34.03,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 1.97,
+              "delta_pacbio_pp": 4.89,
+              "fisher_p_gencode": 0.393945799774885,
+              "fisher_p_pacbio": 0.03667993170055603
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 658,
+                "gencode_tp": 249,
+                "gencode_pr_pct": 37.84,
+                "pacbio_tp": 285,
+                "pacbio_pr_pct": 43.31,
+                "union_tp": 302,
+                "union_pr_pct": 45.9,
+                "median_exons": 8
+              },
+              "uncertified": {
+                "n": 1268,
+                "gencode_tp": 479,
+                "gencode_pr_pct": 37.78,
+                "pacbio_tp": 506,
+                "pacbio_pr_pct": 39.91,
+                "union_tp": 546,
+                "union_pr_pct": 43.06,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 0.06,
+              "delta_pacbio_pp": 3.4,
+              "fisher_p_gencode": 1.0,
+              "fisher_p_pacbio": 0.15681982968099156
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 282,
+                "gencode_tp": 106,
+                "gencode_pr_pct": 37.59,
+                "pacbio_tp": 108,
+                "pacbio_pr_pct": 38.3,
+                "union_tp": 117,
+                "union_pr_pct": 41.49,
+                "median_exons": 13
+              },
+              "uncertified": {
+                "n": 1384,
+                "gencode_tp": 563,
+                "gencode_pr_pct": 40.68,
+                "pacbio_tp": 558,
+                "pacbio_pr_pct": 40.32,
+                "union_tp": 613,
+                "union_pr_pct": 44.29,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": -3.09,
+              "delta_pacbio_pp": -2.02,
+              "fisher_p_gencode": 0.35124811410839657,
+              "fisher_p_pacbio": 0.5487957207495184
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 0.0,
+            "cmh_p": 0.9699825404051841,
+            "cmh_or": 1.004
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 3.45,
+            "cmh_p": 0.0632676526105537,
+            "cmh_or": 1.126
+          }
+        },
+        "candidates": {
+          "total_me": 35961,
+          "certified_me_pct": 58.93,
+          "total_multi_bubble": 20302,
+          "certified_multi_bubble_pct": 27.26,
+          "all_me_certified": {
+            "n": 21193,
+            "gencode_tp": 2910,
+            "gencode_pr_pct": 13.73,
+            "pacbio_tp": 3068,
+            "pacbio_pr_pct": 14.48,
+            "union_tp": 3353,
+            "union_pr_pct": 15.82,
+            "median_exons": 5
+          },
+          "all_me_uncertified": {
+            "n": 14768,
+            "gencode_tp": 1515,
+            "gencode_pr_pct": 10.26,
+            "pacbio_tp": 1557,
+            "pacbio_pr_pct": 10.54,
+            "union_tp": 1736,
+            "union_pr_pct": 11.76,
+            "median_exons": 9
+          },
+          "multi_bubble_certified": {
+            "n": 5534,
+            "gencode_tp": 806,
+            "gencode_pr_pct": 14.56,
+            "pacbio_tp": 900,
+            "pacbio_pr_pct": 16.26,
+            "union_tp": 981,
+            "union_pr_pct": 17.73,
+            "median_exons": 5
+          },
+          "multi_bubble_uncertified": {
+            "n": 14768,
+            "gencode_tp": 1515,
+            "gencode_pr_pct": 10.26,
+            "pacbio_tp": 1557,
+            "pacbio_pr_pct": 10.54,
+            "union_tp": 1736,
+            "union_pr_pct": 11.76,
+            "median_exons": 9
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 5534,
+              "gencode_tp": 806,
+              "gencode_pr_pct": 14.56,
+              "pacbio_tp": 900,
+              "pacbio_pr_pct": 16.26,
+              "union_tp": 981,
+              "union_pr_pct": 17.73,
+              "median_exons": 5
+            },
+            "id_0.75_1.00": {
+              "n": 1155,
+              "gencode_tp": 139,
+              "gencode_pr_pct": 12.03,
+              "pacbio_tp": 145,
+              "pacbio_pr_pct": 12.55,
+              "union_tp": 165,
+              "union_pr_pct": 14.29,
+              "median_exons": 8
+            },
+            "id_0.50_0.75": {
+              "n": 9693,
+              "gencode_tp": 1110,
+              "gencode_pr_pct": 11.45,
+              "pacbio_tp": 1152,
+              "pacbio_pr_pct": 11.88,
+              "union_tp": 1270,
+              "union_pr_pct": 13.1,
+              "median_exons": 8
+            },
+            "id_lt_0.50": {
+              "n": 3920,
+              "gencode_tp": 266,
+              "gencode_pr_pct": 6.79,
+              "pacbio_tp": 260,
+              "pacbio_pr_pct": 6.63,
+              "union_tp": 301,
+              "union_pr_pct": 7.68,
+              "median_exons": 12
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 4.761005246260833e-17,
+          "multi_bubble_fisher_p_pacbio": 2.155109694291946e-27,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 2201,
+                "gencode_tp": 339,
+                "gencode_pr_pct": 15.4,
+                "pacbio_tp": 377,
+                "pacbio_pr_pct": 17.13,
+                "union_tp": 407,
+                "union_pr_pct": 18.49,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 3037,
+                "gencode_tp": 278,
+                "gencode_pr_pct": 9.15,
+                "pacbio_tp": 292,
+                "pacbio_pr_pct": 9.61,
+                "union_tp": 326,
+                "union_pr_pct": 10.73,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 6.25,
+              "delta_pacbio_pp": 7.52,
+              "fisher_p_gencode": 7.354412512585947e-12,
+              "fisher_p_pacbio": 1.5611429034420437e-15
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 1905,
+                "gencode_tp": 278,
+                "gencode_pr_pct": 14.59,
+                "pacbio_tp": 321,
+                "pacbio_pr_pct": 16.85,
+                "union_tp": 349,
+                "union_pr_pct": 18.32,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 5622,
+                "gencode_tp": 562,
+                "gencode_pr_pct": 10.0,
+                "pacbio_tp": 606,
+                "pacbio_pr_pct": 10.78,
+                "union_tp": 662,
+                "union_pr_pct": 11.78,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 4.59,
+              "delta_pacbio_pp": 6.07,
+              "fisher_p_gencode": 8.240196879011658e-08,
+              "fisher_p_pacbio": 1.3390372072283281e-11
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 810,
+                "gencode_tp": 118,
+                "gencode_pr_pct": 14.57,
+                "pacbio_tp": 123,
+                "pacbio_pr_pct": 15.19,
+                "union_tp": 137,
+                "union_pr_pct": 16.91,
+                "median_exons": 13
+              },
+              "uncertified": {
+                "n": 6039,
+                "gencode_tp": 667,
+                "gencode_pr_pct": 11.04,
+                "pacbio_tp": 650,
+                "pacbio_pr_pct": 10.76,
+                "union_tp": 738,
+                "union_pr_pct": 12.22,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": 3.53,
+              "delta_pacbio_pp": 4.43,
+              "fisher_p_gencode": 0.003961471579991773,
+              "fisher_p_pacbio": 0.00030173165970793467
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 83.28,
+            "cmh_p": 7.112694349978864e-20,
+            "cmh_or": 1.592
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 123.9,
+            "cmh_p": 8.859469938976611e-29,
+            "cmh_or": 1.726
+          }
+        }
+      },
+      "confluence_joint": {
+        "gtf": "bench/results/gm12878_test_chrs/confluence_joint/confluence.gtf",
+        "emitted": {
+          "total_me": 10259,
+          "certified_me_pct": 65.93,
+          "total_multi_bubble": 5463,
+          "certified_multi_bubble_pct": 36.02,
+          "all_me_certified": {
+            "n": 6764,
+            "gencode_tp": 2470,
+            "gencode_pr_pct": 36.52,
+            "pacbio_tp": 2588,
+            "pacbio_pr_pct": 38.26,
+            "union_tp": 2782,
+            "union_pr_pct": 41.13,
+            "median_exons": 5
+          },
+          "all_me_uncertified": {
+            "n": 3495,
+            "gencode_tp": 1274,
+            "gencode_pr_pct": 36.45,
+            "pacbio_tp": 1291,
+            "pacbio_pr_pct": 36.94,
+            "union_tp": 1406,
+            "union_pr_pct": 40.23,
+            "median_exons": 9
+          },
+          "multi_bubble_certified": {
+            "n": 1968,
+            "gencode_tp": 741,
+            "gencode_pr_pct": 37.65,
+            "pacbio_tp": 796,
+            "pacbio_pr_pct": 40.45,
+            "union_tp": 854,
+            "union_pr_pct": 43.39,
+            "median_exons": 5
+          },
+          "multi_bubble_uncertified": {
+            "n": 3495,
+            "gencode_tp": 1274,
+            "gencode_pr_pct": 36.45,
+            "pacbio_tp": 1291,
+            "pacbio_pr_pct": 36.94,
+            "union_tp": 1406,
+            "union_pr_pct": 40.23,
+            "median_exons": 9
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 1968,
+              "gencode_tp": 741,
+              "gencode_pr_pct": 37.65,
+              "pacbio_tp": 796,
+              "pacbio_pr_pct": 40.45,
+              "union_tp": 854,
+              "union_pr_pct": 43.39,
+              "median_exons": 5
+            },
+            "id_0.75_1.00": {
+              "n": 348,
+              "gencode_tp": 115,
+              "gencode_pr_pct": 33.05,
+              "pacbio_tp": 118,
+              "pacbio_pr_pct": 33.91,
+              "union_tp": 132,
+              "union_pr_pct": 37.93,
+              "median_exons": 8
+            },
+            "id_0.50_0.75": {
+              "n": 2546,
+              "gencode_tp": 928,
+              "gencode_pr_pct": 36.45,
+              "pacbio_tp": 950,
+              "pacbio_pr_pct": 37.31,
+              "union_tp": 1025,
+              "union_pr_pct": 40.26,
+              "median_exons": 9
+            },
+            "id_lt_0.50": {
+              "n": 601,
+              "gencode_tp": 231,
+              "gencode_pr_pct": 38.44,
+              "pacbio_tp": 223,
+              "pacbio_pr_pct": 37.1,
+              "union_tp": 249,
+              "union_pr_pct": 41.43,
+              "median_exons": 14
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 0.381052953290386,
+          "multi_bubble_fisher_p_pacbio": 0.01071378754569044,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 872,
+                "gencode_tp": 314,
+                "gencode_pr_pct": 36.01,
+                "pacbio_tp": 335,
+                "pacbio_pr_pct": 38.42,
+                "union_tp": 361,
+                "union_pr_pct": 41.4,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 758,
+                "gencode_tp": 224,
+                "gencode_pr_pct": 29.55,
+                "pacbio_tp": 227,
+                "pacbio_pr_pct": 29.95,
+                "union_tp": 249,
+                "union_pr_pct": 32.85,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 6.46,
+              "delta_pacbio_pp": 8.47,
+              "fisher_p_gencode": 0.0060359226784916335,
+              "fisher_p_pacbio": 0.00037778640905231775
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 604,
+                "gencode_tp": 242,
+                "gencode_pr_pct": 40.07,
+                "pacbio_tp": 266,
+                "pacbio_pr_pct": 44.04,
+                "union_tp": 285,
+                "union_pr_pct": 47.19,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 1233,
+                "gencode_tp": 450,
+                "gencode_pr_pct": 36.5,
+                "pacbio_tp": 478,
+                "pacbio_pr_pct": 38.77,
+                "union_tp": 509,
+                "union_pr_pct": 41.28,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 3.57,
+              "delta_pacbio_pp": 5.27,
+              "fisher_p_gencode": 0.1512640303082016,
+              "fisher_p_pacbio": 0.033585677610618564
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 281,
+                "gencode_tp": 116,
+                "gencode_pr_pct": 41.28,
+                "pacbio_tp": 121,
+                "pacbio_pr_pct": 43.06,
+                "union_tp": 127,
+                "union_pr_pct": 45.2,
+                "median_exons": 14
+              },
+              "uncertified": {
+                "n": 1481,
+                "gencode_tp": 594,
+                "gencode_pr_pct": 40.11,
+                "pacbio_tp": 578,
+                "pacbio_pr_pct": 39.03,
+                "union_tp": 640,
+                "union_pr_pct": 43.21,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": 1.17,
+              "delta_pacbio_pp": 4.03,
+              "fisher_p_gencode": 0.7402556896504302,
+              "fisher_p_pacbio": 0.20709558195729594
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 7.62,
+            "cmh_p": 0.0057681406875714795,
+            "cmh_or": 1.197
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 17.04,
+            "cmh_p": 3.653051814016566e-05,
+            "cmh_or": 1.303
+          }
+        },
+        "candidates": {
+          "total_me": 34340,
+          "certified_me_pct": 57.73,
+          "total_multi_bubble": 19589,
+          "certified_multi_bubble_pct": 25.89,
+          "all_me_certified": {
+            "n": 19823,
+            "gencode_tp": 2876,
+            "gencode_pr_pct": 14.51,
+            "pacbio_tp": 2996,
+            "pacbio_pr_pct": 15.11,
+            "union_tp": 3287,
+            "union_pr_pct": 16.58,
+            "median_exons": 5
+          },
+          "all_me_uncertified": {
+            "n": 14517,
+            "gencode_tp": 1528,
+            "gencode_pr_pct": 10.53,
+            "pacbio_tp": 1541,
+            "pacbio_pr_pct": 10.62,
+            "union_tp": 1728,
+            "union_pr_pct": 11.9,
+            "median_exons": 9
+          },
+          "multi_bubble_certified": {
+            "n": 5072,
+            "gencode_tp": 823,
+            "gencode_pr_pct": 16.23,
+            "pacbio_tp": 903,
+            "pacbio_pr_pct": 17.8,
+            "union_tp": 977,
+            "union_pr_pct": 19.26,
+            "median_exons": 6
+          },
+          "multi_bubble_uncertified": {
+            "n": 14517,
+            "gencode_tp": 1528,
+            "gencode_pr_pct": 10.53,
+            "pacbio_tp": 1541,
+            "pacbio_pr_pct": 10.62,
+            "union_tp": 1728,
+            "union_pr_pct": 11.9,
+            "median_exons": 9
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 5072,
+              "gencode_tp": 823,
+              "gencode_pr_pct": 16.23,
+              "pacbio_tp": 903,
+              "pacbio_pr_pct": 17.8,
+              "union_tp": 977,
+              "union_pr_pct": 19.26,
+              "median_exons": 6
+            },
+            "id_0.75_1.00": {
+              "n": 1152,
+              "gencode_tp": 136,
+              "gencode_pr_pct": 11.81,
+              "pacbio_tp": 142,
+              "pacbio_pr_pct": 12.33,
+              "union_tp": 162,
+              "union_pr_pct": 14.06,
+              "median_exons": 9
+            },
+            "id_0.50_0.75": {
+              "n": 9395,
+              "gencode_tp": 1105,
+              "gencode_pr_pct": 11.76,
+              "pacbio_tp": 1124,
+              "pacbio_pr_pct": 11.96,
+              "union_tp": 1244,
+              "union_pr_pct": 13.24,
+              "median_exons": 8
+            },
+            "id_lt_0.50": {
+              "n": 3970,
+              "gencode_tp": 287,
+              "gencode_pr_pct": 7.23,
+              "pacbio_tp": 275,
+              "pacbio_pr_pct": 6.93,
+              "union_tp": 322,
+              "union_pr_pct": 8.11,
+              "median_exons": 12
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 1.3661626079989162e-25,
+          "multi_bubble_fisher_p_pacbio": 3.945502759935691e-38,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 1931,
+                "gencode_tp": 344,
+                "gencode_pr_pct": 17.81,
+                "pacbio_tp": 375,
+                "pacbio_pr_pct": 19.42,
+                "union_tp": 405,
+                "union_pr_pct": 20.97,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 2867,
+                "gencode_tp": 283,
+                "gencode_pr_pct": 9.87,
+                "pacbio_tp": 289,
+                "pacbio_pr_pct": 10.08,
+                "union_tp": 322,
+                "union_pr_pct": 11.23,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 7.94,
+              "delta_pacbio_pp": 9.34,
+              "fisher_p_gencode": 2.5611228737351755e-15,
+              "fisher_p_pacbio": 1.2171266318958175e-19
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 1768,
+                "gencode_tp": 266,
+                "gencode_pr_pct": 15.05,
+                "pacbio_tp": 300,
+                "pacbio_pr_pct": 16.97,
+                "union_tp": 325,
+                "union_pr_pct": 18.38,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 5438,
+                "gencode_tp": 526,
+                "gencode_pr_pct": 9.67,
+                "pacbio_tp": 564,
+                "pacbio_pr_pct": 10.37,
+                "union_tp": 616,
+                "union_pr_pct": 11.33,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 5.38,
+              "delta_pacbio_pp": 6.6,
+              "fisher_p_gencode": 1.3136935342690792e-09,
+              "fisher_p_pacbio": 8.043529845862103e-13
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 847,
+                "gencode_tp": 130,
+                "gencode_pr_pct": 15.35,
+                "pacbio_tp": 141,
+                "pacbio_pr_pct": 16.65,
+                "union_tp": 150,
+                "union_pr_pct": 17.71,
+                "median_exons": 14
+              },
+              "uncertified": {
+                "n": 6152,
+                "gencode_tp": 711,
+                "gencode_pr_pct": 11.56,
+                "pacbio_tp": 678,
+                "pacbio_pr_pct": 11.02,
+                "union_tp": 779,
+                "union_pr_pct": 12.66,
+                "median_exons": 16
+              },
+              "delta_gencode_pp": 3.79,
+              "delta_pacbio_pp": 5.63,
+              "fisher_p_gencode": 0.0019159610891912198,
+              "fisher_p_pacbio": 4.7032030405296295e-06
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 107.25,
+            "cmh_p": 3.9195091516614777e-25,
+            "cmh_or": 1.694
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 158.29,
+            "cmh_p": 2.67494729608103e-36,
+            "cmh_or": 1.858
+          }
+        }
+      }
+    },
+    "hct116_test_chrs": {
+      "confluence_rna": {
+        "gtf": "bench/results/hct116_test_chrs/confluence_rna/confluence.gtf",
+        "emitted": {
+          "total_me": 13771,
+          "certified_me_pct": 76.86,
+          "total_multi_bubble": 6552,
+          "certified_multi_bubble_pct": 51.36,
+          "all_me_certified": {
+            "n": 10584,
+            "gencode_tp": 3470,
+            "gencode_pr_pct": 32.79,
+            "pacbio_tp": 4984,
+            "pacbio_pr_pct": 47.09,
+            "union_tp": 5149,
+            "union_pr_pct": 48.65,
+            "median_exons": 5
+          },
+          "all_me_uncertified": {
+            "n": 3187,
+            "gencode_tp": 1041,
+            "gencode_pr_pct": 32.66,
+            "pacbio_tp": 1630,
+            "pacbio_pr_pct": 51.15,
+            "union_tp": 1679,
+            "union_pr_pct": 52.68,
+            "median_exons": 9
+          },
+          "multi_bubble_certified": {
+            "n": 3365,
+            "gencode_tp": 1050,
+            "gencode_pr_pct": 31.2,
+            "pacbio_tp": 1586,
+            "pacbio_pr_pct": 47.13,
+            "union_tp": 1624,
+            "union_pr_pct": 48.26,
+            "median_exons": 5
+          },
+          "multi_bubble_uncertified": {
+            "n": 3187,
+            "gencode_tp": 1041,
+            "gencode_pr_pct": 32.66,
+            "pacbio_tp": 1630,
+            "pacbio_pr_pct": 51.15,
+            "union_tp": 1679,
+            "union_pr_pct": 52.68,
+            "median_exons": 9
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 3365,
+              "gencode_tp": 1050,
+              "gencode_pr_pct": 31.2,
+              "pacbio_tp": 1586,
+              "pacbio_pr_pct": 47.13,
+              "union_tp": 1624,
+              "union_pr_pct": 48.26,
+              "median_exons": 5
+            },
+            "id_0.75_1.00": {
+              "n": 414,
+              "gencode_tp": 132,
+              "gencode_pr_pct": 31.88,
+              "pacbio_tp": 206,
+              "pacbio_pr_pct": 49.76,
+              "union_tp": 211,
+              "union_pr_pct": 50.97,
+              "median_exons": 10
+            },
+            "id_0.50_0.75": {
+              "n": 2338,
+              "gencode_tp": 770,
+              "gencode_pr_pct": 32.93,
+              "pacbio_tp": 1204,
+              "pacbio_pr_pct": 51.5,
+              "union_tp": 1240,
+              "union_pr_pct": 53.04,
+              "median_exons": 8
+            },
+            "id_lt_0.50": {
+              "n": 435,
+              "gencode_tp": 139,
+              "gencode_pr_pct": 31.95,
+              "pacbio_tp": 220,
+              "pacbio_pr_pct": 50.57,
+              "union_tp": 228,
+              "union_pr_pct": 52.41,
+              "median_exons": 15
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 0.21272917343143177,
+          "multi_bubble_fisher_p_pacbio": 0.0012014940651090197,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 1482,
+                "gencode_tp": 428,
+                "gencode_pr_pct": 28.88,
+                "pacbio_tp": 611,
+                "pacbio_pr_pct": 41.23,
+                "union_tp": 631,
+                "union_pr_pct": 42.58,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 754,
+                "gencode_tp": 189,
+                "gencode_pr_pct": 25.07,
+                "pacbio_tp": 288,
+                "pacbio_pr_pct": 38.2,
+                "union_tp": 300,
+                "union_pr_pct": 39.79,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 3.81,
+              "delta_pacbio_pp": 3.03,
+              "fisher_p_gencode": 0.05740284995709555,
+              "fisher_p_pacbio": 0.1713645024497021
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 1010,
+                "gencode_tp": 360,
+                "gencode_pr_pct": 35.64,
+                "pacbio_tp": 550,
+                "pacbio_pr_pct": 54.46,
+                "union_tp": 557,
+                "union_pr_pct": 55.15,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 1063,
+                "gencode_tp": 360,
+                "gencode_pr_pct": 33.87,
+                "pacbio_tp": 577,
+                "pacbio_pr_pct": 54.28,
+                "union_tp": 591,
+                "union_pr_pct": 55.6,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 1.77,
+              "delta_pacbio_pp": 0.18,
+              "fisher_p_gencode": 0.4063718192196153,
+              "fisher_p_pacbio": 0.9648196370797743
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 528,
+                "gencode_tp": 173,
+                "gencode_pr_pct": 32.77,
+                "pacbio_tp": 292,
+                "pacbio_pr_pct": 55.3,
+                "union_tp": 298,
+                "union_pr_pct": 56.44,
+                "median_exons": 14
+              },
+              "uncertified": {
+                "n": 1354,
+                "gencode_tp": 490,
+                "gencode_pr_pct": 36.19,
+                "pacbio_tp": 760,
+                "pacbio_pr_pct": 56.13,
+                "union_tp": 783,
+                "union_pr_pct": 57.83,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": -3.42,
+              "delta_pacbio_pp": -0.83,
+              "fisher_p_gencode": 0.17934947057634248,
+              "fisher_p_pacbio": 0.7567108211416309
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 0.72,
+            "cmh_p": 0.3974438542829779,
+            "cmh_or": 1.052
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 0.45,
+            "cmh_p": 0.5022307270571111,
+            "cmh_or": 1.038
+          }
+        },
+        "candidates": {
+          "total_me": 56008,
+          "certified_me_pct": 66.66,
+          "total_multi_bubble": 29184,
+          "certified_multi_bubble_pct": 36.02,
+          "all_me_certified": {
+            "n": 37335,
+            "gencode_tp": 4091,
+            "gencode_pr_pct": 10.96,
+            "pacbio_tp": 6148,
+            "pacbio_pr_pct": 16.47,
+            "union_tp": 6434,
+            "union_pr_pct": 17.23,
+            "median_exons": 6
+          },
+          "all_me_uncertified": {
+            "n": 18673,
+            "gencode_tp": 1242,
+            "gencode_pr_pct": 6.65,
+            "pacbio_tp": 2150,
+            "pacbio_pr_pct": 11.51,
+            "union_tp": 2246,
+            "union_pr_pct": 12.03,
+            "median_exons": 9
+          },
+          "multi_bubble_certified": {
+            "n": 10511,
+            "gencode_tp": 1214,
+            "gencode_pr_pct": 11.55,
+            "pacbio_tp": 1925,
+            "pacbio_pr_pct": 18.31,
+            "union_tp": 1989,
+            "union_pr_pct": 18.92,
+            "median_exons": 6
+          },
+          "multi_bubble_uncertified": {
+            "n": 18673,
+            "gencode_tp": 1242,
+            "gencode_pr_pct": 6.65,
+            "pacbio_tp": 2150,
+            "pacbio_pr_pct": 11.51,
+            "union_tp": 2246,
+            "union_pr_pct": 12.03,
+            "median_exons": 9
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 10511,
+              "gencode_tp": 1214,
+              "gencode_pr_pct": 11.55,
+              "pacbio_tp": 1925,
+              "pacbio_pr_pct": 18.31,
+              "union_tp": 1989,
+              "union_pr_pct": 18.92,
+              "median_exons": 6
+            },
+            "id_0.75_1.00": {
+              "n": 2014,
+              "gencode_tp": 162,
+              "gencode_pr_pct": 8.04,
+              "pacbio_tp": 284,
+              "pacbio_pr_pct": 14.1,
+              "union_tp": 295,
+              "union_pr_pct": 14.65,
+              "median_exons": 9
+            },
+            "id_0.50_0.75": {
+              "n": 12371,
+              "gencode_tp": 899,
+              "gencode_pr_pct": 7.27,
+              "pacbio_tp": 1537,
+              "pacbio_pr_pct": 12.42,
+              "union_tp": 1607,
+              "union_pr_pct": 12.99,
+              "median_exons": 8
+            },
+            "id_lt_0.50": {
+              "n": 4288,
+              "gencode_tp": 181,
+              "gencode_pr_pct": 4.22,
+              "pacbio_tp": 329,
+              "pacbio_pr_pct": 7.67,
+              "union_tp": 344,
+              "union_pr_pct": 8.02,
+              "median_exons": 12
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 8.078337203583548e-46,
+          "multi_bubble_fisher_p_pacbio": 1.4925083820608875e-56,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 3935,
+                "gencode_tp": 500,
+                "gencode_pr_pct": 12.71,
+                "pacbio_tp": 720,
+                "pacbio_pr_pct": 18.3,
+                "union_tp": 748,
+                "union_pr_pct": 19.01,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 4307,
+                "gencode_tp": 247,
+                "gencode_pr_pct": 5.73,
+                "pacbio_tp": 373,
+                "pacbio_pr_pct": 8.66,
+                "union_tp": 399,
+                "union_pr_pct": 9.26,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 6.98,
+              "delta_pacbio_pp": 9.64,
+              "fisher_p_gencode": 1.794612926774247e-28,
+              "fisher_p_pacbio": 2.8972647893009914e-38
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 3448,
+                "gencode_tp": 402,
+                "gencode_pr_pct": 11.66,
+                "pacbio_tp": 672,
+                "pacbio_pr_pct": 19.49,
+                "union_tp": 686,
+                "union_pr_pct": 19.9,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 6961,
+                "gencode_tp": 423,
+                "gencode_pr_pct": 6.08,
+                "pacbio_tp": 784,
+                "pacbio_pr_pct": 11.26,
+                "union_tp": 812,
+                "union_pr_pct": 11.66,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 5.58,
+              "delta_pacbio_pp": 8.23,
+              "fisher_p_gencode": 5.089785136865308e-22,
+              "fisher_p_pacbio": 7.59609531095092e-29
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 2049,
+                "gencode_tp": 201,
+                "gencode_pr_pct": 9.81,
+                "pacbio_tp": 373,
+                "pacbio_pr_pct": 18.2,
+                "union_tp": 387,
+                "union_pr_pct": 18.89,
+                "median_exons": 14
+              },
+              "uncertified": {
+                "n": 7318,
+                "gencode_tp": 566,
+                "gencode_pr_pct": 7.73,
+                "pacbio_tp": 983,
+                "pacbio_pr_pct": 13.43,
+                "union_tp": 1024,
+                "union_pr_pct": 13.99,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": 2.08,
+              "delta_pacbio_pp": 4.77,
+              "fisher_p_gencode": 0.003021545841693841,
+              "fisher_p_pacbio": 1.1473152781060452e-07
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 202.78,
+            "cmh_p": 5.176466423949022e-46,
+            "cmh_or": 1.902
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 301.95,
+            "cmh_p": 1.2358334131084988e-67,
+            "cmh_or": 1.875
+          }
+        }
+      },
+      "confluence_joint": {
+        "gtf": "bench/results/hct116_test_chrs/confluence_joint/confluence.gtf",
+        "emitted": {
+          "total_me": 13841,
+          "certified_me_pct": 75.75,
+          "total_multi_bubble": 6685,
+          "certified_multi_bubble_pct": 49.8,
+          "all_me_certified": {
+            "n": 10485,
+            "gencode_tp": 3520,
+            "gencode_pr_pct": 33.57,
+            "pacbio_tp": 5054,
+            "pacbio_pr_pct": 48.2,
+            "union_tp": 5238,
+            "union_pr_pct": 49.96,
+            "median_exons": 5
+          },
+          "all_me_uncertified": {
+            "n": 3356,
+            "gencode_tp": 1065,
+            "gencode_pr_pct": 31.73,
+            "pacbio_tp": 1641,
+            "pacbio_pr_pct": 48.9,
+            "union_tp": 1703,
+            "union_pr_pct": 50.74,
+            "median_exons": 10
+          },
+          "multi_bubble_certified": {
+            "n": 3329,
+            "gencode_tp": 1090,
+            "gencode_pr_pct": 32.74,
+            "pacbio_tp": 1638,
+            "pacbio_pr_pct": 49.2,
+            "union_tp": 1682,
+            "union_pr_pct": 50.53,
+            "median_exons": 5
+          },
+          "multi_bubble_uncertified": {
+            "n": 3356,
+            "gencode_tp": 1065,
+            "gencode_pr_pct": 31.73,
+            "pacbio_tp": 1641,
+            "pacbio_pr_pct": 48.9,
+            "union_tp": 1703,
+            "union_pr_pct": 50.74,
+            "median_exons": 10
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 3329,
+              "gencode_tp": 1090,
+              "gencode_pr_pct": 32.74,
+              "pacbio_tp": 1638,
+              "pacbio_pr_pct": 49.2,
+              "union_tp": 1682,
+              "union_pr_pct": 50.53,
+              "median_exons": 5
+            },
+            "id_0.75_1.00": {
+              "n": 434,
+              "gencode_tp": 138,
+              "gencode_pr_pct": 31.8,
+              "pacbio_tp": 215,
+              "pacbio_pr_pct": 49.54,
+              "union_tp": 219,
+              "union_pr_pct": 50.46,
+              "median_exons": 10
+            },
+            "id_0.50_0.75": {
+              "n": 2387,
+              "gencode_tp": 757,
+              "gencode_pr_pct": 31.71,
+              "pacbio_tp": 1177,
+              "pacbio_pr_pct": 49.31,
+              "union_tp": 1222,
+              "union_pr_pct": 51.19,
+              "median_exons": 9
+            },
+            "id_lt_0.50": {
+              "n": 535,
+              "gencode_tp": 170,
+              "gencode_pr_pct": 31.78,
+              "pacbio_tp": 249,
+              "pacbio_pr_pct": 46.54,
+              "union_tp": 262,
+              "union_pr_pct": 48.97,
+              "median_exons": 14
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 0.38784297567358916,
+          "multi_bubble_fisher_p_pacbio": 0.8067551281319953,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 1420,
+                "gencode_tp": 429,
+                "gencode_pr_pct": 30.21,
+                "pacbio_tp": 596,
+                "pacbio_pr_pct": 41.97,
+                "union_tp": 621,
+                "union_pr_pct": 43.73,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 720,
+                "gencode_tp": 176,
+                "gencode_pr_pct": 24.44,
+                "pacbio_tp": 263,
+                "pacbio_pr_pct": 36.53,
+                "union_tp": 279,
+                "union_pr_pct": 38.75,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 5.77,
+              "delta_pacbio_pp": 5.44,
+              "fisher_p_gencode": 0.005203003913577417,
+              "fisher_p_pacbio": 0.015299061861203746
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 1051,
+                "gencode_tp": 377,
+                "gencode_pr_pct": 35.87,
+                "pacbio_tp": 594,
+                "pacbio_pr_pct": 56.52,
+                "union_tp": 603,
+                "union_pr_pct": 57.37,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 1159,
+                "gencode_tp": 383,
+                "gencode_pr_pct": 33.05,
+                "pacbio_tp": 606,
+                "pacbio_pr_pct": 52.29,
+                "union_tp": 622,
+                "union_pr_pct": 53.67,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 2.82,
+              "delta_pacbio_pp": 4.23,
+              "fisher_p_gencode": 0.16484487763301253,
+              "fisher_p_pacbio": 0.04922713680669192
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 586,
+                "gencode_tp": 214,
+                "gencode_pr_pct": 36.52,
+                "pacbio_tp": 342,
+                "pacbio_pr_pct": 58.36,
+                "union_tp": 350,
+                "union_pr_pct": 59.73,
+                "median_exons": 14
+              },
+              "uncertified": {
+                "n": 1461,
+                "gencode_tp": 499,
+                "gencode_pr_pct": 34.15,
+                "pacbio_tp": 764,
+                "pacbio_pr_pct": 52.29,
+                "union_tp": 794,
+                "union_pr_pct": 54.35,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": 2.37,
+              "delta_pacbio_pp": 6.07,
+              "fisher_p_gencode": 0.329567125815291,
+              "fisher_p_pacbio": 0.01413960522089831
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 8.72,
+            "cmh_p": 0.0031538890723384733,
+            "cmh_or": 1.183
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 15.49,
+            "cmh_p": 8.306103785430684e-05,
+            "cmh_or": 1.235
+          }
+        },
+        "candidates": {
+          "total_me": 54586,
+          "certified_me_pct": 65.06,
+          "total_multi_bubble": 29096,
+          "certified_multi_bubble_pct": 34.45,
+          "all_me_certified": {
+            "n": 35515,
+            "gencode_tp": 4043,
+            "gencode_pr_pct": 11.38,
+            "pacbio_tp": 6056,
+            "pacbio_pr_pct": 17.05,
+            "union_tp": 6349,
+            "union_pr_pct": 17.88,
+            "median_exons": 6
+          },
+          "all_me_uncertified": {
+            "n": 19071,
+            "gencode_tp": 1259,
+            "gencode_pr_pct": 6.6,
+            "pacbio_tp": 2155,
+            "pacbio_pr_pct": 11.3,
+            "union_tp": 2270,
+            "union_pr_pct": 11.9,
+            "median_exons": 9
+          },
+          "multi_bubble_certified": {
+            "n": 10025,
+            "gencode_tp": 1230,
+            "gencode_pr_pct": 12.27,
+            "pacbio_tp": 1927,
+            "pacbio_pr_pct": 19.22,
+            "union_tp": 1998,
+            "union_pr_pct": 19.93,
+            "median_exons": 6
+          },
+          "multi_bubble_uncertified": {
+            "n": 19071,
+            "gencode_tp": 1259,
+            "gencode_pr_pct": 6.6,
+            "pacbio_tp": 2155,
+            "pacbio_pr_pct": 11.3,
+            "union_tp": 2270,
+            "union_pr_pct": 11.9,
+            "median_exons": 9
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 10025,
+              "gencode_tp": 1230,
+              "gencode_pr_pct": 12.27,
+              "pacbio_tp": 1927,
+              "pacbio_pr_pct": 19.22,
+              "union_tp": 1998,
+              "union_pr_pct": 19.93,
+              "median_exons": 6
+            },
+            "id_0.75_1.00": {
+              "n": 2039,
+              "gencode_tp": 155,
+              "gencode_pr_pct": 7.6,
+              "pacbio_tp": 281,
+              "pacbio_pr_pct": 13.78,
+              "union_tp": 287,
+              "union_pr_pct": 14.08,
+              "median_exons": 10
+            },
+            "id_0.50_0.75": {
+              "n": 12567,
+              "gencode_tp": 888,
+              "gencode_pr_pct": 7.07,
+              "pacbio_tp": 1530,
+              "pacbio_pr_pct": 12.17,
+              "union_tp": 1609,
+              "union_pr_pct": 12.8,
+              "median_exons": 8
+            },
+            "id_lt_0.50": {
+              "n": 4465,
+              "gencode_tp": 216,
+              "gencode_pr_pct": 4.84,
+              "pacbio_tp": 344,
+              "pacbio_pr_pct": 7.7,
+              "union_tp": 374,
+              "union_pr_pct": 8.38,
+              "median_exons": 12
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 5.5012016955569044e-58,
+          "multi_bubble_fisher_p_pacbio": 1.323260324626267e-73,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 3632,
+                "gencode_tp": 488,
+                "gencode_pr_pct": 13.44,
+                "pacbio_tp": 682,
+                "pacbio_pr_pct": 18.78,
+                "union_tp": 717,
+                "union_pr_pct": 19.74,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 4107,
+                "gencode_tp": 223,
+                "gencode_pr_pct": 5.43,
+                "pacbio_tp": 340,
+                "pacbio_pr_pct": 8.28,
+                "union_tp": 369,
+                "union_pr_pct": 8.98,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 8.01,
+              "delta_pacbio_pp": 10.5,
+              "fisher_p_gencode": 1.915776483994908e-34,
+              "fisher_p_pacbio": 2.0242058752380598e-42
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 3454,
+                "gencode_tp": 409,
+                "gencode_pr_pct": 11.84,
+                "pacbio_tp": 698,
+                "pacbio_pr_pct": 20.21,
+                "union_tp": 714,
+                "union_pr_pct": 20.67,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 7271,
+                "gencode_tp": 450,
+                "gencode_pr_pct": 6.19,
+                "pacbio_tp": 823,
+                "pacbio_pr_pct": 11.32,
+                "union_tp": 853,
+                "union_pr_pct": 11.73,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 5.65,
+              "delta_pacbio_pp": 8.89,
+              "fisher_p_gencode": 1.2091736704269515e-22,
+              "fisher_p_pacbio": 2.0345308190496617e-33
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 2098,
+                "gencode_tp": 240,
+                "gencode_pr_pct": 11.44,
+                "pacbio_tp": 413,
+                "pacbio_pr_pct": 19.69,
+                "union_tp": 429,
+                "union_pr_pct": 20.45,
+                "median_exons": 14
+              },
+              "uncertified": {
+                "n": 7629,
+                "gencode_tp": 578,
+                "gencode_pr_pct": 7.58,
+                "pacbio_tp": 981,
+                "pacbio_pr_pct": 12.86,
+                "union_tp": 1036,
+                "union_pr_pct": 13.58,
+                "median_exons": 16
+              },
+              "delta_gencode_pp": 3.86,
+              "delta_pacbio_pp": 6.83,
+              "fisher_p_gencode": 5.3528585268791175e-08,
+              "fisher_p_pacbio": 1.829347042025688e-14
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 265.84,
+            "cmh_p": 9.151917332153389e-60,
+            "cmh_or": 2.065
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 385.38,
+            "cmh_p": 8.387730819468062e-86,
+            "cmh_or": 2.023
+          }
+        }
+      }
+    },
+    "hetero_panel_n12": {
+      "confluence_rna": {
+        "gtf": "bench/results/hetero_panel_n12/confluence_rna/confluence.gtf",
+        "emitted": {
+          "total_me": 21325,
+          "certified_me_pct": 85.06,
+          "total_multi_bubble": 9852,
+          "certified_multi_bubble_pct": 67.65,
+          "all_me_certified": {
+            "n": 18138,
+            "gencode_tp": 5405,
+            "gencode_pr_pct": 29.8,
+            "pacbio_tp": 9623,
+            "pacbio_pr_pct": 53.05,
+            "union_tp": 9832,
+            "union_pr_pct": 54.21,
+            "median_exons": 5
+          },
+          "all_me_uncertified": {
+            "n": 3187,
+            "gencode_tp": 950,
+            "gencode_pr_pct": 29.81,
+            "pacbio_tp": 1632,
+            "pacbio_pr_pct": 51.21,
+            "union_tp": 1686,
+            "union_pr_pct": 52.9,
+            "median_exons": 8
+          },
+          "multi_bubble_certified": {
+            "n": 6665,
+            "gencode_tp": 1899,
+            "gencode_pr_pct": 28.49,
+            "pacbio_tp": 3622,
+            "pacbio_pr_pct": 54.34,
+            "union_tp": 3691,
+            "union_pr_pct": 55.38,
+            "median_exons": 5
+          },
+          "multi_bubble_uncertified": {
+            "n": 3187,
+            "gencode_tp": 950,
+            "gencode_pr_pct": 29.81,
+            "pacbio_tp": 1632,
+            "pacbio_pr_pct": 51.21,
+            "union_tp": 1686,
+            "union_pr_pct": 52.9,
+            "median_exons": 8
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 6665,
+              "gencode_tp": 1899,
+              "gencode_pr_pct": 28.49,
+              "pacbio_tp": 3622,
+              "pacbio_pr_pct": 54.34,
+              "union_tp": 3691,
+              "union_pr_pct": 55.38,
+              "median_exons": 5
+            },
+            "id_0.75_1.00": {
+              "n": 541,
+              "gencode_tp": 137,
+              "gencode_pr_pct": 25.32,
+              "pacbio_tp": 271,
+              "pacbio_pr_pct": 50.09,
+              "union_tp": 278,
+              "union_pr_pct": 51.39,
+              "median_exons": 8
+            },
+            "id_0.50_0.75": {
+              "n": 2361,
+              "gencode_tp": 703,
+              "gencode_pr_pct": 29.78,
+              "pacbio_tp": 1201,
+              "pacbio_pr_pct": 50.87,
+              "union_tp": 1240,
+              "union_pr_pct": 52.52,
+              "median_exons": 7
+            },
+            "id_lt_0.50": {
+              "n": 285,
+              "gencode_tp": 110,
+              "gencode_pr_pct": 38.6,
+              "pacbio_tp": 160,
+              "pacbio_pr_pct": 56.14,
+              "union_tp": 168,
+              "union_pr_pct": 58.95,
+              "median_exons": 12
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 0.18349888109388046,
+          "multi_bubble_fisher_p_pacbio": 0.003571872772048906,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 3092,
+                "gencode_tp": 807,
+                "gencode_pr_pct": 26.1,
+                "pacbio_tp": 1532,
+                "pacbio_pr_pct": 49.55,
+                "union_tp": 1572,
+                "union_pr_pct": 50.84,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 1038,
+                "gencode_tp": 233,
+                "gencode_pr_pct": 22.45,
+                "pacbio_tp": 406,
+                "pacbio_pr_pct": 39.11,
+                "union_tp": 422,
+                "union_pr_pct": 40.66,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 3.65,
+              "delta_pacbio_pp": 10.44,
+              "fisher_p_gencode": 0.020617478103636372,
+              "fisher_p_pacbio": 5.530364504807153e-09
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 1888,
+                "gencode_tp": 563,
+                "gencode_pr_pct": 29.82,
+                "pacbio_tp": 1140,
+                "pacbio_pr_pct": 60.38,
+                "union_tp": 1148,
+                "union_pr_pct": 60.81,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 1060,
+                "gencode_tp": 322,
+                "gencode_pr_pct": 30.38,
+                "pacbio_tp": 581,
+                "pacbio_pr_pct": 54.81,
+                "union_tp": 597,
+                "union_pr_pct": 56.32,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": -0.56,
+              "delta_pacbio_pp": 5.57,
+              "fisher_p_gencode": 0.769493023105047,
+              "fisher_p_pacbio": 0.00349737455905176
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 868,
+                "gencode_tp": 308,
+                "gencode_pr_pct": 35.48,
+                "pacbio_tp": 553,
+                "pacbio_pr_pct": 63.71,
+                "union_tp": 561,
+                "union_pr_pct": 64.63,
+                "median_exons": 13
+              },
+              "uncertified": {
+                "n": 1036,
+                "gencode_tp": 384,
+                "gencode_pr_pct": 37.07,
+                "pacbio_tp": 628,
+                "pacbio_pr_pct": 60.62,
+                "union_tp": 649,
+                "union_pr_pct": 62.64,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": -1.59,
+              "delta_pacbio_pp": 3.09,
+              "fisher_p_gencode": 0.5030914831354374,
+              "fisher_p_pacbio": 0.16948513318807995
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 0.69,
+            "cmh_p": 0.4047674918640707,
+            "cmh_or": 1.044
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 37.64,
+            "cmh_p": 8.497315668583755e-10,
+            "cmh_or": 1.33
+          }
+        },
+        "candidates": {
+          "total_me": 107474,
+          "certified_me_pct": 71.89,
+          "total_multi_bubble": 53965,
+          "certified_multi_bubble_pct": 44.02,
+          "all_me_certified": {
+            "n": 77262,
+            "gencode_tp": 6452,
+            "gencode_pr_pct": 8.35,
+            "pacbio_tp": 13078,
+            "pacbio_pr_pct": 16.93,
+            "union_tp": 13527,
+            "union_pr_pct": 17.51,
+            "median_exons": 6
+          },
+          "all_me_uncertified": {
+            "n": 30212,
+            "gencode_tp": 1251,
+            "gencode_pr_pct": 4.14,
+            "pacbio_tp": 2600,
+            "pacbio_pr_pct": 8.61,
+            "union_tp": 2731,
+            "union_pr_pct": 9.04,
+            "median_exons": 8
+          },
+          "multi_bubble_certified": {
+            "n": 23753,
+            "gencode_tp": 2204,
+            "gencode_pr_pct": 9.28,
+            "pacbio_tp": 4754,
+            "pacbio_pr_pct": 20.01,
+            "union_tp": 4876,
+            "union_pr_pct": 20.53,
+            "median_exons": 6
+          },
+          "multi_bubble_uncertified": {
+            "n": 30212,
+            "gencode_tp": 1251,
+            "gencode_pr_pct": 4.14,
+            "pacbio_tp": 2600,
+            "pacbio_pr_pct": 8.61,
+            "union_tp": 2731,
+            "union_pr_pct": 9.04,
+            "median_exons": 8
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 23753,
+              "gencode_tp": 2204,
+              "gencode_pr_pct": 9.28,
+              "pacbio_tp": 4754,
+              "pacbio_pr_pct": 20.01,
+              "union_tp": 4876,
+              "union_pr_pct": 20.53,
+              "median_exons": 6
+            },
+            "id_0.75_1.00": {
+              "n": 3959,
+              "gencode_tp": 185,
+              "gencode_pr_pct": 4.67,
+              "pacbio_tp": 458,
+              "pacbio_pr_pct": 11.57,
+              "union_tp": 473,
+              "union_pr_pct": 11.95,
+              "median_exons": 9
+            },
+            "id_0.50_0.75": {
+              "n": 20355,
+              "gencode_tp": 912,
+              "gencode_pr_pct": 4.48,
+              "pacbio_tp": 1856,
+              "pacbio_pr_pct": 9.12,
+              "union_tp": 1952,
+              "union_pr_pct": 9.59,
+              "median_exons": 7
+            },
+            "id_lt_0.50": {
+              "n": 5898,
+              "gencode_tp": 154,
+              "gencode_pr_pct": 2.61,
+              "pacbio_tp": 286,
+              "pacbio_pr_pct": 4.85,
+              "union_tp": 306,
+              "union_pr_pct": 5.19,
+              "median_exons": 9
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 1.2090112238889945e-128,
+          "multi_bubble_fisher_p_pacbio": 1.105e-320,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 8779,
+                "gencode_tp": 932,
+                "gencode_pr_pct": 10.62,
+                "pacbio_tp": 1867,
+                "pacbio_pr_pct": 21.27,
+                "union_tp": 1924,
+                "union_pr_pct": 21.92,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 8742,
+                "gencode_tp": 316,
+                "gencode_pr_pct": 3.61,
+                "pacbio_tp": 631,
+                "pacbio_pr_pct": 7.22,
+                "union_tp": 664,
+                "union_pr_pct": 7.6,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 7.01,
+              "delta_pacbio_pp": 14.05,
+              "fisher_p_gencode": 2.18053568975805e-75,
+              "fisher_p_pacbio": 8.989015123498439e-162
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 8097,
+                "gencode_tp": 648,
+                "gencode_pr_pct": 8.0,
+                "pacbio_tp": 1600,
+                "pacbio_pr_pct": 19.76,
+                "union_tp": 1624,
+                "union_pr_pct": 20.06,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 12082,
+                "gencode_tp": 428,
+                "gencode_pr_pct": 3.54,
+                "pacbio_tp": 966,
+                "pacbio_pr_pct": 8.0,
+                "union_tp": 1011,
+                "union_pr_pct": 8.37,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 4.46,
+              "delta_pacbio_pp": 11.76,
+              "fisher_p_gencode": 2.3219750593304967e-42,
+              "fisher_p_pacbio": 1.466195152109394e-130
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 4483,
+                "gencode_tp": 359,
+                "gencode_pr_pct": 8.01,
+                "pacbio_tp": 812,
+                "pacbio_pr_pct": 18.11,
+                "union_tp": 831,
+                "union_pr_pct": 18.54,
+                "median_exons": 14
+              },
+              "uncertified": {
+                "n": 9156,
+                "gencode_tp": 490,
+                "gencode_pr_pct": 5.35,
+                "pacbio_tp": 969,
+                "pacbio_pr_pct": 10.58,
+                "union_tp": 1020,
+                "union_pr_pct": 11.14,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": 2.66,
+              "delta_pacbio_pp": 7.53,
+              "fisher_p_gencode": 3.542033519029023e-09,
+              "fisher_p_pacbio": 3.6405090935055155e-33
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 510.9,
+            "cmh_p": 4.0366892878065217e-113,
+            "cmh_or": 2.347
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 1408.38,
+            "cmh_p": 3.1706878419042833e-308,
+            "cmh_or": 2.721
+          }
+        }
+      },
+      "confluence_joint": {
+        "gtf": "bench/results/hetero_panel_n12/confluence_joint/confluence.gtf",
+        "emitted": {
+          "total_me": 20731,
+          "certified_me_pct": 85.25,
+          "total_multi_bubble": 9405,
+          "certified_multi_bubble_pct": 67.49,
+          "all_me_certified": {
+            "n": 17673,
+            "gencode_tp": 5489,
+            "gencode_pr_pct": 31.06,
+            "pacbio_tp": 9579,
+            "pacbio_pr_pct": 54.2,
+            "union_tp": 9801,
+            "union_pr_pct": 55.46,
+            "median_exons": 5
+          },
+          "all_me_uncertified": {
+            "n": 3058,
+            "gencode_tp": 952,
+            "gencode_pr_pct": 31.13,
+            "pacbio_tp": 1622,
+            "pacbio_pr_pct": 53.04,
+            "union_tp": 1664,
+            "union_pr_pct": 54.41,
+            "median_exons": 8
+          },
+          "multi_bubble_certified": {
+            "n": 6347,
+            "gencode_tp": 1889,
+            "gencode_pr_pct": 29.76,
+            "pacbio_tp": 3499,
+            "pacbio_pr_pct": 55.13,
+            "union_tp": 3569,
+            "union_pr_pct": 56.23,
+            "median_exons": 5
+          },
+          "multi_bubble_uncertified": {
+            "n": 3058,
+            "gencode_tp": 952,
+            "gencode_pr_pct": 31.13,
+            "pacbio_tp": 1622,
+            "pacbio_pr_pct": 53.04,
+            "union_tp": 1664,
+            "union_pr_pct": 54.41,
+            "median_exons": 8
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 6347,
+              "gencode_tp": 1889,
+              "gencode_pr_pct": 29.76,
+              "pacbio_tp": 3499,
+              "pacbio_pr_pct": 55.13,
+              "union_tp": 3569,
+              "union_pr_pct": 56.23,
+              "median_exons": 5
+            },
+            "id_0.75_1.00": {
+              "n": 544,
+              "gencode_tp": 141,
+              "gencode_pr_pct": 25.92,
+              "pacbio_tp": 272,
+              "pacbio_pr_pct": 50.0,
+              "union_tp": 279,
+              "union_pr_pct": 51.29,
+              "median_exons": 8
+            },
+            "id_0.50_0.75": {
+              "n": 2224,
+              "gencode_tp": 703,
+              "gencode_pr_pct": 31.61,
+              "pacbio_tp": 1181,
+              "pacbio_pr_pct": 53.1,
+              "union_tp": 1213,
+              "union_pr_pct": 54.54,
+              "median_exons": 7
+            },
+            "id_lt_0.50": {
+              "n": 290,
+              "gencode_tp": 108,
+              "gencode_pr_pct": 37.24,
+              "pacbio_tp": 169,
+              "pacbio_pr_pct": 58.28,
+              "union_tp": 172,
+              "union_pr_pct": 59.31,
+              "median_exons": 13
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 0.1794883891201588,
+          "multi_bubble_fisher_p_pacbio": 0.057383885629834555,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 2882,
+                "gencode_tp": 760,
+                "gencode_pr_pct": 26.37,
+                "pacbio_tp": 1450,
+                "pacbio_pr_pct": 50.31,
+                "union_tp": 1489,
+                "union_pr_pct": 51.67,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 964,
+                "gencode_tp": 229,
+                "gencode_pr_pct": 23.76,
+                "pacbio_tp": 405,
+                "pacbio_pr_pct": 42.01,
+                "union_tp": 419,
+                "union_pr_pct": 43.46,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 2.61,
+              "delta_pacbio_pp": 8.3,
+              "fisher_p_gencode": 0.11524658223302067,
+              "fisher_p_pacbio": 7.864144330446486e-06
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 1811,
+                "gencode_tp": 602,
+                "gencode_pr_pct": 33.24,
+                "pacbio_tp": 1143,
+                "pacbio_pr_pct": 63.11,
+                "union_tp": 1154,
+                "union_pr_pct": 63.72,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 1033,
+                "gencode_tp": 334,
+                "gencode_pr_pct": 32.33,
+                "pacbio_tp": 595,
+                "pacbio_pr_pct": 57.6,
+                "union_tp": 607,
+                "union_pr_pct": 58.76,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 0.91,
+              "delta_pacbio_pp": 5.51,
+              "fisher_p_gencode": 0.6481390991564037,
+              "fisher_p_pacbio": 0.003982525506338413
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 832,
+                "gencode_tp": 294,
+                "gencode_pr_pct": 35.34,
+                "pacbio_tp": 511,
+                "pacbio_pr_pct": 61.42,
+                "union_tp": 519,
+                "union_pr_pct": 62.38,
+                "median_exons": 13
+              },
+              "uncertified": {
+                "n": 1022,
+                "gencode_tp": 377,
+                "gencode_pr_pct": 36.89,
+                "pacbio_tp": 607,
+                "pacbio_pr_pct": 59.39,
+                "union_tp": 622,
+                "union_pr_pct": 60.86,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": -1.55,
+              "delta_pacbio_pp": 2.03,
+              "fisher_p_gencode": 0.49672254200066196,
+              "fisher_p_pacbio": 0.3904886451889184
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 0.76,
+            "cmh_p": 0.38196303267085363,
+            "cmh_or": 1.047
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 24.69,
+            "cmh_p": 6.720689600580401e-07,
+            "cmh_or": 1.267
+          }
+        },
+        "candidates": {
+          "total_me": 107104,
+          "certified_me_pct": 71.71,
+          "total_multi_bubble": 53583,
+          "certified_multi_bubble_pct": 43.46,
+          "all_me_certified": {
+            "n": 76809,
+            "gencode_tp": 6538,
+            "gencode_pr_pct": 8.51,
+            "pacbio_tp": 13065,
+            "pacbio_pr_pct": 17.01,
+            "union_tp": 13539,
+            "union_pr_pct": 17.63,
+            "median_exons": 6
+          },
+          "all_me_uncertified": {
+            "n": 30295,
+            "gencode_tp": 1222,
+            "gencode_pr_pct": 4.03,
+            "pacbio_tp": 2597,
+            "pacbio_pr_pct": 8.57,
+            "union_tp": 2711,
+            "union_pr_pct": 8.95,
+            "median_exons": 8
+          },
+          "multi_bubble_certified": {
+            "n": 23288,
+            "gencode_tp": 2186,
+            "gencode_pr_pct": 9.39,
+            "pacbio_tp": 4658,
+            "pacbio_pr_pct": 20.0,
+            "union_tp": 4783,
+            "union_pr_pct": 20.54,
+            "median_exons": 6
+          },
+          "multi_bubble_uncertified": {
+            "n": 30295,
+            "gencode_tp": 1222,
+            "gencode_pr_pct": 4.03,
+            "pacbio_tp": 2597,
+            "pacbio_pr_pct": 8.57,
+            "union_tp": 2711,
+            "union_pr_pct": 8.95,
+            "median_exons": 8
+          },
+          "multi_bubble_tiers": {
+            "id_1.00": {
+              "n": 23288,
+              "gencode_tp": 2186,
+              "gencode_pr_pct": 9.39,
+              "pacbio_tp": 4658,
+              "pacbio_pr_pct": 20.0,
+              "union_tp": 4783,
+              "union_pr_pct": 20.54,
+              "median_exons": 6
+            },
+            "id_0.75_1.00": {
+              "n": 4025,
+              "gencode_tp": 187,
+              "gencode_pr_pct": 4.65,
+              "pacbio_tp": 459,
+              "pacbio_pr_pct": 11.4,
+              "union_tp": 478,
+              "union_pr_pct": 11.88,
+              "median_exons": 9
+            },
+            "id_0.50_0.75": {
+              "n": 20356,
+              "gencode_tp": 894,
+              "gencode_pr_pct": 4.39,
+              "pacbio_tp": 1849,
+              "pacbio_pr_pct": 9.08,
+              "union_tp": 1932,
+              "union_pr_pct": 9.49,
+              "median_exons": 7
+            },
+            "id_lt_0.50": {
+              "n": 5914,
+              "gencode_tp": 141,
+              "gencode_pr_pct": 2.38,
+              "pacbio_tp": 289,
+              "pacbio_pr_pct": 4.89,
+              "union_tp": 301,
+              "union_pr_pct": 5.09,
+              "median_exons": 9
+            }
+          },
+          "multi_bubble_fisher_p_gencode": 8.518902754867624e-139,
+          "multi_bubble_fisher_p_pacbio": 1.5876e-319,
+          "multi_bubble_exon_strata": {
+            "3-5_exons": {
+              "certified": {
+                "n": 8458,
+                "gencode_tp": 879,
+                "gencode_pr_pct": 10.39,
+                "pacbio_tp": 1799,
+                "pacbio_pr_pct": 21.27,
+                "union_tp": 1856,
+                "union_pr_pct": 21.94,
+                "median_exons": 4
+              },
+              "uncertified": {
+                "n": 8780,
+                "gencode_tp": 315,
+                "gencode_pr_pct": 3.59,
+                "pacbio_tp": 628,
+                "pacbio_pr_pct": 7.15,
+                "union_tp": 666,
+                "union_pr_pct": 7.59,
+                "median_exons": 4
+              },
+              "delta_gencode_pp": 6.8,
+              "delta_pacbio_pp": 14.12,
+              "fisher_p_gencode": 1.8058814947406935e-71,
+              "fisher_p_pacbio": 2.1571737145736707e-161
+            },
+            "6-10_exons": {
+              "certified": {
+                "n": 8108,
+                "gencode_tp": 701,
+                "gencode_pr_pct": 8.65,
+                "pacbio_tp": 1631,
+                "pacbio_pr_pct": 20.12,
+                "union_tp": 1665,
+                "union_pr_pct": 20.54,
+                "median_exons": 7
+              },
+              "uncertified": {
+                "n": 11898,
+                "gencode_tp": 428,
+                "gencode_pr_pct": 3.6,
+                "pacbio_tp": 968,
+                "pacbio_pr_pct": 8.14,
+                "union_tp": 997,
+                "union_pr_pct": 8.38,
+                "median_exons": 8
+              },
+              "delta_gencode_pp": 5.05,
+              "delta_pacbio_pp": 11.98,
+              "fisher_p_gencode": 5.477337000554565e-51,
+              "fisher_p_pacbio": 1.4965424218825675e-132
+            },
+            "ge11_exons": {
+              "certified": {
+                "n": 4375,
+                "gencode_tp": 338,
+                "gencode_pr_pct": 7.73,
+                "pacbio_tp": 755,
+                "pacbio_pr_pct": 17.26,
+                "union_tp": 771,
+                "union_pr_pct": 17.62,
+                "median_exons": 14
+              },
+              "uncertified": {
+                "n": 9374,
+                "gencode_tp": 458,
+                "gencode_pr_pct": 4.89,
+                "pacbio_tp": 964,
+                "pacbio_pr_pct": 10.28,
+                "union_tp": 1007,
+                "union_pr_pct": 10.74,
+                "median_exons": 15
+              },
+              "delta_gencode_pp": 2.84,
+              "delta_pacbio_pp": 6.98,
+              "fisher_p_gencode": 8.386542701103259e-11,
+              "fisher_p_pacbio": 2.4471204175081795e-29
+            }
+          },
+          "multi_bubble_cmh_gencode": {
+            "cmh_chi2": 552.75,
+            "cmh_p": 3.169865021804894e-122,
+            "cmh_or": 2.44
+          },
+          "multi_bubble_cmh_pacbio": {
+            "cmh_chi2": 1394.13,
+            "cmh_p": 3.971190224915732e-305,
+            "cmh_or": 2.721
+          }
+        }
+      }
+    }
+  },
+  "pillar2_kinetics": {
+    "gm12878_test_chrs": {
+      "total_emitted_tx": 11118,
+      "nascent_matched_true_tx": 9142,
+      "nascent_matched_true_pct": 82.23,
+      "nascent_positive_synthesis_tx": 2724,
+      "nascent_positive_synthesis_pct": 24.5,
+      "protein_coding_half_life": {
+        "n": 2121,
+        "median": 1.4043,
+        "mean": 14.0731,
+        "q25": 0.395,
+        "q75": 5.5192,
+        "p90": 21.9233
+      },
+      "lncrna_half_life": {
+        "n": 340,
+        "median": 0.2921,
+        "mean": 2.5009,
+        "q25": 0.0637,
+        "q75": 1.122,
+        "p90": 3.6943
+      },
+      "pc_vs_lncrna_half_life_ratio": 4.808,
+      "pc_vs_lncrna_half_life_mwu_p": 1.6647989280405375e-37,
+      "pc_me_vs_lncrna_me_half_life": {
+        "protein_coding_me": {
+          "n": 2034,
+          "median": 1.4681,
+          "mean": 14.4725,
+          "q25": 0.4115,
+          "q75": 5.7352,
+          "p90": 23.1707
+        },
+        "lncrna_me": {
+          "n": 255,
+          "median": 0.5035,
+          "mean": 2.8171,
+          "q25": 0.1355,
+          "q75": 1.3388,
+          "p90": 4.9125
+        },
+        "ratio": 2.916,
+        "mwu_p": 3.3038616387903796e-20
+      },
+      "protein_coding_synthesis_rate": {
+        "n": 2122,
+        "median": 0.0158,
+        "mean": 0.0999,
+        "q25": 0.0044,
+        "q75": 0.0607,
+        "p90": 0.1752
+      },
+      "lncrna_synthesis_rate": {
+        "n": 340,
+        "median": 0.0517,
+        "mean": 0.3999,
+        "q25": 0.0117,
+        "q75": 0.2483,
+        "p90": 0.7411
+      },
+      "cotx_splicing_eff_by_exon_bin": {
+        "2": {
+          "n": 471,
+          "median": 0.9364,
+          "mean": 0.8326,
+          "q25": 0.8079,
+          "q75": 0.9825,
+          "p90": 0.9947
+        },
+        "3-4": {
+          "n": 688,
+          "median": 0.9048,
+          "mean": 0.8252,
+          "q25": 0.7491,
+          "q75": 0.9657,
+          "p90": 0.9853
+        },
+        "5-8": {
+          "n": 620,
+          "median": 0.8901,
+          "mean": 0.8426,
+          "q25": 0.7814,
+          "q75": 0.9511,
+          "p90": 0.9786
+        },
+        "9-15": {
+          "n": 442,
+          "median": 0.8986,
+          "mean": 0.8776,
+          "q25": 0.8348,
+          "q75": 0.9482,
+          "p90": 0.9747
+        },
+        ">=16": {
+          "n": 187,
+          "median": 0.9158,
+          "mean": 0.9,
+          "q25": 0.8578,
+          "q75": 0.9496,
+          "p90": 0.9704
+        }
+      },
+      "cotx_splicing_eff_vs_exon_count_spearman_rho": -0.0557,
+      "cotx_splicing_eff_vs_exon_count_spearman_p": 0.006286846463330698,
+      "cotx_splicing_eff_clean_me": {
+        "n": 2071,
+        "median": 0.9142,
+        "mean": 0.8553,
+        "q25": 0.8169,
+        "q75": 0.9654,
+        "p90": 0.9858
+      },
+      "cotx_splicing_eff_ri_me": {
+        "n": 337,
+        "median": 0.8433,
+        "mean": 0.7928,
+        "q25": 0.7276,
+        "q75": 0.9171,
+        "p90": 0.9607
+      },
+      "cotx_splicing_eff_clean_vs_ri_mwu_p": 4.688998306622702e-18,
+      "retained_intron_filtering": {
+        "n_ri_candidates_me": 5101,
+        "n_ri_passed": 1456,
+        "n_ri_filtered": 3645,
+        "ri_filter_rate_pct": 71.46,
+        "clean_me_filter_rate_pct": 69.89,
+        "ri_passed_cotx_splicing_eff": {
+          "n": 1303,
+          "median": 0.827,
+          "mean": 0.7816,
+          "q25": 0.718,
+          "q75": 0.8935,
+          "p90": 0.938
+        },
+        "ri_filtered_cotx_splicing_eff": {
+          "n": 3188,
+          "median": 0.764,
+          "mean": 0.7184,
+          "q25": 0.6318,
+          "q75": 0.843,
+          "p90": 0.897
+        },
+        "ri_passed_vs_filtered_cotx_se_mwu_p": 2.5306744172123486e-40,
+        "ri_high_nascent_filter_rate_pct": 58.69,
+        "ri_low_nascent_filter_rate_pct": 75.8,
+        "ri_nascent_rate_vs_conf_spearman_rho": 0.2662,
+        "ri_nascent_rate_vs_conf_spearman_p": 3.135548457310387e-17
+      }
+    },
+    "hct116_test_chrs": {
+      "total_emitted_tx": 14784,
+      "nascent_matched_true_tx": 14311,
+      "nascent_matched_true_pct": 96.8,
+      "nascent_positive_synthesis_tx": 9041,
+      "nascent_positive_synthesis_pct": 61.15,
+      "protein_coding_half_life": {
+        "n": 7753,
+        "median": 1.1174,
+        "mean": 9.1341,
+        "q25": 0.2919,
+        "q75": 4.2196,
+        "p90": 14.8288
+      },
+      "lncrna_half_life": {
+        "n": 866,
+        "median": 0.2938,
+        "mean": 5.072,
+        "q25": 0.0827,
+        "q75": 1.3301,
+        "p90": 3.8721
+      },
+      "pc_vs_lncrna_half_life_ratio": 3.803,
+      "pc_vs_lncrna_half_life_mwu_p": 8.313608120573038e-62,
+      "pc_me_vs_lncrna_me_half_life": {
+        "protein_coding_me": {
+          "n": 7487,
+          "median": 1.1527,
+          "mean": 9.3614,
+          "q25": 0.3049,
+          "q75": 4.3536,
+          "p90": 15.2597
+        },
+        "lncrna_me": {
+          "n": 736,
+          "median": 0.3232,
+          "mean": 1.9561,
+          "q25": 0.0873,
+          "q75": 1.3826,
+          "p90": 3.476
+        },
+        "ratio": 3.567,
+        "mwu_p": 8.267226419264858e-52
+      },
+      "protein_coding_synthesis_rate": {
+        "n": 7762,
+        "median": 0.012,
+        "mean": 0.0962,
+        "q25": 0.0029,
+        "q75": 0.049,
+        "p90": 0.1747
+      },
+      "lncrna_synthesis_rate": {
+        "n": 867,
+        "median": 0.0332,
+        "mean": 0.2529,
+        "q25": 0.0039,
+        "q75": 0.1358,
+        "p90": 0.4445
+      },
+      "cotx_splicing_eff_by_exon_bin": {
+        "2": {
+          "n": 1192,
+          "median": 0.8434,
+          "mean": 0.7319,
+          "q25": 0.5918,
+          "q75": 0.9491,
+          "p90": 0.9808
+        },
+        "3-4": {
+          "n": 2159,
+          "median": 0.8212,
+          "mean": 0.7717,
+          "q25": 0.6531,
+          "q75": 0.9246,
+          "p90": 0.9692
+        },
+        "5-8": {
+          "n": 2340,
+          "median": 0.8571,
+          "mean": 0.8255,
+          "q25": 0.7578,
+          "q75": 0.9241,
+          "p90": 0.9624
+        },
+        "9-15": {
+          "n": 1788,
+          "median": 0.8924,
+          "mean": 0.875,
+          "q25": 0.83,
+          "q75": 0.937,
+          "p90": 0.9644
+        },
+        ">=16": {
+          "n": 955,
+          "median": 0.9194,
+          "mean": 0.9064,
+          "q25": 0.8753,
+          "q75": 0.9513,
+          "p90": 0.9727
+        }
+      },
+      "cotx_splicing_eff_vs_exon_count_spearman_rho": 0.238,
+      "cotx_splicing_eff_vs_exon_count_spearman_p": 6.312739144569933e-109,
+      "cotx_splicing_eff_clean_me": {
+        "n": 7448,
+        "median": 0.8809,
+        "mean": 0.8262,
+        "q25": 0.7723,
+        "q75": 0.9403,
+        "p90": 0.9724
+      },
+      "cotx_splicing_eff_ri_me": {
+        "n": 986,
+        "median": 0.8034,
+        "mean": 0.7575,
+        "q25": 0.6755,
+        "q75": 0.8779,
+        "p90": 0.9258
+      },
+      "cotx_splicing_eff_clean_vs_ri_mwu_p": 8.373894947026316e-60,
+      "retained_intron_filtering": {
+        "n_ri_candidates_me": 7669,
+        "n_ri_passed": 1676,
+        "n_ri_filtered": 5993,
+        "ri_filter_rate_pct": 78.15,
+        "clean_me_filter_rate_pct": 74.07,
+        "ri_passed_cotx_splicing_eff": {
+          "n": 1634,
+          "median": 0.823,
+          "mean": 0.7751,
+          "q25": 0.701,
+          "q75": 0.891,
+          "p90": 0.9347
+        },
+        "ri_filtered_cotx_splicing_eff": {
+          "n": 5899,
+          "median": 0.769,
+          "mean": 0.7238,
+          "q25": 0.6365,
+          "q75": 0.859,
+          "p90": 0.9142
+        },
+        "ri_passed_vs_filtered_cotx_se_mwu_p": 4.069019679623719e-30,
+        "ri_high_nascent_filter_rate_pct": 75.36,
+        "ri_low_nascent_filter_rate_pct": 80.01,
+        "ri_nascent_rate_vs_conf_spearman_rho": 0.0702,
+        "ri_nascent_rate_vs_conf_spearman_p": 7.820772721229056e-06
+      }
+    },
+    "a549_test_chrs": {
+      "total_emitted_tx": 14538,
+      "nascent_matched_true_tx": 13925,
+      "nascent_matched_true_pct": 95.78,
+      "nascent_positive_synthesis_tx": 7016,
+      "nascent_positive_synthesis_pct": 48.26,
+      "protein_coding_half_life": {
+        "n": 5961,
+        "median": 1.1768,
+        "mean": 18.068,
+        "q25": 0.3671,
+        "q75": 4.6437,
+        "p90": 20.472
+      },
+      "lncrna_half_life": {
+        "n": 687,
+        "median": 0.3635,
+        "mean": 2.1636,
+        "q25": 0.0928,
+        "q75": 1.068,
+        "p90": 2.729
+      },
+      "pc_vs_lncrna_half_life_ratio": 3.237,
+      "pc_vs_lncrna_half_life_mwu_p": 3.2513835817583444e-66,
+      "pc_me_vs_lncrna_me_half_life": {
+        "protein_coding_me": {
+          "n": 5845,
+          "median": 1.1835,
+          "mean": 18.3238,
+          "q25": 0.3695,
+          "q75": 4.6985,
+          "p90": 20.4855
+        },
+        "lncrna_me": {
+          "n": 626,
+          "median": 0.3854,
+          "mean": 2.1919,
+          "q25": 0.1134,
+          "q75": 1.1178,
+          "p90": 2.762
+        },
+        "ratio": 3.071,
+        "mwu_p": 8.168057634425879e-57
+      },
+      "protein_coding_synthesis_rate": {
+        "n": 5975,
+        "median": 0.0118,
+        "mean": 0.0736,
+        "q25": 0.0025,
+        "q75": 0.046,
+        "p90": 0.1487
+      },
+      "lncrna_synthesis_rate": {
+        "n": 687,
+        "median": 0.0337,
+        "mean": 0.2109,
+        "q25": 0.0048,
+        "q75": 0.1525,
+        "p90": 0.5372
+      },
+      "cotx_splicing_eff_by_exon_bin": {
+        "2": {
+          "n": 1101,
+          "median": 0.9497,
+          "mean": 0.8501,
+          "q25": 0.8155,
+          "q75": 0.9913,
+          "p90": 0.9985
+        },
+        "3-4": {
+          "n": 1868,
+          "median": 0.9078,
+          "mean": 0.8346,
+          "q25": 0.7472,
+          "q75": 0.9731,
+          "p90": 0.9931
+        },
+        "5-8": {
+          "n": 1766,
+          "median": 0.9094,
+          "mean": 0.8675,
+          "q25": 0.7988,
+          "q75": 0.9663,
+          "p90": 0.9864
+        },
+        "9-15": {
+          "n": 1291,
+          "median": 0.9351,
+          "mean": 0.9127,
+          "q25": 0.8719,
+          "q75": 0.9735,
+          "p90": 0.9891
+        },
+        ">=16": {
+          "n": 703,
+          "median": 0.9583,
+          "mean": 0.9466,
+          "q25": 0.9322,
+          "q75": 0.9792,
+          "p90": 0.9885
+        }
+      },
+      "cotx_splicing_eff_vs_exon_count_spearman_rho": 0.0694,
+      "cotx_splicing_eff_vs_exon_count_spearman_p": 1.1920315395084231e-08,
+      "cotx_splicing_eff_clean_me": {
+        "n": 5880,
+        "median": 0.9404,
+        "mean": 0.8823,
+        "q25": 0.8445,
+        "q75": 0.9791,
+        "p90": 0.9936
+      },
+      "cotx_splicing_eff_ri_me": {
+        "n": 849,
+        "median": 0.8598,
+        "mean": 0.8043,
+        "q25": 0.7367,
+        "q75": 0.9259,
+        "p90": 0.9678
+      },
+      "cotx_splicing_eff_clean_vs_ri_mwu_p": 7.950308160969633e-68,
+      "retained_intron_filtering": {
+        "n_ri_candidates_me": 6169,
+        "n_ri_passed": 1698,
+        "n_ri_filtered": 4471,
+        "ri_filter_rate_pct": 72.48,
+        "clean_me_filter_rate_pct": 71.14,
+        "ri_passed_cotx_splicing_eff": {
+          "n": 1645,
+          "median": 0.874,
+          "mean": 0.8271,
+          "q25": 0.771,
+          "q75": 0.935,
+          "p90": 0.969
+        },
+        "ri_filtered_cotx_splicing_eff": {
+          "n": 4353,
+          "median": 0.831,
+          "mean": 0.7896,
+          "q25": 0.716,
+          "q75": 0.913,
+          "p90": 0.954
+        },
+        "ri_passed_vs_filtered_cotx_se_mwu_p": 4.976575599194283e-24,
+        "ri_high_nascent_filter_rate_pct": 67.11,
+        "ri_low_nascent_filter_rate_pct": 74.4,
+        "ri_nascent_rate_vs_conf_spearman_rho": 0.0747,
+        "ri_nascent_rate_vs_conf_spearman_p": 0.00013303773151080787
+      }
+    }
+  },
+  "pillar3_ndr_ep": {
+    "gm12878_test_chrs": {
+      "pints_procap_ndr_width_ref": {
+        "n": 0,
+        "median": null,
+        "mean": null,
+        "q25": null,
+        "q75": null,
+        "p90": null
+      },
+      "joint_nascent_gtf": {
+        "total_tus": 1252,
+        "tu_class_counts": {
+          "antisense_tu": 184,
+          "bidirectional_erna": 1,
+          "divergent_prompt": 773,
+          "intergenic_tu": 241,
+          "nascent_tu": 50,
+          "unidirectional_erna": 3
+        },
+        "paused_only_count": 192,
+        "paused_only_pct": 15.34,
+        "ndr_paired_tus": 497,
+        "ndr_paired_pct": 39.7,
+        "unique_ndrs_measured": 497,
+        "ndr_tss_separation_abs_bp": {
+          "n": 497,
+          "median": 120.0,
+          "mean": 147.1429,
+          "q25": 70.0,
+          "q75": 190.0,
+          "p90": 264.0
+        },
+        "ndr_signed_gap_bp": {
+          "n": 497,
+          "median": 110.0,
+          "mean": 126.66,
+          "q25": 60.0,
+          "q75": 180.0,
+          "p90": 264.0
+        },
+        "ndr_non_overlapping_width_bp": {
+          "n": 440,
+          "median": 120.0,
+          "mean": 154.6364,
+          "q25": 80.0,
+          "q75": 200.0,
+          "p90": 280.0
+        },
+        "ndr_symmetry_score": {
+          "n": 497,
+          "median": 0.421,
+          "mean": 0.4589,
+          "q25": 0.243,
+          "q75": 0.652,
+          "p90": 0.8698
+        },
+        "cap_tss_within_100bp_pct": 5.75,
+        "cap_tss_within_250bp_pct": 6.95,
+        "cap_prompt_erna_within_250bp_pct": 5.92,
+        "cap_ndr_paired_within_250bp_pct": 6.04
+      },
+      "nascent_only_gtf": {
+        "total_tus": 2898,
+        "tu_class_counts": {
+          "bidirectional_erna": 2030,
+          "divergent_prompt": 27,
+          "nascent_tu": 50,
+          "unidirectional_erna": 791
+        },
+        "paused_only_count": 439,
+        "paused_only_pct": 15.15,
+        "ndr_paired_tus": 2086,
+        "ndr_paired_pct": 71.98,
+        "unique_ndrs_measured": 985,
+        "ndr_tss_separation_abs_bp": {
+          "n": 985,
+          "median": 70.0,
+          "mean": 117.5533,
+          "q25": 30.0,
+          "q75": 150.0,
+          "p90": 250.0
+        },
+        "ndr_signed_gap_bp": {
+          "n": 985,
+          "median": 50.0,
+          "mean": 81.5127,
+          "q25": 0.0,
+          "q75": 130.0,
+          "p90": 250.0
+        },
+        "ndr_non_overlapping_width_bp": {
+          "n": 721,
+          "median": 80.0,
+          "mean": 135.9778,
+          "q25": 40.0,
+          "q75": 170.0,
+          "p90": 320.0
+        },
+        "ndr_symmetry_score": {
+          "n": 985,
+          "median": 0.549,
+          "mean": 0.553,
+          "q25": 0.361,
+          "q75": 0.749,
+          "p90": 0.8808
+        },
+        "cap_tss_within_100bp_pct": 35.37,
+        "cap_tss_within_250bp_pct": 43.93,
+        "cap_prompt_erna_within_250bp_pct": 43.57,
+        "cap_ndr_paired_within_250bp_pct": 45.78
+      },
+      "ep_links": {
+        "total_links": 13631,
+        "unique_regulatory_tus": 961,
+        "unique_target_genes": 2909,
+        "max_n_samples": 1,
+        "links_by_tu_class": {
+          "antisense_tu": 2880,
+          "bidirectional_erna": 4,
+          "divergent_prompt": 10731,
+          "unidirectional_erna": 16
+        },
+        "all_links_distance_bp": {
+          "n": 13631,
+          "median": 214623.0,
+          "mean": 220093.0086,
+          "q25": 81325.0,
+          "q75": 350987.0,
+          "p90": 433928.0
+        },
+        "top_link_per_tu_distance_bp": {
+          "n": 961,
+          "median": 377.0,
+          "mean": 12829.4932,
+          "q25": 153.0,
+          "q75": 8207.0,
+          "p90": 38334.0
+        },
+        "top_link_distance_by_tu_class": {
+          "antisense_tu": {
+            "n": 184,
+            "median": 3572.0,
+            "mean": 18153.7446,
+            "q25": 589.5,
+            "q75": 21741.25,
+            "p90": 54050.4
+          },
+          "bidirectional_erna": {
+            "n": 1,
+            "median": 98064.0,
+            "mean": 98064.0,
+            "q25": 98064.0,
+            "q75": 98064.0,
+            "p90": 98064.0
+          },
+          "divergent_prompt": {
+            "n": 773,
+            "median": 280.0,
+            "mean": 11057.4386,
+            "q25": 141.0,
+            "q75": 3094.0,
+            "p90": 32311.2
+          },
+          "unidirectional_erna": {
+            "n": 3,
+            "median": 42589.0,
+            "mean": 114463.3333,
+            "q25": 36770.5,
+            "q75": 156219.0,
+            "p90": 224397.0
+          }
+        },
+        "all_links_activity_score": {
+          "n": 13631,
+          "median": 0.1292,
+          "mean": 0.4264,
+          "q25": 0.0326,
+          "q75": 0.5295,
+          "p90": 1.268
+        },
+        "top_link_activity_score": {
+          "n": 961,
+          "median": 2.148,
+          "mean": 2.1462,
+          "q25": 1.5592,
+          "q75": 2.6701,
+          "p90": 3.2831
+        },
+        "cross_sample_corr_all": null,
+        "cross_sample_corr_top_link": null,
+        "cross_sample_corr_positive_pct_all": null,
+        "cross_sample_corr_positive_pct_top": null
+      }
+    },
+    "hct116_test_chrs": {
+      "pints_procap_ndr_width_ref": {
+        "n": 2193,
+        "median": 151.0,
+        "mean": 162.2011,
+        "q25": 93.0,
+        "q75": 229.0,
+        "p90": 297.0
+      },
+      "joint_nascent_gtf": {
+        "total_tus": 1620,
+        "tu_class_counts": {
+          "antisense_tu": 556,
+          "bidirectional_erna": 7,
+          "divergent_prompt": 590,
+          "intergenic_tu": 376,
+          "nascent_tu": 68,
+          "unidirectional_erna": 23
+        },
+        "paused_only_count": 48,
+        "paused_only_pct": 2.96,
+        "ndr_paired_tus": 372,
+        "ndr_paired_pct": 22.96,
+        "unique_ndrs_measured": 362,
+        "ndr_tss_separation_abs_bp": {
+          "n": 362,
+          "median": 50.0,
+          "mean": 92.7017,
+          "q25": 20.0,
+          "q75": 121.5,
+          "p90": 189.8
+        },
+        "ndr_signed_gap_bp": {
+          "n": 362,
+          "median": 14.0,
+          "mean": 48.8122,
+          "q25": -28.0,
+          "q75": 90.0,
+          "p90": 180.0
+        },
+        "ndr_non_overlapping_width_bp": {
+          "n": 210,
+          "median": 70.0,
+          "mean": 121.9714,
+          "q25": 30.0,
+          "q75": 160.0,
+          "p90": 310.2
+        },
+        "ndr_symmetry_score": {
+          "n": 362,
+          "median": 0.571,
+          "mean": 0.5727,
+          "q25": 0.4157,
+          "q75": 0.7408,
+          "p90": 0.877
+        },
+        "cap_tss_within_100bp_pct": 27.9,
+        "cap_tss_within_250bp_pct": 40.8,
+        "cap_prompt_erna_within_250bp_pct": 55.48,
+        "cap_ndr_paired_within_250bp_pct": 58.33
+      },
+      "nascent_only_gtf": {
+        "total_tus": 3479,
+        "tu_class_counts": {
+          "bidirectional_erna": 734,
+          "divergent_prompt": 473,
+          "nascent_tu": 1317,
+          "unidirectional_erna": 955
+        },
+        "paused_only_count": 84,
+        "paused_only_pct": 2.41,
+        "ndr_paired_tus": 1798,
+        "ndr_paired_pct": 51.68,
+        "unique_ndrs_measured": 885,
+        "ndr_tss_separation_abs_bp": {
+          "n": 885,
+          "median": 60.0,
+          "mean": 96.2147,
+          "q25": 20.0,
+          "q75": 120.0,
+          "p90": 200.0
+        },
+        "ndr_signed_gap_bp": {
+          "n": 885,
+          "median": 20.0,
+          "mean": 51.3333,
+          "q25": -20.0,
+          "q75": 90.0,
+          "p90": 200.0
+        },
+        "ndr_non_overlapping_width_bp": {
+          "n": 543,
+          "median": 70.0,
+          "mean": 120.2394,
+          "q25": 30.0,
+          "q75": 140.0,
+          "p90": 310.0
+        },
+        "ndr_symmetry_score": {
+          "n": 885,
+          "median": 0.625,
+          "mean": 0.6205,
+          "q25": 0.451,
+          "q75": 0.81,
+          "p90": 0.9126
+        },
+        "cap_tss_within_100bp_pct": 50.91,
+        "cap_tss_within_250bp_pct": 67.55,
+        "cap_prompt_erna_within_250bp_pct": 64.99,
+        "cap_ndr_paired_within_250bp_pct": 78.36
+      },
+      "ep_links": {
+        "total_links": 16974,
+        "unique_regulatory_tus": 1176,
+        "unique_target_genes": 3401,
+        "max_n_samples": 6,
+        "links_by_tu_class": {
+          "antisense_tu": 7948,
+          "bidirectional_erna": 57,
+          "divergent_prompt": 8724,
+          "unidirectional_erna": 245
+        },
+        "all_links_distance_bp": {
+          "n": 16974,
+          "median": 220785.0,
+          "mean": 227355.9957,
+          "q25": 94351.5,
+          "q75": 353820.25,
+          "p90": 441097.0
+        },
+        "top_link_per_tu_distance_bp": {
+          "n": 1176,
+          "median": 4975.0,
+          "mean": 35836.0833,
+          "q25": 274.5,
+          "q75": 49587.0,
+          "p90": 113425.0
+        },
+        "top_link_distance_by_tu_class": {
+          "antisense_tu": {
+            "n": 556,
+            "median": 12398.5,
+            "mean": 38168.6079,
+            "q25": 765.0,
+            "q75": 55578.5,
+            "p90": 117536.0
+          },
+          "bidirectional_erna": {
+            "n": 7,
+            "median": 97994.0,
+            "mean": 77743.7143,
+            "q25": 46599.0,
+            "q75": 104515.0,
+            "p90": 110797.4
+          },
+          "divergent_prompt": {
+            "n": 590,
+            "median": 453.0,
+            "mean": 28445.6881,
+            "q25": 110.0,
+            "q75": 37398.5,
+            "p90": 91619.0
+          },
+          "unidirectional_erna": {
+            "n": 23,
+            "median": 115055.0,
+            "mean": 156275.0435,
+            "q25": 51934.5,
+            "q75": 262970.0,
+            "p90": 338476.2
+          }
+        },
+        "all_links_activity_score": {
+          "n": 16974,
+          "median": 0.0445,
+          "mean": 0.2331,
+          "q25": 0.0091,
+          "q75": 0.2218,
+          "p90": 0.7382
+        },
+        "top_link_activity_score": {
+          "n": 1176,
+          "median": 1.2736,
+          "mean": 1.2961,
+          "q25": 0.7444,
+          "q75": 1.7675,
+          "p90": 2.2505
+        },
+        "cross_sample_corr_all": {
+          "n": 8441,
+          "median": 0.598,
+          "mean": 0.4639,
+          "q25": 0.2117,
+          "q75": 0.8238,
+          "p90": 0.9221
+        },
+        "cross_sample_corr_top_link": {
+          "n": 1142,
+          "median": 0.787,
+          "mean": 0.6954,
+          "q25": 0.5794,
+          "q75": 0.8967,
+          "p90": 0.9535
+        },
+        "cross_sample_corr_positive_pct_all": 82.21,
+        "cross_sample_corr_positive_pct_top": 97.02
+      }
+    },
+    "a549_test_chrs": {
+      "pints_procap_ndr_width_ref": {
+        "n": 2463,
+        "median": 147.0,
+        "mean": 159.3212,
+        "q25": 92.5,
+        "q75": 218.0,
+        "p90": 294.0
+      },
+      "joint_nascent_gtf": {
+        "total_tus": 2533,
+        "tu_class_counts": {
+          "antisense_tu": 632,
+          "bidirectional_erna": 36,
+          "divergent_prompt": 948,
+          "intergenic_tu": 624,
+          "nascent_tu": 235,
+          "unidirectional_erna": 58
+        },
+        "paused_only_count": 79,
+        "paused_only_pct": 3.12,
+        "ndr_paired_tus": 770,
+        "ndr_paired_pct": 30.4,
+        "unique_ndrs_measured": 743,
+        "ndr_tss_separation_abs_bp": {
+          "n": 743,
+          "median": 60.0,
+          "mean": 117.6985,
+          "q25": 24.0,
+          "q75": 150.0,
+          "p90": 274.8
+        },
+        "ndr_signed_gap_bp": {
+          "n": 743,
+          "median": 30.0,
+          "mean": 68.6649,
+          "q25": -16.0,
+          "q75": 106.0,
+          "p90": 274.8
+        },
+        "ndr_non_overlapping_width_bp": {
+          "n": 488,
+          "median": 70.0,
+          "mean": 141.873,
+          "q25": 30.0,
+          "q75": 168.5,
+          "p90": 403.2
+        },
+        "ndr_symmetry_score": {
+          "n": 743,
+          "median": 0.631,
+          "mean": 0.6286,
+          "q25": 0.469,
+          "q75": 0.815,
+          "p90": 0.9268
+        },
+        "cap_tss_within_100bp_pct": 25.31,
+        "cap_tss_within_250bp_pct": 33.32,
+        "cap_prompt_erna_within_250bp_pct": 53.55,
+        "cap_ndr_paired_within_250bp_pct": 54.03
+      },
+      "nascent_only_gtf": {
+        "total_tus": 3860,
+        "tu_class_counts": {
+          "bidirectional_erna": 1572,
+          "divergent_prompt": 261,
+          "nascent_tu": 657,
+          "unidirectional_erna": 1370
+        },
+        "paused_only_count": 246,
+        "paused_only_pct": 6.37,
+        "ndr_paired_tus": 2114,
+        "ndr_paired_pct": 54.77,
+        "unique_ndrs_measured": 1016,
+        "ndr_tss_separation_abs_bp": {
+          "n": 1016,
+          "median": 60.0,
+          "mean": 110.6988,
+          "q25": 30.0,
+          "q75": 130.0,
+          "p90": 250.0
+        },
+        "ndr_signed_gap_bp": {
+          "n": 1016,
+          "median": 20.0,
+          "mean": 59.498,
+          "q25": -30.0,
+          "q75": 90.0,
+          "p90": 250.0
+        },
+        "ndr_non_overlapping_width_bp": {
+          "n": 577,
+          "median": 90.0,
+          "mean": 149.844,
+          "q25": 40.0,
+          "q75": 180.0,
+          "p90": 390.0
+        },
+        "ndr_symmetry_score": {
+          "n": 1016,
+          "median": 0.657,
+          "mean": 0.6481,
+          "q25": 0.4802,
+          "q75": 0.83,
+          "p90": 0.94
+        },
+        "cap_tss_within_100bp_pct": 51.06,
+        "cap_tss_within_250bp_pct": 65.67,
+        "cap_prompt_erna_within_250bp_pct": 66.44,
+        "cap_ndr_paired_within_250bp_pct": 77.15
+      },
+      "ep_links": {
+        "total_links": 22660,
+        "unique_regulatory_tus": 1673,
+        "unique_target_genes": 3250,
+        "max_n_samples": 6,
+        "links_by_tu_class": {
+          "antisense_tu": 8619,
+          "bidirectional_erna": 436,
+          "divergent_prompt": 13002,
+          "unidirectional_erna": 603
+        },
+        "all_links_distance_bp": {
+          "n": 22660,
+          "median": 214419.5,
+          "mean": 222901.3359,
+          "q25": 87412.25,
+          "q75": 352567.25,
+          "p90": 437399.6
+        },
+        "top_link_per_tu_distance_bp": {
+          "n": 1673,
+          "median": 4257.0,
+          "mean": 31528.061,
+          "q25": 207.0,
+          "q75": 42468.0,
+          "p90": 92490.4
+        },
+        "top_link_distance_by_tu_class": {
+          "antisense_tu": {
+            "n": 632,
+            "median": 11247.5,
+            "mean": 33606.8386,
+            "q25": 745.25,
+            "q75": 43414.25,
+            "p90": 98637.4
+          },
+          "bidirectional_erna": {
+            "n": 36,
+            "median": 62921.5,
+            "mean": 70260.3333,
+            "q25": 29579.75,
+            "q75": 95129.5,
+            "p90": 143190.0
+          },
+          "divergent_prompt": {
+            "n": 947,
+            "median": 380.0,
+            "mean": 24735.9314,
+            "q25": 102.5,
+            "q75": 28670.5,
+            "p90": 74727.8
+          },
+          "unidirectional_erna": {
+            "n": 58,
+            "median": 64881.5,
+            "mean": 95734.9138,
+            "q25": 35554.25,
+            "q75": 130674.25,
+            "p90": 213794.4
+          }
+        },
+        "all_links_activity_score": {
+          "n": 22660,
+          "median": 0.0558,
+          "mean": 0.262,
+          "q25": 0.0127,
+          "q75": 0.2744,
+          "p90": 0.8496
+        },
+        "top_link_activity_score": {
+          "n": 1673,
+          "median": 1.3186,
+          "mean": 1.3671,
+          "q25": 0.8187,
+          "q75": 1.8481,
+          "p90": 2.395
+        },
+        "cross_sample_corr_all": {
+          "n": 9106,
+          "median": 0.657,
+          "mean": 0.5298,
+          "q25": 0.3274,
+          "q75": 0.8343,
+          "p90": 0.9186
+        },
+        "cross_sample_corr_top_link": {
+          "n": 1571,
+          "median": 0.7736,
+          "mean": 0.695,
+          "q25": 0.5771,
+          "q75": 0.8798,
+          "p90": 0.9422
+        },
+        "cross_sample_corr_positive_pct_all": 87.57,
+        "cross_sample_corr_positive_pct_top": 97.52
+      }
+    }
+  },
+  "pillar4_engineering": {
+    "binary_sha256": "67bee78825b32b431d3007bb3c9266d71a69232a1d50286618360336e49a0796",
+    "real_data_determinism_gm12878_rna": {
+      "cohort": "gm12878_test_chrs (chr1, chr10, chrX; N=2 RNA BAMs + GRCh38 FASTA)",
+      "t1": {
+        "user_sec": 190.4,
+        "sys_sec": 1.39,
+        "wall_sec": 191.81,
+        "max_rss_kb": 667640,
+        "max_rss_mb": 651.99,
+        "max_rss_gb": 0.6367
+      },
+      "t16": {
+        "user_sec": 325.72,
+        "sys_sec": 5.95,
+        "wall_sec": 39.65,
+        "max_rss_kb": 1863568,
+        "max_rss_mb": 1819.89,
+        "max_rss_gb": 1.7772
+      },
+      "wall_speedup_16v1": 4.84,
+      "gtf_sha256_t1": "c2be034f53b1bd432e7d4022fee6094e44ec4e3d5ad2486792ae368792b31db4",
+      "gtf_sha256_t16": "c2be034f53b1bd432e7d4022fee6094e44ec4e3d5ad2486792ae368792b31db4",
+      "gtf_bit_identical": true,
+      "quant_sha256_t1": "251823d1fc1edecbfe25f5f91681ce03de777b07497b772d7b16f8b67538b68b",
+      "quant_sha256_t16": "251823d1fc1edecbfe25f5f91681ce03de777b07497b772d7b16f8b67538b68b",
+      "quant_bit_identical": true,
+      "write_candidates_gtf_sha256": "c2be034f53b1bd432e7d4022fee6094e44ec4e3d5ad2486792ae368792b31db4",
+      "write_candidates_bit_identical": true
+    },
+    "sim_suite": {
+      "all_passed": true,
+      "n_runs": 6,
+      "runs": [
+        {
+          "run": "n1_poly",
+          "n_rna": 1,
+          "n_nascent": 0,
+          "passed": true,
+          "determinism_ok": true,
+          "write_candidates_inv_ok": true,
+          "peak_rss_mb": 22.27,
+          "wall_t1_s": 0.092,
+          "wall_t4_s": 0.044,
+          "ic_f1": 0.9032,
+          "nascent_f1": null
+        },
+        {
+          "run": "n1_total",
+          "n_rna": 1,
+          "n_nascent": 0,
+          "passed": true,
+          "determinism_ok": true,
+          "write_candidates_inv_ok": true,
+          "peak_rss_mb": 24.19,
+          "wall_t1_s": 0.089,
+          "wall_t4_s": 0.049,
+          "ic_f1": 0.8485,
+          "nascent_f1": null
+        },
+        {
+          "run": "n4_homogeneous",
+          "n_rna": 4,
+          "n_nascent": 2,
+          "passed": true,
+          "determinism_ok": true,
+          "write_candidates_inv_ok": true,
+          "peak_rss_mb": 40.36,
+          "wall_t1_s": 0.261,
+          "wall_t4_s": 0.099,
+          "ic_f1": 0.9412,
+          "nascent_f1": 0.9091
+        },
+        {
+          "run": "n8_hetero_partial",
+          "n_rna": 8,
+          "n_nascent": 2,
+          "passed": true,
+          "determinism_ok": true,
+          "write_candidates_inv_ok": true,
+          "peak_rss_mb": 45.61,
+          "wall_t1_s": 0.376,
+          "wall_t4_s": 0.142,
+          "ic_f1": 0.9048,
+          "nascent_f1": 1.0
+        },
+        {
+          "run": "fusions_and_ttz",
+          "n_rna": 2,
+          "n_nascent": 2,
+          "passed": true,
+          "determinism_ok": true,
+          "write_candidates_inv_ok": true,
+          "peak_rss_mb": 35.91,
+          "wall_t1_s": 0.166,
+          "wall_t4_s": 0.081,
+          "ic_f1": 1.0,
+          "nascent_f1": null
+        },
+        {
+          "run": "nascent_only_n0",
+          "n_rna": 0,
+          "n_nascent": 2,
+          "passed": true,
+          "determinism_ok": true,
+          "write_candidates_inv_ok": true,
+          "peak_rss_mb": 19.42,
+          "wall_t1_s": 0.057,
+          "wall_t4_s": 0.036,
+          "ic_f1": null,
+          "nascent_f1": 1.0
+        }
+      ]
+    }
+  }
+}

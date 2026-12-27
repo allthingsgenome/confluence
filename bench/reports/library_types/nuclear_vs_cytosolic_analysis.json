@@ -1,0 +1,138 @@
+{
+  "lib_nuclear_total_pe_rf_hepg2": {
+    "confluence_rna": {
+      "total_pred": 5453,
+      "matched_lncrna_me_chains": 90,
+      "matched_lncrna_me_genes": 58,
+      "landmarks_matched": [
+        "FIRRE",
+        "FTX",
+        "GAS5",
+        "JPX",
+        "LINC00467",
+        "SNHG12"
+      ]
+    },
+    "stringtie_default": {
+      "total_pred": 5250,
+      "matched_lncrna_me_chains": 70,
+      "matched_lncrna_me_genes": 56,
+      "landmarks_matched": [
+        "FIRRE",
+        "FTX",
+        "JPX",
+        "LINC00467",
+        "SNHG12",
+        "SNHG3"
+      ]
+    },
+    "stringtie_total": {
+      "total_pred": 4853,
+      "matched_lncrna_me_chains": 68,
+      "matched_lncrna_me_genes": 54,
+      "landmarks_matched": [
+        "FIRRE",
+        "FTX",
+        "GAS5",
+        "JPX",
+        "LINC00467",
+        "SNHG12",
+        "SNHG3"
+      ]
+    },
+    "scallop2": {
+      "total_pred": 8396,
+      "matched_lncrna_me_chains": 112,
+      "matched_lncrna_me_genes": 72,
+      "landmarks_matched": [
+        "FIRRE",
+        "FTX",
+        "GAS5",
+        "JPX",
+        "SNHG12",
+        "SNHG3"
+      ]
+    },
+    "psiclass": {
+      "total_pred": 8612,
+      "matched_lncrna_me_chains": 38,
+      "matched_lncrna_me_genes": 35,
+      "landmarks_matched": [
+        "FTX",
+        "GAS5",
+        "JPX",
+        "LINC00467",
+        "SNHG12",
+        "SNHG3"
+      ]
+    }
+  },
+  "lib_cytosolic_total_pe_rf_hepg2": {
+    "confluence_rna": {
+      "total_pred": 4455,
+      "matched_lncrna_me_chains": 89,
+      "matched_lncrna_me_genes": 54,
+      "landmarks_matched": [
+        "FIRRE",
+        "GAS5",
+        "JPX",
+        "LINC00467",
+        "SNHG12",
+        "SNHG3"
+      ]
+    },
+    "stringtie_default": {
+      "total_pred": 5309,
+      "matched_lncrna_me_chains": 86,
+      "matched_lncrna_me_genes": 71,
+      "landmarks_matched": [
+        "FIRRE",
+        "FTX",
+        "GAS5",
+        "JPX",
+        "LINC00467",
+        "SNHG3"
+      ]
+    },
+    "stringtie_total": {
+      "total_pred": 5196,
+      "matched_lncrna_me_chains": 90,
+      "matched_lncrna_me_genes": 71,
+      "landmarks_matched": [
+        "FIRRE",
+        "FTX",
+        "GAS5",
+        "JPX",
+        "LINC00467",
+        "SNHG12",
+        "SNHG3"
+      ]
+    },
+    "scallop2": {
+      "total_pred": 3666,
+      "matched_lncrna_me_chains": 101,
+      "matched_lncrna_me_genes": 66,
+      "landmarks_matched": [
+        "FIRRE",
+        "GAS5",
+        "JPX",
+        "LINC00467",
+        "SNHG12",
+        "SNHG3"
+      ]
+    },
+    "psiclass": {
+      "total_pred": 6572,
+      "matched_lncrna_me_chains": 53,
+      "matched_lncrna_me_genes": 45,
+      "landmarks_matched": [
+        "FIRRE",
+        "FTX",
+        "GAS5",
+        "JPX",
+        "LINC00467",
+        "SNHG3"
+      ]
+    }
+  }
+}

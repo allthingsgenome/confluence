@@ -6,9 +6,9 @@
     "ref_exonic_bp": 10434,
     "Confluence": {
       "found": true,
-      "n_tx": 1,
-      "max_exonic_bp": 7372,
-      "max_span_bp": 7372,
+      "n_tx": 3,
+      "max_exonic_bp": 3266,
+      "max_span_bp": 3266,
       "exons": 1
     },
     "StringTie3 (Best)": {
@@ -53,7 +53,7 @@
       "max_span_bp": 1651,
       "exons": 1
     },
-    "pct_Confluence": 70.65363235576001,
+    "pct_Confluence": 31.301514280237683,
     "pct_StringTie3": 66.12995974698103,
     "pct_Scallop2": 0.0,
     "pct_PsiCLASS": 0.0
@@ -65,9 +65,9 @@
     "ref_exonic_bp": 5401,
     "Confluence": {
       "found": true,
-      "n_tx": 1,
-      "max_exonic_bp": 5327,
-      "max_span_bp": 5327,
+      "n_tx": 2,
+      "max_exonic_bp": 1337,
+      "max_span_bp": 1337,
       "exons": 1
     },
     "StringTie3 (Best)": {
@@ -112,7 +112,7 @@
       "max_span_bp": 4097,
       "exons": 1
     },
-    "pct_Confluence": 98.62988335493426,
+    "pct_Confluence": 24.75467506017404,
     "pct_StringTie3": 98.64839844473245,
     "pct_Scallop2": 98.64839844473245,
     "pct_PsiCLASS": 0.0
@@ -124,10 +124,10 @@
     "ref_exonic_bp": 22743,
     "Confluence": {
       "found": true,
-      "n_tx": 3,
-      "max_exonic_bp": 22252,
-      "max_span_bp": 22615,
-      "exons": 3
+      "n_tx": 4,
+      "max_exonic_bp": 7553,
+      "max_span_bp": 7553,
+      "exons": 1
     },
     "StringTie3 (Best)": {
       "found": true,
@@ -171,7 +171,7 @@
       "max_span_bp": 2114,
       "exons": 1
     },
-    "pct_Confluence": 97.84109396297762,
+    "pct_Confluence": 33.210218528778086,
     "pct_StringTie3": 99.23492942883524,
     "pct_Scallop2": 16.312711603570328,
     "pct_PsiCLASS": 64.02849228333993
@@ -183,9 +183,9 @@
     "ref_exonic_bp": 19245,
     "Confluence": {
       "found": true,
-      "n_tx": 9,
-      "max_exonic_bp": 19023,
-      "max_span_bp": 32039,
+      "n_tx": 11,
+      "max_exonic_bp": 19170,
+      "max_span_bp": 32040,
       "exons": 5
     },
     "StringTie3 (Best)": {
@@ -224,7 +224,7 @@
       "max_span_bp": 32082,
       "exons": 7
     },
-    "pct_Confluence": 98.846453624318,
+    "pct_Confluence": 99.61028838659392,
     "pct_StringTie3": 100.0,
     "pct_Scallop2": null,
     "pct_PsiCLASS": 46.21460119511561
@@ -236,9 +236,9 @@
     "ref_exonic_bp": 19245,
     "Confluence": {
       "found": true,
-      "n_tx": 4,
-      "max_exonic_bp": 17177,
-      "max_span_bp": 30000,
+      "n_tx": 3,
+      "max_exonic_bp": 12180,
+      "max_span_bp": 25003,
       "exons": 6
     },
     "StringTie3 (Best)": {
@@ -283,7 +283,7 @@
       "max_span_bp": 410,
       "exons": 1
     },
-    "pct_Confluence": 89.25435177968303,
+    "pct_Confluence": 63.28916601714731,
     "pct_StringTie3": 63.32553910106521,
     "pct_Scallop2": 0.0,
     "pct_PsiCLASS": 54.845414393348925
