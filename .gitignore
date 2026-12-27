@@ -1,5 +1,6 @@
 # Rust build artifacts (Cargo.lock is tracked for reproducible binary builds)
 /target/
+.worktrees/
 **/*.rs.bk
 
 # Pixi / Python / test caches

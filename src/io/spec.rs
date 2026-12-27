@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::types::{NascentInputKind, NascentInputSpec, RnaInputSpec};
+use crate::types::{LongReadInputSpec, NascentInputKind, NascentInputSpec, RnaInputSpec};
 
 /// Parse `--rna` CLI specifications (repeatable, comma-separated, or `@filelist.txt`).
 pub fn parse_rna_specs(specs: &[String]) -> Result<Vec<RnaInputSpec>> {
@@ -31,6 +31,35 @@ pub fn parse_rna_specs(specs: &[String]) -> Result<Vec<RnaInputSpec>> {
         .into_iter()
         .zip(names)
         .map(|((_, path), sample_name)| RnaInputSpec { sample_name, path })
+        .collect())
+}
+
+/// Parse `--long` CLI specifications (repeatable, comma-separated, or `@filelist.txt`).
+pub fn parse_long_specs(specs: &[String]) -> Result<Vec<LongReadInputSpec>> {
+    let raw_items = expand_spec_list(specs, true)?;
+    let mut entries: Vec<(String, PathBuf)> = Vec::with_capacity(raw_items.len());
+
+    for item in raw_items {
+        let path = PathBuf::from(&item);
+        if !path.exists() {
+            bail!("Long-read input file does not exist: '{}'", item);
+        }
+        let lower = item.to_ascii_lowercase();
+        if !lower.ends_with(".bam") && !lower.ends_with(".cram") {
+            bail!(
+                "Unsupported long-read input format '{}' (expected .bam or .cram)",
+                item
+            );
+        }
+        let stem = strip_align_suffix(&path);
+        entries.push((stem, path));
+    }
+
+    let names = disambiguate_names(&entries.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>());
+    Ok(entries
+        .into_iter()
+        .zip(names)
+        .map(|((_, path), sample_name)| LongReadInputSpec { sample_name, path })
         .collect())
 }
 
@@ -269,4 +298,54 @@ fn disambiguate_names(stems: &[String]) -> Vec<String> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_long_specs_supports_repeatable_comma_filelist_and_validates_format() {
+        let dir = TempDir::new().unwrap();
+        let sub1 = dir.path().join("s1");
+        let sub2 = dir.path().join("s2");
+        std::fs::create_dir_all(&sub1).unwrap();
+        std::fs::create_dir_all(&sub2).unwrap();
+
+        let pb1 = sub1.join("pacbio.bam");
+        let pb2 = sub2.join("pacbio.BAM");
+        let ont = sub1.join("ont_drna.cram");
+        let bad = sub1.join("notes.fastq");
+        for p in [&pb1, &pb2, &ont, &bad] {
+            std::fs::write(p, b"").unwrap();
+        }
+
+        let list = dir.path().join("long.txt");
+        std::fs::write(
+            &list,
+            format!("# pacbio + ont\n\n{},{}\n", pb2.display(), ont.display()),
+        )
+        .unwrap();
+
+        let specs = parse_long_specs(&[
+            pb1.to_string_lossy().into_owned(),
+            format!("@{}", list.display()),
+        ])
+        .unwrap();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].sample_name, "pacbio_1");
+        assert_eq!(specs[0].path, pb1);
+        assert_eq!(specs[1].sample_name, "pacbio_2");
+        assert_eq!(specs[1].path, pb2);
+        assert_eq!(specs[2].sample_name, "ont_drna");
+        assert_eq!(specs[2].path, ont);
+
+        let err_fmt = parse_long_specs(&[bad.to_string_lossy().into_owned()]).unwrap_err();
+        assert!(err_fmt.to_string().contains("Unsupported long-read"));
+
+        let missing = dir.path().join("missing.bam");
+        let err_missing = parse_long_specs(&[missing.to_string_lossy().into_owned()]).unwrap_err();
+        assert!(err_missing.to_string().contains("does not exist"));
+    }
 }

@@ -361,6 +361,7 @@ def _simulate_locus_boundary_and_paths(
         rna_acceptors_bins=bin_sum(rna_acc_1bp) if n_rna > 0 else None,
         rna_norms=rna_norms,
         rna_mu_bgs=rna_mu_bgs,
+        rna_pre_mrna_ratios=rna_pre_mrna_ratios if n_rna > 0 else None,
         nasc_sense_ext_bins=nasc_sense_ext_1bp.reshape(n_nasc, ext_bp // COARSE_BIN_SIZE, COARSE_BIN_SIZE).mean(axis=-1)
         if n_nasc > 0
         else None,
@@ -420,6 +421,7 @@ def _simulate_locus_boundary_and_paths(
             rna_acceptors_1bp=rna_acc_1bp[:, ws:we] if n_rna > 0 else None,
             rna_norms=rna_norms,
             rna_mu_bgs=rna_mu_bgs,
+            rna_pre_mrna_ratios=rna_pre_mrna_ratios if n_rna > 0 else None,
             nasc_sense_ext_1bp=nasc_sense_ext_1bp[:, max(0, ext_s) : min(ext_bp, ext_e)] if n_nasc > 0 else None,
             nasc_anti_1bp=nasc_anti_1bp[:, ws:we] if n_nasc > 0 else None,
             nasc_ext_offset=max(0, (pad_bp + ws) - max(0, ext_s)),
@@ -435,12 +437,16 @@ def _simulate_locus_boundary_and_paths(
             ftss = ftss[::-1].copy()
             ftes = ftes[::-1].copy()
             fsplit = fsplit[::-1].copy()
+        b_genomic = max(0, min(n_bins - 1, center // COARSE_BIN_SIZE))
+        center_bin_canon = (n_bins - 1 - b_genomic) if strand == "-" else b_genomic
         fine_samples.append(
             {
                 "fine_x": fx.astype(np.float32),
                 "fine_tss": ftss.astype(np.float32),
                 "fine_tes": ftes.astype(np.float32),
                 "fine_split": fsplit.astype(np.float32),
+                "parent_coarse_idx": np.int32(0),
+                "center_bin": np.int32(center_bin_canon),
                 "chrom": chrom,
             }
         )
@@ -653,7 +659,7 @@ def _build_scorer_record(
             exon_adj_intron[:, s] = rna_mu_bgs[s]
 
     j_sup = [float(np.sum(weights) * rng.uniform(0.4, 0.9)) if is_positive else float(rng.uniform(0.0, 3.0)) for _ in range(max(0, k - 1))]
-    j_ent = [float(rng.uniform(1.2, 2.5)) if is_positive else float(rng.uniform(0.0, 0.7)) for _ in range(max(0, k - 1))]
+    j_ent = [float(rng.uniform(0.35, 0.95)) if is_positive else float(rng.uniform(0.0, 0.55)) for _ in range(max(0, k - 1))]
     j_phase = [float(rng.uniform(0.4, 1.0)) if is_positive else float(rng.uniform(0.0, 0.2)) for _ in range(max(0, k - 1))]
     act_frac = len(active_rna) / max(1, n_rna)
     j_act = [act_frac for _ in range(max(0, k - 1))]
@@ -708,7 +714,35 @@ def _build_scorer_record(
         contrast_m = float(rng.uniform(0.3, 1.5))
         delta_mdl_sim = -max(500.0, min(1_800_000.0, w_sum * len_scale * contrast_m))
     else:
-        delta_mdl_sim = -float(rng.uniform(0.0, 12.0))
+        # Exercise both slightly negative and positive delta_mdl_on_removal (signed asinh g[6])
+        delta_mdl_sim = float(rng.uniform(-12.0, 12.0))
+
+    has_lr_sim = bool(rng.random() < 0.25)
+    lr_sup_sim = (
+        float(rng.uniform(1.0, 40.0))
+        if (has_lr_sim and is_positive and rng.random() < 0.75)
+        else (float(rng.uniform(0.0, 2.0)) if (has_lr_sim and not is_positive and rng.random() < 0.15) else 0.0)
+    )
+    if k >= 3 and rng.random() < 0.35:
+        total_bub = int(rng.integers(1, 4))
+        phased_bub = total_bub if (is_positive and rng.random() < 0.75) else int(rng.integers(0, total_bub + 1))
+        ident_score = float(rng.uniform(0.65, 1.0)) if is_positive else float(rng.uniform(0.15, 0.85))
+        safe_frac = float(rng.uniform(0.60, 1.0)) if is_positive else float(rng.uniform(0.20, 0.85))
+    else:
+        total_bub = 0
+        phased_bub = 0
+        ident_score = 1.0
+        safe_frac = 1.0
+    cotx_sim = (
+        (float(rng.uniform(0.45, 0.98)) if is_positive else float(rng.uniform(0.05, 0.55)))
+        if has_nascent_locus
+        else None
+    )
+    hl_sim = (
+        (float(rng.uniform(0.5, 10.0)) if is_positive else float(rng.uniform(0.05, 2.0)))
+        if has_nascent_locus
+        else None
+    )
 
     tokens, global_feats = extract_path_scorer_features(
         chrom=chrom,
@@ -744,8 +778,17 @@ def _build_scorer_record(
         has_fasta_override=has_fasta,
         rna_pre_mrna_ratios=rna_pre_mrna_ratios,
         rna_mu_bgs=rna_mu_bgs,
+        identifiability_score=ident_score,
+        safe_core_frac=safe_frac,
+        phased_bubbles=phased_bub,
+        total_bubbles=total_bub,
+        long_read_support=lr_sup_sim,
+        has_long_read_cohort=has_lr_sim,
+        cotx_splicing_eff=cotx_sim,
+        relative_half_life=hl_sim,
     )
 
+    ex_tuples = [(int(s), int(e)) for s, e in exons]
     return {
         "tokens": tokens,
         "global_feats": global_feats,
@@ -753,7 +796,10 @@ def _build_scorer_record(
         "label": np.float32(1.0 if is_positive else 0.0),
         "sample_weight": np.float32(1.0),
         "chrom": chrom,
-        "exons": [(int(s), int(e)) for s, e in exons],
+        "exons": ex_tuples,
+        "exon_coords": np.asarray(ex_tuples, dtype=np.int32).reshape(len(ex_tuples), 2)
+        if ex_tuples
+        else np.zeros((0, 2), dtype=np.int32),
         "introns": [(int(exons[i][1]), int(exons[i + 1][0])) for i in range(max(0, len(exons) - 1))],
     }
 
@@ -794,7 +840,10 @@ def ingest_sim_directory(
             cohort_size = int(rng.choice(COHORT_SIZES))
             regime = sample_modality_regime(rng, allow_nascent_only=True)
             c, f_list, s_list = _simulate_locus_boundary_and_paths(rng, norm, split, cohort_size, regime)
+            parent_c_idx = len(coarse_all)
             coarse_all.append(c)
+            for f_rec in f_list:
+                f_rec["parent_coarse_idx"] = np.int32(parent_c_idx)
             fine_all.extend(f_list)
             base_lid = len(scorer_all) + idx * 16
             for rec in s_list:
@@ -1033,7 +1082,12 @@ def process_real_cohorts(
                     rust_calib_json=Path(rust_calib_json) if rust_calib_json else None,
                 )
                 for sp in ("train", "val"):
+                    base_c = len(coarse_by_split[sp])
                     coarse_by_split[sp].extend(rc[sp])
+                    for f_rec in rf[sp]:
+                        pidx = int(f_rec.get("parent_coarse_idx", -1))
+                        if pidx >= 0:
+                            f_rec["parent_coarse_idx"] = np.int32(pidx + base_c)
                     fine_by_split[sp].extend(rf[sp])
 
             if cands_gtf is not None:
@@ -1096,18 +1150,49 @@ def write_boundary_shards(
     if not coarse_records and not fine_records:
         return metas
 
-    n_shards = max(1, (max(len(coarse_records), len(fine_records)) + shard_max_records - 1) // shard_max_records)
-    for si in range(n_shards):
-        c_slice = coarse_records[si * shard_max_records : (si + 1) * shard_max_records]
-        f_slice = fine_records[si * shard_max_records : (si + 1) * shard_max_records]
-        if not c_slice and not f_slice:
+    # Bucket fine records by their parent_coarse_idx so every fine window lives in the
+    # same shard as its parent coarse window (remapping parent indices to shard-local [0, len(c_slice))).
+    n_coarse = len(coarse_records)
+    fine_by_parent: Dict[int, List[Dict[str, np.ndarray]]] = {}
+    orphan_fines: List[Dict[str, np.ndarray]] = []
+    for f_rec in fine_records:
+        pidx = int(f_rec.get("parent_coarse_idx", -1))
+        if 0 <= pidx < n_coarse:
+            fine_by_parent.setdefault(pidx, []).append(f_rec)
+        else:
+            orphan_fines.append(f_rec)
+
+    shard_pairs: List[Tuple[List[Dict[str, np.ndarray]], List[Tuple[Dict[str, np.ndarray], int]]]] = []
+    if n_coarse > 0:
+        n_c_shards = (n_coarse + shard_max_records - 1) // shard_max_records
+        for si in range(n_c_shards):
+            c_start = si * shard_max_records
+            c_end = min(n_coarse, (si + 1) * shard_max_records)
+            c_slice = coarse_records[c_start:c_end]
+            f_entries: List[Tuple[Dict[str, np.ndarray], int]] = []
+            for global_c_idx in range(c_start, c_end):
+                local_c_idx = global_c_idx - c_start
+                for f_rec in fine_by_parent.get(global_c_idx, ()):
+                    f_entries.append((f_rec, local_c_idx))
+            shard_pairs.append((c_slice, f_entries))
+        if orphan_fines:
+            for f_rec in orphan_fines:
+                shard_pairs[-1][1].append((f_rec, -1))
+    else:
+        n_f_shards = (len(orphan_fines) + shard_max_records - 1) // shard_max_records
+        for si in range(n_f_shards):
+            f_sub = orphan_fines[si * shard_max_records : (si + 1) * shard_max_records]
+            shard_pairs.append(([], [(f_rec, -1) for f_rec in f_sub]))
+
+    for si, (c_slice, f_entries) in enumerate(shard_pairs):
+        if not c_slice and not f_entries:
             continue
 
         for rec in c_slice:
             ch = assert_not_test_chrom(str(rec["chrom"]), f"boundary_{split}")
             if ch not in allowed:
                 raise AssertionError(f"Chrom {ch} does not belong to split '{split}'")
-        for rec in f_slice:
+        for rec, _local_pidx in f_entries:
             ch = assert_not_test_chrom(str(rec["chrom"]), f"boundary_{split}")
             if ch not in allowed:
                 raise AssertionError(f"Chrom {ch} does not belong to split '{split}'")
@@ -1129,11 +1214,18 @@ def write_boundary_shards(
             ).astype(np.float32)
             payload["coarse_has_nascent"] = np.asarray([r["coarse_has_nascent"] for r in c_slice], dtype=np.float32)
             payload["coarse_chroms"] = np.asarray([str(r["chrom"]) for r in c_slice])
-        if f_slice:
+        if f_entries:
+            f_slice = [r for r, _ in f_entries]
             payload["fine_x"] = np.stack([r["fine_x"] for r in f_slice], axis=0)
             payload["fine_tss"] = np.stack([r["fine_tss"] for r in f_slice], axis=0)
             payload["fine_tes"] = np.stack([r["fine_tes"] for r in f_slice], axis=0)
             payload["fine_split"] = np.stack([r["fine_split"] for r in f_slice], axis=0)
+            payload["fine_parent_coarse_idx"] = np.asarray(
+                [local_pidx for _, local_pidx in f_entries], dtype=np.int32
+            )
+            payload["fine_center_bin"] = np.asarray(
+                [int(r.get("center_bin", 0)) for r in f_slice], dtype=np.int32
+            )
             payload["fine_chroms"] = np.asarray([str(r["chrom"]) for r in f_slice])
 
         spath = out_dir / f"boundary_{split}_{si:03d}.npz"
@@ -1146,8 +1238,11 @@ def write_boundary_shards(
                 "bytes": spath.stat().st_size,
                 "sha256": _sha256_file(spath),
                 "num_coarse": len(c_slice),
-                "num_fine": len(f_slice),
-                "chroms": sorted({str(r["chrom"]) for r in c_slice} | {str(r["chrom"]) for r in f_slice}),
+                "num_fine": len(f_entries),
+                "chroms": sorted(
+                    {str(r["chrom"]) for r in c_slice}
+                    | {str(r["chrom"]) for r, _ in f_entries}
+                ),
             }
         )
     return metas
@@ -1193,11 +1288,23 @@ def write_scorer_shards(
         n = len(sl)
         tokens = np.zeros((n, max_k, PATH_TOKEN_DIM), dtype=np.float32)
         mask = np.zeros((n, max_k), dtype=bool)
+        exon_coords = np.zeros((n, max_k, 2), dtype=np.int32)
         for i, r in enumerate(sl):
             k = int(r["tokens"].shape[0])
             if k > 0:
                 tokens[i, :k, :] = r["tokens"]
                 mask[i, :k] = True
+                ec = r.get("exon_coords")
+                if ec is not None:
+                    ec_arr = np.asarray(ec, dtype=np.int32).reshape(-1, 2)
+                    kc = min(k, int(ec_arr.shape[0]))
+                    if kc > 0:
+                        exon_coords[i, :kc, :] = ec_arr[:kc, :]
+                elif r.get("exons"):
+                    ex_list = r["exons"]
+                    kc = min(k, len(ex_list))
+                    if kc > 0:
+                        exon_coords[i, :kc, :] = np.asarray(ex_list[:kc], dtype=np.int32)
 
         global_feats = np.stack([r["global_feats"] for r in sl], axis=0).astype(np.float32)
         bg_ratio = np.asarray([r["locus_bg_ratio"] for r in sl], dtype=np.float32)
@@ -1211,6 +1318,7 @@ def write_scorer_shards(
             spath,
             tokens=tokens,
             token_mask=mask,
+            exon_coords=exon_coords,
             global_feats=global_feats,
             locus_bg_ratio=bg_ratio,
             labels=labels,
@@ -1299,7 +1407,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             augment_hard_negatives=not args.no_hard_neg_aug,
         )
         for sp in ("train", "val"):
+            base_c = len(coarse_by_split[sp])
             coarse_by_split[sp].extend(rc[sp])
+            for f_rec in rf[sp]:
+                pidx = int(f_rec.get("parent_coarse_idx", -1))
+                if pidx >= 0:
+                    f_rec["parent_coarse_idx"] = np.int32(pidx + base_c)
             fine_by_split[sp].extend(rf[sp])
             for rec in rs[sp]:
                 lid = int(rec.get("locus_id", 0))
@@ -1309,13 +1422,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.sim_dir is not None:
         sc_c, sc_f, sc_s = ingest_sim_directory(args.sim_dir, rng)
-        for item in sc_c:
+        sim_c_remap: Dict[int, Tuple[str, int]] = {}
+        for old_idx, item in enumerate(sc_c):
             sp = classify_chrom_split(str(item["chrom"]))
             if sp in ("train", "val"):
+                new_idx = len(coarse_by_split[sp])
                 coarse_by_split[sp].append(item)
+                sim_c_remap[old_idx] = (sp, new_idx)
         for item in sc_f:
             sp = classify_chrom_split(str(item["chrom"]))
             if sp in ("train", "val"):
+                old_pidx = int(item.get("parent_coarse_idx", -1))
+                mapped = sim_c_remap.get(old_pidx)
+                if mapped is not None and mapped[0] == sp:
+                    item["parent_coarse_idx"] = np.int32(mapped[1])
+                else:
+                    item["parent_coarse_idx"] = np.int32(-1)
                 fine_by_split[sp].append(item)
         sim_off = next_locus_offset
         for item in sc_s:
@@ -1337,7 +1459,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cs = int(rng.choice(COHORT_SIZES))
             reg = sample_modality_regime(rng, allow_nascent_only=True)
             c, fl, sl = _simulate_locus_boundary_and_paths(rng, ch, "train", cs, reg)
+            p_idx = len(coarse_by_split["train"])
             coarse_by_split["train"].append(c)
+            for f_rec in fl:
+                f_rec["parent_coarse_idx"] = np.int32(p_idx)
             fine_by_split["train"].extend(fl)
             base_off = next_locus_offset
             for rec in sl:
@@ -1351,7 +1476,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cs = int(rng.choice(COHORT_SIZES))
             reg = sample_modality_regime(rng, allow_nascent_only=True)
             c, fl, sl = _simulate_locus_boundary_and_paths(rng, ch, "val", cs, reg)
+            p_idx = len(coarse_by_split["val"])
             coarse_by_split["val"].append(c)
+            for f_rec in fl:
+                f_rec["parent_coarse_idx"] = np.int32(p_idx)
             fine_by_split["val"].extend(fl)
             base_off = next_locus_offset
             for rec in sl:
@@ -1378,6 +1506,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "excluded_cell_lines": sorted(EXCLUDED_CELL_LINES),
         },
         "v7_global_dim": PATH_GLOBAL_DIM,
+        "v9_global_dim": PATH_GLOBAL_DIM,
         "total_bytes": total_bytes,
         "max_bytes": args.max_bytes,
         "shards": shard_metas,

@@ -309,54 +309,50 @@ impl LayerNorm {
     pub fn forward_into(&self, input: &[f32], out: &mut [f32]) {
         assert_eq!(input.len(), self.dim);
         assert_eq!(out.len(), self.dim);
-        if self.dim == 0 {
-            return;
-        }
-        let dim_f = self.dim as f64;
-        let mut sum = 0.0_f64;
-        for &v in input.iter() {
-            sum += v as f64;
-        }
-        let mean = sum / dim_f;
-
-        let mut var_sum = 0.0_f64;
-        for &v in input.iter() {
-            let d = (v as f64) - mean;
-            var_sum += d * d;
-        }
-        let var = var_sum / dim_f;
-        let inv_std = (1.0 / (var + (self.eps as f64)).sqrt()) as f32;
-        let mean_f32 = mean as f32;
-
-        for i in 0..self.dim {
-            out[i] = (input[i] - mean_f32) * inv_std * self.weight[i] + self.bias[i];
-        }
+        simd::layer_norm_into(self.dim, self.eps, &self.weight, &self.bias, input, out);
     }
 
     pub fn forward_inplace(&self, data: &mut [f32]) {
         assert_eq!(data.len(), self.dim);
-        if self.dim == 0 {
-            return;
-        }
-        let dim_f = self.dim as f64;
-        let mut sum = 0.0_f64;
-        for &v in data.iter() {
-            sum += v as f64;
-        }
-        let mean = sum / dim_f;
+        simd::layer_norm_inplace(self.dim, self.eps, &self.weight, &self.bias, data);
+    }
 
-        let mut var_sum = 0.0_f64;
-        for &v in data.iter() {
-            let d = (v as f64) - mean;
-            var_sum += d * d;
-        }
-        let var = var_sum / dim_f;
-        let inv_std = (1.0 / (var + (self.eps as f64)).sqrt()) as f32;
-        let mean_f32 = mean as f32;
+    #[inline]
+    pub fn forward_batch_into(&self, inputs: &[f32], n_tokens: usize, outs: &mut [f32]) {
+        simd::layer_norm_batch_into(
+            self.dim,
+            self.eps,
+            &self.weight,
+            &self.bias,
+            inputs,
+            outs,
+            n_tokens,
+        );
+    }
 
-        for i in 0..self.dim {
-            data[i] = (data[i] - mean_f32) * inv_std * self.weight[i] + self.bias[i];
-        }
+    #[inline]
+    pub fn forward_batch_silu_into(&self, inputs: &[f32], n_tokens: usize, outs: &mut [f32]) {
+        simd::layer_norm_batch_silu_into(
+            self.dim,
+            self.eps,
+            &self.weight,
+            &self.bias,
+            inputs,
+            outs,
+            n_tokens,
+        );
+    }
+
+    #[inline]
+    pub fn forward_batch_silu_inplace(&self, data: &mut [f32], n_tokens: usize) {
+        simd::layer_norm_batch_silu_inplace(
+            self.dim,
+            self.eps,
+            &self.weight,
+            &self.bias,
+            data,
+            n_tokens,
+        );
     }
 }
 
@@ -367,6 +363,25 @@ pub struct Linear {
     pub out_dim: usize,
     pub weight: Vec<f32>,
     pub bias: Vec<f32>,
+    pub(crate) packed_avx512: Vec<f32>,
+}
+
+fn pack_linear_16(weight: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
+    if !out_dim.is_multiple_of(16) || out_dim == 0 || in_dim == 0 {
+        return Vec::new();
+    }
+    let n_blk = out_dim / 16;
+    let mut packed = vec![0.0_f32; out_dim * in_dim];
+    for ob in 0..n_blk {
+        let dst_blk = &mut packed[ob * in_dim * 16..(ob + 1) * in_dim * 16];
+        for ic in 0..in_dim {
+            let dst = &mut dst_blk[ic * 16..(ic + 1) * 16];
+            for k in 0..16 {
+                dst[k] = weight[(ob * 16 + k) * in_dim + ic];
+            }
+        }
+    }
+    packed
 }
 
 impl Linear {
@@ -378,11 +393,30 @@ impl Linear {
     ) -> Result<Self, NnError> {
         let weight = weights.get_tensor(&format!("{prefix}.weight"), &[out_dim, in_dim])?;
         let bias = weights.get_tensor(&format!("{prefix}.bias"), &[out_dim])?;
+        let packed_avx512 = pack_linear_16(&weight, in_dim, out_dim);
         Ok(Self {
             in_dim,
             out_dim,
             weight,
             bias,
+            packed_avx512,
+        })
+    }
+
+    pub fn from_cflw_no_bias(
+        weights: &CflwWeights,
+        prefix: &str,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Result<Self, NnError> {
+        let weight = weights.get_tensor(&format!("{prefix}.weight"), &[out_dim, in_dim])?;
+        let packed_avx512 = pack_linear_16(&weight, in_dim, out_dim);
+        Ok(Self {
+            in_dim,
+            out_dim,
+            weight,
+            bias: vec![0.0_f32; out_dim],
+            packed_avx512,
         })
     }
 
@@ -390,9 +424,106 @@ impl Linear {
     pub fn forward_into(&self, input: &[f32], out: &mut [f32]) {
         assert_eq!(input.len(), self.in_dim);
         assert_eq!(out.len(), self.out_dim);
-        for o in 0..self.out_dim {
-            let w_row = &self.weight[o * self.in_dim..(o + 1) * self.in_dim];
-            out[o] = dot_f32(w_row, input) + self.bias[o];
+        if !self.packed_avx512.is_empty() && simd::has_avx512f_fma() {
+            simd::linear_packed16_batch_into(
+                self.in_dim,
+                self.out_dim,
+                1,
+                &self.packed_avx512,
+                &self.bias,
+                input,
+                out,
+            );
+            return;
+        }
+        simd::linear_into(
+            self.in_dim,
+            self.out_dim,
+            &self.weight,
+            &self.bias,
+            input,
+            out,
+        );
+    }
+
+    #[inline]
+    pub fn forward_batch_into(&self, inputs: &[f32], n_tokens: usize, outs: &mut [f32]) {
+        assert_eq!(inputs.len(), n_tokens * self.in_dim);
+        assert_eq!(outs.len(), n_tokens * self.out_dim);
+        if !self.packed_avx512.is_empty() && simd::has_avx512f_fma() {
+            simd::linear_packed16_batch_into(
+                self.in_dim,
+                self.out_dim,
+                n_tokens,
+                &self.packed_avx512,
+                &self.bias,
+                inputs,
+                outs,
+            );
+            return;
+        }
+        simd::linear_batch_into(
+            self.in_dim,
+            self.out_dim,
+            n_tokens,
+            &self.weight,
+            &self.bias,
+            inputs,
+            outs,
+        );
+    }
+
+    #[inline]
+    pub fn forward_batch_silu_into(&self, inputs: &[f32], n_tokens: usize, outs: &mut [f32]) {
+        assert_eq!(inputs.len(), n_tokens * self.in_dim);
+        assert_eq!(outs.len(), n_tokens * self.out_dim);
+        if !self.packed_avx512.is_empty() && simd::has_avx512f_fma() {
+            simd::linear_packed16_batch_silu_into(
+                self.in_dim,
+                self.out_dim,
+                n_tokens,
+                &self.packed_avx512,
+                &self.bias,
+                inputs,
+                outs,
+            );
+            return;
+        }
+        simd::linear_batch_into(
+            self.in_dim,
+            self.out_dim,
+            n_tokens,
+            &self.weight,
+            &self.bias,
+            inputs,
+            outs,
+        );
+        silu_inplace(outs);
+    }
+
+    #[inline]
+    pub fn forward_batch_add_into(&self, inputs: &[f32], n_tokens: usize, outs: &mut [f32]) {
+        assert_eq!(inputs.len(), n_tokens * self.in_dim);
+        assert_eq!(outs.len(), n_tokens * self.out_dim);
+        if !self.packed_avx512.is_empty() && simd::has_avx512f_fma() {
+            simd::linear_packed16_batch_add_into(
+                self.in_dim,
+                self.out_dim,
+                n_tokens,
+                &self.packed_avx512,
+                &self.bias,
+                inputs,
+                outs,
+            );
+            return;
+        }
+        for t in 0..n_tokens {
+            let inp = &inputs[t * self.in_dim..(t + 1) * self.in_dim];
+            let out_row = &mut outs[t * self.out_dim..(t + 1) * self.out_dim];
+            for (oc, dst) in out_row.iter_mut().enumerate() {
+                let wr = &self.weight[oc * self.in_dim..(oc + 1) * self.in_dim];
+                *dst += self.bias[oc] + dot_f32(wr, inp);
+            }
         }
     }
 

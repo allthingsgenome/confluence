@@ -12,25 +12,39 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scipy.optimize import minimize_scalar
+try:
+    from scipy.optimize import minimize_scalar
+except ImportError:  # pragma: no cover - optional on air-gapped GPU VMs
+    minimize_scalar = None
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from training.features import PATH_GLOBAL_BASE_DIM, PATH_GLOBAL_DIM, TRAIN_CHROMS, VAL_CHROMS, assert_not_test_chrom
-from training.models import MIN_TEMPERATURE, PathScorerNet
+from training.features import (
+    PAIR_REL_DIM,
+    PATH_GLOBAL_BASE_DIM,
+    PATH_GLOBAL_DIM,
+    PATH_GLOBAL_V7_DIM,
+    TRAIN_CHROMS,
+    VAL_CHROMS,
+    assert_not_test_chrom,
+    compute_locus_pair_relations,
+)
+from training.models import MIN_TEMPERATURE, PathScorerNet, SCORER_D_MODEL
 
 
 class ScorerShardDataset(Dataset):
     def __init__(self, shard_paths: Sequence[Path], split: str) -> None:
-        self.samples: List[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, float]] = []
+        self.samples: List[
+            Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, float, np.ndarray]
+        ] = []
         self.sample_num_exons: List[int] = []
         self.locus_groups: List[List[int]] = []
         allowed = TRAIN_CHROMS if split == "train" else VAL_CHROMS
@@ -47,15 +61,21 @@ class ScorerShardDataset(Dataset):
                 tokens = d["tokens"].astype(np.float32)
                 masks = d["token_mask"].astype(bool)
                 gfeats_raw = d["global_feats"].astype(np.float32)
-                if gfeats_raw.shape[1] == PATH_GLOBAL_BASE_DIM:
-                    gfeats = np.zeros((gfeats_raw.shape[0], PATH_GLOBAL_DIM), dtype=np.float32)
-                    gfeats[:, :PATH_GLOBAL_BASE_DIM] = gfeats_raw
-                elif gfeats_raw.shape[1] == PATH_GLOBAL_DIM:
+                if gfeats_raw.shape[1] == PATH_GLOBAL_DIM:
                     gfeats = gfeats_raw
+                elif gfeats_raw.shape[1] in (PATH_GLOBAL_BASE_DIM, PATH_GLOBAL_V7_DIM):
+                    gfeats = np.zeros((gfeats_raw.shape[0], PATH_GLOBAL_DIM), dtype=np.float32)
+                    gfeats[:, : gfeats_raw.shape[1]] = gfeats_raw
+                    gfeats[:, PATH_GLOBAL_V7_DIM : PATH_GLOBAL_V7_DIM + 3] = 1.0
                 else:
                     raise ValueError(
                         f"Unexpected global_feats dim {gfeats_raw.shape[1]} in {p.name} (expected {PATH_GLOBAL_DIM})"
                     )
+                exon_coords = (
+                    d["exon_coords"].astype(np.int32)
+                    if "exon_coords" in d
+                    else np.zeros((tokens.shape[0], tokens.shape[1], 2), dtype=np.int32)
+                )
                 bgr = d["locus_bg_ratio"].astype(np.float32)
                 labels = d["labels"].astype(np.float32)
                 sample_weights = (
@@ -78,20 +98,23 @@ class ScorerShardDataset(Dataset):
                     self.sample_num_exons.append(k)
                     self.samples.append(
                         (
-                            tokens[i, :k, :],
-                            masks[i, :k],
-                            gfeats[i],
+                            tokens[i, :k, :].copy(),
+                            masks[i, :k].copy(),
+                            gfeats[i].copy(),
                             float(max(1.0, bgr[i])),
                             float(labels[i]),
                             uid,
                             float(max(0.0, sample_weights[i])),
+                            exon_coords[i, :k, :].copy(),
                         )
                     )
 
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, float]:
+    def __getitem__(
+        self, idx: int
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, float, np.ndarray]:
         return self.samples[idx]
 
 
@@ -207,8 +230,19 @@ class LocusBatchSampler(Sampler[List[int]]):
 
 def collate_locus_batch(
     batch: Sequence[Tuple[Any, ...]]
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack variable-sized loci into `[B_loci, M_max, K_max, 12]` + `[B_loci, M_max]` locus_mask & sample_weights."""
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Pack variable-sized loci into `[B_loci, M_max, K_max, 12]`, `[B_loci, M_max]` masks/weights,
+    and exact pairwise structural relations `pair_rel: [B_loci, M_max, M_max, 4]`.
+    """
     groups: List[List[Tuple[Any, ...]]] = []
     uid_pos: Dict[int, int] = {}
     for item in batch:
@@ -233,8 +267,11 @@ def collate_locus_batch(
     labels = torch.zeros((b_loci, m_max), dtype=torch.float32)
     lmask = torch.zeros((b_loci, m_max), dtype=torch.bool)
     sweights = torch.zeros((b_loci, m_max), dtype=torch.float32)
+    pair_rel = torch.zeros((b_loci, m_max, m_max, PAIR_REL_DIM), dtype=torch.float32)
 
     for bi, grp in enumerate(groups):
+        exons_list: List[List[Tuple[int, int]]] = []
+        g4_vals: List[float] = []
         for mi, item in enumerate(grp):
             t, m, g, b, y, _uid = item[:6]
             sw = float(item[6]) if len(item) >= 7 else 1.0
@@ -247,7 +284,20 @@ def collate_locus_batch(
             lmask[bi, mi] = True
             sweights[bi, mi] = sw
 
-    return tokens, tmask, gfeats, bg_ratio, labels, lmask, sweights
+            if len(item) >= 8 and item[7] is not None:
+                ec = np.asarray(item[7], dtype=np.int32).reshape(-1, 2)
+                ex_mi = [(int(s), int(e)) for s, e in ec[:k] if int(e) > int(s)]
+            else:
+                ex_mi = []
+            exons_list.append(ex_mi)
+            g4_vals.append(float(g[4]) if len(g) > 4 else 0.0)
+
+        m_grp = len(grp)
+        if m_grp > 0:
+            pr_np = compute_locus_pair_relations(exons_list, g4_vals)
+            pair_rel[bi, :m_grp, :m_grp, :] = torch.from_numpy(pr_np)
+
+    return tokens, tmask, gfeats, bg_ratio, labels, lmask, sweights, pair_rel
 
 
 def class_balanced_focal_bce(
@@ -259,15 +309,17 @@ def class_balanced_focal_bce(
     pos_weight: float = 2.5,
 ) -> torch.Tensor:
     if logits.numel() == 0:
-        return logits.sum() * 0.0
-    bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
-    probs = torch.sigmoid(logits)
-    pt = probs * targets + (1.0 - probs) * (1.0 - targets)
-    alpha = 1.0 + (pos_weight - 1.0) * targets
+        return logits.sum().float() * 0.0
+    logits_f = logits.float()
+    targets_f = targets.float()
+    bce = F.binary_cross_entropy_with_logits(logits_f, targets_f, reduction="none")
+    probs = torch.sigmoid(logits_f)
+    pt = probs * targets_f + (1.0 - probs) * (1.0 - targets_f)
+    alpha = 1.0 + (pos_weight - 1.0) * targets_f
     focal = alpha * ((1.0 - pt).clamp(min=1e-6) ** gamma) * bce
     if weights is None:
         return focal.mean()
-    w = weights.to(dtype=focal.dtype)
+    w = weights.to(dtype=torch.float32)
     return (focal * w).sum() / w.sum().clamp(min=1e-6)
 
 
@@ -381,6 +433,127 @@ def augment_se_batch_for_training(
     return gf_aug
 
 
+def augment_multi_exon_batch(
+    tok: torch.Tensor,
+    tmask: torch.Tensor,
+    gf: torch.Tensor,
+    lmask: torch.Tensor,
+    sw: torch.Tensor,
+    *,
+    hetero_drop_prob: float = 0.20,
+    single_sample_prob: float = 0.15,
+    lr_sparse_drop_prob: float = 0.50,
+    lr_locus_drop_prob: float = 0.25,
+    lr_null_flag_prob: float = 0.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Multi-exon sample-dropout & sparse long-read dropout augmentation (Spec §3.4):
+
+    1. 1-of-N heterogeneous tissue dropout (`hetero_drop_prob`, default 20%) on multi-sample ME (`g[20] >= 0.5`, `k >= 2`):
+       `g[1] = 0.0`, `g[2] = U(0.08, 0.25)`, `tok[11] = U(0.08, 0.25)` where `tok[6] > 0.5`.
+    2. N=1 single-sample simulation (`single_sample_prob`, default 15%) on multi-sample ME:
+       `g[1] = 0.0`, `g[2] = 1.0`, `g[5] = 1.0`, `g[20] = 0.0`, `tok[11] = 1.0` where `tok[6] > 0.5`.
+    3. Sparse long-read dropout on LR cohorts (`g[33] >= 0.5`):
+       - With prob `lr_locus_drop_prob` (default 25%) per locus: zero `g[32]` across all valid candidates in the locus, keeping `g[33] = 1.0`.
+       - With prob `lr_sparse_drop_prob` (default 50%) per remaining candidate with `g[32] > 0`: zero `g[32]`, keeping `g[33] = 1.0`.
+    4. Optional null long-read flag on non-LR loci (`lr_null_flag_prob`):
+       - With prob `lr_null_flag_prob` per non-LR locus (where `g[32] == 0`): set `g[33] = 1.0` across all valid candidates in the locus,
+         preventing any shortcut penalty for `(has_long_reads=1, lr_support=0)`.
+    """
+    tok_aug = tok
+    gf_aug = gf
+    device = gf.device
+    dtype = gf.dtype
+
+    # Parts 1 & 2: Multi-exon sample dropout (1-of-N hetero and N=1 single-sample)
+    if (hetero_drop_prob > 0.0 or single_sample_prob > 0.0) and gf.shape[-1] > 20 and tok.shape[-1] > 11:
+        eligible = lmask & (tmask.sum(dim=-1) >= 2) & (sw > 0.0) & (gf[..., 20] >= 0.5)
+        if eligible.any():
+            shape = eligible.shape
+            u = torch.rand(shape, device=device)
+            p_het = max(0.0, float(hetero_drop_prob))
+            p_one = max(0.0, float(single_sample_prob))
+
+            drop_hetero = eligible & (u < p_het)
+            drop_single = eligible & (u >= p_het) & (u < p_het + p_one)
+            if drop_hetero.any() or drop_single.any():
+                tok_aug = tok.clone()
+                gf_aug = gf.clone()
+                has_next = tmask & (tok_aug[..., 6] > 0.5)
+
+                if drop_hetero.any():
+                    frac = 0.08 + 0.17 * torch.rand(shape, device=device, dtype=dtype)
+                    gf_aug[..., 1] = torch.where(
+                        drop_hetero, torch.zeros_like(gf_aug[..., 1]), gf_aug[..., 1]
+                    )
+                    gf_aug[..., 2] = torch.where(drop_hetero, frac, gf_aug[..., 2])
+                    j_mask_h = drop_hetero.unsqueeze(-1) & has_next
+                    tok_aug[..., 11] = torch.where(
+                        j_mask_h, frac.unsqueeze(-1).expand_as(tok_aug[..., 11]), tok_aug[..., 11]
+                    )
+
+                if drop_single.any():
+                    zeros = torch.zeros_like(gf_aug[..., 1])
+                    ones = torch.ones_like(gf_aug[..., 2])
+                    gf_aug[..., 1] = torch.where(drop_single, zeros, gf_aug[..., 1])
+                    gf_aug[..., 2] = torch.where(drop_single, ones, gf_aug[..., 2])
+                    gf_aug[..., 5] = torch.where(drop_single, ones, gf_aug[..., 5])
+                    gf_aug[..., 20] = torch.where(drop_single, zeros, gf_aug[..., 20])
+                    j_mask_s = drop_single.unsqueeze(-1) & has_next
+                    tok_aug[..., 11] = torch.where(
+                        j_mask_s, torch.ones_like(tok_aug[..., 11]), tok_aug[..., 11]
+                    )
+
+    # Parts 3 & 4: Sparse long-read dropout & null LR flag augmentation
+    p_lr_loc = max(0.0, float(lr_locus_drop_prob))
+    p_lr_cand = max(0.0, float(lr_sparse_drop_prob))
+    p_lr_null = max(0.0, float(lr_null_flag_prob))
+    if gf_aug.shape[-1] > 33 and (p_lr_loc > 0.0 or p_lr_cand > 0.0 or p_lr_null > 0.0):
+        has_lr_cand = lmask & (gf_aug[..., 33] >= 0.5)
+        has_lr_locus = has_lr_cand.any(dim=-1, keepdim=True)
+        b_shape = gf_aug.shape[:-2] + (1,)
+
+        if p_lr_loc > 0.0 and has_lr_cand.any():
+            drop_lr_locus = has_lr_cand & (torch.rand(b_shape, device=device) < p_lr_loc)
+        else:
+            drop_lr_locus = torch.zeros_like(lmask)
+
+        if p_lr_cand > 0.0 and has_lr_cand.any():
+            drop_lr_cand = (
+                has_lr_cand
+                & (~drop_lr_locus)
+                & (gf_aug[..., 32] > 0.0)
+                & (torch.rand(lmask.shape, device=device) < p_lr_cand)
+            )
+        else:
+            drop_lr_cand = torch.zeros_like(lmask)
+
+        drop_lr = drop_lr_locus | drop_lr_cand
+
+        if p_lr_null > 0.0:
+            set_null_lr = (
+                lmask
+                & (~has_lr_locus)
+                & (gf_aug[..., 32] <= 0.0)
+                & (torch.rand(b_shape, device=device) < p_lr_null)
+            )
+        else:
+            set_null_lr = torch.zeros_like(lmask)
+
+        if drop_lr.any() or set_null_lr.any():
+            if gf_aug is gf:
+                gf_aug = gf.clone()
+            if drop_lr.any():
+                gf_aug[..., 32] = torch.where(
+                    drop_lr, torch.zeros_like(gf_aug[..., 32]), gf_aug[..., 32]
+                )
+            if set_null_lr.any():
+                gf_aug[..., 33] = torch.where(
+                    set_null_lr, torch.ones_like(gf_aug[..., 33]), gf_aug[..., 33]
+                )
+
+    return tok_aug, gf_aug
+
+
 def se_delta_mdl_monotonicity_loss(
     model: PathScorerNet,
     tok: torch.Tensor,
@@ -390,15 +563,16 @@ def se_delta_mdl_monotonicity_loss(
     sw: torch.Tensor,
     raw_logit: torch.Tensor,
     *,
+    pair_rel: Optional[torch.Tensor] = None,
     delta_lo: float = 1.0,
     delta_hi: float = 5.0,
     min_g6: float = 1.5,
     freeze_backbone: bool = False,
 ) -> torch.Tensor:
-    """Pairwise monotonicity hinge enforcing non-decreasing `se_head` logit w.r.t. `g[6]` (`log1p(|delta_mdl|)`).
+    """Pairwise monotonicity hinge enforcing non-decreasing `se_head` logit w.r.t. signed `asinh` `g[6]`.
 
-    Focuses strictly on expressed SE candidates (`g[6] >= min_g6`) so the hinge gradient is
-    not diluted by low-`|delta_mdl|` background fragments.
+    Focuses strictly on expressed SE candidates (`g[6] >= min_g6`, falling back to all active SE)
+    and clamps shifted `g[6]` to the signed `asinh` domain `[-15.0, 15.0]`.
     """
     is_se = lmask & (tmask.sum(dim=-1) <= 1) & (sw > 0.0)
     if gf.shape[-1] <= 6:
@@ -421,22 +595,35 @@ def se_delta_mdl_monotonicity_loss(
     gf_sub = gf[locus_has_se, :m_sub].clone()
     expr_se_sub = expr_se[locus_has_se, :m_sub]
     raw_base_sub = raw_logit[locus_has_se, :m_sub]
+    pair_rel_sub = pair_rel[locus_has_se, :m_sub, :m_sub] if pair_rel is not None else None
 
     step = float(delta_lo) + (float(delta_hi) - float(delta_lo)) * torch.rand(
         expr_se_sub.shape, device=gf.device, dtype=gf.dtype
     )
     gf_sub[..., 6] = torch.where(
-        expr_se_sub, torch.clamp(gf_sub[..., 6] + step, max=14.0), gf_sub[..., 6]
+        expr_se_sub,
+        torch.clamp(gf_sub[..., 6] + step, min=-15.0, max=15.0),
+        gf_sub[..., 6],
     )
     if freeze_backbone:
         with torch.no_grad():
             h_hi = model.encode_locus_hidden(
-                tok_sub, gf_sub, token_mask=tmask_sub, locus_mask=lmask_sub
+                tok_sub,
+                gf_sub,
+                token_mask=tmask_sub,
+                locus_mask=lmask_sub,
+                pair_rel=pair_rel_sub,
             )
         raw_hi_sub, _ = model._apply_heads(h_hi, expr_se_sub)
     else:
-        raw_hi_sub, _ = model(tok_sub, gf_sub, token_mask=tmask_sub, locus_mask=lmask_sub)
-    return F.relu(raw_base_sub[expr_se_sub] - raw_hi_sub[expr_se_sub]).mean()
+        raw_hi_sub, _ = model(
+            tok_sub,
+            gf_sub,
+            token_mask=tmask_sub,
+            locus_mask=lmask_sub,
+            pair_rel=pair_rel_sub,
+        )
+    return F.relu(raw_base_sub[expr_se_sub].float() - raw_hi_sub[expr_se_sub].float()).mean()
 
 
 def _weighted_soft_f1_loss(
@@ -445,12 +632,17 @@ def _weighted_soft_f1_loss(
     weights: torch.Tensor,
 ) -> torch.Tensor:
     if logits.numel() == 0:
-        return logits.sum() * 0.0
-    probs = torch.sigmoid(logits)
-    w = weights.to(dtype=probs.dtype)
-    tp_soft = (w * probs * targets).sum()
-    denom = (w * probs).sum() + (w * targets).sum() + 1e-4
-    return 1.0 - ((2.0 * tp_soft + 1e-4) / denom)
+        return logits.sum().float() * 0.0
+    w = weights.to(dtype=torch.float32)
+    t = targets.to(dtype=torch.float32)
+    pos_sum = (w * t).sum()
+    probs = torch.sigmoid(logits.float())
+    tp_soft = (w * probs * t).sum()
+    denom = (w * probs).sum() + pos_sum + 1e-4
+    has_pos = pos_sum > 0.0
+    safe_denom = torch.where(has_pos, denom, torch.ones_like(denom))
+    soft_f1 = 1.0 - ((2.0 * tp_soft + 1e-4) / safe_denom)
+    return torch.where(has_pos, soft_f1, logits.new_zeros((), dtype=torch.float32))
 
 
 def scorer_locus_loss(
@@ -569,11 +761,13 @@ def collect_val_logits(
             if len(batch) >= 6:
                 tok, tmask, gf, bgr, y, lmask = batch[:6]
                 sw = batch[6] if len(batch) >= 7 else torch.ones_like(y)
+                pr = batch[7].to(device) if len(batch) >= 8 else None
                 raw, _ = model(
                     tok.to(device),
                     gf.to(device),
                     token_mask=tmask.to(device),
                     locus_mask=lmask.to(device),
+                    pair_rel=pr,
                 )
                 valid_np = lmask.numpy()
                 is_se_t = tmask.sum(dim=-1) <= 1
@@ -645,9 +839,29 @@ def fit_temperature_val(
         t_lbfgs = float(torch.clamp(torch.exp(log_temp), min=MIN_TEMPERATURE, max=50.0).item())
     nll_lbfgs = nll_fn(math.log(t_lbfgs))
 
-    res = minimize_scalar(nll_fn, bounds=(math.log(0.05), math.log(20.0)), method="bounded")
-    t_brent = float(max(MIN_TEMPERATURE, math.exp(float(res.x))))
-    nll_brent = float(res.fun)
+    if minimize_scalar is not None:
+        res = minimize_scalar(nll_fn, bounds=(math.log(0.05), math.log(20.0)), method="bounded")
+        t_brent = float(max(MIN_TEMPERATURE, math.exp(float(res.x))))
+        nll_brent = float(res.fun)
+    else:
+        # Pure-Python golden-section search on strictly convex 1D NLL bracket
+        a, b = math.log(0.05), math.log(20.0)
+        inv_phi = (math.sqrt(5.0) - 1.0) * 0.5
+        c = b - inv_phi * (b - a)
+        d = a + inv_phi * (b - a)
+        fc, fd = nll_fn(c), nll_fn(d)
+        for _ in range(64):
+            if fc < fd:
+                b, d, fd = d, c, fc
+                c = b - inv_phi * (b - a)
+                fc = nll_fn(c)
+            else:
+                a, c, fc = c, d, fd
+                d = a + inv_phi * (b - a)
+                fd = nll_fn(d)
+        x_best = 0.5 * (a + b)
+        t_brent = float(max(MIN_TEMPERATURE, math.exp(x_best)))
+        nll_brent = nll_fn(x_best)
 
     if nll_brent <= nll_lbfgs:
         return t_brent, nll_brent
@@ -717,7 +931,7 @@ def evaluate_scorer(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Train PathScorerNet v8 (Dual-Head Locus Set-Transformer) + optimize T*/se_T* on Val (chr8, chr12).")
+    parser = argparse.ArgumentParser(description="Train PathScorerNet v9 (36-dim Dual-Head Pair-Biased Locus Set-Transformer) + optimize T*/se_T* on Val (chr8, chr12).")
     parser.add_argument("--shard-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=30)
@@ -732,11 +946,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--se-mono-weight", type=float, default=0.25, help="Monotonicity hinge weight on SE g[6] delta_mdl (default: 0.25)")
     parser.add_argument("--se-nonpolya-drop-prob", type=float, default=0.25, help="SE N=2 non-polyA g[1] dropout prob (default: 0.25)")
     parser.add_argument("--se-bound-drop-prob", type=float, default=0.20, help="SE high-contrast p_tss/p_tes dropout prob (default: 0.20)")
+    parser.add_argument("--me-hetero-drop-prob", type=float, default=0.20, help="ME 1-of-N heterogeneous tissue dropout prob (default: 0.20)")
+    parser.add_argument("--me-single-sample-prob", type=float, default=0.15, help="ME N=1 single-sample simulation prob (default: 0.15)")
+    parser.add_argument("--lr-sparse-drop-prob", type=float, default=0.50, help="Per-candidate sparse long-read g[32] dropout prob on LR cohorts (default: 0.50)")
+    parser.add_argument("--lr-locus-drop-prob", type=float, default=0.25, help="Per-locus whole-locus long-read g[32] dropout prob on LR cohorts (default: 0.25)")
+    parser.add_argument("--lr-null-flag-prob", type=float, default=0.50, help="Per-locus prob to set g[33]=1 with g[32]=0 on non-LR cohorts (default: 0.50)")
+    parser.add_argument("--reset-lr-flag-weight", action="store_true", help="Zero mlp_in column for g[33] (has_long_reads) after --init-from warm-start")
     parser.add_argument("--focal-gamma", type=float, default=1.5, help="Focal gamma (default: 1.5)")
     parser.add_argument("--soft-f1-weight", type=float, default=0.5, help="Differentiable Soft-F1 loss weight (default: 0.5)")
     parser.add_argument("--rank-weight", type=float, default=0.4, help="Intra-locus ranking margin loss weight (default: 0.4)")
     parser.add_argument("--rank-margin", type=float, default=1.5, help="Intra-locus ranking logit margin (default: 1.5)")
     parser.add_argument("--no-se-head", action="store_true", help="Disable dedicated SE head (v7 compatibility mode)")
+    parser.add_argument("--no-pair-bias", action="store_true", help="Disable pairwise structural attention bias in locus_enc.0 (ablation/compat)")
     parser.add_argument("--patience", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=20261217)
@@ -761,6 +982,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = (device.type == "cuda") and (not args.no_amp)
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    use_grad_scaler = use_amp and (amp_dtype == torch.float16)
     pin = device.type == "cuda"
 
     train_sampler = LocusBatchSampler(
@@ -797,7 +1024,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pin_memory=pin,
     )
 
-    model = PathScorerNet(use_se_head=not args.no_se_head).to(device)
+    model = PathScorerNet(
+        use_se_head=not args.no_se_head,
+        use_pair_bias=not args.no_pair_bias,
+    ).to(device)
     if args.init_from is not None and args.init_from.exists() and args.resume is None:
         if args.init_from.suffix == ".bin":
             from training.weight_io import load_cflw_fp16
@@ -818,6 +1048,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             model.se_head.fc1.reset_parameters()
             model.se_head.out.reset_parameters()
             print("[train_scorer] Re-initialized se_head parameters", flush=True)
+        if args.reset_lr_flag_weight and model.global_dim > 33:
+            with torch.no_grad():
+                model.mlp_in.weight[:, SCORER_D_MODEL + 33].zero_()
+            print("[train_scorer] Reset mlp_in g[33] (has_long_reads) column to 0.0", flush=True)
 
     if args.freeze_backbone_for_se:
         if model.se_head is None:
@@ -834,7 +1068,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
 
     start_epoch = 1
     best_val_score = float("inf")
@@ -851,9 +1085,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"[train_scorer] v8 use_se_head={model.use_se_head} device={device} amp={use_amp} params={n_params} "
+        f"[train_scorer] v9 use_se_head={model.use_se_head} use_pair_bias={model.use_pair_bias} "
+        f"global_dim={model.global_dim} device={device} amp={use_amp}({amp_dtype if use_amp else 'fp32'}) params={n_params} "
         f"pos_weight={args.pos_weight} se_pos_weight={args.se_pos_weight} se_loss_w={args.se_loss_weight} "
         f"gamma={args.focal_gamma} soft_f1_w={args.soft_f1_weight} rank_w={args.rank_weight} "
+        f"lr_drop=(loc={args.lr_locus_drop_prob:.2f},cand={args.lr_sparse_drop_prob:.2f},null={args.lr_null_flag_prob:.2f}) "
         f"train_cands={len(train_ds)} ({len(train_ds.locus_groups)} loci) "
         f"val_cands={len(val_ds)} ({len(val_ds.locus_groups)} loci)",
         flush=True,
@@ -866,7 +1102,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ep_loss = 0.0
         steps = 0
 
-        for step_idx, (tok, tmask, gf, bgr, y, lmask, sw) in enumerate(train_loader, start=1):
+        for step_idx, (tok, tmask, gf, bgr, y, lmask, sw, pair_rel) in enumerate(train_loader, start=1):
             tok = tok.to(device, non_blocking=pin)
             tmask = tmask.to(device, non_blocking=pin)
             gf = gf.to(device, non_blocking=pin)
@@ -874,6 +1110,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             y = y.to(device, non_blocking=pin)
             lmask = lmask.to(device, non_blocking=pin)
             sw = sw.to(device, non_blocking=pin)
+            pair_rel = pair_rel.to(device, non_blocking=pin)
 
             if args.freeze_backbone_for_se:
                 is_se_b = lmask & (tmask.sum(dim=-1) <= 1) & (sw > 0.0)
@@ -892,6 +1129,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 bgr = bgr[locus_has_se, :m_sub]
                 y = y[locus_has_se, :m_sub]
                 sw = sw[locus_has_se, :m_sub]
+                pair_rel = pair_rel[locus_has_se, :m_sub, :m_sub]
 
             optimizer.zero_grad(set_to_none=True)
             gf_in = augment_se_batch_for_training(
@@ -903,67 +1141,98 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 nonpolya_drop_prob=args.se_nonpolya_drop_prob,
                 bound_drop_prob=args.se_bound_drop_prob,
             )
+            if not args.freeze_backbone_for_se:
+                tok_in, gf_in = augment_multi_exon_batch(
+                    tok,
+                    tmask,
+                    gf_in,
+                    lmask,
+                    sw,
+                    hetero_drop_prob=args.me_hetero_drop_prob,
+                    single_sample_prob=args.me_single_sample_prob,
+                    lr_sparse_drop_prob=args.lr_sparse_drop_prob,
+                    lr_locus_drop_prob=args.lr_locus_drop_prob,
+                    lr_null_flag_prob=args.lr_null_flag_prob,
+                )
+            else:
+                tok_in = tok
+
             with torch.enable_grad():
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     if args.freeze_backbone_for_se:
                         is_se_cur = lmask & (tmask.sum(dim=-1) <= 1)
                         with torch.no_grad():
                             h_loc = model.encode_locus_hidden(
-                                tok, gf_in, token_mask=tmask, locus_mask=lmask
+                                tok_in,
+                                gf_in,
+                                token_mask=tmask,
+                                locus_mask=lmask,
+                                pair_rel=pair_rel,
                             )
                         raw_logit, _ = model._apply_heads(h_loc, is_se_cur)
-                        raw_logit = raw_logit * lmask.to(raw_logit.dtype)
-                        adj_logit = raw_logit - torch.log(torch.clamp(bgr, min=1.0))
-                        # Only optimize decoupled SE head loss + monotonicity hinge
-                        sw_se_only = torch.where(is_se_cur, sw, torch.zeros_like(sw))
-                        loss, loss_parts = scorer_locus_loss(
-                            adj_logit,
-                            y,
-                            lmask,
-                            sample_weights=sw_se_only,
-                            token_mask=tmask,
-                            global_feats=gf_in,
-                            tokens=tok,
-                            gamma=args.focal_gamma,
-                            pos_weight=args.pos_weight,
-                            se_pos_weight=args.se_pos_weight,
-                            se_loss_weight=1.0,
-                            soft_f1_weight=args.soft_f1_weight,
-                            rank_weight=0.0,
-                            rank_margin=args.rank_margin,
-                        )
+                        raw_logit = raw_logit.float() * lmask.to(torch.float32)
                     else:
-                        raw_logit, _ = model(tok, gf_in, token_mask=tmask, locus_mask=lmask)
-                        adj_logit = raw_logit - torch.log(torch.clamp(bgr, min=1.0))
-                        loss, loss_parts = scorer_locus_loss(
-                            adj_logit,
-                            y,
-                            lmask,
-                            sample_weights=sw,
+                        raw_logit, _ = model(
+                            tok_in,
+                            gf_in,
                             token_mask=tmask,
-                            global_feats=gf_in,
-                            tokens=tok,
-                            gamma=args.focal_gamma,
-                            pos_weight=args.pos_weight,
-                            se_pos_weight=args.se_pos_weight,
-                            se_loss_weight=args.se_loss_weight,
-                            soft_f1_weight=args.soft_f1_weight,
-                            rank_weight=args.rank_weight,
-                            rank_margin=args.rank_margin,
+                            locus_mask=lmask,
+                            pair_rel=pair_rel,
                         )
-                    if args.se_mono_weight > 0.0 and model.use_se_head:
+                        raw_logit = raw_logit.float()
+
+                adj_logit = raw_logit - torch.log(torch.clamp(bgr.float(), min=1.0))
+                if args.freeze_backbone_for_se:
+                    # Only optimize decoupled SE head loss + monotonicity hinge
+                    sw_se_only = torch.where(is_se_cur, sw, torch.zeros_like(sw))
+                    loss, loss_parts = scorer_locus_loss(
+                        adj_logit,
+                        y,
+                        lmask,
+                        sample_weights=sw_se_only,
+                        token_mask=tmask,
+                        global_feats=gf_in,
+                        tokens=tok_in,
+                        gamma=args.focal_gamma,
+                        pos_weight=args.pos_weight,
+                        se_pos_weight=args.se_pos_weight,
+                        se_loss_weight=1.0,
+                        soft_f1_weight=args.soft_f1_weight,
+                        rank_weight=0.0,
+                        rank_margin=args.rank_margin,
+                    )
+                else:
+                    loss, loss_parts = scorer_locus_loss(
+                        adj_logit,
+                        y,
+                        lmask,
+                        sample_weights=sw,
+                        token_mask=tmask,
+                        global_feats=gf_in,
+                        tokens=tok_in,
+                        gamma=args.focal_gamma,
+                        pos_weight=args.pos_weight,
+                        se_pos_weight=args.se_pos_weight,
+                        se_loss_weight=args.se_loss_weight,
+                        soft_f1_weight=args.soft_f1_weight,
+                        rank_weight=args.rank_weight,
+                        rank_margin=args.rank_margin,
+                    )
+                if args.se_mono_weight > 0.0 and model.use_se_head:
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                         mono_loss = se_delta_mdl_monotonicity_loss(
                             model,
-                            tok,
+                            tok_in,
                             tmask,
                             gf_in,
                             lmask,
                             sw,
                             raw_logit,
+                            pair_rel=pair_rel,
                             freeze_backbone=args.freeze_backbone_for_se,
                         )
-                        loss = loss + float(args.se_mono_weight) * mono_loss
-                        loss_parts["se_mono"] = float(mono_loss.detach().item())
+                    loss = loss + float(args.se_mono_weight) * mono_loss.float()
+                    loss_parts["se_mono"] = float(mono_loss.detach().item())
 
                 scaler.scale(loss).backward()
             scaler.unscale_(optimizer)

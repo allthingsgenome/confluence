@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::io::fasta::FastaStore;
 use crate::types::{
-    CohortCalibration, GuideTranscript, JunctionKey, JunctionStats, RnaCalibration, Strand,
+    CohortCalibration, FastHashMap, GuideTranscript, JunctionKey, JunctionStats, RnaCalibration,
+    Strand,
 };
 
 /// Result of the exact-Bayes splice junction log-odds filter.
@@ -184,7 +185,7 @@ pub fn filter_junctions_with_context(
     sense_covs: Option<SampleSenseCovs<'_>>,
 ) -> Vec<FilteredJunction> {
     let n_samples = junctions_per_sample.len().max(calib.rna.len());
-    if n_samples == 0 {
+    if n_samples == 0 || (guides.is_empty() && junctions_per_sample.iter().all(|v| v.is_empty())) {
         return Vec::new();
     }
 
@@ -204,35 +205,49 @@ pub fn filter_junctions_with_context(
         }
     }
 
-    let mut grouped: BTreeMap<JunctionKey, Vec<Option<JunctionStats>>> = BTreeMap::new();
+    let mut flat: Vec<(JunctionKey, usize, &JunctionStats)> = Vec::new();
     for (s, sample_juncs) in junctions_per_sample.iter().enumerate() {
         for (jk, st) in sample_juncs {
             if jk.donor >= jk.acceptor || jk.donor < locus_start || jk.acceptor > locus_end {
                 continue;
             }
-            let row = grouped.entry(*jk).or_insert_with(|| vec![None; n_samples]);
-            match &mut row[s] {
-                Some(existing) => existing.merge(st),
-                None => row[s] = Some(st.clone()),
-            }
+            flat.push((*jk, s, st));
         }
     }
+    flat.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    // Ensure overlapping -G guide junctions exist in the candidate map so guide paths
-    // in P_0 can be represented in the SpliceGraph (subject to MDL pruning in NMF-Flow).
-    for jk in &guide_juncs {
-        grouped.entry(*jk).or_insert_with(|| vec![None; n_samples]);
-    }
+    let guide_vec: Vec<JunctionKey> = guide_juncs.into_iter().collect();
 
     let locus_len = locus_end.saturating_sub(locus_start).max(64) as f32;
     let mdl_bit_cost = (2.0 * locus_len.log2()).max(4.0);
     let mdl_thresh = mdl_bit_cost.ln();
 
     let default_calib = RnaCalibration::default();
-    let mut out = Vec::with_capacity(grouped.len());
+    let mut out = Vec::with_capacity(guide_vec.len() + flat.len().min(64));
 
-    for (jk, per_sample) in grouped {
-        let is_guide = guide_juncs.contains(&jk);
+    let mut fi = 0usize;
+    let mut gi = 0usize;
+    while fi < flat.len() || gi < guide_vec.len() {
+        let (jk, is_guide, has_flat) = match (flat.get(fi), guide_vec.get(gi)) {
+            (Some(f), Some(g)) => match f.0.cmp(g) {
+                std::cmp::Ordering::Less => (f.0, false, true),
+                std::cmp::Ordering::Greater => {
+                    gi += 1;
+                    (*g, true, false)
+                }
+                std::cmp::Ordering::Equal => {
+                    gi += 1;
+                    (f.0, true, true)
+                }
+            },
+            (Some(f), None) => (f.0, false, true),
+            (None, Some(g)) => {
+                gi += 1;
+                (*g, true, false)
+            }
+            (None, None) => break,
+        };
+
         let canonical_logodds =
             splice_dinucleotide_logodds(fasta, chrom_id, jk.donor, jk.acceptor, jk.strand);
 
@@ -245,35 +260,66 @@ pub fn filter_junctions_with_context(
         let mut supported_samples = 0usize;
         let mut max_overhang: u16 = 0;
 
-        for (s, opt_st) in per_sample.iter().enumerate() {
-            let Some(st) = opt_st else { continue };
-            let w_s = st.total_weight();
-            cov_per_sample[s] = w_s;
-            total_support += w_s;
-            total_reads = total_reads.saturating_add(st.read_count);
-            if w_s <= 0.0 && st.read_count == 0 {
-                continue;
+        if has_flat {
+            let group_start = fi;
+            while fi < flat.len() && flat[fi].0 == jk {
+                fi += 1;
             }
-            active_samples += 1;
-            max_overhang = max_overhang.max(st.max_left_overhang.min(st.max_right_overhang));
-            for b in 0..8 {
-                hist_sum[b] = hist_sum[b].saturating_add(st.overhang_hist[b] as u32);
-            }
+            let group = &flat[group_start..fi];
+            let mut k = 0usize;
+            while k < group.len() {
+                let s = group[k].1;
+                let k_start = k;
+                while k < group.len() && group[k].1 == s {
+                    k += 1;
+                }
+                let mut merged_buf;
+                let st: &JunctionStats = if k - k_start == 1 {
+                    group[k_start].2
+                } else {
+                    merged_buf = group[k_start].2.clone();
+                    for item in &group[(k_start + 1)..k] {
+                        merged_buf.merge(item.2);
+                    }
+                    &merged_buf
+                };
 
-            let rc = calib.rna.get(s).unwrap_or(&default_calib);
-            let p_err = effective_overhang_fpr(st, &rc.junction_error_model.fpr_by_overhang);
-            let per_read_llr = ((1.0 - p_err) / p_err).ln();
-            let mm_penalty = rc.junction_error_model.mismatch_odds_slope * st.mismatch_sum;
-            let s_llr = w_s * per_read_llr - mm_penalty;
-            sample_llr_sum += s_llr;
-            if s_llr > 0.0 && w_s >= 0.5 {
-                supported_samples += 1;
+                let w_s = st.total_weight();
+                cov_per_sample[s] = w_s;
+                total_support += w_s;
+                total_reads = total_reads.saturating_add(st.read_count);
+                if w_s <= 0.0 && st.read_count == 0 {
+                    continue;
+                }
+                active_samples += 1;
+                max_overhang = max_overhang.max(st.max_left_overhang.min(st.max_right_overhang));
+                for b in 0..8 {
+                    hist_sum[b] = hist_sum[b].saturating_add(st.overhang_hist[b] as u32);
+                }
+
+                let rc = calib.rna.get(s).unwrap_or(&default_calib);
+                let p_err = effective_overhang_fpr(st, &rc.junction_error_model.fpr_by_overhang);
+                let per_read_llr = ((1.0 - p_err) / p_err).ln();
+                let mm_penalty = rc.junction_error_model.mismatch_odds_slope * st.mismatch_sum;
+                let s_llr = w_s * per_read_llr - mm_penalty;
+                sample_llr_sum += s_llr;
+                if s_llr > 0.0 && w_s >= 0.5 {
+                    supported_samples += 1;
+                }
             }
         }
 
         // Non-canonical fractional-depth guard: reject low-fraction cryptic alignment artifacts
         // inside deep exons (e.g. XIST giant exons) unless corroborated at >= 1.5% local depth.
         if !is_guide && canonical_logodds < 0.0 {
+            let sample_ok = if n_samples >= 2 {
+                supported_samples >= 2
+            } else {
+                total_reads >= 5
+            };
+            if !sample_ok || total_support < 5.0 {
+                continue;
+            }
             let local_depth = if let Some(covs) = sense_covs {
                 covs.iter()
                     .map(|cov| {
@@ -285,13 +331,7 @@ pub fn filter_junctions_with_context(
             } else {
                 0.0
             };
-            let support_ok = total_support >= 5.0_f32.max(0.015 * local_depth);
-            let sample_ok = if n_samples >= 2 {
-                supported_samples >= 2
-            } else {
-                total_reads >= 5
-            };
-            if !(support_ok && sample_ok) {
+            if total_support < 5.0_f32.max(0.015 * local_depth) {
                 continue;
             }
         }
@@ -383,7 +423,23 @@ pub fn rle_mean_and_cv(rle: &[(u32, u32, f32)], start: u32, end: u32) -> (f32, f
 /// Computes mean coverage over `[start, end)` from a sorted non-overlapping RLE coverage slice.
 #[inline]
 pub fn rle_mean(rle: &[(u32, u32, f32)], start: u32, end: u32) -> f32 {
-    rle_mean_and_cv(rle, start, end).0
+    if end <= start {
+        return 0.0;
+    }
+    let len = (end - start) as f64;
+    let idx = rle.partition_point(|seg| seg.1 <= start);
+    let mut sum1 = 0.0f64;
+    for &(s, e, d) in &rle[idx..] {
+        if s >= end {
+            break;
+        }
+        let ov_s = s.max(start);
+        let ov_e = e.min(end);
+        if ov_e > ov_s && d > 0.0 {
+            sum1 += ((ov_e - ov_s) as f64) * (d as f64);
+        }
+    }
+    (sum1 / len) as f32
 }
 
 /// Computes mean nascent signal over `[start, end)` from sorted 10-bp bin-mean points `(bin_start, val)`.
@@ -482,7 +538,9 @@ pub fn compute_intron_mu_pre_and_flank(
         }
 
         let mu_pre = if matched_cnt > 0 {
-            (matched_pre_sum / (matched_cnt as f32)) + rc.mu_bg
+            let nasc_pre = matched_pre_sum / (matched_cnt as f32);
+            let rna_floor = 0.5 * rc.pre_mrna_ratio * flank_mean;
+            nasc_pre.max(rna_floor) + rc.mu_bg
         } else {
             rc.pre_mrna_ratio * flank_mean + rc.mu_bg
         };
@@ -513,17 +571,50 @@ pub fn filter_retained_introns(
     calib: &CohortCalibration,
     num_nodes_est: usize,
 ) -> Vec<RetainedIntronCandidate> {
+    filter_retained_introns_and_baselines(
+        introns,
+        rna_sense_cov,
+        nasc_sense_10bp,
+        has_nascent_locus,
+        nasc_active_per_track,
+        calib,
+        num_nodes_est,
+    )
+    .0
+}
+
+pub(crate) type UnretainedBaselineMap = FastHashMap<(u32, u32), (Vec<f32>, Vec<f32>)>;
+
+/// Single-pass intron retention filter that also returns `(mu_pre, flank_mean)` baselines for
+/// un-retained introns and precomputed `(d+trim, a-trim)` intron coverage vectors for `ilen >= 100 || ilen < 40`.
+pub(crate) fn filter_retained_introns_and_baselines(
+    introns: &[(u32, u32)],
+    rna_sense_cov: &[&[(u32, u32, f32)]],
+    nasc_sense_10bp: &[&[(u32, f32)]],
+    has_nascent_locus: bool,
+    nasc_active_per_track: &[bool],
+    calib: &CohortCalibration,
+    num_nodes_est: usize,
+) -> (
+    Vec<RetainedIntronCandidate>,
+    UnretainedBaselineMap,
+    Vec<Vec<f32>>,
+) {
     let n_rna = rna_sense_cov.len();
     if n_rna == 0 || introns.is_empty() {
-        return Vec::new();
+        return (Vec::new(), FastHashMap::default(), Vec::new());
     }
 
     let edge_mdl_cost = ((num_nodes_est.max(4) as f32).ln() * 2.0).max(3.0) as f64;
     let default_calib = RnaCalibration::default();
     let mut out = Vec::new();
+    let mut unretained_baselines: UnretainedBaselineMap = FastHashMap::default();
+    let mut intron_cov_cache: Vec<Vec<f32>> = Vec::with_capacity(introns.len());
+    let mut nasc_means_buf: Vec<f32> = Vec::with_capacity(nasc_sense_10bp.len());
 
     for &(donor, acceptor) in introns {
         if donor >= acceptor {
+            intron_cov_cache.push(vec![0.0f32; n_rna]);
             continue;
         }
         let ilen = acceptor - donor;
@@ -537,6 +628,7 @@ pub fn filter_retained_introns(
         let int_s = donor + trim;
         let int_e = acceptor - trim;
         if int_e <= int_s {
+            intron_cov_cache.push(vec![0.0f32; n_rna]);
             continue;
         }
 
@@ -544,25 +636,39 @@ pub fn filter_retained_introns(
         // introns cannot accumulate artificial LLR purely from length under pre-mRNA)
         let l_eff = ((int_e - int_s) as f64 / 50.0).clamp(1.0, 10.0);
 
-        let mut cov_per_sample = vec![0.0f32; n_rna];
-        let mut mu_pre_per_sample = vec![0.0f32; n_rna];
+        nasc_means_buf.clear();
+        if has_nascent_locus {
+            for (m, n10) in nasc_sense_10bp.iter().enumerate() {
+                let is_active = nasc_active_per_track.get(m).copied().unwrap_or(false);
+                if is_active {
+                    nasc_means_buf.push(bins_10bp_mean(n10, int_s, int_e));
+                } else {
+                    nasc_means_buf.push(0.0);
+                }
+            }
+        }
+
+        let mut cov_per_sample = Vec::with_capacity(n_rna);
+        let mut mu_pre_per_sample = Vec::with_capacity(n_rna);
+        let mut flank_per_sample = Vec::with_capacity(n_rna);
         let mut total_llr = 0.0f64;
         let mut any_expressed_above_bg = false;
 
-        for s in 0..n_rna {
+        for (s, rna_cov) in rna_sense_cov.iter().enumerate().take(n_rna) {
             let rc = calib.rna.get(s).unwrap_or(&default_calib);
-            let (c_intron, c_cv) = rle_mean_and_cv(rna_sense_cov[s], int_s, int_e);
-            cov_per_sample[s] = c_intron;
+            let (c_intron, c_cv) = rle_mean_and_cv(rna_cov, int_s, int_e);
+            cov_per_sample.push(c_intron);
 
-            let left_flank = rle_mean(rna_sense_cov[s], donor.saturating_sub(200), donor);
-            let right_flank = rle_mean(rna_sense_cov[s], acceptor, acceptor.saturating_add(200));
+            let left_flank = rle_mean(rna_cov, donor.saturating_sub(200), donor);
+            let right_flank = rle_mean(rna_cov, acceptor, acceptor.saturating_add(200));
             let flank_mean = 0.5 * (left_flank + right_flank);
+            flank_per_sample.push(flank_mean);
 
             // Compute nascent-calibrated pre-mRNA baseline if sample s has matched active nascent tracks
             let mut matched_pre_sum = 0.0f32;
             let mut matched_cnt = 0usize;
             if has_nascent_locus {
-                for (m, n10) in nasc_sense_10bp.iter().enumerate() {
+                for (m, &r_nasc) in nasc_means_buf.iter().enumerate() {
                     let is_active = nasc_active_per_track.get(m).copied().unwrap_or(false);
                     if is_active && calib.affinity.is_matched(s, m) {
                         let beta = calib
@@ -573,7 +679,6 @@ pub fn filter_retained_introns(
                             .copied()
                             .unwrap_or(0.0)
                             .max(0.0);
-                        let r_nasc = bins_10bp_mean(n10, int_s, int_e);
                         matched_pre_sum += beta * r_nasc;
                         matched_cnt += 1;
                     }
@@ -581,22 +686,24 @@ pub fn filter_retained_introns(
             }
 
             let mu_pre = if matched_cnt > 0 {
-                (matched_pre_sum / (matched_cnt as f32)) + rc.mu_bg
+                let nasc_pre = matched_pre_sum / (matched_cnt as f32);
+                let rna_floor = 0.5 * rc.pre_mrna_ratio * flank_mean;
+                nasc_pre.max(rna_floor) + rc.mu_bg
             } else {
                 rc.pre_mrna_ratio * flank_mean + rc.mu_bg
             };
-            mu_pre_per_sample[s] = mu_pre;
+            mu_pre_per_sample.push(mu_pre);
 
             // Require:
             // 1) Signal well above background & locus pre-mRNA baseline (> 1.5 * mu_pre)
             // 2) Continuous uniform coverage across the intron (cv <= 0.90, and >= 8% on both ends)
-            // 3) Substantial retention fraction (>= 25% of flanking exon without nascent calibration,
-            //    or >= 15% when nascent-calibrated) so 10-25% total-RNA pre-mRNA cannot merge exons.
-            let min_frac = if matched_cnt > 0 { 0.15 } else { 0.25 };
+            // 3) Conservative retention fraction (>= 25% of flanking exon in BOTH RNA-only and Joint
+            //    modes) so 15-24% pre-mRNA with sparse nascent signal never spawns false RetainedIntron edges.
+            let min_frac = 0.25_f32;
             let min_frac_ok = flank_mean <= rc.mu_bg || c_intron >= min_frac * flank_mean;
             let ends_continuous = int_e - int_s < 50 || flank_mean <= rc.mu_bg || {
-                let l_in = rle_mean(rna_sense_cov[s], int_s, int_s + 25);
-                let r_in = rle_mean(rna_sense_cov[s], int_e - 25, int_e);
+                let l_in = rle_mean(rna_cov, int_s, int_s + 25);
+                let r_in = rle_mean(rna_cov, int_e - 25, int_e);
                 l_in >= 0.08 * flank_mean && r_in >= 0.08 * flank_mean
             };
 
@@ -617,6 +724,16 @@ pub fn filter_retained_introns(
             }
         }
 
+        if (40..100).contains(&ilen) {
+            let mut full_cov = Vec::with_capacity(n_rna);
+            for rna_cov in rna_sense_cov.iter().take(n_rna) {
+                full_cov.push(rle_mean(rna_cov, donor, acceptor));
+            }
+            intron_cov_cache.push(full_cov);
+        } else {
+            intron_cov_cache.push(cov_per_sample.clone());
+        }
+
         if any_expressed_above_bg && total_llr > edge_mdl_cost {
             out.push(RetainedIntronCandidate {
                 donor,
@@ -625,8 +742,87 @@ pub fn filter_retained_introns(
                 mu_pre_per_sample,
                 llr: total_llr as f32,
             });
+        } else {
+            unretained_baselines.insert((donor, acceptor), (mu_pre_per_sample, flank_per_sample));
         }
     }
 
-    out
+    (out, unretained_baselines, intron_cov_cache)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{NascentCalibration, SampleAffinityMatrix};
+
+    #[test]
+    fn b2_joint_mode_sparse_nascent_floors_mu_pre_and_keeps_conservative_min_frac() {
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "s0".into(),
+            mu_bg: 0.05,
+            alpha_bg: 0.25,
+            pre_mrna_ratio: 0.20,
+            ..Default::default()
+        });
+        calib.nascent.push(NascentCalibration {
+            sample_name: "n0".into(),
+            noise_floor: 0.01,
+            active_uq_norm: 1.0,
+            ..Default::default()
+        });
+        let mut aff = SampleAffinityMatrix::new(1, 1);
+        aff.matched[0][0] = true;
+        aff.beta_nasc[0][0] = 2.0;
+        calib.affinity = aff;
+
+        // Flanking exons = 200 bp at 100x each so ±200 bp flank_mean == 100.0 exactly.
+        // Intron A (300..800): 18x pre-mRNA (18% < 0.25) with ZERO nascent bins inside intron!
+        //   Old code: mu_pre = 0 + 0.05 = 0.05, min_frac = 0.15 -> false RetainedIntron!
+        //   B2 fix:   mu_pre = max(0, 0.5*0.20*100) + 0.05 = 10.05, min_frac = 0.25 -> REJECTED!
+        // Intron B (1000..1500): 14x pre-mRNA with sparse nascent 0.1 -> mu_pre = max(0.2, 10.0)+0.05 = 10.05 -> 14 < 1.5*10.05 -> REJECTED!
+        // Intron C (1700..2200): 40x true retained intron (40% >= 0.25, 40 > 1.5*10.05) -> KEPT!
+        let rna_cov = vec![
+            (100, 300, 100.0),
+            (300, 800, 18.0),
+            (800, 1000, 100.0),
+            (1000, 1500, 14.0),
+            (1500, 1700, 100.0),
+            (1700, 2200, 40.0),
+            (2200, 2400, 100.0),
+        ];
+        // Sparse nascent only in intron B at 0.1
+        let nasc_10bp = vec![(1100, 0.1), (1200, 0.1)];
+
+        let (mu_a, _) = compute_intron_mu_pre_and_flank(
+            300,
+            800,
+            &[&rna_cov],
+            &[&nasc_10bp],
+            true,
+            &[true],
+            &calib,
+        );
+        assert!(
+            (mu_a[0] - 10.05).abs() < 1e-4,
+            "expected floored mu_pre=10.05 when nascent is 0 inside intron, got {}",
+            mu_a[0]
+        );
+
+        let retained = filter_retained_introns(
+            &[(300, 800), (1000, 1500), (1700, 2200)],
+            &[&rna_cov],
+            &[&nasc_10bp],
+            true,
+            &[true],
+            &calib,
+            8,
+        );
+        assert_eq!(
+            retained.len(),
+            1,
+            "expected only genuine 40% retained intron (1700, 2200), got {retained:?}"
+        );
+        assert_eq!((retained[0].donor, retained[0].acceptor), (1700, 2200));
+    }
 }

@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -42,7 +43,7 @@ pub fn write_nascent_gtf(
     ensure_parent_dir(path)?;
     let file = File::create(path)
         .with_context(|| format!("Failed to create nascent GTF '{}'", path.display()))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
     let mut ordered: Vec<&ScoredNascentTu> = tus.iter().collect();
     ordered.sort_by(|a, b| {
@@ -54,6 +55,7 @@ pub fn write_nascent_gtf(
             .then_with(|| a.transcript_id.cmp(&b.transcript_id))
     });
 
+    let mut attrs = String::with_capacity(256);
     for snt in ordered {
         let tu = &snt.tu;
         if tu.end <= tu.start {
@@ -74,7 +76,7 @@ pub fn write_nascent_gtf(
         let gid = sanitize_attr(&snt.gene_id);
         let tid = sanitize_attr(&snt.transcript_id);
 
-        let mut attrs = String::with_capacity(192);
+        attrs.clear();
         let _ = write!(
             attrs,
             "gene_id \"{gid}\"; transcript_id \"{tid}\"; tu_class \"{}\"; nascent_rate \"{:.3}\"; pause_index \"{:.3}\"; conf \"{:.4}\";",
@@ -87,6 +89,17 @@ pub fn write_nascent_gtf(
             if !pgid.is_empty() {
                 let pgid_clean = sanitize_attr(pgid);
                 let _ = write!(attrs, " paired_gene_id \"{pgid_clean}\";");
+            }
+        }
+        if let Some(ref nm) = tu.ndr_meta {
+            if nm.is_paused_only {
+                let _ = write!(attrs, " paused_only \"true\";");
+            }
+            if let Some(center) = nm.ndr_center {
+                let _ = write!(attrs, " ndr_center \"{}\";", center.saturating_add(1));
+            }
+            if nm.symmetry_score.is_finite() && nm.symmetry_score > 0.0 {
+                let _ = write!(attrs, " symmetry_score \"{:.3}\";", nm.symmetry_score);
             }
         }
 
@@ -114,7 +127,7 @@ fn write_scored_gtf_inner(
     ensure_parent_dir(path)?;
     let file =
         File::create(path).with_context(|| format!("Failed to create GTF '{}'", path.display()))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
     let mut ordered: Vec<&ScoredTranscript> = items.to_vec();
     ordered.sort_by(|a, b| {
@@ -130,6 +143,12 @@ fn write_scored_gtf_inner(
             .then_with(|| ca.exons.cmp(&cb.exons))
             .then_with(|| a.transcript_id.cmp(&b.transcript_id))
     });
+
+    let mut attrs = String::with_capacity(512);
+    let mut ex_attrs = String::with_capacity(256);
+    let mut exons_buf: Vec<(u32, u32)> = Vec::with_capacity(32);
+    let mut vals_buf: Vec<u32> = Vec::with_capacity(16);
+    let mut feat_buf = String::with_capacity(1024);
 
     for st in ordered {
         let c = &st.candidate;
@@ -151,7 +170,7 @@ fn write_scored_gtf_inner(
         let gid = sanitize_attr(&st.gene_id);
         let tid = sanitize_attr(&st.transcript_id);
 
-        let mut attrs = String::with_capacity(256);
+        attrs.clear();
         let _ = write!(
             attrs,
             "gene_id \"{gid}\"; transcript_id \"{tid}\"; cov \"{:.2}\"; FPKM \"{:.2}\"; TPM \"{:.2}\"; conf \"{:.4}\"; samples_active \"{}\";",
@@ -159,32 +178,64 @@ fn write_scored_gtf_inner(
         );
 
         if !c.alt_tss.is_empty() {
-            let csv = format_1based_csv(&c.alt_tss, |p| tss_to_1based(p, c.strand));
-            if !csv.is_empty() {
-                let _ = write!(attrs, " alt_tss \"{csv}\";");
-            }
+            write_1based_csv_attr(&mut attrs, "alt_tss", &c.alt_tss, &mut vals_buf, |p| {
+                tss_to_1based(p, c.strand)
+            });
         }
         if !c.alt_tes.is_empty() {
-            let csv = format_1based_csv(&c.alt_tes, |p| tes_to_1based(p, c.strand));
-            if !csv.is_empty() {
-                let _ = write!(attrs, " alt_tes \"{csv}\";");
-            }
+            write_1based_csv_attr(&mut attrs, "alt_tes", &c.alt_tes, &mut vals_buf, |p| {
+                tes_to_1based(p, c.strand)
+            });
         }
 
         if has_nascent {
-            let ttz_str = match c.ttz_end {
-                Some(p) => tes_to_1based(p, c.strand).to_string(),
-                None => "NA".to_string(),
+            let _ = write!(
+                attrs,
+                " nascent_matched \"{}\"; nascent_rate \"{:.3}\"; pause_index \"{:.3}\"; ttz_end \"",
+                c.nascent_matched, c.nascent_rate, c.pause_index,
+            );
+            match c.ttz_end {
+                Some(p) => {
+                    let _ = write!(attrs, "{}", tes_to_1based(p, c.strand));
+                }
+                None => attrs.push_str("NA"),
+            }
+            let _ = write!(attrs, "\"; tss_support \"{}\";", c.tss_support.as_str());
+            if let Some(ref kin) = c.kinetics {
+                let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+                let _ = write!(
+                    attrs,
+                    " synthesis_rate \"{:.3}\"; relative_half_life \"{:.3}\"; cotx_splicing_eff \"{:.3}\"; pause_release_ratio \"{:.3}\";",
+                    clean(kin.synthesis_rate),
+                    clean(kin.relative_half_life),
+                    clean(kin.cotx_splicing_eff),
+                    clean(kin.pause_release_ratio),
+                );
+            }
+        }
+
+        // Safe-NMF-Flow mathematical identifiability certificate (always emitted)
+        {
+            let id = &c.identifiability;
+            let id_score = if id.identifiability_score.is_finite() {
+                id.identifiability_score.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let safe_frac = if id.safe_core_frac.is_finite() {
+                id.safe_core_frac.clamp(0.0, 1.0)
+            } else {
+                1.0
             };
             let _ = write!(
                 attrs,
-                " nascent_matched \"{}\"; nascent_rate \"{:.3}\"; pause_index \"{:.3}\"; ttz_end \"{}\"; tss_support \"{}\";",
-                c.nascent_matched,
-                c.nascent_rate,
-                c.pause_index,
-                ttz_str,
-                c.tss_support.as_str()
+                " identifiability \"{:.3}\"; safe_core_frac \"{:.3}\"; phased_bubbles \"{}/{}\";",
+                id_score, safe_frac, id.phased_bubbles, id.total_bubbles
             );
+        }
+
+        if c.long_read_support.is_finite() && c.long_read_support > 0.0 {
+            let _ = write!(attrs, " long_read_support \"{:.1}\";", c.long_read_support);
         }
 
         let is_guide = c.is_guide_seeded || c.reference_id.is_some();
@@ -225,21 +276,22 @@ fn write_scored_gtf_inner(
             "{chrom}\tconfluence\ttranscript\t{start_1}\t{end_1}\t{score_col}\t{strand_ch}\t.\t{attrs}"
         )?;
 
-        let mut exons = if c.exons.is_empty() {
-            vec![(c.start, c.end)]
+        exons_buf.clear();
+        if c.exons.is_empty() {
+            exons_buf.push((c.start, c.end));
         } else {
-            c.exons.clone()
-        };
-        exons.sort_unstable();
+            exons_buf.extend_from_slice(&c.exons);
+            exons_buf.sort_unstable();
+        }
 
-        for (idx, (es, ee)) in exons.into_iter().enumerate() {
+        for (idx, &(es, ee)) in exons_buf.iter().enumerate() {
             if ee <= es {
                 continue;
             }
             let es_1 = es + 1;
             let ee_1 = ee;
             let exon_num = idx + 1;
-            let mut ex_attrs = String::with_capacity(128);
+            ex_attrs.clear();
             let _ = write!(
                 ex_attrs,
                 "gene_id \"{gid}\"; transcript_id \"{tid}\"; exon_number \"{exon_num}\"; cov \"{:.2}\";",
@@ -262,27 +314,29 @@ fn write_scored_gtf_inner(
             } else {
                 1.0
             };
-            write!(writer, "#!feat\t{tid}\t{bg_ratio:.6}\t")?;
+            feat_buf.clear();
+            let _ = write!(feat_buf, "#!feat\t{tid}\t{bg_ratio:.6}\t");
             for (gi, &gv) in c.global_features.iter().enumerate() {
                 let v = if gv.is_finite() { gv } else { 0.0 };
                 if gi > 0 {
-                    write!(writer, ",")?;
+                    feat_buf.push(',');
                 }
-                write!(writer, "{v:.6}")?;
+                let _ = write!(feat_buf, "{v:.6}");
             }
-            write!(writer, "\t")?;
+            feat_buf.push('\t');
             let mut first_tok = true;
             for tok in &c.token_features {
                 for &tv in tok.iter() {
                     let v = if tv.is_finite() { tv } else { 0.0 };
                     if !first_tok {
-                        write!(writer, ",")?;
+                        feat_buf.push(',');
                     }
                     first_tok = false;
-                    write!(writer, "{v:.6}")?;
+                    let _ = write!(feat_buf, "{v:.6}");
                 }
             }
-            writeln!(writer)?;
+            feat_buf.push('\n');
+            writer.write_all(feat_buf.as_bytes())?;
         }
     }
 
@@ -326,23 +380,45 @@ fn tes_to_1based(pos: u32, strand: Strand) -> u32 {
     }
 }
 
-fn format_1based_csv(coords: &[u32], map_fn: impl Fn(u32) -> u32) -> String {
-    let mut vals: Vec<u32> = coords.iter().map(|&p| map_fn(p)).collect();
-    vals.sort_unstable();
-    vals.dedup();
-    vals.into_iter()
-        .map(|v| v.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
+fn write_1based_csv_attr(
+    attrs: &mut String,
+    key: &str,
+    coords: &[u32],
+    vals_buf: &mut Vec<u32>,
+    map_fn: impl Fn(u32) -> u32,
+) {
+    vals_buf.clear();
+    vals_buf.extend(coords.iter().map(|&p| map_fn(p)));
+    vals_buf.sort_unstable();
+    vals_buf.dedup();
+    if vals_buf.is_empty() {
+        return;
+    }
+    let _ = write!(attrs, " {key} \"");
+    for (i, &v) in vals_buf.iter().enumerate() {
+        if i > 0 {
+            attrs.push(',');
+        }
+        let _ = write!(attrs, "{v}");
+    }
+    attrs.push_str("\";");
 }
 
 #[inline]
-fn sanitize_attr(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| match ch {
-            '"' => '\'',
-            '\t' | '\n' | '\r' => ' ',
-            _ => ch,
-        })
-        .collect()
+fn sanitize_attr(raw: &str) -> Cow<'_, str> {
+    if !raw
+        .bytes()
+        .any(|b| matches!(b, b'"' | b'\t' | b'\n' | b'\r'))
+    {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(
+        raw.chars()
+            .map(|ch| match ch {
+                '"' => '\'',
+                '\t' | '\n' | '\r' => ' ',
+                _ => ch,
+            })
+            .collect(),
+    )
 }

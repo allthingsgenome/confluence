@@ -10,10 +10,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-NUM_BOUNDARY_CHANNELS = 16
+NUM_BOUNDARY_CHANNELS = 24
 FINE_WINDOW_LEN = 513
 PATH_TOKEN_DIM = 12
-PATH_GLOBAL_DIM = 29
+PATH_GLOBAL_DIM = 36
+PAIR_REL_DIM = 4
 SCORER_D_MODEL = 64
 SCORER_N_HEADS = 4
 SCORER_D_HEAD = 16
@@ -50,20 +51,66 @@ class DilatedDWResBlock(nn.Module):
         return F.silu(x + y)
 
 
+class ChannelLayerNorm1d(nn.Module):
+    """Pointwise LayerNorm over channel axis C for [B, C, L] tensors.
+
+    Stores `.weight` and `.bias` of shape `[C]` directly so state_dict keys
+    match `*.ln.weight` / `*.ln.bias` (`*.ln1.*`, `*.ln2.*`) in CFLW v1.
+    """
+
+    def __init__(self, channels: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.channels = channels
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.bias = nn.Parameter(torch.zeros(channels))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_lc = x.transpose(1, 2)
+        y_lc = F.layer_norm(x_lc, (self.channels,), self.weight, self.bias, self.eps)
+        return y_lc.transpose(1, 2)
+
+
+class DilatedDWResBlockLN(nn.Module):
+    """Exact mirror of src/nn/boundary_net.rs::PackedDWResBlockLN (pointwise LayerNorm)."""
+
+    def __init__(self, channels: int, dilation: int) -> None:
+        super().__init__()
+        self.dw = nn.Conv1d(
+            channels,
+            channels,
+            kernel_size=5,
+            padding=2 * dilation,
+            dilation=dilation,
+            groups=channels,
+            bias=False,
+        )
+        self.ln1 = ChannelLayerNorm1d(channels, eps=1e-5)
+        self.pw = nn.Conv1d(channels, channels, kernel_size=1, bias=True)
+        self.ln2 = ChannelLayerNorm1d(channels, eps=1e-5)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.silu(self.ln1(self.dw(x)))
+        y = self.ln2(self.pw(y))
+        return F.silu(x + y)
+
+
 class BoundaryNet(nn.Module):
-    """Coarse (10 bp) + Fine (1 bp) boundary & nascent-state predictor."""
+    """BoundaryNet v5: 24-ch coarse (10 bp) + fine (1 bp) predictor with pointwise LayerNorm
+    and coarse-to-fine FiLM conditioning.
+    """
 
     def __init__(self) -> None:
         super().__init__()
-        # Coarse encoder (10 bp)
+        # Coarse encoder (10 bp, C = 64, RF = 10.27 kb)
         self.coarse = nn.Module()
         self.coarse.stem = nn.Module()
         self.coarse.stem.conv = nn.Conv1d(
             NUM_BOUNDARY_CHANNELS, 64, kernel_size=7, padding=3, bias=False
         )
-        self.coarse.stem.gn = nn.GroupNorm(8, 64, eps=1e-5)
+        self.coarse.stem.ln = ChannelLayerNorm1d(64, eps=1e-5)
         self.coarse.blocks = nn.ModuleList(
-            [DilatedDWResBlock(64, d, 8) for d in [1, 2, 4, 8, 16, 32]]
+            [DilatedDWResBlockLN(64, d) for d in [1, 2, 4, 8, 16, 32, 64, 128]]
         )
         self.coarse.fuse = nn.Conv1d(64, 64, kernel_size=1, bias=True)
         self.coarse.head_tss = nn.Conv1d(64, 1, kernel_size=1, bias=True)
@@ -72,27 +119,35 @@ class BoundaryNet(nn.Module):
         self.coarse.head_split = nn.Conv1d(64, 1, kernel_size=1, bias=True)
         self.coarse.head_state = nn.Conv1d(64, 4, kernel_size=1, bias=True)
 
-        # Fine refiner (1 bp)
+        # Fine refiner (1 bp, C = 32, RF = 257 bp) with coarse-to-fine FiLM conditioning
         self.fine = nn.Module()
         self.fine.stem = nn.Module()
         self.fine.stem.conv = nn.Conv1d(
             NUM_BOUNDARY_CHANNELS, 32, kernel_size=5, padding=2, bias=False
         )
-        self.fine.stem.gn = nn.GroupNorm(4, 32, eps=1e-5)
+        self.fine.stem.ln = ChannelLayerNorm1d(32, eps=1e-5)
+        self.fine.ctx_proj = nn.Linear(64, 64, bias=True)
         self.fine.blocks = nn.ModuleList(
-            [DilatedDWResBlock(32, d, 4) for d in [1, 2, 4]]
+            [DilatedDWResBlockLN(32, d) for d in [1, 2, 4, 8, 16, 32]]
         )
         self.fine.head = nn.Conv1d(32, 3, kernel_size=1, bias=True)
 
-    def forward_coarse_logits(
+    def forward_coarse_with_fused(
         self, x: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns `(tss_logits, tes_logits, ttz_logits, split_logits, state_logits [B,4,L])`."""
-        h = F.silu(self.coarse.stem.gn(self.coarse.stem.conv(x)))
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Returns `(tss_logits, tes_logits, ttz_logits, split_logits, state_logits [B,4,L], fused [B,64,L])`."""
+        h = F.silu(self.coarse.stem.ln(self.coarse.stem.conv(x)))
         skip = torch.zeros_like(h)
         for i, block in enumerate(self.coarse.blocks):
             h = block(h)
-            if i in (1, 3, 5):
+            if i in (1, 3, 5, 7):
                 skip = skip + h
         fused = F.silu(self.coarse.fuse(skip))
         tss_logits = self.coarse.head_tss(fused).squeeze(1)
@@ -100,7 +155,14 @@ class BoundaryNet(nn.Module):
         ttz_logits = self.coarse.head_ttz(fused).squeeze(1)
         split_logits = self.coarse.head_split(fused).squeeze(1)
         state_logits = self.coarse.head_state(fused)
-        return tss_logits, tes_logits, ttz_logits, split_logits, state_logits
+        return tss_logits, tes_logits, ttz_logits, split_logits, state_logits, fused
+
+    def forward_coarse_logits(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns `(tss_logits, tes_logits, ttz_logits, split_logits, state_logits [B,4,L])`."""
+        tss_l, tes_l, ttz_l, split_l, state_l, _ = self.forward_coarse_with_fused(x)
+        return tss_l, tes_l, ttz_l, split_l, state_l
 
     def forward_coarse(
         self, x: torch.Tensor
@@ -111,10 +173,20 @@ class BoundaryNet(nn.Module):
         return tss_l, tes_l, ttz_l, split_l, state_probs
 
     def forward_fine(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        coarse_ctx: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns `(tss_logits, tes_logits, split_logits)` of shape `[B, L]`."""
-        h = F.silu(self.fine.stem.gn(self.fine.stem.conv(x)))
+        h = F.silu(self.fine.stem.ln(self.fine.stem.conv(x)))
+        if coarse_ctx is None:
+            c_ctx = x.new_zeros((x.shape[0], 64))
+        else:
+            c_ctx = coarse_ctx.to(dtype=h.dtype, device=h.device)
+        gb = self.fine.ctx_proj(c_ctx)
+        gamma = torch.tanh(gb[:, :32]).unsqueeze(-1)
+        beta = gb[:, 32:].unsqueeze(-1)
+        h = h * (1.0 + gamma) + beta
         for block in self.fine.blocks:
             h = block(h)
         out = self.fine.head(h)
@@ -124,12 +196,13 @@ class BoundaryNet(nn.Module):
         self,
         coarse_x: torch.Tensor,
         fine_x: Optional[torch.Tensor] = None,
+        coarse_ctx: Optional[torch.Tensor] = None,
     ) -> Dict[str, Tuple[torch.Tensor, ...]]:
         out: Dict[str, Tuple[torch.Tensor, ...]] = {
             "coarse": self.forward_coarse_logits(coarse_x),
         }
         if fine_x is not None:
-            out["fine"] = self.forward_fine(fine_x)
+            out["fine"] = self.forward_fine(fine_x, coarse_ctx=coarse_ctx)
         return out
 
 
@@ -141,6 +214,7 @@ class TransformerEncoderLayer(nn.Module):
         d_model: int = SCORER_D_MODEL,
         n_heads: int = SCORER_N_HEADS,
         d_ff: int = SCORER_D_FF,
+        use_pair_bias: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -148,6 +222,9 @@ class TransformerEncoderLayer(nn.Module):
         self.d_head = d_model // n_heads
         self.ln1 = nn.LayerNorm(d_model, eps=1e-5)
         self.qkv = nn.Linear(d_model, 3 * d_model, bias=True)
+        self.pair_bias = (
+            nn.Linear(PAIR_REL_DIM, n_heads, bias=False) if use_pair_bias else None
+        )
         self.out_proj = nn.Linear(d_model, d_model, bias=True)
         self.ln2 = nn.LayerNorm(d_model, eps=1e-5)
         self.ff1 = nn.Linear(d_model, d_ff, bias=True)
@@ -157,6 +234,7 @@ class TransformerEncoderLayer(nn.Module):
         self,
         x: torch.Tensor,
         token_mask: Optional[torch.Tensor] = None,
+        pair_rel: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         h = self.ln1(x)
@@ -165,6 +243,10 @@ class TransformerEncoderLayer(nn.Module):
         k = qkv[:, :, 1].transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if self.pair_bias is not None and pair_rel is not None:
+            pr = pair_rel.unsqueeze(0) if pair_rel.ndim == 3 else pair_rel
+            bias = self.pair_bias(pr.to(dtype=scores.dtype)).permute(0, 3, 1, 2)
+            scores = scores + bias
         if token_mask is not None:
             # token_mask: [B, T] bool (True = valid token, False = padding)
             key_mask = token_mask[:, None, None, :]
@@ -203,11 +285,18 @@ class ResMlpBlock(nn.Module):
 
 
 class PathScorerNet(nn.Module):
-    """Calibrated exon-chain & locus-level cross-candidate transcript scorer (v7 & dual-head v8)."""
+    """Calibrated exon-chain & locus-level cross-candidate transcript scorer (v7, v8, v9)."""
 
-    def __init__(self, use_se_head: bool = True) -> None:
+    def __init__(
+        self,
+        use_se_head: bool = True,
+        use_pair_bias: bool = True,
+        global_dim: int = PATH_GLOBAL_DIM,
+    ) -> None:
         super().__init__()
         self.use_se_head = use_se_head
+        self.use_pair_bias = use_pair_bias
+        self.global_dim = int(global_dim)
         self.tok_proj = nn.Linear(PATH_TOKEN_DIM, SCORER_D_MODEL, bias=True)
         self.tok_ln = nn.LayerNorm(SCORER_D_MODEL, eps=1e-5)
         self.enc = nn.ModuleList(
@@ -219,7 +308,7 @@ class PathScorerNet(nn.Module):
         self.pool = nn.Module()
         self.pool.attn = nn.Linear(SCORER_D_MODEL, 1, bias=True)
         self.mlp_in = nn.Linear(
-            SCORER_D_MODEL + PATH_GLOBAL_DIM, SCORER_MLP_DIM, bias=True
+            SCORER_D_MODEL + self.global_dim, SCORER_MLP_DIM, bias=True
         )
         self.mlp_in_ln = nn.LayerNorm(SCORER_MLP_DIM, eps=1e-5)
         self.res = nn.ModuleList([ResMlpBlock(SCORER_MLP_DIM) for _ in range(2)])
@@ -229,6 +318,7 @@ class PathScorerNet(nn.Module):
                     SCORER_MLP_DIM,
                     LOCUS_N_HEADS,
                     LOCUS_D_FF,
+                    use_pair_bias=use_pair_bias,
                 )
             ]
         )
@@ -321,7 +411,12 @@ class PathScorerNet(nn.Module):
                 attn_w = attn_w * token_mask.to(attn_w.dtype) * has_any
             path_embed = (attn_w.unsqueeze(-1) * h).sum(dim=1)
 
-        fused = torch.cat([path_embed, global_feats], dim=-1)
+        gf_in = (
+            global_feats[..., : self.global_dim]
+            if global_feats.shape[-1] > self.global_dim
+            else global_feats
+        )
+        fused = torch.cat([path_embed, gf_in], dim=-1)
         mlp_h = F.silu(self.mlp_in_ln(self.mlp_in(fused)))
         for blk in self.res:
             mlp_h = blk(mlp_h)
@@ -333,8 +428,9 @@ class PathScorerNet(nn.Module):
         global_feats: torch.Tensor,
         token_mask: Optional[torch.Tensor] = None,
         locus_mask: Optional[torch.Tensor] = None,
+        pair_rel: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Encode locus-batched `[B_loci, M, T, 12]` + `[B_loci, M, 29]` into post-locus hidden `[B_loci, M, 128]`."""
+        """Encode locus-batched `[B_loci, M, T, 12]` + `[B_loci, M, G]` into post-locus hidden `[B_loci, M, 128]`."""
         b_loci, m_max, seq_len, tok_d = tokens.shape
         flat_tok = tokens.reshape(b_loci * m_max, seq_len, tok_d)
         flat_gf = global_feats.reshape(b_loci * m_max, -1)
@@ -344,7 +440,7 @@ class PathScorerNet(nn.Module):
         if locus_mask is not None:
             h_locus = h_locus * locus_mask.unsqueeze(-1).to(h_locus.dtype)
         for layer in self.locus_enc:
-            h_locus = layer(h_locus, token_mask=locus_mask)
+            h_locus = layer(h_locus, token_mask=locus_mask, pair_rel=pair_rel)
         return h_locus
 
     def forward(
@@ -354,23 +450,30 @@ class PathScorerNet(nn.Module):
         token_mask: Optional[torch.Tensor] = None,
         locus_mask: Optional[torch.Tensor] = None,
         joint_locus: bool = False,
+        pair_rel: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning `(raw_logit, scaled_logit)`.
 
         Supports two input layouts:
           1. Locus-batched (`tokens.ndim == 4`):
-             `tokens: [B_loci, M, T, 12]`, `global_feats: [B_loci, M, 29]`,
-             `token_mask: [B_loci, M, T]`, `locus_mask: [B_loci, M]`
+             `tokens: [B_loci, M, T, 12]`, `global_feats: [B_loci, M, G]`,
+             `token_mask: [B_loci, M, T]`, `locus_mask: [B_loci, M]`,
+             `pair_rel: Optional[[B_loci, M, M, 4]]`
              -> returns `([B_loci, M], [B_loci, M])`.
           2. Candidate-batched (`tokens.ndim == 3`):
-             `tokens: [B, T, 12]`, `global_feats: [B, 29]`, `token_mask: [B, T]`.
+             `tokens: [B, T, 12]`, `global_feats: [B, G]`, `token_mask: [B, T]`.
              If `joint_locus=False` (default), scores each item as an `M=1` singleton locus;
-             if `joint_locus=True`, treats all `B` items as siblings of one locus `[1, B, 128]`.
+             if `joint_locus=True`, treats all `B` items as siblings of one locus `[1, B, 128]`
+             with optional `pair_rel: [B, B, 4]` or `[1, B, B, 4]`.
         """
         if tokens.ndim == 4:
             is_se = self._compute_is_se(tokens, global_feats, token_mask=token_mask)
             h_locus = self.encode_locus_hidden(
-                tokens, global_feats, token_mask=token_mask, locus_mask=locus_mask
+                tokens,
+                global_feats,
+                token_mask=token_mask,
+                locus_mask=locus_mask,
+                pair_rel=pair_rel,
             )
             raw_logit, scaled_logit = self._apply_heads(h_locus, is_se)
             if locus_mask is not None:
@@ -384,13 +487,14 @@ class PathScorerNet(nn.Module):
         if joint_locus:
             h_locus = h_cand.unsqueeze(0)  # [1, M, 128]
             lmask = locus_mask.unsqueeze(0) if (locus_mask is not None and locus_mask.ndim == 1) else locus_mask
+            pr = pair_rel.unsqueeze(0) if (pair_rel is not None and pair_rel.ndim == 3) else pair_rel
             for layer in self.locus_enc:
-                h_locus = layer(h_locus, token_mask=lmask)
+                h_locus = layer(h_locus, token_mask=lmask, pair_rel=pr)
             h_out = h_locus.squeeze(0)
         else:
             h_locus = h_cand.unsqueeze(1)  # [B, 1, 128]
             for layer in self.locus_enc:
-                h_locus = layer(h_locus, token_mask=None)
+                h_locus = layer(h_locus, token_mask=None, pair_rel=None)
             h_out = h_locus.squeeze(1)
 
         return self._apply_heads(h_out, is_se)

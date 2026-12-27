@@ -69,6 +69,7 @@ fn make_bam_read(chrom_id: usize, start: u32, end: u32, raw_orient: RawOrient) -
         is_secondary: false,
         xs_strand: None,
         mismatches: 0,
+        ..Default::default()
     }
 }
 

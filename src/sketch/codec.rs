@@ -9,8 +9,8 @@ use smallvec::SmallVec;
 use std::io::{Read, Write};
 
 const MAGIC: [u8; 4] = *b"CFLT";
-const VERSION: u16 = 1;
-const ZSTD_LEVEL: i32 = 3;
+const VERSION: u16 = 2;
+const ZSTD_LEVEL: i32 = 1;
 
 const TAG_SAMPLE_TILE: u8 = 1;
 const TAG_NASCENT_TILE: u8 = 2;
@@ -30,12 +30,6 @@ fn write_u16<W: Write>(w: &mut W, v: u16) -> Result<()> {
 
 #[inline]
 fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<()> {
-    w.write_all(&v.to_le_bytes())?;
-    Ok(())
-}
-
-#[inline]
-fn write_u64<W: Write>(w: &mut W, v: u64) -> Result<()> {
     w.write_all(&v.to_le_bytes())?;
     Ok(())
 }
@@ -68,13 +62,6 @@ fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
 }
 
 #[inline]
-fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
-    let mut buf = [0u8; 8];
-    r.read_exact(&mut buf)?;
-    Ok(u64::from_le_bytes(buf))
-}
-
-#[inline]
 fn read_f32<R: Read>(r: &mut R) -> Result<f32> {
     let mut buf = [0u8; 4];
     r.read_exact(&mut buf)?;
@@ -98,30 +85,6 @@ fn decode_opt_strand(v: u8) -> Result<Option<Strand>> {
         3 => Ok(Some(Strand::Unstranded)),
         _ => bail!("invalid encoded Option<Strand> tag: {v}"),
     }
-}
-
-fn write_header<W: Write>(w: &mut W, tag: u8) -> Result<()> {
-    w.write_all(&MAGIC)?;
-    write_u16(w, VERSION)?;
-    write_u8(w, tag)?;
-    Ok(())
-}
-
-fn read_header<R: Read>(r: &mut R, expected_tag: u8) -> Result<()> {
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic)?;
-    if magic != MAGIC {
-        bail!("invalid tile sketch magic: {:?}", magic);
-    }
-    let version = read_u16(r)?;
-    if version != VERSION {
-        bail!("unsupported tile sketch version: {version}");
-    }
-    let tag = read_u8(r)?;
-    if tag != expected_tag {
-        bail!("unexpected tile sketch tag: got {tag}, expected {expected_tag}");
-    }
-    Ok(())
 }
 
 pub fn write_sample_tile_raw<W: Write>(w: &mut W, tile: &SampleTileSketch) -> Result<()> {
@@ -298,6 +261,28 @@ fn read_pos_val_vec<R: Read>(r: &mut R) -> Result<Vec<(u32, f32)>> {
     Ok(out)
 }
 
+fn write_rle_vec<W: Write>(w: &mut W, vec: &[(u32, u32, f32)]) -> Result<()> {
+    write_u32(w, vec.len() as u32)?;
+    for &(s, e, val) in vec {
+        write_u32(w, s)?;
+        write_u32(w, e)?;
+        write_f32(w, val)?;
+    }
+    Ok(())
+}
+
+fn read_rle_vec<R: Read>(r: &mut R) -> Result<Vec<(u32, u32, f32)>> {
+    let len = read_u32(r)? as usize;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        let s = read_u32(r)?;
+        let e = read_u32(r)?;
+        let val = read_f32(r)?;
+        out.push((s, e, val));
+    }
+    Ok(out)
+}
+
 pub fn write_nascent_tile_raw<W: Write>(w: &mut W, tile: &NascentTileSketch) -> Result<()> {
     write_pos_val_vec(w, &tile.plus_5p_1bp)?;
     write_pos_val_vec(w, &tile.minus_5p_1bp)?;
@@ -305,6 +290,8 @@ pub fn write_nascent_tile_raw<W: Write>(w: &mut W, tile: &NascentTileSketch) -> 
     write_pos_val_vec(w, &tile.minus_3p_1bp)?;
     write_pos_val_vec(w, &tile.plus_body_1bp)?;
     write_pos_val_vec(w, &tile.minus_body_1bp)?;
+    write_rle_vec(w, &tile.plus_body_rle)?;
+    write_rle_vec(w, &tile.minus_body_rle)?;
 
     write_pos_val_vec(w, &tile.plus_5p_10bp)?;
     write_pos_val_vec(w, &tile.minus_5p_10bp)?;
@@ -323,6 +310,8 @@ pub fn read_nascent_tile_raw<R: Read>(r: &mut R) -> Result<NascentTileSketch> {
         minus_3p_1bp: read_pos_val_vec(r)?,
         plus_body_1bp: read_pos_val_vec(r)?,
         minus_body_1bp: read_pos_val_vec(r)?,
+        plus_body_rle: read_rle_vec(r)?,
+        minus_body_rle: read_rle_vec(r)?,
         plus_5p_10bp: read_pos_val_vec(r)?,
         minus_5p_10bp: read_pos_val_vec(r)?,
         plus_3p_10bp: read_pos_val_vec(r)?,
@@ -332,76 +321,436 @@ pub fn read_nascent_tile_raw<R: Read>(r: &mut R) -> Result<NascentTileSketch> {
     })
 }
 
-pub fn encode_sample_tile_zst<W: Write>(w: W, tile: &SampleTileSketch) -> Result<()> {
-    let mut encoder = zstd::stream::Encoder::new(w, ZSTD_LEVEL)?;
-    write_header(&mut encoder, TAG_SAMPLE_TILE)?;
-    write_sample_tile_raw(&mut encoder, tile)?;
-    encoder.finish()?;
-    Ok(())
+struct SliceCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
 }
 
-pub fn decode_sample_tile_zst<R: Read>(r: R) -> Result<SampleTileSketch> {
-    let mut decoder = zstd::stream::Decoder::new(r)?;
-    read_header(&mut decoder, TAG_SAMPLE_TILE)?;
-    read_sample_tile_raw(&mut decoder)
-}
-
-pub fn encode_nascent_tile_zst<W: Write>(w: W, tile: &NascentTileSketch) -> Result<()> {
-    let mut encoder = zstd::stream::Encoder::new(w, ZSTD_LEVEL)?;
-    write_header(&mut encoder, TAG_NASCENT_TILE)?;
-    write_nascent_tile_raw(&mut encoder, tile)?;
-    encoder.finish()?;
-    Ok(())
-}
-
-pub fn decode_nascent_tile_zst<R: Read>(r: R) -> Result<NascentTileSketch> {
-    let mut decoder = zstd::stream::Decoder::new(r)?;
-    read_header(&mut decoder, TAG_NASCENT_TILE)?;
-    read_nascent_tile_raw(&mut decoder)
-}
-
-pub fn encode_tile_sketch_zst<W: Write>(w: W, tile: &TileSketch) -> Result<()> {
-    let mut encoder = zstd::stream::Encoder::new(w, ZSTD_LEVEL)?;
-    write_header(&mut encoder, TAG_FULL_TILE)?;
-    write_u64(&mut encoder, tile.chrom_id as u64)?;
-    write_u32(&mut encoder, tile.tile_idx)?;
-    write_u32(&mut encoder, tile.start)?;
-    write_u32(&mut encoder, tile.end)?;
-    write_u32(w_ref(&mut encoder), tile.rna_samples.len() as u32)?;
-    for s in &tile.rna_samples {
-        write_sample_tile_raw(&mut encoder, s)?;
+impl<'a> SliceCursor<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
     }
-    write_u32(w_ref(&mut encoder), tile.nascent_samples.len() as u32)?;
-    for n in &tile.nascent_samples {
-        write_nascent_tile_raw(&mut encoder, n)?;
+
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| anyhow::anyhow!("unexpected EOF in tile sketch buffer"))?;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
     }
-    encoder.finish()?;
-    Ok(())
+
+    #[inline]
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    #[inline]
+    fn read_u16(&mut self) -> Result<u16> {
+        let s = self.take(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> Result<u64> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    #[inline]
+    fn read_f32(&mut self) -> Result<f32> {
+        let s = self.take(4)?;
+        Ok(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
 }
 
 #[inline]
-fn w_ref<W: Write>(w: &mut W) -> &mut W {
-    w
+fn push_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+#[inline]
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn push_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_header(out: &mut Vec<u8>, tag: u8) {
+    out.extend_from_slice(&MAGIC);
+    push_u16(out, VERSION);
+    push_u8(out, tag);
+}
+
+fn read_header_cursor(c: &mut SliceCursor<'_>, expected_tag: u8) -> Result<()> {
+    let magic = c.take(4)?;
+    if magic != MAGIC {
+        bail!("invalid tile sketch magic: {:?}", magic);
+    }
+    let version = c.read_u16()?;
+    if version != VERSION {
+        bail!("unsupported tile sketch version: {version}");
+    }
+    let tag = c.read_u8()?;
+    if tag != expected_tag {
+        bail!("unexpected tile sketch tag: got {tag}, expected {expected_tag}");
+    }
+    Ok(())
+}
+
+fn write_sample_tile_vec(out: &mut Vec<u8>, tile: &SampleTileSketch) {
+    for rle in &tile.cov_rle {
+        push_u32(out, rle.len() as u32);
+        for &(s, e, d) in rle {
+            push_u32(out, s);
+            push_u32(out, e);
+            push_f32(out, d);
+        }
+    }
+
+    push_u32(out, tile.starts_5p.len() as u32);
+    for &(pos, orient, cnt) in &tile.starts_5p {
+        push_u32(out, pos);
+        push_u8(out, orient as u8);
+        push_f32(out, cnt);
+    }
+
+    push_u32(out, tile.ends_3p.len() as u32);
+    for &(pos, orient, cnt) in &tile.ends_3p {
+        push_u32(out, pos);
+        push_u8(out, orient as u8);
+        push_f32(out, cnt);
+    }
+
+    push_u32(out, tile.junctions.len() as u32);
+    for (key, stats) in &tile.junctions {
+        push_u32(out, key.donor);
+        push_u32(out, key.acceptor);
+        push_u8(out, encode_opt_strand(key.xs_strand));
+
+        push_f32(out, stats.unique_cnt);
+        push_f32(out, stats.multi_wt);
+        for &oc in &stats.orient_counts {
+            push_f32(out, oc);
+        }
+        push_u16(out, stats.max_left_overhang);
+        push_u16(out, stats.max_right_overhang);
+        for &h in &stats.overhang_hist {
+            push_u16(out, h);
+        }
+        push_f32(out, stats.mismatch_sum);
+        push_u32(out, stats.read_count);
+    }
+
+    push_u32(out, tile.phased_subpaths.len() as u32);
+    for (chain, cnt) in &tile.phased_subpaths {
+        push_u16(out, chain.len() as u16);
+        for &j_idx in chain {
+            push_u32(out, j_idx);
+        }
+        push_u32(out, *cnt);
+    }
+}
+
+fn read_sample_tile_cursor(c: &mut SliceCursor<'_>) -> Result<SampleTileSketch> {
+    let mut cov_rle: [Vec<(u32, u32, f32)>; 4] = Default::default();
+    for slot in &mut cov_rle {
+        let len = c.read_u32()? as usize;
+        let mut vec = Vec::with_capacity(len);
+        for _ in 0..len {
+            let s = c.read_u32()?;
+            let e = c.read_u32()?;
+            let d = c.read_f32()?;
+            vec.push((s, e, d));
+        }
+        *slot = vec;
+    }
+
+    let len_5p = c.read_u32()? as usize;
+    let mut starts_5p = Vec::with_capacity(len_5p);
+    for _ in 0..len_5p {
+        let pos = c.read_u32()?;
+        let orient_idx = c.read_u8()? as usize;
+        let orient = RawOrient::from_index(orient_idx)
+            .with_context(|| format!("invalid RawOrient index {orient_idx}"))?;
+        let cnt = c.read_f32()?;
+        starts_5p.push((pos, orient, cnt));
+    }
+
+    let len_3p = c.read_u32()? as usize;
+    let mut ends_3p = Vec::with_capacity(len_3p);
+    for _ in 0..len_3p {
+        let pos = c.read_u32()?;
+        let orient_idx = c.read_u8()? as usize;
+        let orient = RawOrient::from_index(orient_idx)
+            .with_context(|| format!("invalid RawOrient index {orient_idx}"))?;
+        let cnt = c.read_f32()?;
+        ends_3p.push((pos, orient, cnt));
+    }
+
+    let len_junc = c.read_u32()? as usize;
+    let mut junctions = Vec::with_capacity(len_junc);
+    for _ in 0..len_junc {
+        let donor = c.read_u32()?;
+        let acceptor = c.read_u32()?;
+        let xs_strand = decode_opt_strand(c.read_u8()?)?;
+
+        let unique_cnt = c.read_f32()?;
+        let multi_wt = c.read_f32()?;
+        let mut orient_counts = [0.0f32; 4];
+        for oc in &mut orient_counts {
+            *oc = c.read_f32()?;
+        }
+        let max_left_overhang = c.read_u16()?;
+        let max_right_overhang = c.read_u16()?;
+        let mut overhang_hist = [0u16; 8];
+        for h in &mut overhang_hist {
+            *h = c.read_u16()?;
+        }
+        let mismatch_sum = c.read_f32()?;
+        let read_count = c.read_u32()?;
+
+        junctions.push((
+            RawJunctionKey {
+                donor,
+                acceptor,
+                xs_strand,
+            },
+            JunctionStats {
+                unique_cnt,
+                multi_wt,
+                orient_counts,
+                max_left_overhang,
+                max_right_overhang,
+                overhang_hist,
+                mismatch_sum,
+                read_count,
+            },
+        ));
+    }
+
+    let len_sub = c.read_u32()? as usize;
+    let mut phased_subpaths = Vec::with_capacity(len_sub);
+    for _ in 0..len_sub {
+        let clen = c.read_u16()? as usize;
+        let mut chain = SmallVec::with_capacity(clen);
+        for _ in 0..clen {
+            chain.push(c.read_u32()?);
+        }
+        let cnt = c.read_u32()?;
+        phased_subpaths.push((chain, cnt));
+    }
+
+    Ok(SampleTileSketch {
+        cov_rle,
+        starts_5p,
+        ends_3p,
+        junctions,
+        phased_subpaths,
+    })
+}
+
+fn push_pos_val_vec(out: &mut Vec<u8>, vec: &[(u32, f32)]) {
+    push_u32(out, vec.len() as u32);
+    for &(pos, val) in vec {
+        push_u32(out, pos);
+        push_f32(out, val);
+    }
+}
+
+fn read_pos_val_cursor(c: &mut SliceCursor<'_>) -> Result<Vec<(u32, f32)>> {
+    let len = c.read_u32()? as usize;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        let pos = c.read_u32()?;
+        let val = c.read_f32()?;
+        out.push((pos, val));
+    }
+    Ok(out)
+}
+
+fn push_rle_vec(out: &mut Vec<u8>, vec: &[(u32, u32, f32)]) {
+    push_u32(out, vec.len() as u32);
+    for &(s, e, val) in vec {
+        push_u32(out, s);
+        push_u32(out, e);
+        push_f32(out, val);
+    }
+}
+
+fn read_rle_cursor(c: &mut SliceCursor<'_>) -> Result<Vec<(u32, u32, f32)>> {
+    let len = c.read_u32()? as usize;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        let s = c.read_u32()?;
+        let e = c.read_u32()?;
+        let val = c.read_f32()?;
+        out.push((s, e, val));
+    }
+    Ok(out)
+}
+
+fn write_nascent_tile_vec(out: &mut Vec<u8>, tile: &NascentTileSketch) {
+    push_pos_val_vec(out, &tile.plus_5p_1bp);
+    push_pos_val_vec(out, &tile.minus_5p_1bp);
+    push_pos_val_vec(out, &tile.plus_3p_1bp);
+    push_pos_val_vec(out, &tile.minus_3p_1bp);
+    push_pos_val_vec(out, &tile.plus_body_1bp);
+    push_pos_val_vec(out, &tile.minus_body_1bp);
+    push_rle_vec(out, &tile.plus_body_rle);
+    push_rle_vec(out, &tile.minus_body_rle);
+
+    push_pos_val_vec(out, &tile.plus_5p_10bp);
+    push_pos_val_vec(out, &tile.minus_5p_10bp);
+    push_pos_val_vec(out, &tile.plus_3p_10bp);
+    push_pos_val_vec(out, &tile.minus_3p_10bp);
+    push_pos_val_vec(out, &tile.plus_body_10bp);
+    push_pos_val_vec(out, &tile.minus_body_10bp);
+}
+
+fn read_nascent_tile_cursor(c: &mut SliceCursor<'_>) -> Result<NascentTileSketch> {
+    Ok(NascentTileSketch {
+        plus_5p_1bp: read_pos_val_cursor(c)?,
+        minus_5p_1bp: read_pos_val_cursor(c)?,
+        plus_3p_1bp: read_pos_val_cursor(c)?,
+        minus_3p_1bp: read_pos_val_cursor(c)?,
+        plus_body_1bp: read_pos_val_cursor(c)?,
+        minus_body_1bp: read_pos_val_cursor(c)?,
+        plus_body_rle: read_rle_cursor(c)?,
+        minus_body_rle: read_rle_cursor(c)?,
+        plus_5p_10bp: read_pos_val_cursor(c)?,
+        minus_5p_10bp: read_pos_val_cursor(c)?,
+        plus_3p_10bp: read_pos_val_cursor(c)?,
+        minus_3p_10bp: read_pos_val_cursor(c)?,
+        plus_body_10bp: read_pos_val_cursor(c)?,
+        minus_body_10bp: read_pos_val_cursor(c)?,
+    })
+}
+
+pub fn encode_sample_tile_zst_vec(tile: &SampleTileSketch) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(estimate_sample_tile_bytes(tile) + 64);
+    push_header(&mut raw, TAG_SAMPLE_TILE);
+    write_sample_tile_vec(&mut raw, tile);
+    Ok(zstd::bulk::compress(&raw, ZSTD_LEVEL)?)
+}
+
+pub fn encode_sample_tile_zst<W: Write>(mut w: W, tile: &SampleTileSketch) -> Result<()> {
+    let compressed = encode_sample_tile_zst_vec(tile)?;
+    w.write_all(&compressed)?;
+    Ok(())
+}
+
+pub fn decode_sample_tile_zst_slice(compressed: &[u8]) -> Result<SampleTileSketch> {
+    let raw = zstd::stream::decode_all(compressed)?;
+    let mut c = SliceCursor::new(&raw);
+    read_header_cursor(&mut c, TAG_SAMPLE_TILE)?;
+    read_sample_tile_cursor(&mut c)
+}
+
+pub fn decode_sample_tile_zst<R: Read>(r: R) -> Result<SampleTileSketch> {
+    let raw = zstd::stream::decode_all(r)?;
+    let mut c = SliceCursor::new(&raw);
+    read_header_cursor(&mut c, TAG_SAMPLE_TILE)?;
+    read_sample_tile_cursor(&mut c)
+}
+
+pub fn encode_nascent_tile_zst_vec(tile: &NascentTileSketch) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(estimate_nascent_tile_bytes(tile) + 64);
+    push_header(&mut raw, TAG_NASCENT_TILE);
+    write_nascent_tile_vec(&mut raw, tile);
+    Ok(zstd::bulk::compress(&raw, ZSTD_LEVEL)?)
+}
+
+pub fn encode_nascent_tile_zst<W: Write>(mut w: W, tile: &NascentTileSketch) -> Result<()> {
+    let compressed = encode_nascent_tile_zst_vec(tile)?;
+    w.write_all(&compressed)?;
+    Ok(())
+}
+
+pub fn decode_nascent_tile_zst_slice(compressed: &[u8]) -> Result<NascentTileSketch> {
+    let raw = zstd::stream::decode_all(compressed)?;
+    let mut c = SliceCursor::new(&raw);
+    read_header_cursor(&mut c, TAG_NASCENT_TILE)?;
+    read_nascent_tile_cursor(&mut c)
+}
+
+pub fn decode_nascent_tile_zst<R: Read>(r: R) -> Result<NascentTileSketch> {
+    let raw = zstd::stream::decode_all(r)?;
+    let mut c = SliceCursor::new(&raw);
+    read_header_cursor(&mut c, TAG_NASCENT_TILE)?;
+    read_nascent_tile_cursor(&mut c)
+}
+
+pub fn encode_tile_sketch_zst<W: Write>(mut w: W, tile: &TileSketch) -> Result<()> {
+    let mut cap = 64usize;
+    for s in &tile.rna_samples {
+        cap += estimate_sample_tile_bytes(s);
+    }
+    for n in &tile.nascent_samples {
+        cap += estimate_nascent_tile_bytes(n);
+    }
+    let mut raw = Vec::with_capacity(cap);
+    push_header(&mut raw, TAG_FULL_TILE);
+    push_u64(&mut raw, tile.chrom_id as u64);
+    push_u32(&mut raw, tile.tile_idx);
+    push_u32(&mut raw, tile.start);
+    push_u32(&mut raw, tile.end);
+    push_u32(&mut raw, tile.rna_samples.len() as u32);
+    for s in &tile.rna_samples {
+        write_sample_tile_vec(&mut raw, s);
+    }
+    push_u32(&mut raw, tile.nascent_samples.len() as u32);
+    for n in &tile.nascent_samples {
+        write_nascent_tile_vec(&mut raw, n);
+    }
+    zstd::stream::copy_encode(&raw[..], &mut w, ZSTD_LEVEL)?;
+    Ok(())
 }
 
 pub fn decode_tile_sketch_zst<R: Read>(r: R) -> Result<TileSketch> {
-    let mut decoder = zstd::stream::Decoder::new(r)?;
-    read_header(&mut decoder, TAG_FULL_TILE)?;
-    let chrom_id = read_u64(&mut decoder)? as usize;
-    let tile_idx = read_u32(&mut decoder)?;
-    let start = read_u32(&mut decoder)?;
-    let end = read_u32(&mut decoder)?;
+    let raw = zstd::stream::decode_all(r)?;
+    let mut c = SliceCursor::new(&raw);
+    read_header_cursor(&mut c, TAG_FULL_TILE)?;
+    let chrom_id = c.read_u64()? as usize;
+    let tile_idx = c.read_u32()?;
+    let start = c.read_u32()?;
+    let end = c.read_u32()?;
 
-    let num_rna = read_u32(&mut decoder)? as usize;
+    let num_rna = c.read_u32()? as usize;
     let mut rna_samples = Vec::with_capacity(num_rna);
     for _ in 0..num_rna {
-        rna_samples.push(read_sample_tile_raw(&mut decoder)?);
+        rna_samples.push(read_sample_tile_cursor(&mut c)?);
     }
 
-    let num_nasc = read_u32(&mut decoder)? as usize;
+    let num_nasc = c.read_u32()? as usize;
     let mut nascent_samples = Vec::with_capacity(num_nasc);
     for _ in 0..num_nasc {
-        nascent_samples.push(read_nascent_tile_raw(&mut decoder)?);
+        nascent_samples.push(read_nascent_tile_cursor(&mut c)?);
     }
 
     Ok(TileSketch {
@@ -411,6 +760,7 @@ pub fn decode_tile_sketch_zst<R: Read>(r: R) -> Result<TileSketch> {
         end,
         rna_samples,
         nascent_samples,
+        ..Default::default()
     })
 }
 
@@ -436,6 +786,8 @@ pub fn estimate_sample_tile_bytes(tile: &SampleTileSketch) -> usize {
 pub fn estimate_nascent_tile_bytes(tile: &NascentTileSketch) -> usize {
     let elem = std::mem::size_of::<(u32, f32)>();
     std::mem::size_of::<NascentTileSketch>()
+        + (tile.plus_body_rle.capacity() + tile.minus_body_rle.capacity())
+            * std::mem::size_of::<(u32, u32, f32)>()
         + (tile.plus_5p_1bp.capacity()
             + tile.minus_5p_1bp.capacity()
             + tile.plus_3p_1bp.capacity()

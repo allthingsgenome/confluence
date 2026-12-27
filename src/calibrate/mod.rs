@@ -5,7 +5,10 @@ pub mod nascent;
 pub mod rna;
 
 pub use affinity::compute_sample_affinity;
-pub use nascent::{NascentCalibAccumulator, NascentCalibSummary};
+pub use nascent::{
+    build_merged_rna_targets_arc, NascentCalibAccumulator, NascentCalibSummary,
+    RnaTargetIntervalsByChrom,
+};
 pub use rna::{CalibGeneLocus, RnaCalibAccumulator, RnaCalibSummary};
 
 use crate::types::{ChromRegistry, CohortCalibration};
@@ -36,5 +39,6 @@ pub fn finalize_cohort_calibration(
             .map(|s| s.calibration.clone())
             .collect(),
         affinity,
+        ..Default::default()
     }
 }

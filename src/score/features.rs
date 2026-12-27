@@ -8,6 +8,7 @@ use crate::types::{
 
 const MAX_TTZ_DOWNSTREAM_DIST: u32 = 100_000;
 const MAX_TSS_PAUSE_DIST: f32 = 1000.0;
+const ISOFORM_TSS_PAUSE_WINDOW_BP: u32 = 150;
 const TOTAL_RNA_PRE_MRNA_MIN: f32 = 0.08;
 const TTZ_CLEAVAGE_SUPPORT_DIST_BP: u32 = 500;
 
@@ -17,8 +18,8 @@ const TOP_POLYA_VARIANTS: [&[u8; 6]; 11] = [
     b"TTTAAA", b"ACTAAA", b"AATAGA",
 ];
 
-/// Populate `token_features` (`[f32; 12]` per exon) and `global_features` (`[f32; 29]`)
-/// on `candidate` (12 per-exon token features and 29 global + locus-context features).
+/// Populate `token_features` (`[f32; 12]` per exon) and `global_features` (`[f32; 36]`)
+/// on `candidate` (12 per-exon token features and 36 global, locus-context, and Track C features).
 ///
 /// If `candidate.tpm_per_sample` is empty while `weights_per_sample` is populated,
 /// provisional local TPM values are computed temporarily until `score_candidates`
@@ -155,7 +156,11 @@ pub fn populate_path_features(
             let (sup, ent, phase, act_frac) = match edge {
                 Some(e) => (
                     e.junc_support.max(0.0).ln_1p(),
-                    e.overhang_entropy.max(0.0),
+                    if e.overhang_entropy.is_finite() {
+                        e.overhang_entropy.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
                     e.junc_phasing_ratio.clamp(0.0, 1.0),
                     e.junc_active_sample_frac.clamp(0.0, 1.0),
                 ),
@@ -294,9 +299,11 @@ pub fn populate_path_features(
         }
     };
 
-    // 6: norm_delta_mdl_per_exon = log1p((-delta_mdl_on_removal).max(0.0) / num_exons)
+    // 6: signed norm_delta_mdl_per_exon = asinh((-delta_mdl_on_removal) / num_exons).clamp(-15, 15)
     g[6] = if candidate.delta_mdl_on_removal.is_finite() {
-        ((-candidate.delta_mdl_on_removal).max(0.0) / (k as f32)).ln_1p()
+        ((-candidate.delta_mdl_on_removal) / (k as f32))
+            .asinh()
+            .clamp(-15.0, 15.0)
     } else {
         0.0
     };
@@ -357,32 +364,145 @@ pub fn populate_path_features(
     g[11] = polya_lo;
     g[12] = atract_pen;
 
-    // 13..=17: nascent locus features (zeroed when !graph.has_nascent_locus)
+    // 13..=17: isoform-specific nascent features (zeroed when !graph.has_nascent_locus
+    // or when the isoform's active RNA samples have no matched nascent tracks).
     if graph.has_nascent_locus {
-        let n_rate = if candidate.nascent_rate > 0.0 {
-            candidate.nascent_rate
-        } else if candidate.nascent_matched {
-            graph.nascent_rate_locus
+        let has_per_node_pause =
+            graph.nascent_tss_pause_per_node.len() == graph.exons.len() && !graph.exons.is_empty();
+        let has_per_node_ttz =
+            graph.nascent_ttz_drop_per_node.len() == graph.exons.len() && !graph.exons.is_empty();
+        let has_per_edge_rate = graph.nascent_intron_rate_per_edge.len() == graph.edges.len()
+            && !graph.edges.is_empty();
+        let has_isoform_nascent_maps = has_per_node_pause
+            || has_per_node_ttz
+            || has_per_edge_rate
+            || candidate.kinetics.is_some();
+
+        let has_affinity_info = calib.num_nascent() > 0 && !calib.affinity.matched.is_empty();
+        let matched_tracks: Vec<usize> = if has_affinity_info {
+            (0..calib.num_nascent())
+                .filter(|&m| {
+                    active_samples
+                        .iter()
+                        .any(|&s| calib.affinity.is_matched(s, m))
+                })
+                .collect()
         } else {
-            0.0
-        };
-        let p_idx = if candidate.pause_index > 0.0 {
-            candidate.pause_index
-        } else if candidate.nascent_matched {
-            graph.pause_index_locus
-        } else {
-            0.0
+            (0..calib.num_nascent()).collect()
         };
 
-        g[13] = n_rate.max(0.0).ln_1p();
-        g[14] = p_idx.max(0.0).ln_1p();
-        g[15] = if is_ttz_consistent(graph, candidate) {
-            1.0
+        if has_isoform_nascent_maps
+            && has_affinity_info
+            && !active_samples.is_empty()
+            && matched_tracks.is_empty()
+        {
+            candidate.nascent_matched = false;
+            candidate.nascent_rate = 0.0;
+            candidate.pause_index = 0.0;
+            candidate.nascent_tss = None;
+            g[13] = 0.0;
+            g[14] = 0.0;
+            g[15] = 0.0;
+            g[16] = 0.0;
+            g[17] = 0.0;
+        } else if has_isoform_nascent_maps {
+            let tss_node_idx = find_isoform_tss_node_idx(graph, candidate);
+            let tes_node_idx = find_isoform_tes_node_idx(graph, candidate);
+
+            let n_rate = if let Some(ref kin) = candidate.kinetics {
+                if kin.synthesis_rate.is_finite() {
+                    kin.synthesis_rate.max(0.0)
+                } else {
+                    0.0
+                }
+            } else if has_per_edge_rate {
+                isoform_edge_nascent_rate(graph, candidate, calib, &matched_tracks)
+            } else if candidate.nascent_rate > 0.0 {
+                candidate.nascent_rate
+            } else if candidate.nascent_matched {
+                graph.nascent_rate_locus
+            } else {
+                0.0
+            };
+
+            let (p_idx, node_pause_opt) = if has_per_node_pause {
+                if let Some(ti) = tss_node_idx {
+                    let node_pause = graph.nascent_tss_pause_per_node[ti].max(0.0);
+                    let pi = (node_pause / n_rate.max(0.05)).max(0.0);
+                    (pi, Some(node_pause))
+                } else {
+                    (0.0, Some(0.0))
+                }
+            } else if candidate.pause_index > 0.0 {
+                (candidate.pause_index, None)
+            } else if candidate.nascent_matched {
+                (graph.pause_index_locus, None)
+            } else {
+                (0.0, None)
+            };
+
+            let ttz_ok = if has_per_node_ttz {
+                isoform_ttz_consistent(graph, candidate, tes_node_idx)
+            } else {
+                is_ttz_consistent(graph, candidate)
+            };
+
+            let pause_dist_feat = if let Some(node_pause) = node_pause_opt {
+                isoform_tss_pause_dist_feature(
+                    graph,
+                    candidate,
+                    calib,
+                    &matched_tracks,
+                    node_pause,
+                    p_idx,
+                )
+            } else {
+                tss_pause_dist_feature(graph, candidate)
+            };
+
+            candidate.nascent_matched = true;
+            candidate.nascent_rate = n_rate;
+            candidate.pause_index = p_idx;
+            if node_pause_opt.is_some() && pause_dist_feat <= 0.0 {
+                let is_locus_tss = is_at_locus_tss(graph, candidate);
+                if !is_locus_tss || node_pause_opt.unwrap_or(0.0) <= 0.10 {
+                    candidate.nascent_tss = None;
+                }
+            }
+
+            let has_any_iso_nascent =
+                n_rate > 0.0 || p_idx > 0.0 || ttz_ok || pause_dist_feat > 0.0;
+            g[13] = n_rate.max(0.0).ln_1p();
+            g[14] = p_idx.max(0.0).ln_1p();
+            g[15] = if ttz_ok { 1.0 } else { 0.0 };
+            g[16] = pause_dist_feat;
+            g[17] = if has_any_iso_nascent { 1.0 } else { 0.0 };
         } else {
-            0.0
-        };
-        g[16] = tss_pause_dist_feature(graph, candidate);
-        g[17] = 1.0;
+            let n_rate = if candidate.nascent_rate > 0.0 {
+                candidate.nascent_rate
+            } else if candidate.nascent_matched {
+                graph.nascent_rate_locus
+            } else {
+                0.0
+            };
+            let p_idx = if candidate.pause_index > 0.0 {
+                candidate.pause_index
+            } else if candidate.nascent_matched {
+                graph.pause_index_locus
+            } else {
+                0.0
+            };
+
+            g[13] = n_rate.max(0.0).ln_1p();
+            g[14] = p_idx.max(0.0).ln_1p();
+            g[15] = if is_ttz_consistent(graph, candidate) {
+                1.0
+            } else {
+                0.0
+            };
+            g[16] = tss_pause_dist_feature(graph, candidate);
+            g[17] = 1.0;
+        }
     } else {
         g[13] = 0.0;
         g[14] = 0.0;
@@ -407,6 +527,48 @@ pub fn populate_path_features(
     g[26] = 0.0;
     g[27] = 0.0;
     g[28] = 2.0_f32.ln();
+
+    // 29..=35: Track C identifiability, long-read support, and coupled kinetic features (v9)
+    g[29] = if candidate.identifiability.identifiability_score.is_finite() {
+        candidate
+            .identifiability
+            .identifiability_score
+            .clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    g[30] = if candidate.identifiability.safe_core_frac.is_finite() {
+        candidate.identifiability.safe_core_frac.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    g[31] = if candidate.identifiability.total_bubbles > 0 {
+        ((candidate.identifiability.phased_bubbles as f32)
+            / (candidate.identifiability.total_bubbles as f32))
+            .clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    g[32] = if candidate.long_read_support.is_finite() {
+        candidate.long_read_support.max(0.0).ln_1p()
+    } else {
+        0.0
+    };
+    g[33] = if calib.num_long_reads() > 0 { 1.0 } else { 0.0 };
+    if graph.has_nascent_locus && candidate.nascent_matched && g[17] > 0.0 {
+        if let Some(ref kin) = candidate.kinetics {
+            g[34] = if kin.cotx_splicing_eff.is_finite() {
+                kin.cotx_splicing_eff.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            g[35] = if kin.relative_half_life.is_finite() {
+                kin.relative_half_life.max(0.0).ln_1p()
+            } else {
+                0.0
+            };
+        }
+    }
 
     candidate.global_features = g;
 }
@@ -549,7 +711,7 @@ pub fn populate_locus_relative_features_group(
         };
         tpm_vals.push((g0 as f64).exp_m1());
         cov_vals.push((g4 as f64).exp_m1());
-        abs_dmdl_vals.push((g6 as f64).exp_m1() * k_i);
+        abs_dmdl_vals.push((g6 as f64).sinh() * k_i);
     }
 
     // Deterministic descending rank maximizing (tpm, cov, -abs_delta_mdl, -pos)
@@ -646,6 +808,141 @@ pub fn populate_locus_relative_features_group(
         gf[27] = (rank_of[i] as f32) / rank_denom;
         gf[28] = log_m;
     }
+}
+
+/// Compute the deterministic row-major `M * M` pairwise structural relation tensor
+/// (`pair_rel[i * M + j] = [overlap_jaccard, is_subchain_of_j, is_superchain_of_j, rel_log_cov_diff]`)
+/// for a pre-partitioned locus group `group_indices`.
+///
+/// Exact parity with `training/features.py::compute_locus_pair_relations`.
+pub fn compute_locus_pair_relations(
+    candidates: &[CandidateTranscript],
+    group_indices: &[usize],
+) -> Vec<[f32; 4]> {
+    let m = group_indices.len();
+    let all_keys: Vec<usize> = (0..m).collect();
+    compute_locus_pair_relations_subset(candidates, group_indices, &all_keys)
+}
+
+/// Compute the deterministic row-major `M * key_indices.len()` pairwise structural relation tensor
+/// (`pair_rel[i * K + kj]` for query `i in 0..M` and key local index `j = key_indices[kj]`)
+/// for bounded mega-locus attention (`M > LOCUS_MAX_KEYS`).
+pub fn compute_locus_pair_relations_subset(
+    candidates: &[CandidateTranscript],
+    group_indices: &[usize],
+    key_indices: &[usize],
+) -> Vec<[f32; 4]> {
+    let m = group_indices.len();
+    let k_len = key_indices.len();
+    if m == 0 || k_len == 0 {
+        return Vec::new();
+    }
+
+    let mut introns_list: Vec<Vec<(u32, u32)>> = Vec::with_capacity(m);
+    let mut intron_sets: Vec<HashSet<(u32, u32)>> = Vec::with_capacity(m);
+    let mut g4_vals: Vec<f32> = Vec::with_capacity(m);
+
+    for &ci in group_indices {
+        let c = &candidates[ci];
+        let intr: Vec<(u32, u32)> = if !c.introns.is_empty() || c.exons.len() < 2 {
+            c.introns.clone()
+        } else {
+            c.exons.windows(2).map(|w| (w[0].1, w[1].0)).collect()
+        };
+        let iset: HashSet<(u32, u32)> = intr.iter().copied().collect();
+        introns_list.push(intr);
+        intron_sets.push(iset);
+        let g4 = c.global_features[4];
+        g4_vals.push(if g4.is_finite() { g4 } else { 0.0 });
+    }
+
+    let mut out = Vec::with_capacity(m * k_len);
+    for i in 0..m {
+        let exons_i = &candidates[group_indices[i]].exons;
+        let introns_i = &introns_list[i];
+        let set_i = &intron_sets[i];
+        let g4_i = g4_vals[i];
+
+        for &j in key_indices {
+            if i == j {
+                out.push([1.0, 0.0, 0.0, 0.0]);
+                continue;
+            }
+            let exons_j = &candidates[group_indices[j]].exons;
+            let introns_j = &introns_list[j];
+            let set_j = &intron_sets[j];
+
+            // rel[0]: overlap_jaccard
+            let rel0 = if !introns_i.is_empty() && !introns_j.is_empty() {
+                let inter = set_i.intersection(set_j).count();
+                let union = set_i.union(set_j).count().max(1);
+                (inter as f32) / (union as f32)
+            } else if introns_i.is_empty()
+                && introns_j.is_empty()
+                && !exons_i.is_empty()
+                && !exons_j.is_empty()
+            {
+                let si = exons_i[0].0;
+                let ei = exons_i[exons_i.len() - 1].1;
+                let sj = exons_j[0].0;
+                let ej = exons_j[exons_j.len() - 1].1;
+                let ov_bp = ei.min(ej).saturating_sub(si.max(sj)) as u64;
+                if ov_bp == 0 {
+                    0.0
+                } else {
+                    let len_i = ei.saturating_sub(si) as u64;
+                    let len_j = ej.saturating_sub(sj) as u64;
+                    let union_bp = (len_i + len_j).saturating_sub(ov_bp).max(1);
+                    ((ov_bp as f32) / (union_bp as f32)).clamp(0.0, 1.0)
+                }
+            } else {
+                0.0
+            };
+
+            // rel[1]: is_subchain_of_j
+            let rel1 = if !introns_i.is_empty() && !introns_j.is_empty() {
+                if is_contiguous_intron_subchain(introns_i, introns_j) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else if introns_i.is_empty() && !introns_j.is_empty() && !exons_i.is_empty() {
+                let es0 = exons_i[0].0;
+                let ee0 = exons_i[exons_i.len() - 1].1;
+                if exons_j.iter().any(|&(js, je)| js < ee0 && es0 < je) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            // rel[2]: is_superchain_of_j
+            let rel2 = if !introns_j.is_empty() && !introns_i.is_empty() {
+                if is_contiguous_intron_subchain(introns_j, introns_i) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else if !introns_i.is_empty() && introns_j.is_empty() && !exons_j.is_empty() {
+                let js0 = exons_j[0].0;
+                let je0 = exons_j[exons_j.len() - 1].1;
+                if exons_i.iter().any(|&(is_, ie)| is_ < je0 && js0 < ie) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            // rel[3]: rel_log_cov_diff
+            let rel3 = ((g4_i - g4_vals[j]) / 5.0).clamp(-1.0, 1.0);
+            out.push([rel0, rel1, rel2, rel3]);
+        }
+    }
+    out
 }
 
 /// Exact FASTA splice-dinucleotide log-odds:
@@ -961,6 +1258,13 @@ fn has_ttz_cleavage_support(graph: &SpliceGraph, candidate: &CandidateTranscript
     if !(graph.has_nascent_locus || candidate.nascent_matched) {
         return false;
     }
+    if graph.nascent_ttz_drop_per_node.len() == graph.exons.len() && !graph.exons.is_empty() {
+        if let Some(tes_idx) = find_isoform_tes_node_idx(graph, candidate) {
+            if graph.nascent_ttz_drop_per_node[tes_idx] >= 0.55 {
+                return true;
+            }
+        }
+    }
     let Some(ttz) = candidate.ttz_end.or(graph.ttz_end_locus) else {
         return false;
     };
@@ -971,6 +1275,278 @@ fn has_ttz_cleavage_support(graph: &SpliceGraph, candidate: &CandidateTranscript
         }
         Strand::Unstranded => false,
     }
+}
+
+fn find_isoform_tss_node_idx(
+    graph: &SpliceGraph,
+    candidate: &CandidateTranscript,
+) -> Option<usize> {
+    if graph.exons.is_empty() {
+        return None;
+    }
+    match candidate.strand {
+        Strand::Minus => {
+            let tss = candidate.end;
+            graph.exons.iter().position(|n| n.end == tss).or_else(|| {
+                let probe = tss.saturating_sub(1);
+                graph
+                    .exons
+                    .iter()
+                    .position(|n| n.start <= probe && probe < n.end)
+            })
+        }
+        Strand::Plus | Strand::Unstranded => {
+            let tss = candidate.start;
+            graph.exons.iter().position(|n| n.start == tss).or_else(|| {
+                graph
+                    .exons
+                    .iter()
+                    .position(|n| n.start <= tss && tss < n.end)
+            })
+        }
+    }
+}
+
+fn find_isoform_tes_node_idx(
+    graph: &SpliceGraph,
+    candidate: &CandidateTranscript,
+) -> Option<usize> {
+    if graph.exons.is_empty() {
+        return None;
+    }
+    match candidate.strand {
+        Strand::Minus => {
+            let tes = candidate.start;
+            graph.exons.iter().position(|n| n.start == tes).or_else(|| {
+                graph
+                    .exons
+                    .iter()
+                    .position(|n| n.start <= tes && tes < n.end)
+            })
+        }
+        Strand::Plus | Strand::Unstranded => {
+            let tes = candidate.end;
+            graph.exons.iter().position(|n| n.end == tes).or_else(|| {
+                let probe = tes.saturating_sub(1);
+                graph
+                    .exons
+                    .iter()
+                    .position(|n| n.start <= probe && probe < n.end)
+            })
+        }
+    }
+}
+
+#[inline]
+fn is_at_locus_tss(graph: &SpliceGraph, candidate: &CandidateTranscript) -> bool {
+    match candidate.strand {
+        Strand::Minus => candidate.end.saturating_add(25) >= graph.end,
+        Strand::Plus | Strand::Unstranded => candidate.start <= graph.start.saturating_add(25),
+    }
+}
+
+#[inline]
+fn is_at_locus_tes(graph: &SpliceGraph, candidate: &CandidateTranscript) -> bool {
+    match candidate.strand {
+        Strand::Minus => candidate.start <= graph.start.saturating_add(25),
+        Strand::Plus | Strand::Unstranded => candidate.end.saturating_add(25) >= graph.end,
+    }
+}
+
+/// Computes isoform-specific depth-normalized nascent transcription rate from
+/// `graph.nascent_intron_rate_per_edge` over edges overlapping `[candidate.start, candidate.end)`
+/// across ONLY `matched_tracks`.
+fn isoform_edge_nascent_rate(
+    graph: &SpliceGraph,
+    candidate: &CandidateTranscript,
+    calib: &CohortCalibration,
+    matched_tracks: &[usize],
+) -> f32 {
+    if matched_tracks.is_empty() || graph.nascent_intron_rate_per_edge.len() != graph.edges.len() {
+        return 0.0;
+    }
+    let tx_s = candidate.start;
+    let tx_e = candidate.end;
+    if tx_e <= tx_s {
+        return 0.0;
+    }
+
+    let mut intron_wsum = 0.0_f64;
+    let mut intron_vsum = 0.0_f64;
+    let mut fallback_wsum = 0.0_f64;
+    let mut fallback_vsum = 0.0_f64;
+
+    for (eid, e) in graph.edges.iter().enumerate() {
+        let row = &graph.nascent_intron_rate_per_edge[eid];
+        if row.is_empty() {
+            continue;
+        }
+        let (seg_s, seg_e, is_intronic) = match e.kind {
+            EdgeKind::Splice | EdgeKind::RetainedIntron => {
+                if e.from < graph.exons.len() && e.to < graph.exons.len() {
+                    (graph.exons[e.from].end, graph.exons[e.to].start, true)
+                } else {
+                    continue;
+                }
+            }
+            EdgeKind::Contiguous => {
+                if e.from < graph.exons.len() && e.to < graph.exons.len() {
+                    (graph.exons[e.from].start, graph.exons[e.to].end, false)
+                } else {
+                    continue;
+                }
+            }
+            EdgeKind::SourceToExon => {
+                if e.to < graph.exons.len() {
+                    (graph.exons[e.to].start, graph.exons[e.to].end, false)
+                } else {
+                    continue;
+                }
+            }
+            EdgeKind::ExonToSink => {
+                if e.from < graph.exons.len() {
+                    (graph.exons[e.from].start, graph.exons[e.from].end, false)
+                } else {
+                    continue;
+                }
+            }
+        };
+        if seg_e <= seg_s {
+            continue;
+        }
+        let ov = seg_e.min(tx_e).saturating_sub(seg_s.max(tx_s));
+        if ov == 0 {
+            continue;
+        }
+        let ov_frac = (ov as f64) / ((seg_e - seg_s) as f64);
+        if ov_frac < 0.5 {
+            continue;
+        }
+        let mut tr_sum = 0.0_f64;
+        let mut tr_cnt = 0usize;
+        for &m in matched_tracks {
+            if let Some(&raw) = row.get(m) {
+                let norm_m = calib
+                    .nascent
+                    .get(m)
+                    .map(|c| c.active_uq_norm.max(1e-3))
+                    .unwrap_or(1.0) as f64;
+                tr_sum += (raw.max(0.0) as f64) / norm_m;
+                tr_cnt += 1;
+            }
+        }
+        if tr_cnt == 0 {
+            continue;
+        }
+        let rate_e = tr_sum / (tr_cnt as f64);
+        let w = (ov as f64).clamp(10.0, 2000.0);
+        if is_intronic {
+            intron_wsum += w;
+            intron_vsum += w * rate_e;
+        } else {
+            fallback_wsum += w;
+            fallback_vsum += w * rate_e;
+        }
+    }
+
+    if intron_wsum > 0.0 {
+        (intron_vsum / intron_wsum) as f32
+    } else if fallback_wsum > 0.0 {
+        (fallback_vsum / fallback_wsum) as f32
+    } else {
+        graph.nascent_rate_locus.max(0.0)
+    }
+}
+
+fn isoform_ttz_consistent(
+    graph: &SpliceGraph,
+    candidate: &CandidateTranscript,
+    tes_node_idx: Option<usize>,
+) -> bool {
+    let node_drop = tes_node_idx
+        .and_then(|idx| graph.nascent_ttz_drop_per_node.get(idx).copied())
+        .unwrap_or(0.0);
+    if is_at_locus_tes(graph, candidate) {
+        node_drop >= 0.35 || is_ttz_consistent(graph, candidate)
+    } else {
+        // Internal TES must show local downstream nascent TTZ cleavage drop or a close local TTZ
+        // (never blindly inheriting a distant locus-end TTZ 20 kb downstream!).
+        if node_drop >= 0.45 {
+            return true;
+        }
+        if let Some(ttz) = candidate.ttz_end {
+            match candidate.strand {
+                Strand::Plus => ttz >= candidate.end && ttz.saturating_sub(candidate.end) <= 2_000,
+                Strand::Minus => {
+                    ttz <= candidate.start && candidate.start.saturating_sub(ttz) <= 2_000
+                }
+                Strand::Unstranded => false,
+            }
+        } else {
+            false
+        }
+    }
+}
+
+fn isoform_tss_pause_dist_feature(
+    graph: &SpliceGraph,
+    candidate: &CandidateTranscript,
+    calib: &CohortCalibration,
+    matched_tracks: &[usize],
+    node_pause: f32,
+    isoform_pause_idx: f32,
+) -> f32 {
+    let mean_nf_norm = if matched_tracks.is_empty() {
+        0.01_f32
+    } else {
+        matched_tracks
+            .iter()
+            .map(|&m| {
+                calib
+                    .nascent
+                    .get(m)
+                    .map(|c| c.noise_floor / c.active_uq_norm.max(1e-3))
+                    .unwrap_or(0.01)
+            })
+            .sum::<f32>()
+            / (matched_tracks.len() as f32)
+    };
+    let pause_floor = (1.5 * mean_nf_norm).max(0.10);
+    if node_pause <= pause_floor {
+        return 0.0;
+    }
+
+    let at_locus_tss = is_at_locus_tss(graph, candidate);
+    // Internal exon without a distinct promoter pause peak (flat elongation body) has no pause dist.
+    if !at_locus_tss && isoform_pause_idx < 1.5 {
+        return 0.0;
+    }
+
+    let max_d = ISOFORM_TSS_PAUSE_WINDOW_BP as f32;
+    if let Some(ntss) = candidate.nascent_tss {
+        let tx_tss = match candidate.strand {
+            Strand::Minus => candidate.end,
+            Strand::Plus | Strand::Unstranded => candidate.start,
+        };
+        let downstream_dist = match candidate.strand {
+            Strand::Minus if ntss <= tx_tss => Some((tx_tss - ntss) as f32),
+            Strand::Plus | Strand::Unstranded if ntss >= tx_tss => Some((ntss - tx_tss) as f32),
+            _ => None,
+        };
+        if let Some(dist) = downstream_dist {
+            if dist <= max_d {
+                return dist.ln_1p();
+            }
+        }
+    }
+    if at_locus_tss
+        && graph.tss_pause_dist_locus.is_finite()
+        && graph.tss_pause_dist_locus > 0.0
+        && graph.tss_pause_dist_locus <= max_d
+    {
+        return graph.tss_pause_dist_locus.ln_1p();
+    }
+    0.0
 }
 
 fn select_active_samples(candidate: &CandidateTranscript, n_rna: usize) -> Vec<usize> {
@@ -1245,6 +1821,7 @@ mod tests {
             pause_index_locus: 3.0,
             ttz_end_locus: ttz_end,
             tss_pause_dist_locus: 25.0,
+            ..Default::default()
         };
         let cand = CandidateTranscript {
             chrom_id: 0,
@@ -1277,6 +1854,7 @@ mod tests {
             fpkm: 1.0,
             tpm_mean: 1.0,
             tpm_per_sample: vec![10.0; n],
+            ..Default::default()
         };
         let mut calib = CohortCalibration::default();
         for (i, &r) in pre_mrna_ratios.iter().enumerate() {
@@ -1520,5 +2098,369 @@ mod tests {
             "expected dynamic eps=0.005 tok[3]={expected_low}, got {}",
             c.token_features[0][3]
         );
+    }
+
+    #[test]
+    fn b3_isoform_specific_nascent_features_differentiate_full_vs_internal_and_unmatched() {
+        use crate::types::{NascentCalibration, SampleAffinityMatrix};
+
+        // 3-exon Plus locus:
+        // Exon 0 [1000, 1300): true promoter TSS with strong pause peak = 12.0, TTZ drop = 0.05
+        // Exon 1 [2000, 2300): internal elongating exon with flat pause = 2.0, TTZ drop = 0.05
+        // Exon 2 [3000, 3500): true locus TES with flat pause = 2.0, sharp TTZ drop = 0.92
+        let exons = vec![
+            ExonNode {
+                id: 0,
+                start: 1_000,
+                end: 1_300,
+                is_tss_candidate: true,
+                is_tes_candidate: false,
+                p_tss: 0.9,
+                p_tes: 0.05,
+                cov_per_sample: vec![40.0, 0.0],
+                cov_cv_per_sample: vec![0.1, 0.0],
+                adj_intron_cov_per_sample: vec![1.0, 0.0],
+            },
+            ExonNode {
+                id: 1,
+                start: 2_000,
+                end: 2_300,
+                is_tss_candidate: false,
+                is_tes_candidate: false,
+                p_tss: 0.1,
+                p_tes: 0.1,
+                cov_per_sample: vec![40.0, 30.0],
+                cov_cv_per_sample: vec![0.1, 0.1],
+                adj_intron_cov_per_sample: vec![1.0, 0.5],
+            },
+            ExonNode {
+                id: 2,
+                start: 3_000,
+                end: 3_500,
+                is_tss_candidate: false,
+                is_tes_candidate: true,
+                p_tss: 0.05,
+                p_tes: 0.9,
+                cov_per_sample: vec![40.0, 30.0],
+                cov_cv_per_sample: vec![0.1, 0.1],
+                adj_intron_cov_per_sample: vec![1.0, 0.5],
+            },
+        ];
+        let edges = vec![
+            GraphEdge {
+                id: 0,
+                from: 0,
+                to: 1,
+                kind: EdgeKind::Splice,
+                cov_per_sample: vec![40.0, 0.0],
+                eff_len: 1.0,
+                overhang_entropy: 0.9,
+                junc_canonical_logodds: 2.5,
+                junc_active_sample_frac: 0.5,
+                junc_support: 40.0,
+                junc_phasing_ratio: 0.5,
+            },
+            GraphEdge {
+                id: 1,
+                from: 1,
+                to: 2,
+                kind: EdgeKind::Splice,
+                cov_per_sample: vec![40.0, 30.0],
+                eff_len: 1.0,
+                overhang_entropy: 0.9,
+                junc_canonical_logodds: 2.5,
+                junc_active_sample_frac: 1.0,
+                junc_support: 70.0,
+                junc_phasing_ratio: 0.5,
+            },
+        ];
+
+        let graph = SpliceGraph {
+            chrom_id: 0,
+            start: 1_000,
+            end: 3_500,
+            strand: Strand::Plus,
+            source_node: 3,
+            sink_node: 4,
+            exons,
+            edges,
+            has_nascent_locus: true,
+            locus_bg_per_sample: vec![0.1, 0.1],
+            nascent_rate_locus: 2.0,
+            pause_index_locus: 6.0,
+            ttz_end_locus: Some(4_200),
+            tss_pause_dist_locus: 40.0,
+            nascent_intron_rate_per_edge: vec![vec![2.0], vec![2.0]],
+            nascent_tss_pause_per_node: vec![12.0, 2.0, 2.0],
+            nascent_ttz_drop_per_node: vec![0.05, 0.05, 0.92],
+            ..Default::default()
+        };
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "matched_rna".into(),
+            norm_factor: 10.0,
+            mu_bg: 0.1,
+            ..Default::default()
+        });
+        calib.rna.push(RnaCalibration {
+            sample_name: "unmatched_rna".into(),
+            norm_factor: 10.0,
+            mu_bg: 0.1,
+            ..Default::default()
+        });
+        calib.nascent.push(NascentCalibration {
+            sample_name: "pro0".into(),
+            noise_floor: 0.05,
+            active_uq_norm: 1.0,
+            ..Default::default()
+        });
+        let mut aff = SampleAffinityMatrix::new(2, 1);
+        aff.matched[0][0] = true;
+        aff.matched[1][0] = false; // sample 1 is UNMATCHED
+        calib.affinity = aff;
+
+        // Isoform 1: full-length [1000..3500) active in matched sample 0
+        let mut full = CandidateTranscript {
+            chrom_id: 0,
+            start: 1_000,
+            end: 3_500,
+            strand: Strand::Plus,
+            exons: vec![(1_000, 1_300), (2_000, 2_300), (3_000, 3_500)],
+            introns: vec![(1_300, 2_000), (2_300, 3_000)],
+            weights_per_sample: vec![40.0, 0.0],
+            present_prob_per_sample: vec![0.95, 0.0],
+            samples_active: 1,
+            delta_mdl_on_removal: -25.0,
+            p_tss: 0.9,
+            p_tes: 0.9,
+            nascent_matched: true,
+            nascent_rate: 2.0,
+            pause_index: 6.0,
+            ttz_end: Some(4_200),
+            nascent_tss: Some(1_040),
+            tpm_per_sample: vec![500_000.0, 0.0],
+            ..Default::default()
+        };
+
+        // Isoform 2: internal truncated [2000..2300) active in matched sample 0 (no TSS pause, no TTZ drop!)
+        let mut internal_trunc = CandidateTranscript {
+            chrom_id: 0,
+            start: 2_000,
+            end: 2_300,
+            strand: Strand::Plus,
+            exons: vec![(2_000, 2_300)],
+            introns: vec![],
+            weights_per_sample: vec![10.0, 0.0],
+            present_prob_per_sample: vec![0.8, 0.0],
+            samples_active: 1,
+            delta_mdl_on_removal: -5.0,
+            p_tss: 0.1,
+            p_tes: 0.1,
+            nascent_matched: true,
+            nascent_rate: 2.0,
+            pause_index: 6.0,         // stale locus constant from collapse.rs
+            ttz_end: Some(5_500),     // distant locus TTZ > 2000 bp away
+            nascent_tss: Some(2_040), // stale locus pause offset from collapse.rs
+            tpm_per_sample: vec![100_000.0, 0.0],
+            ..Default::default()
+        };
+
+        // Isoform 3: active ONLY in unmatched RNA sample 1
+        let mut unmatched_iso = CandidateTranscript {
+            chrom_id: 0,
+            start: 2_000,
+            end: 3_500,
+            strand: Strand::Plus,
+            exons: vec![(2_000, 2_300), (3_000, 3_500)],
+            introns: vec![(2_300, 3_000)],
+            weights_per_sample: vec![0.0, 30.0],
+            present_prob_per_sample: vec![0.0, 0.95],
+            samples_active: 1,
+            delta_mdl_on_removal: -20.0,
+            p_tss: 0.8,
+            p_tes: 0.9,
+            nascent_matched: true,
+            nascent_rate: 2.0,
+            pause_index: 6.0,
+            ttz_end: Some(4_200),
+            nascent_tss: Some(2_040),
+            tpm_per_sample: vec![0.0, 500_000.0],
+            ..Default::default()
+        };
+
+        populate_path_features(&graph, &mut full, &calib, None);
+        populate_path_features(&graph, &mut internal_trunc, &calib, None);
+        populate_path_features(&graph, &mut unmatched_iso, &calib, None);
+
+        // Full-length isoform gets true TSS pause_index = 12/2 = 6.0, TTZ consistent = 1.0, pause dist = ln(41)
+        assert!((full.global_features[14] - 6.0_f32.ln_1p()).abs() < 1e-4);
+        assert_eq!(full.global_features[15], 1.0);
+        assert!((full.global_features[16] - 40.0_f32.ln_1p()).abs() < 1e-4);
+        assert_eq!(full.global_features[17], 1.0);
+
+        // Internal truncated isoform must NOT copy locus pause (6.0), TTZ (1.0), or pause dist!
+        assert!(
+            internal_trunc.global_features[14] < full.global_features[14] - 0.5,
+            "internal truncated isoform must have much lower pause_index than true TSS"
+        );
+        assert_eq!(
+            internal_trunc.global_features[15], 0.0,
+            "internal truncated TES without local TTZ drop must get ttz_consistent=0.0"
+        );
+        assert_eq!(
+            internal_trunc.global_features[16], 0.0,
+            "internal exon without promoter pause peak must get tss_pause_dist=0.0"
+        );
+
+        // Unmatched sample isoform gets zero nascent features
+        assert!(!unmatched_iso.nascent_matched);
+        for (d, &val) in unmatched_iso
+            .global_features
+            .iter()
+            .enumerate()
+            .take(18)
+            .skip(13)
+        {
+            assert_eq!(
+                val, 0.0,
+                "unmatched sample isoform must have global_features[{d}] == 0.0"
+            );
+        }
+    }
+
+    #[test]
+    fn v9_signed_asinh_g6_track_c_features_g29_to_g35_and_pair_relations() {
+        use crate::types::{IdentifiabilityCert, IsoformKineticMetrics, LongReadCalibration};
+
+        // 1. Signed asinh g[6] preserves positive AND negative delta_mdl_on_removal and clamps [-15, 15]
+        let (g_base, mut c_pos, mut calib) = make_single_exon_graph_and_cand(
+            Strand::Plus,
+            500,
+            1000,
+            &[0.02],
+            &[20.0],
+            &[0.9],
+            true,
+            true,
+            Some(1200),
+        );
+        c_pos.delta_mdl_on_removal = -10.0;
+        c_pos.identifiability = IdentifiabilityCert {
+            identifiability_score: 0.72,
+            safe_core_frac: 0.85,
+            phased_bubbles: 3,
+            total_bubbles: 4,
+            solver_exact: true,
+        };
+        c_pos.long_read_support = 15.0;
+        c_pos.kinetics = Some(IsoformKineticMetrics {
+            synthesis_rate: 2.5,
+            relative_half_life: 4.5,
+            cotx_splicing_eff: 0.68,
+            pause_release_ratio: 0.4,
+            ..Default::default()
+        });
+        calib.long_reads.push(LongReadCalibration {
+            sample_name: "pacbio1".into(),
+            read_count: 1000,
+            ..Default::default()
+        });
+
+        populate_path_features(&g_base, &mut c_pos, &calib, None);
+        assert!((c_pos.global_features[6] - 10.0_f32.asinh()).abs() < 1e-5);
+        assert!((c_pos.global_features[29] - 0.72).abs() < 1e-6);
+        assert!((c_pos.global_features[30] - 0.85).abs() < 1e-6);
+        assert!((c_pos.global_features[31] - 0.75).abs() < 1e-6);
+        assert!((c_pos.global_features[32] - 15.0_f32.ln_1p()).abs() < 1e-6);
+        assert_eq!(c_pos.global_features[33], 1.0);
+        assert!((c_pos.global_features[34] - 0.68).abs() < 1e-6);
+        assert!((c_pos.global_features[35] - 4.5_f32.ln_1p()).abs() < 1e-6);
+
+        // Positive delta_mdl_on_removal (> 0 -> removing candidate improves MDL) yields negative g[6]!
+        let mut c_neg = c_pos.clone();
+        c_neg.delta_mdl_on_removal = 8.0;
+        populate_path_features(&g_base, &mut c_neg, &calib, None);
+        assert!((c_neg.global_features[6] - (-8.0_f32).asinh()).abs() < 1e-5);
+        assert!(c_neg.global_features[6] < -2.0);
+
+        // Huge delta_mdl clamps to [-15, 15]; non-finite maps to 0.0
+        let mut c_huge = c_pos.clone();
+        c_huge.delta_mdl_on_removal = -1.0e12;
+        populate_path_features(&g_base, &mut c_huge, &calib, None);
+        assert_eq!(c_huge.global_features[6], 15.0);
+        c_huge.delta_mdl_on_removal = 1.0e12;
+        populate_path_features(&g_base, &mut c_huge, &calib, None);
+        assert_eq!(c_huge.global_features[6], -15.0);
+        c_huge.delta_mdl_on_removal = f32::NAN;
+        populate_path_features(&g_base, &mut c_huge, &calib, None);
+        assert_eq!(c_huge.global_features[6], 0.0);
+
+        // When !has_nascent_locus, g[34] and g[35] must be 0.0 even if kinetics is Some
+        let mut g_no_nasc = g_base.clone();
+        g_no_nasc.has_nascent_locus = false;
+        let mut c_no_nasc = c_pos.clone();
+        populate_path_features(&g_no_nasc, &mut c_no_nasc, &calib, None);
+        assert_eq!(c_no_nasc.global_features[34], 0.0);
+        assert_eq!(c_no_nasc.global_features[35], 0.0);
+
+        // 2. Pairwise structural relations: ME superchain, ME subchain, overlapping SE, disjoint SE
+        let mk_cand = |exons: Vec<(u32, u32)>, g4: f32| -> CandidateTranscript {
+            let introns = exons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+            let mut c = CandidateTranscript {
+                start: exons[0].0,
+                end: exons.last().unwrap().1,
+                exons,
+                introns,
+                ..Default::default()
+            };
+            c.global_features[4] = g4;
+            c
+        };
+        let cands = vec![
+            mk_cand(vec![(100, 200), (400, 500), (800, 900)], 5.0), // 0: 3-exon (introns A, B)
+            mk_cand(vec![(400, 500), (800, 900)], 2.5),             // 1: 2-exon subchain (intron B)
+            mk_cand(vec![(420, 520)], 1.0), // 2: SE overlapping exon [400, 500)
+            mk_cand(vec![(470, 570)], 0.0), // 3: SE overlapping SE 2 (50/150 = 1/3)
+        ];
+        let grp = [0usize, 1, 2, 3];
+        let pr = compute_locus_pair_relations(&cands, &grp);
+        assert_eq!(pr.len(), 16);
+
+        // Diagonal: [1, 0, 0, 0]
+        for i in 0..4 {
+            assert_eq!(pr[i * 4 + i], [1.0, 0.0, 0.0, 0.0]);
+        }
+        // (0, 1): Jaccard=1/2=0.5, sub=0, sup=1, cov_diff=(5-2.5)/5=0.5
+        assert!((pr[1][0] - 0.5).abs() < 1e-6);
+        assert_eq!(pr[1][1], 0.0);
+        assert_eq!(pr[1][2], 1.0);
+        assert!((pr[1][3] - 0.5).abs() < 1e-6);
+        // (1, 0): symmetric Jaccard, antisymmetric sub/sup/cov_diff
+        assert!((pr[4][0] - 0.5).abs() < 1e-6);
+        assert_eq!(pr[4][1], 1.0);
+        assert_eq!(pr[4][2], 0.0);
+        assert!((pr[4][3] - (-0.5)).abs() < 1e-6);
+        // (2, 0): SE overlapping ME exon -> Jaccard=0, sub=1, sup=0
+        assert_eq!(pr[2 * 4][0], 0.0);
+        assert_eq!(pr[2 * 4][1], 1.0);
+        assert_eq!(pr[2 * 4][2], 0.0);
+        // (0, 2): ME overlapping SE -> Jaccard=0, sub=0, sup=1
+        assert_eq!(pr[2][0], 0.0);
+        assert_eq!(pr[2][1], 0.0);
+        assert_eq!(pr[2][2], 1.0);
+        // (2, 3): SE [420,520) vs SE [470,570) -> ov=50, union=150 -> Jaccard=1/3, sub=0, sup=0
+        assert!((pr[2 * 4 + 3][0] - (1.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(pr[2 * 4 + 3][1], 0.0);
+        assert_eq!(pr[2 * 4 + 3][2], 0.0);
+
+        // Subset helper matches exact slice of full matrix
+        let keys = [3usize, 0];
+        let pr_sub = compute_locus_pair_relations_subset(&cands, &grp, &keys);
+        assert_eq!(pr_sub.len(), 8);
+        for i in 0..4 {
+            assert_eq!(pr_sub[i * 2], pr[i * 4 + 3]);
+            assert_eq!(pr_sub[i * 2 + 1], pr[i * 4]);
+        }
     }
 }

@@ -2,20 +2,26 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::nn::{sigmoid, PathScorerNet};
-use crate::score::features::{partition_candidates_loci, populate_locus_relative_features_group};
+use crate::nn::{sigmoid, PathScorerNet, LOCUS_MAX_KEYS, PATH_GLOBAL_DIM_V9};
+use crate::score::features::{
+    compute_locus_pair_relations, compute_locus_pair_relations_subset, partition_candidates_loci,
+    populate_locus_relative_features_group,
+};
 use crate::types::{
     CandidateTranscript, CohortCalibration, NascentTu, ScoredTranscript, Strand, StrandMode,
     TuClass, PATH_TOKEN_DIM,
 };
 
 const DIVERGENT_MAX_DIST_BP: u32 = 1000;
+const DIVERGENT_PROMPT_UPSTREAM_BP: u32 = 2000;
 const DIVERGENT_TSS_OVERLAP_TOL_BP: u32 = 200;
+const LONG_GENE_BODY_MIN_BP: u32 = 3000;
 const HIGH_COV_SNR_THRESHOLD: f32 = 20.0;
 const HIGH_COV_MIN_ABS_COV: f32 = 20.0;
 const MAX_HIGH_COV_BG_LOGIT_PENALTY: f32 = 2.5;
 const MIN_STRATUM_SIZE: usize = 50;
-pub const SE_MIN_TAU: f32 = 0.31;
+pub const SE_MIN_TAU: f32 = 0.32;
+pub const V9_BAYES_EF1_ALPHA: f64 = 0.50;
 const TWO_EXON_STRATUM_MIN_TAU: f32 = 0.19;
 const TWO_EXON_SPLICED_MAX_TAU: f32 = 0.18;
 const V8_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
@@ -131,8 +137,9 @@ pub fn refresh_cohort_tpm_features(
     }
 }
 
-/// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities.
-pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
+/// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities
+/// with explicit prevalence-scaling parameter `alpha`.
+pub fn bayes_expected_f1_threshold_with_alpha(probs: &[f32], alpha: f64) -> f32 {
     let mut clean: Vec<f32> = probs
         .iter()
         .copied()
@@ -147,8 +154,12 @@ pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
     if sum_p < 1.0 {
         return 0.50;
     }
-    let alpha = 0.5_f64 + 0.5_f64 / (1.0_f64 + (sum_p / 128.0_f64).powi(2));
-    let adj_sum_p = sum_p / alpha;
+    let alpha_eff = if alpha.is_finite() {
+        alpha.clamp(0.1, 2.0)
+    } else {
+        1.0
+    };
+    let adj_sum_p = sum_p / alpha_eff;
     let mut cum_p = 0.0_f64;
     let mut best_expected_f1 = 0.0_f64;
     for (idx, &p) in clean.iter().enumerate() {
@@ -160,6 +171,22 @@ pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
         }
     }
     ((best_expected_f1 * 0.5) as f32).clamp(0.15, 0.50)
+}
+
+/// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities
+/// using legacy prevalence scaling (for v6/v7/v8 weights).
+pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
+    let sum_p: f64 = probs
+        .iter()
+        .copied()
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 1.0) as f64)
+        .sum();
+    if sum_p < 1.0 {
+        return 0.50;
+    }
+    let alpha = 0.5_f64 + 0.5_f64 / (1.0_f64 + (sum_p / 128.0_f64).powi(2));
+    bayes_expected_f1_threshold_with_alpha(probs, alpha)
 }
 
 /// Evaluate `PathScorerNet` jointly per connected locus, apply Empirical Bayes locus-noise
@@ -261,6 +288,10 @@ pub fn score_candidates(
         pre.push((c, raw_logit, adj_logit, p_present, is_expressed_guide));
     }
 
+    if net.global_dim() >= PATH_GLOBAL_DIM_V9 && net.has_se_head() && net.has_pair_bias() {
+        crate::score::residual_cal::apply_residual_calibration_pre(&mut pre);
+    }
+
     let mut non_guide_probs: Vec<f32> = Vec::new();
     let mut probs_1ex: Vec<f32> = Vec::new();
     let mut probs_2ex: Vec<f32> = Vec::new();
@@ -275,7 +306,14 @@ pub fn score_candidates(
             probs_2ex.push(*p);
         }
     }
-    let tau_global = bayes_expected_f1_threshold(&non_guide_probs);
+    let calc_tau = |ps: &[f32]| -> f32 {
+        if net.global_dim() >= PATH_GLOBAL_DIM_V9 {
+            bayes_expected_f1_threshold_with_alpha(ps, V9_BAYES_EF1_ALPHA)
+        } else {
+            bayes_expected_f1_threshold(ps)
+        }
+    };
+    let tau_global = calc_tau(&non_guide_probs);
     let stratum_sum = |ps: &[f32]| -> f64 {
         ps.iter()
             .copied()
@@ -290,12 +328,24 @@ pub fn score_candidates(
         && probs_1ex.len() >= MIN_STRATUM_SIZE
         && stratum_sum(&probs_1ex) >= 1.0
     {
-        bayes_expected_f1_threshold(&probs_1ex).clamp(SE_MIN_TAU, 0.75)
+        calc_tau(&probs_1ex).clamp(SE_MIN_TAU, 0.75)
     } else {
         tau_global
     };
-    let tau_multi = tau_global;
-    let two_ex_min_tau = if net.has_se_head() {
+    let use_residual_cal = net.global_dim() >= PATH_GLOBAL_DIM_V9
+        && net.has_se_head()
+        && net.has_pair_bias()
+        && pre
+            .iter()
+            .any(|(c, _, _, _, _)| !c.token_features.is_empty());
+    let tau_multi = if use_residual_cal {
+        (tau_global * 0.67).clamp(0.15, 0.30)
+    } else {
+        tau_global
+    };
+    let two_ex_min_tau = if use_residual_cal {
+        0.22
+    } else if net.has_se_head() {
         V8_TWO_EXON_STRATUM_MIN_TAU
     } else {
         TWO_EXON_STRATUM_MIN_TAU
@@ -306,7 +356,7 @@ pub fn score_candidates(
         TWO_EXON_SPLICED_MAX_TAU
     };
     let tau_2ex = if probs_2ex.len() >= MIN_STRATUM_SIZE && stratum_sum(&probs_2ex) >= 1.0 {
-        let base_2ex = bayes_expected_f1_threshold(&probs_2ex).max(two_ex_min_tau);
+        let base_2ex = calc_tau(&probs_2ex).max(two_ex_min_tau);
         if net.has_se_head() {
             base_2ex
         } else {
@@ -390,12 +440,12 @@ pub fn score_nascent_tus(
         .filter(|st| st.passed_cutoff)
         .collect();
 
+    let mut prompt_target_tu_idx: Vec<Option<usize>> = Vec::new();
+
     if !active_mature.is_empty() {
-        // Group active mature transcripts by chrom_id for fast lookup.
-        let mut by_chrom: HashMap<usize, Vec<&ScoredTranscript>> = HashMap::new();
-        for &m in &active_mature {
-            by_chrom.entry(m.candidate.chrom_id).or_default().push(m);
-        }
+        // B8c: Build O(M log M) coordinate-sorted spatial index for fast sweep-line / binary-search
+        // queries (replacing O(T * M) linear scans) and genomic-span mature gene-body deduplication.
+        let mature_index = MatureScorerSpatialIndex::new(&active_mature);
 
         let mut kept_tus = Vec::with_capacity(tus.len());
         for mut tu in tus {
@@ -404,58 +454,25 @@ pub fn score_nascent_tus(
                 continue;
             }
 
-            if let Some(cands) = by_chrom.get(&tu.chrom_id) {
-                let same_strand_mature_overlap = tu.strand != Strand::Unstranded
-                    && cands.iter().any(|m| {
-                        let mc = &m.candidate;
-                        if mc.strand != tu.strand {
-                            return false;
-                        }
-                        let exonic_ov: u32 = if mc.exons.is_empty() {
-                            tu.end.min(mc.end).saturating_sub(tu.start.max(mc.start))
-                        } else {
-                            mc.exons
-                                .iter()
-                                .map(|&(es, ee)| tu.end.min(ee).saturating_sub(tu.start.max(es)))
-                                .sum()
-                        };
-                        exonic_ov > 0 && (exonic_ov as f32 / tu_len as f32) >= 0.50
-                    });
-                if same_strand_mature_overlap {
+            if mature_index.has_chrom(tu.chrom_id) {
+                if tu.strand != Strand::Unstranded
+                    && mature_index.has_same_strand_gene_body_overlap(&tu)
+                {
                     continue;
                 }
 
-                let mut best_pair: Option<(u32, &str)> = None;
-                let mut overlaps_opposite = false;
-                let mut overlaps_any = false;
+                let best_pair = mature_index.find_best_divergent_prompt(&tu);
+                let overlaps_opposite = tu.strand != Strand::Unstranded
+                    && mature_index.overlaps_strand(
+                        tu.chrom_id,
+                        tu.strand.flip(),
+                        tu.start,
+                        tu.end,
+                    );
+                let overlaps_any =
+                    overlaps_opposite || mature_index.overlaps_any(tu.chrom_id, tu.start, tu.end);
 
-                for &m in cands {
-                    let mc = &m.candidate;
-                    if tu.start < mc.end && mc.start < tu.end {
-                        overlaps_any = true;
-                        if tu.strand != Strand::Unstranded
-                            && mc.strand != Strand::Unstranded
-                            && tu.strand != mc.strand
-                        {
-                            overlaps_opposite = true;
-                        }
-                    }
-
-                    if let Some(dist) = divergent_prompt_tss_distance(&tu, mc) {
-                        let gid = m.gene_id.as_str();
-                        let replace = match best_pair {
-                            None => true,
-                            Some((best_d, best_gid)) => {
-                                dist < best_d || (dist == best_d && gid < best_gid)
-                            }
-                        };
-                        if replace {
-                            best_pair = Some((dist, gid));
-                        }
-                    }
-                }
-
-                if let Some((_, gid)) = best_pair {
+                if let Some(gid) = best_pair {
                     tu.paired_gene_id = Some(gid.to_string());
                     if matches!(
                         tu.tu_class,
@@ -478,29 +495,73 @@ pub fn score_nascent_tus(
         }
         tus = kept_tus;
     } else {
-        // N = 0 mode: detect divergent head-to-head opposite-strand pairs within 1 kb -> bidirectional_erna.
+        // B8b: Standalone N = 0 mode.
+        // Detect divergent head-to-head opposite-strand pairs in O(T log T) while preserving
+        // TuClass::NascentTu for long productively elongating TUs (>= 3 kb), classifying short
+        // divergent partners of long genes as DivergentPrompt, short symmetric pairs as
+        // BidirectionalErna, and short unpaired regulatory TUs as UnidirectionalErna.
         let n = tus.len();
-        let mut is_bidir = vec![false; n];
-        for i in 0..n {
-            if tus[i].strand == Strand::Unstranded {
+        let is_long_productive: Vec<bool> = tus
+            .iter()
+            .map(|tu| {
+                let len = tu.end.saturating_sub(tu.start);
+                let paused_only = tu.ndr_meta.as_ref().is_some_and(|m| m.is_paused_only);
+                !paused_only
+                    && len >= LONG_GENE_BODY_MIN_BP
+                    && tu.nascent_rate > 0.0
+                    && !matches!(
+                        tu.tu_class,
+                        TuClass::BidirectionalErna | TuClass::DivergentPrompt
+                    )
+            })
+            .collect();
+
+        let mut minus_by_tss: Vec<(usize, u32, usize)> = tus
+            .iter()
+            .enumerate()
+            .filter(|(_, tu)| tu.strand == Strand::Minus)
+            .map(|(idx, tu)| (tu.chrom_id, tu.end, idx))
+            .collect();
+        minus_by_tss.sort_unstable();
+
+        let mut divergent_partners: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
+        for (i, tu_p) in tus.iter().enumerate() {
+            if tu_p.strand != Strand::Plus {
                 continue;
             }
-            for j in (i + 1)..n {
-                if tus[j].chrom_id != tus[i].chrom_id {
+            let plus_tss = tu_p.start;
+            let lo = plus_tss.saturating_sub(DIVERGENT_MAX_DIST_BP);
+            let hi = plus_tss.saturating_add(DIVERGENT_TSS_OVERLAP_TOL_BP);
+            let start_idx =
+                minus_by_tss.partition_point(|&(c, mt, _)| (c, mt) < (tu_p.chrom_id, lo));
+            for &(c, mt, j) in &minus_by_tss[start_idx..] {
+                if c != tu_p.chrom_id || mt > hi {
                     break;
                 }
-                if tus[j].start > tus[i].end.saturating_add(DIVERGENT_MAX_DIST_BP) {
-                    break;
-                }
-                if is_divergent_erna_pair(&tus[i], &tus[j]) {
-                    is_bidir[i] = true;
-                    is_bidir[j] = true;
+                if is_divergent_erna_pair(tu_p, &tus[j]) {
+                    let dist = plus_tss.abs_diff(mt);
+                    divergent_partners[i].push((j, dist));
+                    divergent_partners[j].push((i, dist));
                 }
             }
         }
+
+        prompt_target_tu_idx = vec![None; n];
         for (i, tu) in tus.iter_mut().enumerate() {
-            if is_bidir[i] {
-                if matches!(
+            if is_long_productive[i] {
+                tu.tu_class = TuClass::NascentTu;
+                continue;
+            }
+            if !divergent_partners[i].is_empty() {
+                let best_long = divergent_partners[i]
+                    .iter()
+                    .filter(|&&(p, _)| is_long_productive[p])
+                    .min_by_key(|&&(p, d)| (d, p))
+                    .map(|&(p, _)| p);
+                if let Some(long_idx) = best_long {
+                    tu.tu_class = TuClass::DivergentPrompt;
+                    prompt_target_tu_idx[i] = Some(long_idx);
+                } else if matches!(
                     tu.tu_class,
                     TuClass::NascentTu | TuClass::UnidirectionalErna | TuClass::IntergenicTu
                 ) {
@@ -512,7 +573,8 @@ pub fn score_nascent_tus(
         }
     }
 
-    tus.into_iter()
+    let mut scored: Vec<ScoredNascentTu> = tus
+        .into_iter()
         .enumerate()
         .map(|(idx, tu)| {
             let g_num = idx + 1;
@@ -522,7 +584,44 @@ pub fn score_nascent_tus(
                 transcript_id: format!("CONF.NG{g_num}.1"),
             }
         })
-        .collect()
+        .collect();
+
+    // Link N=0 DivergentPrompts to their paired long gene-body CONF.NG<k> ID.
+    if !prompt_target_tu_idx.is_empty() {
+        for (i, target_opt) in prompt_target_tu_idx.into_iter().enumerate() {
+            if let Some(target_idx) = target_opt {
+                let target_gid = scored[target_idx].gene_id.clone();
+                scored[i].tu.paired_gene_id = Some(target_gid);
+            }
+        }
+    }
+
+    // Upgrade temporary ARM_* NDR partner keys to final deterministic CONF.NG<k> IDs
+    // (or clear if the partner was filtered out as a same-strand mature gene body).
+    let arm_to_gene_id: HashMap<String, String> = scored
+        .iter()
+        .map(|snt| {
+            let key = format!(
+                "ARM_{}_{}_{}_{}",
+                snt.tu.chrom_id,
+                snt.tu.start,
+                snt.tu.end,
+                snt.tu.strand.to_gtf_char()
+            );
+            (key, snt.gene_id.clone())
+        })
+        .collect();
+    for snt in &mut scored {
+        if let Some(ref mut meta) = snt.tu.ndr_meta {
+            if let Some(ref raw_id) = meta.paired_arm_id {
+                if raw_id.starts_with("ARM_") {
+                    meta.paired_arm_id = arm_to_gene_id.get(raw_id).cloned();
+                }
+            }
+        }
+    }
+
+    scored
 }
 
 #[inline]
@@ -545,8 +644,25 @@ fn eval_locus_group(
             (c.token_features.as_slice(), c.global_features.as_slice())
         })
         .collect();
-    net.forward_locus_batch(&batch)
-        .expect("PathScorerNet locus batch inference failed")
+    if !net.has_pair_bias() {
+        return net
+            .forward_locus_batch(&batch)
+            .expect("PathScorerNet locus batch inference failed");
+    }
+    if grp.len() <= LOCUS_MAX_KEYS {
+        let pair_rel = compute_locus_pair_relations(candidates, grp);
+        net.forward_locus_batch_with_relations(&batch, Some(&pair_rel))
+            .expect("PathScorerNet v9 locus batch inference failed")
+    } else {
+        let g0: Vec<f32> = grp
+            .iter()
+            .map(|&ci| candidates[ci].global_features[0])
+            .collect();
+        let key_indices = PathScorerNet::select_locus_key_indices(&g0);
+        let pair_rel = compute_locus_pair_relations_subset(candidates, grp, &key_indices);
+        net.forward_locus_batch_with_key_relations(&batch, &key_indices, Some(&pair_rel))
+            .expect("PathScorerNet v9 mega-locus batch inference failed")
+    }
 }
 
 fn sort_scored_deterministic(scored: &mut [ScoredTranscript]) {
@@ -826,27 +942,252 @@ fn transcript_exonic_len(c: &CandidateTranscript) -> u32 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MatureSpanEntry<'a> {
+    start: u32,
+    end: u32,
+    prefix_max_end: u32,
+    st: &'a ScoredTranscript,
+}
+
+#[derive(Clone, Copy)]
+struct MatureTssEntry<'a> {
+    tss: u32,
+    st: &'a ScoredTranscript,
+}
+
+/// Deterministic `O((T + M) log M)` coordinate-sorted spatial index over active mature transcripts.
+struct MatureScorerSpatialIndex<'a> {
+    by_chrom_strand: HashMap<(usize, Strand), Vec<MatureSpanEntry<'a>>>,
+    by_chrom_any: HashMap<usize, Vec<MatureSpanEntry<'a>>>,
+    tss_by_chrom_strand: HashMap<(usize, Strand), Vec<MatureTssEntry<'a>>>,
+}
+
+impl<'a> MatureScorerSpatialIndex<'a> {
+    fn new(active_mature: &[&'a ScoredTranscript]) -> Self {
+        let mut by_chrom_strand: HashMap<(usize, Strand), Vec<MatureSpanEntry<'a>>> =
+            HashMap::new();
+        let mut by_chrom_any: HashMap<usize, Vec<MatureSpanEntry<'a>>> = HashMap::new();
+        let mut tss_by_chrom_strand: HashMap<(usize, Strand), Vec<MatureTssEntry<'a>>> =
+            HashMap::new();
+
+        for &st in active_mature {
+            let mc = &st.candidate;
+            let entry = MatureSpanEntry {
+                start: mc.start,
+                end: mc.end,
+                prefix_max_end: mc.end,
+                st,
+            };
+            by_chrom_strand
+                .entry((mc.chrom_id, mc.strand))
+                .or_default()
+                .push(entry);
+            by_chrom_any.entry(mc.chrom_id).or_default().push(entry);
+
+            if mc.strand == Strand::Plus || mc.strand == Strand::Minus {
+                let tss = match mc.strand {
+                    Strand::Minus => mc.end,
+                    Strand::Plus | Strand::Unstranded => mc.start,
+                };
+                tss_by_chrom_strand
+                    .entry((mc.chrom_id, mc.strand))
+                    .or_default()
+                    .push(MatureTssEntry { tss, st });
+            }
+        }
+
+        for list in by_chrom_strand.values_mut() {
+            list.sort_unstable_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then_with(|| a.end.cmp(&b.end))
+                    .then_with(|| a.st.transcript_id.cmp(&b.st.transcript_id))
+            });
+            let mut cur_max = 0_u32;
+            for e in list.iter_mut() {
+                cur_max = cur_max.max(e.end);
+                e.prefix_max_end = cur_max;
+            }
+        }
+        for list in by_chrom_any.values_mut() {
+            list.sort_unstable_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then_with(|| a.end.cmp(&b.end))
+                    .then_with(|| a.st.transcript_id.cmp(&b.st.transcript_id))
+            });
+            let mut cur_max = 0_u32;
+            for e in list.iter_mut() {
+                cur_max = cur_max.max(e.end);
+                e.prefix_max_end = cur_max;
+            }
+        }
+        for list in tss_by_chrom_strand.values_mut() {
+            list.sort_unstable_by(|a, b| {
+                a.tss
+                    .cmp(&b.tss)
+                    .then_with(|| a.st.gene_id.cmp(&b.st.gene_id))
+                    .then_with(|| a.st.transcript_id.cmp(&b.st.transcript_id))
+            });
+        }
+
+        Self {
+            by_chrom_strand,
+            by_chrom_any,
+            tss_by_chrom_strand,
+        }
+    }
+
+    #[inline]
+    fn has_chrom(&self, chrom_id: usize) -> bool {
+        self.by_chrom_any.contains_key(&chrom_id)
+    }
+
+    /// B8c genomic-span mature gene-body deduplication:
+    /// suppresses a same-strand nascent TU if it covers `>= 50%` of a mature gene's genomic span
+    /// OR overlaps at least one exon and covers `>= 50%` of the TU's own span within the mature
+    /// gene's genomic span (properly suppressing ~5%-exonic multi-exon gene bodies while keeping
+    /// compact intronic regulatory TUs strictly inside a single intron).
+    fn has_same_strand_gene_body_overlap(&self, tu: &NascentTu) -> bool {
+        let Some(list) = self.by_chrom_strand.get(&(tu.chrom_id, tu.strand)) else {
+            return false;
+        };
+        let tu_len = tu.end.saturating_sub(tu.start);
+        if tu_len == 0 || list.is_empty() {
+            return false;
+        }
+        let hi = list.partition_point(|e| e.start < tu.end);
+        let mut i = hi;
+        while i > 0 {
+            if list[i - 1].prefix_max_end <= tu.start {
+                break;
+            }
+            i -= 1;
+            let mc = &list[i].st.candidate;
+            if mc.end <= tu.start {
+                continue;
+            }
+            let span_ov = tu.end.min(mc.end).saturating_sub(tu.start.max(mc.start));
+            if span_ov == 0 {
+                continue;
+            }
+            let gene_span = mc.end.saturating_sub(mc.start).max(1);
+            let exonic_ov: u32 = if mc.exons.is_empty() {
+                span_ov
+            } else {
+                mc.exons
+                    .iter()
+                    .map(|&(es, ee)| tu.end.min(ee).saturating_sub(tu.start.max(es)))
+                    .sum()
+            };
+            if (span_ov as f32 / gene_span as f32) >= 0.50
+                || (exonic_ov > 0 && (span_ov as f32 / tu_len as f32) >= 0.50)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn overlaps_strand(&self, chrom_id: usize, strand: Strand, qs: u32, qe: u32) -> bool {
+        let Some(list) = self.by_chrom_strand.get(&(chrom_id, strand)) else {
+            return false;
+        };
+        has_span_overlap(list, qs, qe)
+    }
+
+    fn overlaps_any(&self, chrom_id: usize, qs: u32, qe: u32) -> bool {
+        let Some(list) = self.by_chrom_any.get(&chrom_id) else {
+            return false;
+        };
+        has_span_overlap(list, qs, qe)
+    }
+
+    fn find_best_divergent_prompt(&self, tu: &NascentTu) -> Option<&'a str> {
+        let opp_strand = match tu.strand {
+            Strand::Plus => Strand::Minus,
+            Strand::Minus => Strand::Plus,
+            Strand::Unstranded => return None,
+        };
+        let list = self.tss_by_chrom_strand.get(&(tu.chrom_id, opp_strand))?;
+        if list.is_empty() {
+            return None;
+        }
+        let (lo_tss, hi_tss) = match (opp_strand, tu.strand) {
+            // Mature Plus gene TSS at mc.start; divergent Minus TU TSS at tu.end upstream
+            (Strand::Plus, Strand::Minus) => (
+                tu.end.saturating_sub(DIVERGENT_TSS_OVERLAP_TOL_BP),
+                tu.end.saturating_add(DIVERGENT_PROMPT_UPSTREAM_BP),
+            ),
+            // Mature Minus gene TSS at mc.end; divergent Plus TU TSS at tu.start upstream
+            (Strand::Minus, Strand::Plus) => (
+                tu.start.saturating_sub(DIVERGENT_PROMPT_UPSTREAM_BP),
+                tu.start.saturating_add(DIVERGENT_TSS_OVERLAP_TOL_BP),
+            ),
+            _ => return None,
+        };
+
+        let start_idx = list.partition_point(|e| e.tss < lo_tss);
+        let mut best: Option<(u32, &'a str)> = None;
+        for e in &list[start_idx..] {
+            if e.tss > hi_tss {
+                break;
+            }
+            if let Some(dist) = divergent_prompt_tss_distance(tu, &e.st.candidate) {
+                let gid = e.st.gene_id.as_str();
+                let replace = match best {
+                    None => true,
+                    Some((best_d, best_gid)) => dist < best_d || (dist == best_d && gid < best_gid),
+                };
+                if replace {
+                    best = Some((dist, gid));
+                }
+            }
+        }
+        best.map(|(_, gid)| gid)
+    }
+}
+
+fn has_span_overlap(list: &[MatureSpanEntry<'_>], qs: u32, qe: u32) -> bool {
+    if qs >= qe || list.is_empty() {
+        return false;
+    }
+    let hi = list.partition_point(|e| e.start < qe);
+    let mut i = hi;
+    while i > 0 {
+        if list[i - 1].prefix_max_end <= qs {
+            break;
+        }
+        i -= 1;
+        if list[i].end > qs {
+            return true;
+        }
+    }
+    false
+}
+
 fn divergent_prompt_tss_distance(tu: &NascentTu, mature: &CandidateTranscript) -> Option<u32> {
     match (mature.strand, tu.strand) {
         (Strand::Plus, Strand::Minus) => {
-            // Mature TSS at `mature.start`; divergent `-` TU TSS at `tu.end` upstream (<= mature.start).
+            // Mature TSS at `mature.start`; divergent `-` TU TSS at `tu.end` upstream (<= mature.start + tol).
             if tu.start < mature.start
                 && tu.end <= mature.start.saturating_add(DIVERGENT_TSS_OVERLAP_TOL_BP)
             {
                 let dist = mature.start.abs_diff(tu.end);
-                if dist <= DIVERGENT_MAX_DIST_BP {
+                if dist <= DIVERGENT_PROMPT_UPSTREAM_BP {
                     return Some(dist);
                 }
             }
             None
         }
         (Strand::Minus, Strand::Plus) => {
-            // Mature TSS at `mature.end`; divergent `+` TU TSS at `tu.start` upstream (>= mature.end).
+            // Mature TSS at `mature.end`; divergent `+` TU TSS at `tu.start` upstream (>= mature.end - tol).
             if tu.end > mature.end
                 && tu.start.saturating_add(DIVERGENT_TSS_OVERLAP_TOL_BP) >= mature.end
             {
                 let dist = tu.start.abs_diff(mature.end);
-                if dist <= DIVERGENT_MAX_DIST_BP {
+                if dist <= DIVERGENT_PROMPT_UPSTREAM_BP {
                     return Some(dist);
                 }
             }
@@ -872,5 +1213,236 @@ fn is_divergent_erna_pair(a: &NascentTu, b: &NascentTu) -> bool {
                 && a.start.abs_diff(b.end) <= DIVERGENT_MAX_DIST_BP
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod nascent_scorer_tests {
+    use super::*;
+    use crate::types::NdrTuMeta;
+
+    fn mk_mature(
+        chrom_id: usize,
+        start: u32,
+        end: u32,
+        strand: Strand,
+        exons: Vec<(u32, u32)>,
+        gene_id: &str,
+    ) -> ScoredTranscript {
+        ScoredTranscript {
+            candidate: CandidateTranscript {
+                chrom_id,
+                start,
+                end,
+                strand,
+                exons,
+                weights_per_sample: vec![15.0],
+                present_prob_per_sample: vec![0.99],
+                samples_active: 1,
+                cov_mean: 15.0,
+                tpm_mean: 100.0,
+                ..Default::default()
+            },
+            raw_logit: 3.0,
+            adj_logit: 3.0,
+            conf: 0.95,
+            passed_cutoff: true,
+            gene_id: gene_id.to_string(),
+            transcript_id: format!("{gene_id}.1"),
+        }
+    }
+
+    fn mk_tu(chrom_id: usize, start: u32, end: u32, strand: Strand) -> NascentTu {
+        NascentTu {
+            chrom_id,
+            start,
+            end,
+            strand,
+            tu_class: TuClass::NascentTu,
+            nascent_rate: 2.5,
+            pause_index: 4.0,
+            ttz_end: Some(if strand == Strand::Minus { start } else { end }),
+            conf: 0.92,
+            paired_gene_id: None,
+            per_sample_rate: vec![2.5],
+            per_sample_prob: vec![0.95],
+            samples_active: 1,
+            ndr_meta: None,
+        }
+    }
+
+    #[test]
+    fn b8b_n0_preserves_long_nascent_tu_and_classifies_ernas_and_prompts() {
+        // 1. Long 12 kb productive gene body on Plus [10_000, 22_000) + short 600 bp divergent PROMPT [9_200, 9_800) Minus
+        let mut long_gene = mk_tu(0, 10_000, 22_000, Strand::Plus);
+        long_gene.ndr_meta = Some(NdrTuMeta {
+            ndr_center: Some(9_900),
+            ndr_width: 200,
+            is_paused_only: false,
+            ttz_start: Some(21_000),
+            paired_arm_id: Some("ARM_0_9200_9800_-".to_string()),
+            symmetry_score: 0.4,
+        });
+        let mut short_prompt = mk_tu(0, 9_200, 9_800, Strand::Minus);
+        short_prompt.ndr_meta = Some(NdrTuMeta {
+            ndr_center: Some(9_900),
+            ndr_width: 200,
+            is_paused_only: false,
+            ttz_start: None,
+            paired_arm_id: Some("ARM_0_10000_22000_+".to_string()),
+            symmetry_score: 0.4,
+        });
+
+        // 2. Unpaired 5.5 kb long gene body on Plus [40_000, 45_500) -> MUST stay NascentTu!
+        let unpaired_long = mk_tu(0, 40_000, 45_500, Strand::Plus);
+
+        // 3. Symmetric bidirectional eRNA pair (< 3 kb): [60_000, 60_800) Minus & [61_050, 61_850) Plus
+        let erna_m = mk_tu(0, 60_000, 60_800, Strand::Minus);
+        let erna_p = mk_tu(0, 61_050, 61_850, Strand::Plus);
+
+        // 4. Short unpaired enhancer (< 3 kb): [80_000, 81_200) Plus -> UnidirectionalErna
+        let uni_erna = mk_tu(0, 80_000, 81_200, Strand::Plus);
+
+        let scored = score_nascent_tus(
+            vec![
+                long_gene,
+                short_prompt,
+                unpaired_long,
+                erna_m,
+                erna_p,
+                uni_erna,
+            ],
+            &[],
+        );
+        assert_eq!(scored.len(), 6);
+
+        let s_prompt = scored.iter().find(|s| s.tu.start == 9_200).unwrap();
+        let s_long = scored.iter().find(|s| s.tu.start == 10_000).unwrap();
+        let s_unpaired_long = scored.iter().find(|s| s.tu.start == 40_000).unwrap();
+        let s_erna_m = scored.iter().find(|s| s.tu.start == 60_000).unwrap();
+        let s_erna_p = scored.iter().find(|s| s.tu.start == 61_050).unwrap();
+        let s_uni = scored.iter().find(|s| s.tu.start == 80_000).unwrap();
+
+        assert_eq!(s_long.tu.tu_class, TuClass::NascentTu);
+        assert_eq!(s_prompt.tu.tu_class, TuClass::DivergentPrompt);
+        assert_eq!(
+            s_prompt.tu.paired_gene_id.as_deref(),
+            Some(s_long.gene_id.as_str())
+        );
+        // Temporary ARM_ partner IDs upgraded cleanly to final CONF.NG<k> IDs
+        assert_eq!(
+            s_prompt
+                .tu
+                .ndr_meta
+                .as_ref()
+                .and_then(|m| m.paired_arm_id.as_deref()),
+            Some(s_long.gene_id.as_str())
+        );
+        assert_eq!(
+            s_long
+                .tu
+                .ndr_meta
+                .as_ref()
+                .and_then(|m| m.paired_arm_id.as_deref()),
+            Some(s_prompt.gene_id.as_str())
+        );
+        assert_eq!(s_unpaired_long.tu.tu_class, TuClass::NascentTu);
+        assert_eq!(s_erna_m.tu.tu_class, TuClass::BidirectionalErna);
+        assert_eq!(s_erna_p.tu.tu_class, TuClass::BidirectionalErna);
+        assert_eq!(s_uni.tu.tu_class, TuClass::UnidirectionalErna);
+    }
+
+    #[test]
+    fn b8c_joint_suppresses_5pct_exonic_multi_exon_gene_body_while_keeping_prompt() {
+        // 5%-exonic human-like multi-exon gene on Plus [10_000, 30_000):
+        // 4 exons of 250 bp each = 1,000 bp exonic / 20,000 bp span = 5.0% exonic!
+        let mature = mk_mature(
+            0,
+            10_000,
+            30_000,
+            Strand::Plus,
+            vec![
+                (10_000, 10_250),
+                (16_000, 16_250),
+                (23_000, 23_250),
+                (29_750, 30_000),
+            ],
+            "CONF.G1",
+        );
+
+        // 1. Full-length nascent gene-body TU + 1.5 kb TTZ: [10_000, 31_500) Plus -> exonic_ov/tu_len = 4.6% << 50%,
+        //    but genomic span overlap = 20_000 / 20_000 = 100% -> MUST be suppressed!
+        let gene_body_tu = mk_tu(0, 10_000, 31_500, Strand::Plus);
+
+        // 2. Partial nascent gene-body TU covering exon 1 + intron 1 + exon 2: [10_000, 18_000) Plus -> MUST be suppressed!
+        let partial_body_tu = mk_tu(0, 10_000, 18_000, Strand::Plus);
+
+        // 3. Upstream divergent PROMPT on Minus [8_300, 8_750) (1,250 bp upstream of TSS 10_000, inside [-2000, +200]) -> KEPT + linked!
+        let prompt_tu = mk_tu(0, 8_300, 8_750, Strand::Minus);
+
+        // 4. Distal bidirectional eRNA pair at [90_000, 91_800) -> KEPT!
+        let mut erna_m = mk_tu(0, 90_000, 90_700, Strand::Minus);
+        erna_m.tu_class = TuClass::BidirectionalErna;
+        let mut erna_p = mk_tu(0, 90_900, 91_600, Strand::Plus);
+        erna_p.tu_class = TuClass::BidirectionalErna;
+
+        let scored = score_nascent_tus(
+            vec![gene_body_tu, partial_body_tu, prompt_tu, erna_m, erna_p],
+            &[mature],
+        );
+
+        assert_eq!(
+            scored.len(),
+            3,
+            "both full and partial 5%-exonic gene-body TUs must be suppressed; got {scored:?}"
+        );
+        assert!(
+            !scored
+                .iter()
+                .any(|s| s.tu.strand == Strand::Plus && s.tu.start == 10_000),
+            "5%-exonic gene-body TU leaked into nascent output"
+        );
+        let kept_prompt = scored.iter().find(|s| s.tu.start == 8_300).unwrap();
+        assert_eq!(kept_prompt.tu.tu_class, TuClass::DivergentPrompt);
+        assert_eq!(kept_prompt.tu.paired_gene_id.as_deref(), Some("CONF.G1"));
+        assert_eq!(scored[1].tu.tu_class, TuClass::BidirectionalErna);
+        assert_eq!(scored[2].tu.tu_class, TuClass::BidirectionalErna);
+    }
+
+    #[test]
+    fn b8c_sweepline_handles_many_mature_genes_deterministically() {
+        let mut mature = Vec::new();
+        let mut tus = Vec::new();
+        for i in 0..500_u32 {
+            let base = 10_000 + i * 25_000;
+            let gid = format!("CONF.G{}", i + 1);
+            mature.push(mk_mature(
+                0,
+                base,
+                base + 12_000,
+                Strand::Plus,
+                vec![(base, base + 200), (base + 11_800, base + 12_000)],
+                &gid,
+            ));
+            // Same-strand full gene-body TU -> suppressed
+            tus.push(mk_tu(0, base, base + 13_000, Strand::Plus));
+            // Upstream divergent PROMPT -> kept & paired
+            tus.push(mk_tu(0, base - 700, base - 150, Strand::Minus));
+        }
+
+        let mut rev_tus = tus.clone();
+        rev_tus.reverse();
+
+        let out_fwd = score_nascent_tus(tus, &mature);
+        let out_rev = score_nascent_tus(rev_tus, &mature);
+        assert_eq!(out_fwd, out_rev);
+        assert_eq!(out_fwd.len(), 500);
+        for (i, snt) in out_fwd.iter().enumerate() {
+            assert_eq!(snt.tu.tu_class, TuClass::DivergentPrompt);
+            assert_eq!(
+                snt.tu.paired_gene_id.as_deref(),
+                Some(format!("CONF.G{}", i + 1).as_str())
+            );
+        }
     }
 }

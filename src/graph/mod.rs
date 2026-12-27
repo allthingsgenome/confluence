@@ -2,6 +2,7 @@
 
 pub mod builder;
 pub mod filters;
+pub mod hybrid;
 
 pub use builder::{
     build_splice_graph, build_splice_graph_from_projected, build_tile_group_splice_graphs,
@@ -11,6 +12,9 @@ pub use filters::{
     bins_10bp_mean, compute_overhang_entropy, filter_junctions, filter_junctions_with_context,
     filter_retained_introns, nb_loglik_core, rle_mean, rle_mean_and_cv,
     splice_dinucleotide_logodds, FilteredJunction, RetainedIntronCandidate,
+};
+pub use hybrid::{
+    build_long_read_splice_graphs, fuse_long_reads_into_graph, fuse_long_reads_into_graphs,
 };
 
 #[cfg(test)]
@@ -56,6 +60,7 @@ mod tests {
             is_secondary: false,
             xs_strand: None,
             mismatches,
+            ..Default::default()
         }
     }
 
@@ -1480,6 +1485,7 @@ mod tests {
             per_sample_rate: vec![2.0],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
         let g_nasc = build_splice_graph(
             &tg,

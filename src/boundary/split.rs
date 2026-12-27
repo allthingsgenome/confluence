@@ -221,11 +221,10 @@ fn partition_and_split_internal(
             push_coalesced_rle_spans(&all_cov, &mut unstr_cov_spans);
             unstr_rles.push((all_cov, norm_s));
         } else {
-            let (pc, _) = tg.rna_sense_antisense_cov(s, Strand::Plus, calib);
+            let (pc, mc) = tg.rna_sense_antisense_cov(s, Strand::Plus, calib);
             push_coalesced_rle_spans(&pc, &mut plus_cov_spans);
             plus_rles.push((pc, norm_s));
 
-            let (mc, _) = tg.rna_sense_antisense_cov(s, Strand::Minus, calib);
             push_coalesced_rle_spans(&mc, &mut minus_cov_spans);
             minus_rles.push((mc, norm_s));
         }
@@ -1787,6 +1786,7 @@ mod tests {
             is_secondary: false,
             xs_strand: None,
             mismatches: 0,
+            ..Default::default()
         }
     }
 

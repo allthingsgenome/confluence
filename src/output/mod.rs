@@ -1,9 +1,13 @@
 //! Deterministic GTF2 and quantification TSV writers (<out>.gtf, <out>.nascent.gtf, <out>.quant.tsv, --write-candidates).
 
+pub mod ep_links;
 pub mod gtf;
+pub mod kinetics;
 pub mod quant;
 
+pub use ep_links::{infer_ep_regulatory_links, write_ep_links_tsv, DEFAULT_EP_MAX_DIST_BP};
 pub use gtf::{write_candidates_gtf, write_mature_gtf, write_nascent_gtf};
+pub use kinetics::write_kinetics_tsv;
 pub use quant::{write_nascent_quant_tsv, write_quant_tsv};
 
 #[cfg(test)]
@@ -72,6 +76,7 @@ mod tests {
                 fpkm: 36.0,
                 tpm_mean: 1_000_000.0,
                 tpm_per_sample: vec![1_000_000.0, 1_000_000.0],
+                ..Default::default()
             },
             raw_logit: 2.0,
             adj_logit: 2.0,
@@ -113,6 +118,7 @@ mod tests {
                 fpkm: 1.0,
                 tpm_mean: 0.0,
                 tpm_per_sample: vec![0.0, 0.0],
+                ..Default::default()
             },
             raw_logit: -1.5,
             adj_logit: -1.5,
@@ -232,6 +238,7 @@ mod tests {
                 per_sample_rate: vec![2.5, 3.75],
                 per_sample_prob: vec![0.92, 0.99],
                 samples_active: 2,
+                ..Default::default()
             },
             gene_id: "CONF.NG1".to_string(),
             transcript_id: "CONF.NG1.1".to_string(),

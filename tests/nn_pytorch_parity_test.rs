@@ -1,6 +1,7 @@
 use confluence::nn::{
     load_embedded_boundary_net, load_embedded_path_scorer_net, CflwWeights, PathScorerNet,
-    EMBEDDED_PATH_SCORER_NET_BYTES,
+    EMBEDDED_PATH_SCORER_NET_BYTES, LOCUS_N_HEADS, PAIR_REL_DIM, PATH_GLOBAL_DIM_V7,
+    PATH_GLOBAL_DIM_V9, SCORER_D_MODEL, SCORER_MLP_DIM,
 };
 use confluence::types::{FINE_WINDOW_LEN, NUM_BOUNDARY_CHANNELS, PATH_GLOBAL_DIM, PATH_TOKEN_DIM};
 use half::f16;
@@ -65,7 +66,11 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
 
     let bnet = load_embedded_boundary_net().expect("load BoundaryNet");
     let pnet = load_embedded_path_scorer_net().expect("load PathScorerNet");
-    assert_eq!(pnet.global_dim(), PATH_GLOBAL_DIM);
+    let embedded_gdim = pnet.global_dim();
+    assert!(matches!(
+        embedded_gdim,
+        PATH_GLOBAL_DIM_V7 | PATH_GLOBAL_DIM_V9
+    ));
     assert!(pnet.has_locus_encoder());
 
     let mut i = 0usize;
@@ -74,7 +79,10 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
     let mut scorer_cases = 0usize;
     let mut locus_cases = 0usize;
     let mut v8_locus_cases = 0usize;
+    let mut v9_locus_cases = 0usize;
+    let mut pnet_v8_blob: Option<Vec<u8>> = None;
     let mut pnet_v8: Option<PathScorerNet> = None;
+    let mut pnet_v9: Option<PathScorerNet> = None;
 
     while i < lines.len() {
         let parts: Vec<&str> = lines[i].split_whitespace().collect();
@@ -119,7 +127,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                 let exp_tes = parse_floats(lines[i + 3], "OUT_TES_LOGITS ");
                 let exp_split = parse_floats(lines[i + 4], "OUT_SPLIT_LOGITS ");
 
-                let out = bnet.forward_fine(&inp);
+                let out = bnet.forward_fine(&inp, None);
                 assert_slice_close(&format!("{name}.tss_logits"), &out.tss_logits, &exp_tss);
                 assert_slice_close(&format!("{name}.tes_logits"), &out.tes_logits, &exp_tes);
                 assert_slice_close(
@@ -139,14 +147,13 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                 let exp_out = parse_floats(lines[i + 3], "OUT ");
 
                 assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
-                assert_eq!(glob_flat.len(), PATH_GLOBAL_DIM);
+                assert_eq!(glob_flat.len(), embedded_gdim);
                 assert_eq!(exp_out.len(), 2);
 
                 let tokens: Vec<[f32; PATH_TOKEN_DIM]> =
                     tok_flat.as_chunks::<PATH_TOKEN_DIM>().0.to_vec();
-                let global: [f32; PATH_GLOBAL_DIM] = glob_flat.try_into().unwrap();
 
-                let (raw_logit, scaled_logit) = pnet.forward(&tokens, &global);
+                let (raw_logit, scaled_logit) = pnet.forward(&tokens, &glob_flat);
                 assert_slice_close(
                     &format!("{name}.logits"),
                     &[raw_logit, scaled_logit],
@@ -160,7 +167,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                 let name = parts[1];
                 let m: usize = parts[2].parse().unwrap();
                 let mut cand_tokens: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(m);
-                let mut cand_globals: Vec<[f32; PATH_GLOBAL_DIM]> = Vec::with_capacity(m);
+                let mut cand_globals: Vec<Vec<f32>> = Vec::with_capacity(m);
                 let mut exp_outs: Vec<Vec<f32>> = Vec::with_capacity(m);
 
                 let mut cursor = i + 1;
@@ -172,14 +179,13 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                     let glob_flat = parse_floats(lines[cursor + 2], "GLOBAL ");
                     let exp_out = parse_floats(lines[cursor + 3], "OUT ");
                     assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
-                    assert_eq!(glob_flat.len(), PATH_GLOBAL_DIM);
+                    assert_eq!(glob_flat.len(), embedded_gdim);
                     assert_eq!(exp_out.len(), 2);
 
                     let tokens: Vec<[f32; PATH_TOKEN_DIM]> =
                         tok_flat.as_chunks::<PATH_TOKEN_DIM>().0.to_vec();
-                    let global: [f32; PATH_GLOBAL_DIM] = glob_flat.try_into().unwrap();
                     cand_tokens.push(tokens);
-                    cand_globals.push(global);
+                    cand_globals.push(glob_flat);
                     exp_outs.push(exp_out);
                     cursor += 4;
                 }
@@ -239,7 +245,10 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
 
                 let mut merged: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
                 for name in orig.tensor_names() {
-                    if name.starts_with("se_head.") || name == "se_temperature" {
+                    if name.starts_with("se_head.")
+                        || name == "se_temperature"
+                        || name == "locus_enc.0.pair_bias.weight"
+                    {
                         continue;
                     }
                     let t = &orig.tensors[name];
@@ -283,6 +292,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                 assert!(built.has_se_head());
                 assert!((built.temperature() - v8_temp).abs() < 1e-3);
                 assert!((built.se_temperature() - v8_se_temp).abs() < 1e-3);
+                pnet_v8_blob = Some(blob);
                 pnet_v8 = Some(built);
                 i += 7;
             }
@@ -293,7 +303,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                 let name = parts[1];
                 let m: usize = parts[2].parse().unwrap();
                 let mut cand_tokens: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(m);
-                let mut cand_globals: Vec<[f32; PATH_GLOBAL_DIM]> = Vec::with_capacity(m);
+                let mut cand_globals: Vec<Vec<f32>> = Vec::with_capacity(m);
                 let mut exp_outs: Vec<Vec<f32>> = Vec::with_capacity(m);
 
                 let mut cursor = i + 1;
@@ -305,14 +315,13 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                     let glob_flat = parse_floats(lines[cursor + 2], "GLOBAL ");
                     let exp_out = parse_floats(lines[cursor + 3], "OUT ");
                     assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
-                    assert_eq!(glob_flat.len(), PATH_GLOBAL_DIM);
+                    assert_eq!(glob_flat.len(), embedded_gdim);
                     assert_eq!(exp_out.len(), 2);
 
                     let tokens: Vec<[f32; PATH_TOKEN_DIM]> =
                         tok_flat.as_chunks::<PATH_TOKEN_DIM>().0.to_vec();
-                    let global: [f32; PATH_GLOBAL_DIM] = glob_flat.try_into().unwrap();
                     cand_tokens.push(tokens);
-                    cand_globals.push(global);
+                    cand_globals.push(glob_flat);
                     exp_outs.push(exp_out);
                     cursor += 4;
                 }
@@ -336,6 +345,137 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                 v8_locus_cases += 1;
                 i = cursor;
             }
+            "V9_PAIR_PATCH" => {
+                let gdim: usize = parts[1].parse().unwrap();
+                assert_eq!(gdim, PATH_GLOBAL_DIM_V9);
+                let base_blob = pnet_v8_blob
+                    .as_ref()
+                    .expect("V8_SE_PATCH must precede V9_PAIR_PATCH");
+                let orig = CflwWeights::from_bytes(base_blob).unwrap();
+
+                let mut v9_mlp_w: Option<Vec<f32>> = None;
+                let mut v9_pb_w: Option<Vec<f32>> = None;
+                for offset in 1..=2 {
+                    let t_parts: Vec<&str> = lines[i + offset].split_whitespace().collect();
+                    assert_eq!(t_parts[0], "V9_TENSOR");
+                    let tname = t_parts[1];
+                    let vals: Vec<f32> = t_parts[2..]
+                        .iter()
+                        .map(|tok| tok.parse::<f32>().expect("valid f32"))
+                        .collect();
+                    match tname {
+                        "mlp_in.weight" => v9_mlp_w = Some(vals),
+                        "locus_enc.0.pair_bias.weight" => v9_pb_w = Some(vals),
+                        other => panic!("unexpected V9_TENSOR '{other}'"),
+                    }
+                }
+                let mlp_w = v9_mlp_w.expect("mlp_in.weight");
+                let pb_w = v9_pb_w.expect("locus_enc.0.pair_bias.weight");
+
+                let mut merged: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+                for name in orig.tensor_names() {
+                    if name == "mlp_in.weight" {
+                        merged.push((
+                            "mlp_in.weight".to_owned(),
+                            vec![SCORER_MLP_DIM, SCORER_D_MODEL + PATH_GLOBAL_DIM_V9],
+                            mlp_w.clone(),
+                        ));
+                    } else if name != "locus_enc.0.pair_bias.weight" {
+                        let t = &orig.tensors[name];
+                        merged.push((name.clone(), t.shape.clone(), t.data.clone()));
+                    }
+                }
+                merged.push((
+                    "locus_enc.0.pair_bias.weight".to_owned(),
+                    vec![LOCUS_N_HEADS, PAIR_REL_DIM],
+                    pb_w,
+                ));
+
+                let mut blob = Vec::new();
+                blob.extend_from_slice(b"CFLW");
+                blob.extend_from_slice(&1_u16.to_le_bytes());
+                blob.extend_from_slice(&(merged.len() as u32).to_le_bytes());
+                for (name, shape, vals) in &merged {
+                    let nb = name.as_bytes();
+                    blob.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                    blob.extend_from_slice(nb);
+                    blob.push(shape.len() as u8);
+                    for &d in shape {
+                        blob.extend_from_slice(&(d as u32).to_le_bytes());
+                    }
+                    blob.push(1);
+                    for &v in vals {
+                        blob.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+                    }
+                }
+                let built = PathScorerNet::from_bytes(&blob).expect("build v9 PathScorerNet");
+                assert_eq!(built.global_dim(), PATH_GLOBAL_DIM_V9);
+                assert!(built.has_se_head());
+                assert!(built.has_pair_bias());
+                pnet_v9 = Some(built);
+                i += 3;
+            }
+            "PATH_LOCUS_V9" => {
+                let net_v9 = pnet_v9
+                    .as_ref()
+                    .expect("V9_PAIR_PATCH must precede PATH_LOCUS_V9");
+                let name = parts[1];
+                let m: usize = parts[2].parse().unwrap();
+                let pr_flat = parse_floats(lines[i + 1], "PAIR_REL ");
+                assert_eq!(pr_flat.len(), m * m * PAIR_REL_DIM);
+                let pair_rel: Vec<[f32; PAIR_REL_DIM]> =
+                    pr_flat.as_chunks::<PAIR_REL_DIM>().0.to_vec();
+
+                let mut cand_tokens: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(m);
+                let mut cand_globals: Vec<[f32; PATH_GLOBAL_DIM_V9]> = Vec::with_capacity(m);
+                let mut exp_outs: Vec<Vec<f32>> = Vec::with_capacity(m);
+
+                let mut cursor = i + 2;
+                for _ in 0..m {
+                    let c_parts: Vec<&str> = lines[cursor].split_whitespace().collect();
+                    assert_eq!(c_parts[0], "CAND");
+                    let seq_len: usize = c_parts[1].parse().unwrap();
+                    let tok_flat = parse_floats(lines[cursor + 1], "TOKENS ");
+                    let glob_flat = parse_floats(lines[cursor + 2], "GLOBAL ");
+                    let exp_out = parse_floats(lines[cursor + 3], "OUT ");
+                    assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
+                    assert_eq!(glob_flat.len(), PATH_GLOBAL_DIM_V9);
+                    assert_eq!(exp_out.len(), 2);
+
+                    let tokens: Vec<[f32; PATH_TOKEN_DIM]> =
+                        tok_flat.as_chunks::<PATH_TOKEN_DIM>().0.to_vec();
+                    let global: [f32; PATH_GLOBAL_DIM_V9] = glob_flat.try_into().unwrap();
+                    cand_tokens.push(tokens);
+                    cand_globals.push(global);
+                    exp_outs.push(exp_out);
+                    cursor += 4;
+                }
+
+                let refs: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> = cand_tokens
+                    .iter()
+                    .zip(cand_globals.iter())
+                    .map(|(t, g)| (t.as_slice(), g.as_slice()))
+                    .collect();
+                let got_locus = net_v9
+                    .forward_locus_batch_with_relations(&refs, Some(&pair_rel))
+                    .expect("v9 forward_locus_batch_with_relations");
+                assert_eq!(got_locus.len(), m);
+
+                // Strictly verify synthetic v9 PyTorch<->Rust parity < 1e-4!
+                for (ci, (&(raw, scaled), exp_out)) in
+                    got_locus.iter().zip(exp_outs.iter()).enumerate()
+                {
+                    assert!(
+                        (raw - exp_out[0]).abs() < 1e-4 && (scaled - exp_out[1]).abs() < 1e-4,
+                        "{name}[{ci}]: v9 parity > 1e-4: rust=({raw}, {scaled}) vs pytorch=({}, {})",
+                        exp_out[0],
+                        exp_out[1]
+                    );
+                }
+
+                v9_locus_cases += 1;
+                i = cursor;
+            }
             other => panic!("unexpected golden directive '{}'", other),
         }
     }
@@ -345,6 +485,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
     assert_eq!(scorer_cases, 4);
     assert_eq!(locus_cases, 1);
     assert_eq!(v8_locus_cases, 1);
+    assert_eq!(v9_locus_cases, 1);
 }
 
 #[test]

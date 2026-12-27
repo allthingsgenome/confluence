@@ -1,6 +1,8 @@
 use crate::nn::cflw::{CflwWeights, NnError};
-use crate::nn::layers::{dot_f32, silu_inplace, softmax_inplace, LayerNorm, Linear};
+use crate::nn::layers::{silu_inplace, softmax_inplace, LayerNorm, Linear};
 use crate::types::PATH_TOKEN_DIM;
+use std::cell::RefCell;
+use std::sync::OnceLock;
 
 pub const SCORER_D_MODEL: usize = 64;
 pub const SCORER_N_HEADS: usize = 4;
@@ -13,11 +15,49 @@ pub const LOCUS_D_FF: usize = 256;
 pub const LOCUS_MAX_KEYS: usize = 128;
 pub const PATH_GLOBAL_DIM_V6: usize = 22;
 pub const PATH_GLOBAL_DIM_V7: usize = 29;
+pub const PATH_GLOBAL_DIM_V9: usize = 36;
+pub const PAIR_REL_DIM: usize = 4;
 pub const SCORER_PE_BASE: f64 = 10000.0;
 pub const MIN_TEMPERATURE: f32 = 1e-3;
 
 const MAX_LAYER_D_MODEL: usize = 128;
 const MAX_LAYER_D_FF: usize = 256;
+const PE_LUT_LEN: usize = 128;
+
+#[derive(Default)]
+struct ScorerWorkspace {
+    h: Vec<f32>,
+    attn_logits: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_concat: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+thread_local! {
+    static SCORER_WS: RefCell<ScorerWorkspace> = RefCell::new(ScorerWorkspace::default());
+}
+
+fn pe_lut() -> &'static [[f32; SCORER_D_MODEL]; PE_LUT_LEN] {
+    static LUT: OnceLock<[[f32; SCORER_D_MODEL]; PE_LUT_LEN]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut arr = [[0.0_f32; SCORER_D_MODEL]; PE_LUT_LEN];
+        let d_f = SCORER_D_MODEL as f64;
+        let half_d = SCORER_D_MODEL / 2;
+        for (pos, row) in arr.iter_mut().enumerate() {
+            let pos_f = pos as f64;
+            for i in 0..half_d {
+                let exponent = ((2 * i) as f64) / d_f;
+                let div_term = SCORER_PE_BASE.powf(exponent);
+                let angle = pos_f / div_term;
+                row[2 * i] = angle.sin() as f32;
+                row[2 * i + 1] = angle.cos() as f32;
+            }
+        }
+        arr
+    })
+}
 
 #[derive(Clone, Debug)]
 struct TransformerEncoderLayer {
@@ -27,6 +67,7 @@ struct TransformerEncoderLayer {
     d_ff: usize,
     ln1: LayerNorm,
     qkv: Linear,
+    pair_bias: Option<Linear>,
     out_proj: Linear,
     ln2: LayerNorm,
     ff1: Linear,
@@ -52,6 +93,17 @@ impl TransformerEncoderLayer {
             )));
         }
         let d_head = d_model / n_heads;
+        let pb_weight_name = format!("{prefix}.pair_bias.weight");
+        let pair_bias = if w.tensors.contains_key(&pb_weight_name) {
+            Some(Linear::from_cflw_no_bias(
+                w,
+                &format!("{prefix}.pair_bias"),
+                PAIR_REL_DIM,
+                n_heads,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             d_model,
             n_heads,
@@ -59,6 +111,7 @@ impl TransformerEncoderLayer {
             d_ff,
             ln1: LayerNorm::from_cflw(w, &format!("{prefix}.ln1"), d_model)?,
             qkv: Linear::from_cflw(w, &format!("{prefix}.qkv"), d_model, 3 * d_model)?,
+            pair_bias,
             out_proj: Linear::from_cflw(w, &format!("{prefix}.out_proj"), d_model, d_model)?,
             ln2: LayerNorm::from_cflw(w, &format!("{prefix}.ln2"), d_model)?,
             ff1: Linear::from_cflw(w, &format!("{prefix}.ff1"), d_model, d_ff)?,
@@ -66,65 +119,115 @@ impl TransformerEncoderLayer {
         })
     }
 
-    fn forward_inplace(&self, x: &mut [f32], seq_len: usize) {
+    fn forward_inplace_with_ws(
+        &self,
+        x: &mut [f32],
+        seq_len: usize,
+        pair_rel: Option<&[[f32; PAIR_REL_DIM]]>,
+        ws: &mut ScorerWorkspace,
+    ) {
         if seq_len == 0 {
             return;
         }
         let d = self.d_model;
         let scale = 1.0_f32 / (self.d_head as f32).sqrt();
         assert_eq!(x.len(), seq_len * d);
+        if let Some(pr) = pair_rel {
+            assert_eq!(pr.len(), seq_len * seq_len);
+        }
 
         // 1. Pre-LN Multi-Head Self-Attention
-        let mut q = vec![0.0_f32; seq_len * d];
-        let mut k = vec![0.0_f32; seq_len * d];
-        let mut v = vec![0.0_f32; seq_len * d];
-        let mut normed_buf = [0.0_f32; MAX_LAYER_D_MODEL];
-        let mut qkv_buf = [0.0_f32; 3 * MAX_LAYER_D_MODEL];
-        let normed = &mut normed_buf[..d];
-        let qkv_out = &mut qkv_buf[..3 * d];
-
-        for t in 0..seq_len {
-            self.ln1.forward_into(&x[t * d..(t + 1) * d], normed);
+        if seq_len == 1 {
+            // Single token/candidate: attention weight is identically 1.0 * v.
+            let mut normed_buf = [0.0_f32; MAX_LAYER_D_MODEL];
+            let mut qkv_buf = [0.0_f32; 3 * MAX_LAYER_D_MODEL];
+            let normed = &mut normed_buf[..d];
+            let qkv_out = &mut qkv_buf[..3 * d];
+            self.ln1.forward_into(&x[..d], normed);
             self.qkv.forward_into(normed, qkv_out);
-            q[t * d..(t + 1) * d].copy_from_slice(&qkv_out[0..d]);
-            k[t * d..(t + 1) * d].copy_from_slice(&qkv_out[d..2 * d]);
-            v[t * d..(t + 1) * d].copy_from_slice(&qkv_out[2 * d..3 * d]);
+            let mut attn_one = [0.0_f32; MAX_LAYER_D_MODEL];
+            attn_one[..d].copy_from_slice(&qkv_out[2 * d..3 * d]);
+            self.finish_attn_and_ffn(x, &attn_one[..d], 1);
+            return;
         }
 
-        let mut attn_concat = vec![0.0_f32; seq_len * d];
-        let mut scores = vec![0.0_f32; seq_len];
+        if ws.attn_concat.len() < seq_len * d {
+            ws.attn_concat.resize(seq_len * d, 0.0);
+        }
+        if ws.scores.len() < seq_len {
+            ws.scores.resize(seq_len, 0.0);
+        }
+        let attn_concat = &mut ws.attn_concat[..seq_len * d];
+        let scores = &mut ws.scores[..seq_len];
 
-        for i in 0..seq_len {
-            let q_i = &q[i * d..(i + 1) * d];
-            let out_i = &mut attn_concat[i * d..(i + 1) * d];
-
-            for h in 0..self.n_heads {
-                let h_off = h * self.d_head;
-                let q_ih = &q_i[h_off..h_off + self.d_head];
-
-                for j in 0..seq_len {
-                    let k_jh = &k[j * d + h_off..j * d + h_off + self.d_head];
-                    scores[j] = dot_f32(q_ih, k_jh) * scale;
-                }
-                softmax_inplace(&mut scores);
-
-                let out_ih = &mut out_i[h_off..h_off + self.d_head];
-                for j in 0..seq_len {
-                    let w = scores[j];
-                    let v_jh = &v[j * d + h_off..j * d + h_off + self.d_head];
-                    for (dst, &vj) in out_ih.iter_mut().zip(v_jh.iter()) {
-                        *dst += w * vj;
-                    }
-                }
+        thread_local! {
+            static QKV_SEQ_WS: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        QKV_SEQ_WS.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let n_in = seq_len * d;
+            let n_qkv = seq_len * 3 * d;
+            if b.0.len() < n_in {
+                b.0.resize(n_in, 0.0);
             }
-        }
+            if b.1.len() < n_qkv {
+                b.1.resize(n_qkv, 0.0);
+            }
+            let (ref mut normed_seq, ref mut qkv_seq) = *b;
+            self.ln1
+                .forward_batch_into(&x[..n_in], seq_len, &mut normed_seq[..n_in]);
+            self.qkv
+                .forward_batch_into(&normed_seq[..n_in], seq_len, &mut qkv_seq[..n_qkv]);
 
-        self.finish_attn_and_ffn(x, &attn_concat, seq_len);
+            crate::nn::simd::mha_attend_head16_strided_into(
+                seq_len,
+                seq_len,
+                d,
+                self.n_heads,
+                scale,
+                &qkv_seq[..n_qkv],
+                3 * d,
+                &qkv_seq[d..n_qkv],
+                3 * d,
+                &qkv_seq[2 * d..n_qkv],
+                3 * d,
+                self.pair_bias.as_ref().map(|pb| pb.weight.as_slice()),
+                pair_rel,
+                attn_concat,
+                scores,
+            );
+        });
+
+        self.finish_attn_and_ffn(x, attn_concat, seq_len);
+    }
+
+    #[cfg(test)]
+    fn forward_inplace(&self, x: &mut [f32], seq_len: usize) {
+        self.forward_inplace_with_pair_rel(x, seq_len, None);
+    }
+
+    fn forward_inplace_with_pair_rel(
+        &self,
+        x: &mut [f32],
+        seq_len: usize,
+        pair_rel: Option<&[[f32; PAIR_REL_DIM]]>,
+    ) {
+        SCORER_WS.with(|cell| {
+            let mut ws = cell.borrow_mut();
+            self.forward_inplace_with_ws(x, seq_len, pair_rel, &mut ws);
+        });
     }
 
     /// Bounded `O(m * key_indices.len())` Pre-LN Transformer pass where all `m` queries
     /// attend over `key_indices` (used for pathological mega-loci with `m > LOCUS_MAX_KEYS`).
-    fn forward_with_key_subset_inplace(&self, x: &mut [f32], m: usize, key_indices: &[usize]) {
+    fn forward_with_key_subset_inplace(
+        &self,
+        x: &mut [f32],
+        m: usize,
+        key_indices: &[usize],
+        pair_rel: Option<&[[f32; PAIR_REL_DIM]]>,
+    ) {
         if m == 0 || key_indices.is_empty() {
             return;
         }
@@ -132,92 +235,124 @@ impl TransformerEncoderLayer {
         let k_len = key_indices.len();
         let scale = 1.0_f32 / (self.d_head as f32).sqrt();
         assert_eq!(x.len(), m * d);
-
-        let mut q = vec![0.0_f32; m * d];
-        let mut k = vec![0.0_f32; k_len * d];
-        let mut v = vec![0.0_f32; k_len * d];
-        let mut normed_buf = [0.0_f32; MAX_LAYER_D_MODEL];
-        let mut qkv_buf = [0.0_f32; 3 * MAX_LAYER_D_MODEL];
-        let normed = &mut normed_buf[..d];
-        let qkv_out = &mut qkv_buf[..3 * d];
-
-        // Compute Q for all m candidates
-        for t in 0..m {
-            self.ln1.forward_into(&x[t * d..(t + 1) * d], normed);
-            self.qkv.forward_into(normed, qkv_out);
-            q[t * d..(t + 1) * d].copy_from_slice(&qkv_out[0..d]);
+        if let Some(pr) = pair_rel {
+            assert_eq!(pr.len(), m * k_len);
         }
 
-        // Compute K, V for selected key_indices
-        for (kj, &idx) in key_indices.iter().enumerate() {
-            self.ln1.forward_into(&x[idx * d..(idx + 1) * d], normed);
-            self.qkv.forward_into(normed, qkv_out);
-            k[kj * d..(kj + 1) * d].copy_from_slice(&qkv_out[d..2 * d]);
-            v[kj * d..(kj + 1) * d].copy_from_slice(&qkv_out[2 * d..3 * d]);
-        }
-
-        let mut attn_concat = vec![0.0_f32; m * d];
-        let mut scores = vec![0.0_f32; k_len];
-
-        for i in 0..m {
-            let q_i = &q[i * d..(i + 1) * d];
-            let out_i = &mut attn_concat[i * d..(i + 1) * d];
-
-            for h in 0..self.n_heads {
-                let h_off = h * self.d_head;
-                let q_ih = &q_i[h_off..h_off + self.d_head];
-
-                for j in 0..k_len {
-                    let k_jh = &k[j * d + h_off..j * d + h_off + self.d_head];
-                    scores[j] = dot_f32(q_ih, k_jh) * scale;
-                }
-                softmax_inplace(&mut scores);
-
-                let out_ih = &mut out_i[h_off..h_off + self.d_head];
-                for j in 0..k_len {
-                    let w = scores[j];
-                    let v_jh = &v[j * d + h_off..j * d + h_off + self.d_head];
-                    for (dst, &vj) in out_ih.iter_mut().zip(v_jh.iter()) {
-                        *dst += w * vj;
-                    }
-                }
+        SCORER_WS.with(|cell| {
+            let mut ws = cell.borrow_mut();
+            if ws.q.len() < m * 3 * d {
+                ws.q.resize(m * 3 * d, 0.0);
             }
-        }
+            if ws.k.len() < k_len * 3 * d {
+                ws.k.resize(k_len * 3 * d, 0.0);
+            }
+            if ws.v.len() < m * d {
+                ws.v.resize(m * d, 0.0);
+            }
+            if ws.attn_concat.len() < m * d {
+                ws.attn_concat.resize(m * d, 0.0);
+            }
+            if ws.scores.len() < k_len {
+                ws.scores.resize(k_len, 0.0);
+            }
 
-        self.finish_attn_and_ffn(x, &attn_concat, m);
+            let ScorerWorkspace {
+                q: ref mut qkv_all,
+                k: ref mut kv_sub,
+                v: ref mut normed_all,
+                attn_concat: ref mut ac_buf,
+                scores: ref mut sc_buf,
+                ..
+            } = *ws;
+            let qkv_q = &mut qkv_all[..m * 3 * d];
+            let qkv_k = &mut kv_sub[..k_len * 3 * d];
+            let normed = &mut normed_all[..m * d];
+            let attn_concat = &mut ac_buf[..m * d];
+            let scores = &mut sc_buf[..k_len];
+
+            self.ln1.forward_batch_into(&x[..m * d], m, normed);
+            self.qkv.forward_batch_into(normed, m, qkv_q);
+            for (kj, &idx) in key_indices.iter().enumerate() {
+                qkv_k[kj * 3 * d..(kj + 1) * 3 * d]
+                    .copy_from_slice(&qkv_q[idx * 3 * d..(idx + 1) * 3 * d]);
+            }
+
+            crate::nn::simd::mha_attend_head16_strided_into(
+                m,
+                k_len,
+                d,
+                self.n_heads,
+                scale,
+                qkv_q,
+                3 * d,
+                &qkv_k[d..],
+                3 * d,
+                &qkv_k[2 * d..],
+                3 * d,
+                self.pair_bias.as_ref().map(|pb| pb.weight.as_slice()),
+                pair_rel,
+                attn_concat,
+                scores,
+            );
+
+            self.finish_attn_and_ffn(x, attn_concat, m);
+        });
     }
 
     fn finish_attn_and_ffn(&self, x: &mut [f32], attn_concat: &[f32], seq_len: usize) {
         let d = self.d_model;
-        let mut proj_buf = [0.0_f32; MAX_LAYER_D_MODEL];
-        let mut normed_buf = [0.0_f32; MAX_LAYER_D_MODEL];
-        let mut ff_hidden_buf = [0.0_f32; MAX_LAYER_D_FF];
-        let mut ff_out_buf = [0.0_f32; MAX_LAYER_D_MODEL];
+        if seq_len == 1 {
+            let mut proj_buf = [0.0_f32; MAX_LAYER_D_MODEL];
+            let mut normed_buf = [0.0_f32; MAX_LAYER_D_MODEL];
+            let mut ff_hidden_buf = [0.0_f32; MAX_LAYER_D_FF];
+            let mut ff_out_buf = [0.0_f32; MAX_LAYER_D_MODEL];
 
-        let proj = &mut proj_buf[..d];
-        let normed = &mut normed_buf[..d];
-        let ff_hidden = &mut ff_hidden_buf[..self.d_ff];
-        let ff_out = &mut ff_out_buf[..d];
+            let proj = &mut proj_buf[..d];
+            let normed = &mut normed_buf[..d];
+            let ff_hidden = &mut ff_hidden_buf[..self.d_ff];
+            let ff_out = &mut ff_out_buf[..d];
 
-        for t in 0..seq_len {
-            self.out_proj
-                .forward_into(&attn_concat[t * d..(t + 1) * d], proj);
-            let x_t = &mut x[t * d..(t + 1) * d];
-            for (dst, &p) in x_t.iter_mut().zip(proj.iter()) {
+            self.out_proj.forward_into(&attn_concat[..d], proj);
+            for (dst, &p) in x[..d].iter_mut().zip(proj.iter()) {
                 *dst += p;
             }
-        }
-
-        for t in 0..seq_len {
-            let x_t = &mut x[t * d..(t + 1) * d];
-            self.ln2.forward_into(x_t, normed);
+            self.ln2.forward_into(&x[..d], normed);
             self.ff1.forward_into(normed, ff_hidden);
             silu_inplace(ff_hidden);
             self.ff2.forward_into(ff_hidden, ff_out);
-            for (dst, &f) in x_t.iter_mut().zip(ff_out.iter()) {
+            for (dst, &f) in x[..d].iter_mut().zip(ff_out.iter()) {
                 *dst += f;
             }
+            return;
         }
+
+        thread_local! {
+            static FFN_SEQ_WS: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        FFN_SEQ_WS.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let n_d = seq_len * d;
+            let n_ff = seq_len * self.d_ff;
+            if b.0.len() < n_d {
+                b.0.resize(n_d, 0.0);
+            }
+            if b.1.len() < n_ff {
+                b.1.resize(n_ff, 0.0);
+            }
+            let (ref mut normed_seq, ref mut ff_seq) = *b;
+
+            self.out_proj
+                .forward_batch_add_into(&attn_concat[..n_d], seq_len, &mut x[..n_d]);
+
+            self.ln2
+                .forward_batch_into(&x[..n_d], seq_len, &mut normed_seq[..n_d]);
+            self.ff1
+                .forward_batch_silu_into(&normed_seq[..n_d], seq_len, &mut ff_seq[..n_ff]);
+            self.ff2
+                .forward_batch_add_into(&ff_seq[..n_ff], seq_len, &mut x[..n_d]);
+        });
     }
 }
 
@@ -257,6 +392,22 @@ impl ResMlpBlock {
             *dst += r;
         }
     }
+
+    fn apply_batch(&self, x: &mut [f32], m: usize, h_buf: &mut [f32], tmp_buf: &mut [f32]) {
+        if m == 1 {
+            let arr: &mut [f32; SCORER_MLP_DIM] = (&mut x[..SCORER_MLP_DIM]).try_into().unwrap();
+            self.apply(arr);
+            return;
+        }
+        let n = m * SCORER_MLP_DIM;
+        self.ln1
+            .forward_batch_silu_into(&x[..n], m, &mut h_buf[..n]);
+        self.fc1
+            .forward_batch_into(&h_buf[..n], m, &mut tmp_buf[..n]);
+        self.ln2.forward_batch_silu_inplace(&mut tmp_buf[..n], m);
+        self.fc2
+            .forward_batch_add_into(&tmp_buf[..n], m, &mut x[..n]);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -293,18 +444,19 @@ impl SeHead {
     }
 }
 
-/// Pure-Rust calibrated exon-chain & locus-level cross-candidate transcript scorer (`v6`, `v7`, `v8`).
+/// Pure-Rust calibrated exon-chain & locus-level cross-candidate transcript scorer (`v6`, `v7`, `v8`, `v9`).
 ///
 /// Architecture contract (must match `training/models.py` bit-for-bit):
 /// - Token stem: `tok_proj(12 -> 64)` -> `tok_ln(64)` -> `SiLU` + sinusoidal PE (`base=10000.0`,
 ///   interleaved `pe[2*i] = sin(pos / 10000^(2*i/64))`, `pe[2*i+1] = cos(...)`)
 /// - 2-layer Pre-LN Transformer encoder (`d_model=64, n_heads=4, d_head=16, d_ff=128`, `SiLU`)
 /// - Attention pooling (`pool.attn(64 -> 1)` -> `softmax` over tokens -> weighted sum)
-/// - Fusion: `concat[path_embed(64), global(22 or 29)]` (`86` for `v6`, `93` for `v7`/`v8`) -> `mlp_in` -> `mlp_in_ln(128)` -> `SiLU`
+/// - Fusion: `concat[path_embed(64), global(22, 29, or 36)]` (`86` for `v6`, `93` for `v7`/`v8`, `100` for `v9`) -> `mlp_in` -> `mlp_in_ln(128)` -> `SiLU`
 /// - 2x `ResMlpBlock`: `x + fc2(silu(ln2(fc1(silu(ln1(x))))))`
-/// - Optional `v7+` locus Set-Transformer `locus_enc.0` (`d_model=128, n_heads=4, d_ff=256`, no PE, unmasked)
+/// - Optional `v7+` locus Set-Transformer `locus_enc.0` (`d_model=128, n_heads=4, d_ff=256`, no PE, unmasked),
+///   with optional `v9` pairwise structural attention bias `locus_enc.0.pair_bias.weight [4, 4]`
 /// - Multi-exon head: `head(128 -> 1)` -> `(raw_logit, raw_logit / temperature.max(1e-3))`
-/// - Optional `v8` single-exon head (`K <= 1`): `se_head.{ln(128) -> fc1(128->64) -> SiLU -> out(64->1)}` -> `(raw_logit, raw_logit / se_temperature.max(1e-3))`
+/// - Optional `v8+` single-exon head (`K <= 1`): `se_head.{ln(128) -> fc1(128->64) -> SiLU -> out(64->1)}` -> `(raw_logit, raw_logit / se_temperature.max(1e-3))`
 #[derive(Clone, Debug)]
 pub struct PathScorerNet {
     tok_proj: Linear,
@@ -336,14 +488,16 @@ impl PathScorerNet {
             .tensors
             .get("mlp_in.weight")
             .ok_or_else(|| NnError::MissingTensor("mlp_in.weight".to_owned()))?;
-        let fusion_in = if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_V7] {
+        let fusion_in = if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_V9] {
+            d + PATH_GLOBAL_DIM_V9
+        } else if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_V7] {
             d + PATH_GLOBAL_DIM_V7
         } else if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_V6] {
             d + PATH_GLOBAL_DIM_V6
         } else {
             return Err(NnError::ShapeMismatch {
                 name: "mlp_in.weight".to_owned(),
-                expected: vec![mlp_d, d + PATH_GLOBAL_DIM_V7],
+                expected: vec![mlp_d, d + PATH_GLOBAL_DIM_V9],
                 actual: mlp_in_t.shape.clone(),
             });
         };
@@ -412,8 +566,39 @@ impl PathScorerNet {
     }
 
     #[inline]
+    pub fn has_pair_bias(&self) -> bool {
+        self.locus_enc
+            .as_ref()
+            .is_some_and(|layer| layer.pair_bias.is_some())
+    }
+
+    #[inline]
     pub fn has_se_head(&self) -> bool {
         self.se_head.is_some()
+    }
+
+    /// Deterministically select up to `LOCUS_MAX_KEYS` key indices ranked descending by
+    /// `global[0]` (`log1p_max_tpm`, tie-broken by ascending local index).
+    pub fn select_locus_key_indices(global_tpm0: &[f32]) -> Vec<usize> {
+        let m = global_tpm0.len();
+        let mut order: Vec<usize> = (0..m).collect();
+        if m > LOCUS_MAX_KEYS {
+            order.sort_by(|&a, &b| {
+                let va = if global_tpm0[a].is_finite() {
+                    global_tpm0[a]
+                } else {
+                    f32::NEG_INFINITY
+                };
+                let vb = if global_tpm0[b].is_finite() {
+                    global_tpm0[b]
+                } else {
+                    f32::NEG_INFINITY
+                };
+                vb.total_cmp(&va).then_with(|| a.cmp(&b))
+            });
+            order.truncate(LOCUS_MAX_KEYS);
+        }
+        order
     }
 
     #[inline]
@@ -451,42 +636,57 @@ impl PathScorerNet {
         let mut path_embed = [0.0_f32; SCORER_D_MODEL];
 
         if seq_len > 0 {
-            let mut h = vec![0.0_f32; seq_len * d];
-            let mut proj_buf = [0.0_f32; SCORER_D_MODEL];
-
-            for pos in 0..seq_len {
-                let tok = &flat_tokens[pos * PATH_TOKEN_DIM..(pos + 1) * PATH_TOKEN_DIM];
-                self.tok_proj.forward_into(tok, &mut proj_buf);
-                let out_slice = &mut h[pos * d..(pos + 1) * d];
-                self.tok_ln.forward_into(&proj_buf, out_slice);
-                silu_inplace(out_slice);
-                add_sinusoidal_pe(out_slice, pos);
-            }
-
-            self.enc[0].forward_inplace(&mut h, seq_len);
-            self.enc[1].forward_inplace(&mut h, seq_len);
-
-            // Attention pooling
-            let mut attn_logits = vec![0.0_f32; seq_len];
-            let mut scalar_buf = [0.0_f32; 1];
-            for pos in 0..seq_len {
-                self.pool_attn
-                    .forward_into(&h[pos * d..(pos + 1) * d], &mut scalar_buf);
-                attn_logits[pos] = scalar_buf[0];
-            }
-            softmax_inplace(&mut attn_logits);
-
-            for pos in 0..seq_len {
-                let w = attn_logits[pos];
-                let tok_h = &h[pos * d..(pos + 1) * d];
-                for (dst, &val) in path_embed.iter_mut().zip(tok_h.iter()) {
-                    *dst += w * val;
+            SCORER_WS.with(|cell| {
+                let mut ws = cell.borrow_mut();
+                let need_h = seq_len * d;
+                if ws.h.len() < need_h {
+                    ws.h.resize(need_h, 0.0);
                 }
-            }
+                if ws.attn_logits.len() < seq_len {
+                    ws.attn_logits.resize(seq_len, 0.0);
+                }
+                let mut proj_buf = [0.0_f32; SCORER_D_MODEL];
+
+                for pos in 0..seq_len {
+                    let tok = &flat_tokens[pos * PATH_TOKEN_DIM..(pos + 1) * PATH_TOKEN_DIM];
+                    self.tok_proj.forward_into(tok, &mut proj_buf);
+                    let out_slice = &mut ws.h[pos * d..(pos + 1) * d];
+                    self.tok_ln.forward_into(&proj_buf, out_slice);
+                    silu_inplace(out_slice);
+                    add_sinusoidal_pe(out_slice, pos);
+                }
+
+                // Temporarily take `h` out or split borrow? Use ptr/swap or split struct!
+                let mut h_buf = std::mem::take(&mut ws.h);
+                let h_slice = &mut h_buf[..need_h];
+                self.enc[0].forward_inplace_with_ws(h_slice, seq_len, None, &mut ws);
+                self.enc[1].forward_inplace_with_ws(h_slice, seq_len, None, &mut ws);
+
+                if seq_len == 1 {
+                    path_embed.copy_from_slice(&h_slice[..d]);
+                } else {
+                    let attn_logits = &mut ws.attn_logits[..seq_len];
+                    let mut scalar_buf = [0.0_f32; 1];
+                    for pos in 0..seq_len {
+                        self.pool_attn
+                            .forward_into(&h_slice[pos * d..(pos + 1) * d], &mut scalar_buf);
+                        attn_logits[pos] = scalar_buf[0];
+                    }
+                    softmax_inplace(attn_logits);
+
+                    crate::nn::simd::weighted_sum_rows_into(
+                        attn_logits,
+                        &h_slice[..seq_len * d],
+                        d,
+                        &mut path_embed,
+                    );
+                }
+                ws.h = h_buf;
+            });
         }
 
-        // Fusion + ResMLP (uses &[..self.global_dim] so v6 weights work cleanly with 29-dim inputs)
-        let mut fused_buf = [0.0_f32; SCORER_D_MODEL + PATH_GLOBAL_DIM_V7];
+        // Fusion + ResMLP (uses &[..self.global_dim] so legacy v6/v7/v8 weights work cleanly with 36-dim inputs)
+        let mut fused_buf = [0.0_f32; SCORER_D_MODEL + PATH_GLOBAL_DIM_V9];
         let fused = &mut fused_buf[..d + self.global_dim];
         fused[..d].copy_from_slice(&path_embed);
         fused[d..].copy_from_slice(&global[..self.global_dim]);
@@ -506,39 +706,92 @@ impl PathScorerNet {
         global_tpm0: &[f32],
         is_se: &[bool],
         m: usize,
-    ) -> Vec<(f32, f32)> {
+        key_indices: Option<&[usize]>,
+        pair_rel: Option<&[[f32; PAIR_REL_DIM]]>,
+    ) -> Result<Vec<(f32, f32)>, NnError> {
         if m == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         assert_eq!(is_se.len(), m);
         if let Some(ref locus_layer) = self.locus_enc {
-            if m <= LOCUS_MAX_KEYS {
-                locus_layer.forward_inplace(h_cand, m);
+            if let Some(keys) = key_indices {
+                if keys.iter().any(|&idx| idx >= m) {
+                    return Err(NnError::InvalidConfig(format!(
+                        "locus key_indices contains index >= m={m}"
+                    )));
+                }
+                if let Some(pr) = pair_rel {
+                    if pr.len() != m * keys.len() {
+                        return Err(NnError::InvalidConfig(format!(
+                            "pair_rel length {} != m * key_indices.len() ({} * {})",
+                            pr.len(),
+                            m,
+                            keys.len()
+                        )));
+                    }
+                }
+                locus_layer.forward_with_key_subset_inplace(h_cand, m, keys, pair_rel);
+            } else if m <= LOCUS_MAX_KEYS {
+                if let Some(pr) = pair_rel {
+                    if pr.len() != m * m {
+                        return Err(NnError::InvalidConfig(format!(
+                            "pair_rel length {} != m * m ({} * {})",
+                            pr.len(),
+                            m,
+                            m
+                        )));
+                    }
+                }
+                locus_layer.forward_inplace_with_pair_rel(h_cand, m, pair_rel);
             } else {
                 // Pathological mega-locus safeguard: rank descending by global[0] (log1p_max_tpm),
                 // select top LOCUS_MAX_KEYS keys/values, and let all M queries attend to them.
-                let mut order: Vec<usize> = (0..m).collect();
-                order.sort_by(|&a, &b| {
-                    let va = if global_tpm0[a].is_finite() {
-                        global_tpm0[a]
-                    } else {
-                        f32::NEG_INFINITY
-                    };
-                    let vb = if global_tpm0[b].is_finite() {
-                        global_tpm0[b]
-                    } else {
-                        f32::NEG_INFINITY
-                    };
-                    vb.total_cmp(&va).then_with(|| a.cmp(&b))
-                });
-                order.truncate(LOCUS_MAX_KEYS);
-                locus_layer.forward_with_key_subset_inplace(h_cand, m, &order);
+                let order = Self::select_locus_key_indices(global_tpm0);
+                let subset_pr: Option<Vec<[f32; PAIR_REL_DIM]>> = match pair_rel {
+                    Some(pr) => {
+                        if pr.len() == m * order.len() {
+                            Some(pr.to_vec())
+                        } else if pr.len() == m * m {
+                            let mut sub = Vec::with_capacity(m * order.len());
+                            for i in 0..m {
+                                for &j in &order {
+                                    sub.push(pr[i * m + j]);
+                                }
+                            }
+                            Some(sub)
+                        } else {
+                            return Err(NnError::InvalidConfig(format!(
+                                "pair_rel length {} invalid for mega-locus m={m}, k_len={}",
+                                pr.len(),
+                                order.len()
+                            )));
+                        }
+                    }
+                    None => None,
+                };
+                locus_layer.forward_with_key_subset_inplace(
+                    h_cand,
+                    m,
+                    &order,
+                    subset_pr.as_deref(),
+                );
             }
         }
 
         let temp = self.temperature();
         let se_temp = self.se_temperature();
         let mut results = Vec::with_capacity(m);
+        let has_any_se = self.se_head.is_some() && is_se.iter().any(|&v| v);
+        if !has_any_se {
+            let mut raw_logits = vec![0.0_f32; m];
+            self.head
+                .forward_batch_into(&h_cand[..m * SCORER_MLP_DIM], m, &mut raw_logits);
+            let inv_temp = 1.0_f32 / temp;
+            for raw_logit in raw_logits {
+                results.push((raw_logit, raw_logit * inv_temp));
+            }
+            return Ok(results);
+        }
         let mut out = [0.0_f32; 1];
         for i in 0..m {
             let emb = &h_cand[i * SCORER_MLP_DIM..(i + 1) * SCORER_MLP_DIM];
@@ -553,7 +806,264 @@ impl PathScorerNet {
             let raw_logit = out[0];
             results.push((raw_logit, raw_logit / temp));
         }
-        results
+        Ok(results)
+    }
+
+    fn encode_locus_candidates_batch<'a, I>(
+        &self,
+        m: usize,
+        items: I,
+        h_cand: &mut [f32],
+        global_tpm0: &mut Vec<f32>,
+        is_se: &mut Vec<bool>,
+    ) -> Result<(), NnError>
+    where
+        I: IntoIterator<Item = (&'a [f32], &'a [f32])>,
+    {
+        if m == 1 {
+            if let Some((flat_tokens, global)) = items.into_iter().next() {
+                let out_slice: &mut [f32; SCORER_MLP_DIM] = (&mut h_cand[..SCORER_MLP_DIM])
+                    .try_into()
+                    .expect("SCORER_MLP_DIM slice");
+                self.encode_candidate_flat(flat_tokens, global, out_slice)?;
+                global_tpm0.push(global[0]);
+                is_se.push(flat_tokens.len() / PATH_TOKEN_DIM <= 1);
+            }
+            return Ok(());
+        }
+
+        let d = SCORER_D_MODEL;
+        let fusion_in = d + self.global_dim;
+        let scale = 1.0_f32 / (SCORER_D_HEAD as f32).sqrt();
+
+        #[derive(Default)]
+        struct BatchEncWs {
+            spans: Vec<(usize, usize)>,
+            tok_flat: Vec<f32>,
+            h_tok: Vec<f32>,
+            normed: Vec<f32>,
+            qkv: Vec<f32>,
+            attn: Vec<f32>,
+            ff: Vec<f32>,
+            pool_logits: Vec<f32>,
+            scores: Vec<f32>,
+            fused: Vec<f32>,
+            res_h: Vec<f32>,
+            res_tmp: Vec<f32>,
+        }
+        thread_local! {
+            static BATCH_ENC_WS: RefCell<BatchEncWs> = RefCell::new(BatchEncWs::default());
+        }
+
+        BATCH_ENC_WS.with(|cell| -> Result<(), NnError> {
+            let mut ws = cell.borrow_mut();
+            ws.spans.clear();
+            ws.tok_flat.clear();
+            let total_fused = m * fusion_in;
+            if ws.fused.len() < total_fused {
+                ws.fused.resize(total_fused, 0.0);
+            }
+
+            for (i, (flat_tokens, global)) in items.into_iter().enumerate() {
+                if !flat_tokens.len().is_multiple_of(PATH_TOKEN_DIM) {
+                    return Err(NnError::InvalidConfig(format!(
+                        "flat_tokens length {} is not a multiple of PATH_TOKEN_DIM={PATH_TOKEN_DIM}",
+                        flat_tokens.len()
+                    )));
+                }
+                if global.len() < self.global_dim {
+                    return Err(NnError::InvalidConfig(format!(
+                        "global feature slice length {} < required model global_dim {}",
+                        global.len(),
+                        self.global_dim
+                    )));
+                }
+                let seq_len = flat_tokens.len() / PATH_TOKEN_DIM;
+                let off = ws.tok_flat.len() / PATH_TOKEN_DIM;
+                ws.spans.push((off, seq_len));
+                ws.tok_flat.extend_from_slice(flat_tokens);
+                ws.fused[i * fusion_in + d..(i + 1) * fusion_in]
+                    .copy_from_slice(&global[..self.global_dim]);
+                global_tpm0.push(global[0]);
+                is_se.push(seq_len <= 1);
+            }
+
+            let n_tok_total = ws.tok_flat.len() / PATH_TOKEN_DIM;
+            if n_tok_total > 0 {
+                let n_d = n_tok_total * d;
+                let n_qkv = n_tok_total * 3 * d;
+                let n_ff = n_tok_total * SCORER_D_FF;
+                let max_seq = ws.spans.iter().map(|&(_, s)| s).max().unwrap_or(0);
+                if ws.h_tok.len() < n_d {
+                    ws.h_tok.resize(n_d, 0.0);
+                }
+                if ws.normed.len() < n_d {
+                    ws.normed.resize(n_d, 0.0);
+                }
+                if ws.qkv.len() < n_qkv {
+                    ws.qkv.resize(n_qkv, 0.0);
+                }
+                if ws.attn.len() < n_d {
+                    ws.attn.resize(n_d, 0.0);
+                }
+                if ws.ff.len() < n_ff {
+                    ws.ff.resize(n_ff, 0.0);
+                }
+                if ws.pool_logits.len() < n_tok_total {
+                    ws.pool_logits.resize(n_tok_total, 0.0);
+                }
+                if ws.scores.len() < max_seq {
+                    ws.scores.resize(max_seq, 0.0);
+                }
+
+                let BatchEncWs {
+                    ref spans,
+                    ref tok_flat,
+                    ref mut h_tok,
+                    ref mut normed,
+                    ref mut qkv,
+                    ref mut attn,
+                    ref mut ff,
+                    ref mut pool_logits,
+                    ref mut scores,
+                    ref mut fused,
+                    ..
+                } = *ws;
+
+                self.tok_proj
+                    .forward_batch_into(tok_flat, n_tok_total, &mut h_tok[..n_d]);
+                self.tok_ln
+                    .forward_batch_silu_inplace(&mut h_tok[..n_d], n_tok_total);
+                for &(off, seq_len) in spans.iter() {
+                    for pos in 0..seq_len {
+                        let idx = (off + pos) * d;
+                        add_sinusoidal_pe(&mut h_tok[idx..idx + d], pos);
+                    }
+                }
+
+                for layer in &self.enc {
+                    layer
+                        .ln1
+                        .forward_batch_into(&h_tok[..n_d], n_tok_total, &mut normed[..n_d]);
+                    layer
+                        .qkv
+                        .forward_batch_into(&normed[..n_d], n_tok_total, &mut qkv[..n_qkv]);
+
+                    for &(off, seq_len) in spans.iter() {
+                        if seq_len == 0 {
+                            continue;
+                        }
+                        if seq_len == 1 {
+                            let q_off = off * 3 * d + 2 * d;
+                            attn[off * d..(off + 1) * d].copy_from_slice(&qkv[q_off..q_off + d]);
+                        } else {
+                            let q_base = off * 3 * d;
+                            crate::nn::simd::mha_attend_head16_strided_into(
+                                seq_len,
+                                seq_len,
+                                d,
+                                layer.n_heads,
+                                scale,
+                                &qkv[q_base..],
+                                3 * d,
+                                &qkv[q_base + d..],
+                                3 * d,
+                                &qkv[q_base + 2 * d..],
+                                3 * d,
+                                None,
+                                None,
+                                &mut attn[off * d..(off + seq_len) * d],
+                                &mut scores[..seq_len],
+                            );
+                        }
+                    }
+
+                    layer
+                        .out_proj
+                        .forward_batch_add_into(&attn[..n_d], n_tok_total, &mut h_tok[..n_d]);
+
+                    layer
+                        .ln2
+                        .forward_batch_into(&h_tok[..n_d], n_tok_total, &mut normed[..n_d]);
+                    layer
+                        .ff1
+                        .forward_batch_silu_into(&normed[..n_d], n_tok_total, &mut ff[..n_ff]);
+                    layer
+                        .ff2
+                        .forward_batch_add_into(&ff[..n_ff], n_tok_total, &mut h_tok[..n_d]);
+                }
+
+                self.pool_attn
+                    .forward_batch_into(&h_tok[..n_d], n_tok_total, &mut pool_logits[..n_tok_total]);
+                for (i, &(off, seq_len)) in spans.iter().enumerate() {
+                    let pe_out = &mut fused[i * fusion_in..i * fusion_in + d];
+                    if seq_len == 0 {
+                        pe_out.fill(0.0);
+                    } else if seq_len == 1 {
+                        pe_out.copy_from_slice(&h_tok[off * d..(off + 1) * d]);
+                    } else {
+                        let al = &mut pool_logits[off..off + seq_len];
+                        softmax_inplace(al);
+                        crate::nn::simd::weighted_sum_rows_into(
+                            al,
+                            &h_tok[off * d..(off + seq_len) * d],
+                            d,
+                            pe_out,
+                        );
+                    }
+                }
+            } else {
+                for i in 0..m {
+                    ws.fused[i * fusion_in..i * fusion_in + d].fill(0.0);
+                }
+            }
+
+            let n_mlp = m * SCORER_MLP_DIM;
+            if ws.res_h.len() < n_mlp {
+                ws.res_h.resize(n_mlp, 0.0);
+            }
+            if ws.res_tmp.len() < n_mlp {
+                ws.res_tmp.resize(n_mlp, 0.0);
+            }
+            let BatchEncWs {
+                ref fused,
+                ref mut res_h,
+                ref mut res_tmp,
+                ..
+            } = *ws;
+            self.mlp_in
+                .forward_batch_into(&fused[..total_fused], m, &mut h_cand[..n_mlp]);
+            self.mlp_in_ln
+                .forward_batch_silu_inplace(&mut h_cand[..n_mlp], m);
+            self.res[0].apply_batch(&mut h_cand[..n_mlp], m, res_h, res_tmp);
+            self.res[1].apply_batch(&mut h_cand[..n_mlp], m, res_h, res_tmp);
+            Ok(())
+        })
+    }
+
+    /// Jointly score all candidate transcripts of a single locus with optional pairwise
+    /// structural relations `pair_rel` (`[M * M]` row-major `[i * M + j]`), returning
+    /// `(raw_logit, scaled_logit)` per candidate in input order.
+    pub fn predict_locus_batch_with_relations(
+        &self,
+        locus_candidates: &[(&[f32], &[f32])],
+        pair_rel: Option<&[[f32; PAIR_REL_DIM]]>,
+    ) -> Result<Vec<(f32, f32)>, NnError> {
+        let m = locus_candidates.len();
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        let mut h_cand = vec![0.0_f32; m * SCORER_MLP_DIM];
+        let mut global_tpm0 = Vec::with_capacity(m);
+        let mut is_se = Vec::with_capacity(m);
+        self.encode_locus_candidates_batch(
+            m,
+            locus_candidates.iter().copied(),
+            &mut h_cand,
+            &mut global_tpm0,
+            &mut is_se,
+        )?;
+        self.finish_locus_batch(&mut h_cand, &global_tpm0, &is_se, m, None, pair_rel)
     }
 
     /// Jointly score all candidate transcripts of a single locus, returning
@@ -565,25 +1075,7 @@ impl PathScorerNet {
         &self,
         locus_candidates: &[(&[f32], &[f32])],
     ) -> Result<Vec<(f32, f32)>, NnError> {
-        let m = locus_candidates.len();
-        if m == 0 {
-            return Ok(Vec::new());
-        }
-        let mut h_cand = vec![0.0_f32; m * SCORER_MLP_DIM];
-        let mut global_tpm0 = Vec::with_capacity(m);
-        let mut is_se = Vec::with_capacity(m);
-
-        for (i, &(flat_tokens, global)) in locus_candidates.iter().enumerate() {
-            let out_slice: &mut [f32; SCORER_MLP_DIM] = (&mut h_cand
-                [i * SCORER_MLP_DIM..(i + 1) * SCORER_MLP_DIM])
-                .try_into()
-                .expect("SCORER_MLP_DIM slice");
-            self.encode_candidate_flat(flat_tokens, global, out_slice)?;
-            global_tpm0.push(global[0]);
-            is_se.push(flat_tokens.len() / PATH_TOKEN_DIM <= 1);
-        }
-
-        Ok(self.finish_locus_batch(&mut h_cand, &global_tpm0, &is_se, m))
+        self.predict_locus_batch_with_relations(locus_candidates, None)
     }
 
     /// Jointly score all candidate transcripts of a single locus, returning `scaled_logit`
@@ -599,11 +1091,13 @@ impl PathScorerNet {
         Ok(pairs.into_iter().map(|(_, scaled)| scaled).collect())
     }
 
-    /// Convenience zero-copy batch scorer accepting `&[[f32; PATH_TOKEN_DIM]]` slices directly,
+    /// Zero-copy batch scorer accepting `&[[f32; PATH_TOKEN_DIM]]` slices and optional
+    /// pairwise structural relations `pair_rel` (`[M * M]` row-major `[i * M + j]`),
     /// returning `(raw_logit, scaled_logit)` per candidate.
-    pub fn forward_locus_batch(
+    pub fn forward_locus_batch_with_relations(
         &self,
         locus_candidates: &[(&[[f32; PATH_TOKEN_DIM]], &[f32])],
+        pair_rel: Option<&[[f32; PAIR_REL_DIM]]>,
     ) -> Result<Vec<(f32, f32)>, NnError> {
         let m = locus_candidates.len();
         if m == 0 {
@@ -612,20 +1106,59 @@ impl PathScorerNet {
         let mut h_cand = vec![0.0_f32; m * SCORER_MLP_DIM];
         let mut global_tpm0 = Vec::with_capacity(m);
         let mut is_se = Vec::with_capacity(m);
+        self.encode_locus_candidates_batch(
+            m,
+            locus_candidates
+                .iter()
+                .map(|&(tokens, global)| (tokens.as_flattened(), global)),
+            &mut h_cand,
+            &mut global_tpm0,
+            &mut is_se,
+        )?;
+        self.finish_locus_batch(&mut h_cand, &global_tpm0, &is_se, m, None, pair_rel)
+    }
 
-        for (i, &(tokens, global)) in locus_candidates.iter().enumerate() {
-            // SAFETY/zero-copy: `[f32; PATH_TOKEN_DIM]` is contiguous `PATH_TOKEN_DIM` `f32`s.
-            let flat_tokens = tokens.as_flattened();
-            let out_slice: &mut [f32; SCORER_MLP_DIM] = (&mut h_cand
-                [i * SCORER_MLP_DIM..(i + 1) * SCORER_MLP_DIM])
-                .try_into()
-                .expect("SCORER_MLP_DIM slice");
-            self.encode_candidate_flat(flat_tokens, global, out_slice)?;
-            global_tpm0.push(global[0]);
-            is_se.push(tokens.len() <= 1);
+    /// Bounded mega-locus zero-copy batch scorer accepting an explicit `key_indices` subset
+    /// and matching `[M * key_indices.len()]` row-major `pair_rel` relations.
+    pub fn forward_locus_batch_with_key_relations(
+        &self,
+        locus_candidates: &[(&[[f32; PATH_TOKEN_DIM]], &[f32])],
+        key_indices: &[usize],
+        pair_rel: Option<&[[f32; PAIR_REL_DIM]]>,
+    ) -> Result<Vec<(f32, f32)>, NnError> {
+        let m = locus_candidates.len();
+        if m == 0 {
+            return Ok(Vec::new());
         }
+        let mut h_cand = vec![0.0_f32; m * SCORER_MLP_DIM];
+        let mut global_tpm0 = Vec::with_capacity(m);
+        let mut is_se = Vec::with_capacity(m);
+        self.encode_locus_candidates_batch(
+            m,
+            locus_candidates
+                .iter()
+                .map(|&(tokens, global)| (tokens.as_flattened(), global)),
+            &mut h_cand,
+            &mut global_tpm0,
+            &mut is_se,
+        )?;
+        self.finish_locus_batch(
+            &mut h_cand,
+            &global_tpm0,
+            &is_se,
+            m,
+            Some(key_indices),
+            pair_rel,
+        )
+    }
 
-        Ok(self.finish_locus_batch(&mut h_cand, &global_tpm0, &is_se, m))
+    /// Convenience zero-copy batch scorer accepting `&[[f32; PATH_TOKEN_DIM]]` slices directly,
+    /// returning `(raw_logit, scaled_logit)` per candidate.
+    pub fn forward_locus_batch(
+        &self,
+        locus_candidates: &[(&[[f32; PATH_TOKEN_DIM]], &[f32])],
+    ) -> Result<Vec<(f32, f32)>, NnError> {
+        self.forward_locus_batch_with_relations(locus_candidates, None)
     }
 
     /// Score a single candidate (`M=1`) from flat tokens `[K * 12]` and global features,
@@ -649,6 +1182,10 @@ impl PathScorerNet {
 #[inline]
 fn add_sinusoidal_pe(dst: &mut [f32], pos: usize) {
     let d = dst.len();
+    if d == SCORER_D_MODEL && pos < PE_LUT_LEN {
+        crate::nn::simd::add_inplace(dst, &pe_lut()[pos]);
+        return;
+    }
     let half_d = d / 2;
     let pos_f = pos as f64;
     let d_f = d as f64;
@@ -859,7 +1396,7 @@ mod tests {
             .collect();
         let mut x_sub = x_full.clone();
         layer.forward_inplace(&mut x_full, 4);
-        layer.forward_with_key_subset_inplace(&mut x_sub, 4, &[0, 1, 2, 3]);
+        layer.forward_with_key_subset_inplace(&mut x_sub, 4, &[0, 1, 2, 3], None);
         for (a, b) in x_full.iter().zip(x_sub.iter()) {
             assert!((a - b).abs() < 1e-6);
         }
@@ -882,13 +1419,17 @@ mod tests {
         assert_eq!(mega_out.len(), 140);
         assert!(mega_out.iter().all(|v| v.is_finite()));
 
-        // 6. Legacy v6 embedded weights accept 29-dim global slices seamlessly
-        let v6 = crate::nn::load_embedded_path_scorer_net().unwrap();
-        let v6_out = v6
-            .predict_locus_batch(&[(&tok_a, &g_a), (&tok_b, &g_b)])
+        // 6. Embedded PathScorerNet v9 weights accept 36-dim global slices seamlessly
+        let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
+        let mut g_a_emb = [0.0_f32; PATH_GLOBAL_DIM_V9];
+        g_a_emb[..PATH_GLOBAL_DIM_V7].copy_from_slice(&g_a);
+        let mut g_b_emb = [0.0_f32; PATH_GLOBAL_DIM_V9];
+        g_b_emb[..PATH_GLOBAL_DIM_V7].copy_from_slice(&g_b);
+        let emb_out = embedded
+            .predict_locus_batch(&[(&tok_a, &g_a_emb), (&tok_b, &g_b_emb)])
             .unwrap();
-        assert_eq!(v6_out.len(), 2);
-        assert!(v6_out.iter().all(|v| v.is_finite()));
+        assert_eq!(emb_out.len(), 2);
+        assert!(emb_out.iter().all(|v| v.is_finite()));
     }
 
     fn build_synthetic_v8_cflw_bytes(temp: f32, se_temp: f32, se_seed: usize) -> Vec<u8> {
@@ -1062,14 +1603,201 @@ mod tests {
             assert!((scaled - raw / net_v7.temperature()).abs() < 1e-5);
         }
 
-        // Embedded PathScorerNet v8 now carries se_head + distinct se_temperature
+        // Embedded PathScorerNet v9 carries se_head + distinct se_temperature + 36-dim globals
         let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
         assert!(embedded.has_se_head());
         assert!((embedded.se_temperature() - embedded.temperature()).abs() > 1e-3);
-        let out_v8 = embedded
-            .predict_locus_batch_with_raw(&[(&tok_se, &g), (&tok_me, &g)])
+        let g_emb = [0.2_f32; PATH_GLOBAL_DIM_V9];
+        let out_emb = embedded
+            .predict_locus_batch_with_raw(&[(&tok_se, &g_emb), (&tok_me, &g_emb)])
             .unwrap();
-        assert!((out_v8[0].1 - out_v8[0].0 / embedded.se_temperature()).abs() < 1e-5);
-        assert!((out_v8[1].1 - out_v8[1].0 / embedded.temperature()).abs() < 1e-5);
+        assert!((out_emb[0].1 - out_emb[0].0 / embedded.se_temperature()).abs() < 1e-5);
+        assert!((out_emb[1].1 - out_emb[1].0 / embedded.temperature()).abs() < 1e-5);
+    }
+
+    fn build_synthetic_v9_cflw_bytes(temp: f32, se_temp: f32, with_pair_bias: bool) -> Vec<u8> {
+        let base_bytes = build_synthetic_v8_cflw_bytes(temp, se_temp, 303);
+        let orig = CflwWeights::from_bytes(&base_bytes).unwrap();
+        let det_weights = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i + seed * 41) as f32) * 0.11).sin() * 0.18)
+                .collect()
+        };
+
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        for name in orig.tensor_names() {
+            if name == "mlp_in.weight" {
+                tensors.push((
+                    "mlp_in.weight".into(),
+                    vec![SCORER_MLP_DIM, SCORER_D_MODEL + PATH_GLOBAL_DIM_V9],
+                    det_weights(SCORER_MLP_DIM * (SCORER_D_MODEL + PATH_GLOBAL_DIM_V9), 91),
+                ));
+            } else {
+                let t = &orig.tensors[name];
+                tensors.push((name.clone(), t.shape.clone(), t.data.clone()));
+            }
+        }
+        if with_pair_bias {
+            tensors.push((
+                "locus_enc.0.pair_bias.weight".into(),
+                vec![LOCUS_N_HEADS, PAIR_REL_DIM],
+                vec![
+                    0.8, -0.6, 0.5, 0.4, -0.3, 0.9, -0.5, 0.2, 0.5, 0.4, -0.8, -0.3, -0.2, 0.3,
+                    0.6, 0.7,
+                ],
+            ));
+        }
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"CFLW");
+        blob.extend_from_slice(&1_u16.to_le_bytes());
+        blob.extend_from_slice(&(tensors.len() as u32).to_le_bytes());
+        for (name, shape, vals) in &tensors {
+            append_cflw_tensor(&mut blob, name, shape, vals);
+        }
+        blob
+    }
+
+    #[test]
+    fn v9_36dim_pair_bias_equivariance_and_mega_locus_key_relations() {
+        let blob = build_synthetic_v9_cflw_bytes(1.25, 0.5, true);
+        let net = PathScorerNet::from_bytes(&blob).expect("load synthetic v9 PathScorerNet");
+        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_V9);
+        assert!(net.has_locus_encoder());
+        assert!(net.has_se_head());
+        assert!(net.has_pair_bias());
+
+        let tok_a = [[0.2_f32; PATH_TOKEN_DIM], [0.4_f32; PATH_TOKEN_DIM]];
+        let tok_b = [
+            [0.8_f32; PATH_TOKEN_DIM],
+            [0.3_f32; PATH_TOKEN_DIM],
+            [0.1_f32; PATH_TOKEN_DIM],
+        ];
+        let tok_c = [[-0.4_f32; PATH_TOKEN_DIM]];
+
+        let mut g_a = [0.1_f32; PATH_GLOBAL_DIM_V9];
+        let mut g_b = [0.5_f32; PATH_GLOBAL_DIM_V9];
+        let mut g_c = [-0.2_f32; PATH_GLOBAL_DIM_V9];
+        g_a[0] = 3.0;
+        g_b[0] = 1.0;
+        g_c[0] = 5.0;
+        g_a[29] = 0.9;
+        g_b[32] = 2.1;
+        g_c[35] = 1.4;
+
+        let rel_abc: Vec<[f32; PAIR_REL_DIM]> = vec![
+            // row 0 (a -> a, b, c)
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0, 0.4],
+            [0.0, 0.0, 1.0, -0.3],
+            // row 1 (b -> a, b, c)
+            [0.5, 0.0, 1.0, -0.4],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -0.7],
+            // row 2 (c -> a, b, c)
+            [0.0, 1.0, 0.0, 0.3],
+            [0.0, 1.0, 0.0, 0.7],
+            [1.0, 0.0, 0.0, 0.0],
+        ];
+
+        let batch_abc: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> =
+            vec![(&tok_a, &g_a), (&tok_b, &g_b), (&tok_c, &g_c)];
+        let out_with_rel = net
+            .forward_locus_batch_with_relations(&batch_abc, Some(&rel_abc))
+            .unwrap();
+        let out_no_rel = net.forward_locus_batch(&batch_abc).unwrap();
+
+        // Pairwise structural attention bias shifts logits vs None
+        let max_shift = out_with_rel
+            .iter()
+            .zip(out_no_rel.iter())
+            .map(|(a, b)| (a.0 - b.0).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_shift > 1e-4,
+            "expected pair_bias + pair_rel to alter logits, max_shift={max_shift}"
+        );
+
+        // Permutation equivariance under (a, b, c) -> (c, a, b) with matching permuted pair_rel
+        let perm = [2usize, 0, 1];
+        let mut rel_cab = Vec::with_capacity(9);
+        for &pi in &perm {
+            for &pj in &perm {
+                rel_cab.push(rel_abc[pi * 3 + pj]);
+            }
+        }
+        let batch_cab: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> =
+            vec![(&tok_c, &g_c), (&tok_a, &g_a), (&tok_b, &g_b)];
+        let out_cab = net
+            .forward_locus_batch_with_relations(&batch_cab, Some(&rel_cab))
+            .unwrap();
+        assert!((out_with_rel[0].0 - out_cab[1].0).abs() < 1e-5);
+        assert!((out_with_rel[1].0 - out_cab[2].0).abs() < 1e-5);
+        assert!((out_with_rel[2].0 - out_cab[0].0).abs() < 1e-5);
+
+        // Key-subset kernel with full key_indices == 0..3 matches full pair_rel forward
+        let out_key_full = net
+            .forward_locus_batch_with_key_relations(&batch_abc, &[0, 1, 2], Some(&rel_abc))
+            .unwrap();
+        for (a, b) in out_with_rel.iter().zip(out_key_full.iter()) {
+            assert!((a.0 - b.0).abs() < 1e-6);
+            assert!((a.1 - b.1).abs() < 1e-6);
+        }
+
+        // Mega-locus M=140 > LOCUS_MAX_KEYS matches between full pair_rel slice and explicit key_relations
+        let mut mega_toks: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(140);
+        let mut mega_globs: Vec<[f32; PATH_GLOBAL_DIM_V9]> = Vec::with_capacity(140);
+        let mut g0_vals: Vec<f32> = Vec::with_capacity(140);
+        for i in 0..140 {
+            let k = if i % 3 == 0 { 1 } else { 2 };
+            mega_toks.push(vec![[((i as f32) * 0.02).sin(); PATH_TOKEN_DIM]; k]);
+            let mut g = [0.2_f32; PATH_GLOBAL_DIM_V9];
+            g[0] = ((i * 37) % 140) as f32;
+            g[4] = (i as f32) * 0.05;
+            g0_vals.push(g[0]);
+            mega_globs.push(g);
+        }
+        let keys = PathScorerNet::select_locus_key_indices(&g0_vals);
+        assert_eq!(keys.len(), LOCUS_MAX_KEYS);
+        let mut sub_pr = Vec::with_capacity(140 * keys.len());
+        let mut full_pr = Vec::with_capacity(140 * 140);
+        for i in 0..140 {
+            for j in 0..140 {
+                let d = ((mega_globs[i][4] - mega_globs[j][4]) / 5.0).clamp(-1.0, 1.0);
+                full_pr.push([if i == j { 1.0 } else { 0.0 }, 0.0, 0.0, d]);
+            }
+            for &j in &keys {
+                let d = ((mega_globs[i][4] - mega_globs[j][4]) / 5.0).clamp(-1.0, 1.0);
+                sub_pr.push([if i == j { 1.0 } else { 0.0 }, 0.0, 0.0, d]);
+            }
+        }
+        let mega_refs: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> = mega_toks
+            .iter()
+            .zip(mega_globs.iter())
+            .map(|(t, g)| (t.as_slice(), g.as_slice()))
+            .collect();
+        let out_mega_key = net
+            .forward_locus_batch_with_key_relations(&mega_refs, &keys, Some(&sub_pr))
+            .unwrap();
+        let out_mega_full = net
+            .forward_locus_batch_with_relations(&mega_refs, Some(&full_pr))
+            .unwrap();
+        assert_eq!(out_mega_key.len(), 140);
+        for (a, b) in out_mega_key.iter().zip(out_mega_full.iter()) {
+            assert!((a.0 - b.0).abs() < 1e-6);
+            assert!((a.1 - b.1).abs() < 1e-6);
+        }
+
+        // v9 without pair_bias ignores pair_rel cleanly
+        let blob_no_pb = build_synthetic_v9_cflw_bytes(1.25, 0.5, false);
+        let net_no_pb = PathScorerNet::from_bytes(&blob_no_pb).unwrap();
+        assert!(!net_no_pb.has_pair_bias());
+        let out_a = net_no_pb
+            .forward_locus_batch_with_relations(&batch_abc, Some(&rel_abc))
+            .unwrap();
+        let out_b = net_no_pb.forward_locus_batch(&batch_abc).unwrap();
+        for (a, b) in out_a.iter().zip(out_b.iter()) {
+            assert!((a.0 - b.0).abs() < 1e-6);
+        }
     }
 }

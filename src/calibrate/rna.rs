@@ -1,13 +1,12 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use crate::io::fasta::FastaStore;
 use crate::types::{
-    AlignedRead, ChromRegistry, JunctionErrorModel, RawOrient, RnaCalibration, Strand, StrandMode,
+    AlignedRead, ChromRegistry, FastHashMap, JunctionErrorModel, RawOrient, RnaCalibration, Strand,
+    StrandMode,
 };
 
 const BIN_BP: u32 = 50;
 const WIN_1KB_BINS: u32 = 20; // 20 * 50 bp = 1000 bp
+const CALIB_TILE_BINS: usize = 40_000; // 2,000,000 bp per active tile buffer
 
 #[derive(Clone, Debug, Default)]
 struct CalibJuncStats {
@@ -78,9 +77,16 @@ pub struct RnaCalibAccumulator {
     paired_reads: u64,
     mapped_bp: f64,
     insert_hist: Vec<u64>,
-    bin_50bp_fwd: HashMap<u64, f32>,
-    bin_50bp_rev: HashMap<u64, f32>,
-    junctions: HashMap<(usize, u32, u32), CalibJuncStats>,
+    bin_50bp_fwd: FastHashMap<u64, f32>,
+    bin_50bp_rev: FastHashMap<u64, f32>,
+    cur_tile: Option<(usize, u32)>,
+    tile_fwd: Vec<f32>,
+    tile_rev: Vec<f32>,
+    tile_min_idx: usize,
+    tile_max_idx: usize,
+    fwd_sorted: Vec<(u64, f32)>,
+    rev_sorted: Vec<(u64, f32)>,
+    junctions: FastHashMap<(usize, u32, u32), CalibJuncStats>,
 }
 
 impl RnaCalibAccumulator {
@@ -91,10 +97,44 @@ impl RnaCalibAccumulator {
             paired_reads: 0,
             mapped_bp: 0.0,
             insert_hist: vec![0u64; 2001],
-            bin_50bp_fwd: HashMap::new(),
-            bin_50bp_rev: HashMap::new(),
-            junctions: HashMap::new(),
+            bin_50bp_fwd: FastHashMap::default(),
+            bin_50bp_rev: FastHashMap::default(),
+            cur_tile: None,
+            tile_fwd: Vec::new(),
+            tile_rev: Vec::new(),
+            tile_min_idx: CALIB_TILE_BINS,
+            tile_max_idx: 0,
+            fwd_sorted: Vec::new(),
+            rev_sorted: Vec::new(),
+            junctions: FastHashMap::default(),
         }
+    }
+
+    fn flush_active_tile(&mut self) {
+        let Some((chrom_id, tile_id)) = self.cur_tile.take() else {
+            return;
+        };
+        if self.tile_min_idx <= self.tile_max_idx && self.tile_max_idx < CALIB_TILE_BINS {
+            let base_bin = tile_id * (CALIB_TILE_BINS as u32);
+            let lo = self.tile_min_idx;
+            let hi = self.tile_max_idx;
+            for idx in lo..=hi {
+                let vf = self.tile_fwd[idx];
+                if vf != 0.0 {
+                    self.fwd_sorted
+                        .push((pack_bin_key(chrom_id, base_bin + idx as u32), vf));
+                    self.tile_fwd[idx] = 0.0;
+                }
+                let vr = self.tile_rev[idx];
+                if vr != 0.0 {
+                    self.rev_sorted
+                        .push((pack_bin_key(chrom_id, base_bin + idx as u32), vr));
+                    self.tile_rev[idx] = 0.0;
+                }
+            }
+        }
+        self.tile_min_idx = CALIB_TILE_BINS;
+        self.tile_max_idx = 0;
     }
 
     /// Observe one primary alignment (`mapq >= 1`) during Pass 1 streaming.
@@ -108,11 +148,41 @@ impl RnaCalibAccumulator {
         }
 
         let w = read.weight();
-        let target_bins = match read.raw_orient {
-            RawOrient::R1Fwd | RawOrient::R2Rev => &mut self.bin_50bp_fwd,
-            RawOrient::R1Rev | RawOrient::R2Fwd => &mut self.bin_50bp_rev,
-        };
+        let w_per_bin = w * (1.0 / BIN_BP as f32);
+        let is_fwd = matches!(read.raw_orient, RawOrient::R1Fwd | RawOrient::R2Rev);
+        let tile_bins_u32 = CALIB_TILE_BINS as u32;
 
+        // Advance active tile monotonically based on the first non-empty exon block
+        if let Some(&(bs, be)) = read.blocks.first() {
+            let first_bs = if be > bs {
+                Some(bs)
+            } else {
+                read.blocks
+                    .iter()
+                    .skip(1)
+                    .find(|&&(s, e)| e > s)
+                    .map(|&(s, _)| s)
+            };
+            if let Some(bs0) = first_bs {
+                let first_tile = (bs0 / BIN_BP) / tile_bins_u32;
+                match self.cur_tile {
+                    None => {
+                        if self.tile_fwd.is_empty() {
+                            self.tile_fwd.resize(CALIB_TILE_BINS, 0.0);
+                            self.tile_rev.resize(CALIB_TILE_BINS, 0.0);
+                        }
+                        self.cur_tile = Some((read.chrom_id, first_tile));
+                    }
+                    Some((c, t)) if (read.chrom_id, first_tile) > (c, t) => {
+                        self.flush_active_tile();
+                        self.cur_tile = Some((read.chrom_id, first_tile));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let active_tile = self.cur_tile;
         let mut aligned_bp: u64 = 0;
         for &(bs, be) in &read.blocks {
             if be <= bs {
@@ -121,13 +191,62 @@ impl RnaCalibAccumulator {
             aligned_bp += (be - bs) as u64;
             let b0 = bs / BIN_BP;
             let b1 = (be - 1) / BIN_BP;
+            if b0 == b1 {
+                let contrib = ((be - bs) as f32) * w_per_bin;
+                let b_tile = b0 / tile_bins_u32;
+                if active_tile == Some((read.chrom_id, b_tile)) {
+                    let idx = (b0 % tile_bins_u32) as usize;
+                    if is_fwd {
+                        self.tile_fwd[idx] += contrib;
+                    } else {
+                        self.tile_rev[idx] += contrib;
+                    }
+                    if idx < self.tile_min_idx {
+                        self.tile_min_idx = idx;
+                    }
+                    if idx > self.tile_max_idx {
+                        self.tile_max_idx = idx;
+                    }
+                } else {
+                    let key = pack_bin_key(read.chrom_id, b0);
+                    let map = if is_fwd {
+                        &mut self.bin_50bp_fwd
+                    } else {
+                        &mut self.bin_50bp_rev
+                    };
+                    *map.entry(key).or_insert(0.0) += contrib;
+                }
+                continue;
+            }
             for b in b0..=b1 {
                 let win_s = b * BIN_BP;
                 let win_e = win_s + BIN_BP;
                 let ov = be.min(win_e).saturating_sub(bs.max(win_s));
                 if ov > 0 {
-                    let key = pack_bin_key(read.chrom_id, b);
-                    *target_bins.entry(key).or_insert(0.0) += (ov as f32) * w / (BIN_BP as f32);
+                    let contrib = (ov as f32) * w / (BIN_BP as f32);
+                    let b_tile = b / tile_bins_u32;
+                    if active_tile == Some((read.chrom_id, b_tile)) {
+                        let idx = (b % tile_bins_u32) as usize;
+                        if is_fwd {
+                            self.tile_fwd[idx] += contrib;
+                        } else {
+                            self.tile_rev[idx] += contrib;
+                        }
+                        if idx < self.tile_min_idx {
+                            self.tile_min_idx = idx;
+                        }
+                        if idx > self.tile_max_idx {
+                            self.tile_max_idx = idx;
+                        }
+                    } else {
+                        let key = pack_bin_key(read.chrom_id, b);
+                        let map = if is_fwd {
+                            &mut self.bin_50bp_fwd
+                        } else {
+                            &mut self.bin_50bp_rev
+                        };
+                        *map.entry(key).or_insert(0.0) += contrib;
+                    }
                 }
             }
         }
@@ -177,10 +296,13 @@ impl RnaCalibAccumulator {
     /// FASTA canonical splice dinucleotides (`GT-AG`, `GC-AG`, `AT-AC` vs reverse complements)
     /// to orient junctions lacking `XS`/`ts` tags during strand-mode and top-locus inference.
     pub fn finalize_with_fasta(
-        self,
+        mut self,
         chrom_registry: &ChromRegistry,
         fasta: Option<&FastaStore>,
     ) -> RnaCalibSummary {
+        if let Some(fa) = fasta {
+            fa.bind_registry(chrom_registry);
+        }
         let is_paired_end = self.paired_reads > 0
             && (self.paired_reads as f64 / self.total_reads.max(1) as f64) >= 0.05;
 
@@ -188,11 +310,13 @@ impl RnaCalibAccumulator {
         let strand_mode = infer_strand_mode(&self.junctions, chrom_registry, fasta);
         let junction_error_model = fit_junction_error_model(&self.junctions);
 
-        // Sort per-orientation 50-bp bins once for deterministic per-strand NB fitting & O(log N) lookups
-        let mut fwd_sorted: Vec<(u64, f32)> = self.bin_50bp_fwd.into_iter().collect();
-        fwd_sorted.sort_unstable_by_key(|&(k, _)| k);
-        let mut rev_sorted: Vec<(u64, f32)> = self.bin_50bp_rev.into_iter().collect();
-        rev_sorted.sort_unstable_by_key(|&(k, _)| k);
+        self.flush_active_tile();
+        self.tile_fwd = Vec::new();
+        self.tile_rev = Vec::new();
+
+        // Fold any rare cross-tile or out-of-order overflow bins into the sorted vectors
+        let fwd_sorted = merge_overflow_into_sorted(self.fwd_sorted, self.bin_50bp_fwd);
+        let rev_sorted = merge_overflow_into_sorted(self.rev_sorted, self.bin_50bp_rev);
         let bin_50bp_sorted = merge_sorted_bins(&fwd_sorted, &rev_sorted);
 
         let (mu_bg, alpha_bg) = match strand_mode {
@@ -216,6 +340,8 @@ impl RnaCalibAccumulator {
                 }
             }
         };
+        drop(fwd_sorted);
+        drop(rev_sorted);
 
         let (top_loci, pre_mrna_ratio, norm_factor) = summarize_top_loci(
             &self.junctions,
@@ -261,6 +387,41 @@ pub(crate) fn unpack_bin_key(key: u64) -> (usize, u32) {
     (chrom_id, bin_idx)
 }
 
+fn merge_overflow_into_sorted(
+    sorted: Vec<(u64, f32)>,
+    overflow: FastHashMap<u64, f32>,
+) -> Vec<(u64, f32)> {
+    if overflow.is_empty() {
+        return sorted;
+    }
+    let mut ov: Vec<(u64, f32)> = overflow.into_iter().collect();
+    ov.sort_unstable_by_key(|&(k, _)| k);
+    if sorted.is_empty() {
+        return ov;
+    }
+    let mut out = Vec::with_capacity(sorted.len() + ov.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < sorted.len() && j < ov.len() {
+        let (ka, va) = sorted[i];
+        let (kb, vb) = ov[j];
+        if ka < kb {
+            out.push((ka, va));
+            i += 1;
+        } else if kb < ka {
+            out.push((kb, vb));
+            j += 1;
+        } else {
+            out.push((ka, va + vb));
+            i += 1;
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&sorted[i..]);
+    out.extend_from_slice(&ov[j..]);
+    out
+}
+
 fn compute_insert_stats(hist: &[u64]) -> (f32, f32, f32) {
     let total: u64 = hist.iter().sum();
     if total < 10 {
@@ -303,15 +464,32 @@ fn hist_quantile(hist: &[u64], total: u64, q: f64) -> usize {
 }
 
 #[inline]
-fn canonical_motif_strand(seq: &[u8], donor: u32, acceptor: u32) -> Option<Strand> {
-    if acceptor < donor.saturating_add(4) || (acceptor as usize) > seq.len() {
+fn fasta_splice_motif_strand(
+    fa: &FastaStore,
+    chrom_id: usize,
+    donor: u32,
+    acceptor: u32,
+) -> Option<Strand> {
+    let d_end = donor.checked_add(2)?;
+    let a_start = acceptor.checked_sub(2)?;
+    if d_end > a_start {
         return None;
     }
-    let d = donor as usize;
-    let a = acceptor as usize;
-    let l = [seq[d], seq[d + 1]];
-    let r = [seq[a - 2], seq[a - 1]];
-    match (&l, &r) {
+    let left = fa.with_seq(chrom_id, donor, d_end, |b| {
+        if b.len() == 2 {
+            Some([b[0], b[1]])
+        } else {
+            None
+        }
+    })??;
+    let right = fa.with_seq(chrom_id, a_start, acceptor, |b| {
+        if b.len() == 2 {
+            Some([b[0], b[1]])
+        } else {
+            None
+        }
+    })??;
+    match (&left, &right) {
         (b"GT", b"AG") | (b"GC", b"AG") | (b"AT", b"AC") => Some(Strand::Plus),
         (b"CT", b"AC") | (b"CT", b"GC") | (b"GT", b"AT") => Some(Strand::Minus),
         _ => None,
@@ -319,7 +497,7 @@ fn canonical_motif_strand(seq: &[u8], donor: u32, acceptor: u32) -> Option<Stran
 }
 
 fn infer_strand_mode(
-    junctions: &HashMap<(usize, u32, u32), CalibJuncStats>,
+    junctions: &FastHashMap<(usize, u32, u32), CalibJuncStats>,
     chrom_registry: &ChromRegistry,
     fasta: Option<&FastaStore>,
 ) -> StrandMode {
@@ -327,17 +505,15 @@ fn infer_strand_mode(
     let mut fr_agree = 0.0f64;
     let mut total_tagged = 0.0f64;
 
-    // Sort junction keys deterministically (grouped by chrom_id for O(1) contig cache lookups).
-    let mut keys: Vec<(usize, u32, u32)> = junctions.keys().copied().collect();
+    // Sort filtered junction keys deterministically (grouped by chrom_id for O(1) contig cache lookups).
+    let mut keys: Vec<(usize, u32, u32)> = junctions
+        .iter()
+        .filter_map(|(&k, st)| (st.read_count >= 5).then_some(k))
+        .collect();
     keys.sort_unstable();
-
-    let mut cached_chrom: Option<(usize, Option<Arc<Vec<u8>>>)> = None;
 
     for key in keys {
         let st = &junctions[&key];
-        if st.read_count < 5 {
-            continue;
-        }
         let xs_tot = st.xs_plus + st.xs_minus;
         let xs_strand = if xs_tot >= 3.0 {
             if st.xs_plus >= 0.8 * xs_tot {
@@ -349,17 +525,12 @@ fn infer_strand_mode(
             }
         } else if let Some(fa) = fasta {
             let (chrom_id, donor, acceptor) = key;
-            let seq_opt = match &cached_chrom {
-                Some((cid, s)) if *cid == chrom_id => s.as_deref(),
-                _ => {
-                    let loaded = chrom_registry
-                        .name(chrom_id)
-                        .and_then(|name| fa.get_contig_arc_by_name(name));
-                    cached_chrom = Some((chrom_id, loaded));
-                    cached_chrom.as_ref().and_then(|(_, s)| s.as_deref())
-                }
+            let motif_strand = if chrom_registry.name(chrom_id).is_some() {
+                fasta_splice_motif_strand(fa, chrom_id, donor, acceptor)
+            } else {
+                None
             };
-            match seq_opt.and_then(|seq| canonical_motif_strand(seq, donor, acceptor)) {
+            match motif_strand {
                 Some(s) => s,
                 None => continue,
             }
@@ -637,7 +808,7 @@ fn lgamma_approx(x: f64) -> f64 {
 }
 
 fn fit_junction_error_model(
-    junctions: &HashMap<(usize, u32, u32), CalibJuncStats>,
+    junctions: &FastHashMap<(usize, u32, u32), CalibJuncStats>,
 ) -> JunctionErrorModel {
     let mut total_by_ov = [0.0f64; 16];
     let mut err_by_ov = [0.0f64; 16];
@@ -704,7 +875,7 @@ fn fit_junction_error_model(
 }
 
 fn summarize_top_loci(
-    junctions: &HashMap<(usize, u32, u32), CalibJuncStats>,
+    junctions: &FastHashMap<(usize, u32, u32), CalibJuncStats>,
     bin_50bp_sorted: &[(u64, f32)],
     strand_mode: StrandMode,
     mu_bg: f32,
@@ -720,33 +891,19 @@ fn summarize_top_loci(
         support: f32,
     }
 
-    let mut keys: Vec<(usize, u32, u32)> = junctions.keys().copied().collect();
-    keys.sort_unstable();
-    let mut cached_chrom: Option<(usize, Option<Arc<Vec<u8>>>)> = None;
-
+    let filter_low = junctions.len() > 20;
     let mut items: Vec<JuncItem> = Vec::with_capacity(junctions.len());
-    for (chrom_id, donor, acceptor) in keys {
-        let st = &junctions[&(chrom_id, donor, acceptor)];
-        if st.read_count < 2 && junctions.len() > 20 {
+    for (&(chrom_id, donor, acceptor), st) in junctions {
+        if st.read_count < 2 && filter_low {
             continue;
         }
         let mut strand = infer_junc_strand(st, strand_mode);
         if strand == Strand::Unstranded {
             if let Some(fa) = fasta {
-                let seq_opt = match &cached_chrom {
-                    Some((cid, s)) if *cid == chrom_id => s.as_deref(),
-                    _ => {
-                        let loaded = chrom_registry
-                            .name(chrom_id)
-                            .and_then(|name| fa.get_contig_arc_by_name(name));
-                        cached_chrom = Some((chrom_id, loaded));
-                        cached_chrom.as_ref().and_then(|(_, s)| s.as_deref())
+                if chrom_registry.name(chrom_id).is_some() {
+                    if let Some(s) = fasta_splice_motif_strand(fa, chrom_id, donor, acceptor) {
+                        strand = s;
                     }
-                };
-                if let Some(s) =
-                    seq_opt.and_then(|seq| canonical_motif_strand(seq, donor, acceptor))
-                {
-                    strand = s;
                 }
             }
         }
@@ -764,7 +921,7 @@ fn summarize_top_loci(
         });
     }
 
-    items.sort_by(|a, b| {
+    items.sort_unstable_by(|a, b| {
         a.chrom_id
             .cmp(&b.chrom_id)
             .then_with(|| a.strand.cmp(&b.strand))
@@ -811,21 +968,44 @@ fn summarize_top_loci(
     let mut active_exonic_bins: Vec<f32> = Vec::new();
     let active_exonic_thresh = (3.0 * mu_bg).max(0.5);
 
+    let n_chroms = chrom_registry.num_chroms();
+    let mut chrom_bins: Vec<&[(u64, f32)]> = vec![&[]; n_chroms];
+    if !bin_50bp_sorted.is_empty() && n_chroms > 0 {
+        let mut start_idx = 0usize;
+        for (cid, slot) in chrom_bins.iter_mut().enumerate() {
+            let k_next = pack_bin_key(cid + 1, 0);
+            let rel_end = bin_50bp_sorted[start_idx..].partition_point(|&(k, _)| k < k_next);
+            let end_idx = start_idx + rel_end;
+            *slot = &bin_50bp_sorted[start_idx..end_idx];
+            start_idx = end_idx;
+            if start_idx >= bin_50bp_sorted.len() {
+                break;
+            }
+        }
+    }
+
+    let mut flank_exon_vals: Vec<f32> = Vec::with_capacity(64);
+    let mut intron_vals: Vec<f32> = Vec::with_capacity(256);
+
     for (idx, locus) in loci.iter_mut().enumerate() {
-        let mut flank_exon_vals: Vec<f32> = Vec::new();
-        let mut intron_vals: Vec<f32> = Vec::new();
+        flank_exon_vals.clear();
+        intron_vals.clear();
+        let chrom_slice = chrom_bins
+            .get(locus.chrom_id)
+            .copied()
+            .unwrap_or(bin_50bp_sorted);
 
         for &(d, a) in &locus.introns {
             // Flanking exons: [d - 200, d) and [a, a + 200)
             collect_bins_in_range(
-                bin_50bp_sorted,
+                chrom_slice,
                 locus.chrom_id,
                 d.saturating_sub(200),
                 d,
                 &mut flank_exon_vals,
             );
             collect_bins_in_range(
-                bin_50bp_sorted,
+                chrom_slice,
                 locus.chrom_id,
                 a,
                 a.saturating_add(200),
@@ -837,7 +1017,7 @@ fn summarize_top_loci(
                 let ilen = a.saturating_sub(d);
                 if ilen >= 100 {
                     collect_bins_in_range(
-                        bin_50bp_sorted,
+                        chrom_slice,
                         locus.chrom_id,
                         d + 50,
                         a - 50,
@@ -845,7 +1025,7 @@ fn summarize_top_loci(
                     );
                 } else if ilen >= 50 {
                     collect_bins_in_range(
-                        bin_50bp_sorted,
+                        chrom_slice,
                         locus.chrom_id,
                         d + 25,
                         a - 25,

@@ -1,17 +1,20 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use smallvec::SmallVec;
 
 use crate::graph::filters::{
-    bins_10bp_mean, compute_intron_mu_pre_and_flank, filter_junctions_with_context,
-    filter_retained_introns, rle_mean, rle_mean_and_cv, FilteredJunction,
+    bins_10bp_mean, filter_junctions_with_context, filter_retained_introns_and_baselines, rle_mean,
+    rle_mean_and_cv, FilteredJunction, UnretainedBaselineMap,
 };
 use crate::io::fasta::FastaStore;
 use crate::types::{
-    BoundaryOutput, BoundaryStrandPreds, CohortCalibration, EdgeKind, ExonNode, GraphEdge,
-    GuideTranscript, JunctionKey, JunctionStats, NascentCalibration, NascentTu, PhasedSubpath,
-    RnaCalibration, SpliceGraph, Strand, StrandMode, TileGroup, BOUNDARY_PEAK_THRESHOLD,
+    BoundaryOutput, BoundaryStrandPreds, CohortCalibration, EdgeKind, ExonNode, FastHashMap,
+    FastHasher, GraphEdge, GuideTranscript, JunctionKey, JunctionStats, NascentCalibration,
+    NascentTu, PhasedSubpath, RnaCalibration, SpliceGraph, Strand, StrandMode, TileGroup,
+    BOUNDARY_PEAK_THRESHOLD,
 };
+
+type FastHashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FastHasher>>;
 
 #[derive(Copy, Clone, Debug, Default)]
 struct CutpointFlags {
@@ -55,6 +58,7 @@ pub struct ProjectedStrandSignals {
     pub juncs_per_sample: Vec<Vec<(JunctionKey, JunctionStats)>>,
     pub nasc_10bp: Vec<Vec<(u32, f32)>>,
     pub nasc_1bp: Vec<Vec<(u32, f32)>>,
+    pub nasc_rle: Vec<Vec<(u32, u32, f32)>>,
     /// Phased multi-junction chains sorted by `min_donor`.
     phased_indexed: Vec<IndexedPhasedSubpath>,
     /// Sorted 1-bp refined peaks from `BoundaryStrandPreds` (empty if absent).
@@ -151,13 +155,30 @@ impl ProjectedStrandSignals {
 
         let mut nasc_10bp = Vec::with_capacity(n_nasc);
         let mut nasc_1bp = Vec::with_capacity(n_nasc);
+        let mut nasc_rle = Vec::with_capacity(n_nasc);
         for m in 0..n_nasc {
             if m < tile_group.nascent_samples.len() {
                 nasc_10bp.push(tile_group.nascent_active_10bp(m, strand, calib));
-                nasc_1bp.push(tile_group.nascent_active_1bp(m, strand, calib));
+                if let Some(sl) = tile_group.nascent_active_1bp_slice(m, strand, calib) {
+                    if !sl.is_empty() {
+                        nasc_1bp.push(sl.to_vec());
+                        nasc_rle.push(Vec::new());
+                    } else if let Some(rle) = tile_group.nascent_active_rle_slice(m, strand, calib)
+                    {
+                        nasc_1bp.push(Vec::new());
+                        nasc_rle.push(rle.to_vec());
+                    } else {
+                        nasc_1bp.push(Vec::new());
+                        nasc_rle.push(Vec::new());
+                    }
+                } else {
+                    nasc_1bp.push(tile_group.nascent_active_1bp(m, strand, calib));
+                    nasc_rle.push(Vec::new());
+                }
             } else {
                 nasc_10bp.push(Vec::new());
                 nasc_1bp.push(Vec::new());
+                nasc_rle.push(Vec::new());
             }
         }
 
@@ -187,6 +208,7 @@ impl ProjectedStrandSignals {
             juncs_per_sample,
             nasc_10bp,
             nasc_1bp,
+            nasc_rle,
             phased_indexed,
             sorted_refined_tss,
             sorted_refined_tes,
@@ -234,6 +256,13 @@ fn rle_mean_excluding(
 ) -> Option<f32> {
     if win_end <= win_start {
         return None;
+    }
+    if excluded.is_empty()
+        || !excluded
+            .iter()
+            .any(|&(es, ee)| es < win_end && ee > win_start)
+    {
+        return Some(rle_mean(cov, win_start, win_end));
     }
 
     let mut clipped: Vec<(u32, u32)> = excluded
@@ -441,6 +470,27 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
     }
 
     let has_nascent_locus = calib.has_nascent_locus(&rna_locus_cov, &nasc_locus_signal);
+    let mut matched_nasc_mask = vec![false; n_nasc];
+    let mut matched_active_nascent_tracks: Vec<usize> = Vec::new();
+    if has_nascent_locus {
+        for m in 0..n_nasc {
+            if !nasc_active_per_track[m] {
+                continue;
+            }
+            let is_matched = if calib.rna.is_empty() {
+                true
+            } else {
+                (0..n_rna).any(|s| {
+                    let mu = calib.rna.get(s).map_or(0.05, |r| r.mu_bg);
+                    rna_locus_cov[s] > 2.0 * mu && calib.affinity.is_matched(s, m)
+                })
+            };
+            if is_matched {
+                matched_nasc_mask[m] = true;
+                matched_active_nascent_tracks.push(m);
+            }
+        }
+    }
 
     // 4. Compute locus_bg_per_sample (never mistaking pre-mRNA or opposite-strand genes for decoy bg)
     let mut locus_bg_per_sample = Vec::with_capacity(n_rna);
@@ -500,36 +550,23 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
     unique_introns.sort_unstable();
     unique_introns.dedup();
 
-    // 6. Filter retained introns via nascent-calibrated NB LLR
+    // 6. Filter retained introns via nascent-calibrated NB LLR (single pass also yields unretained baselines + intron cov cache)
     let nasc_10_slices: Vec<&[(u32, f32)]> = proj.nasc_10bp.iter().map(|v| v.as_slice()).collect();
     let est_nodes = (unique_introns.len() * 2 + 4).max(4);
-    let retained_introns = filter_retained_introns(
-        &unique_introns,
-        &sense_slices,
-        &nasc_10_slices,
-        has_nascent_locus,
-        &nasc_active_per_track,
-        calib,
-        est_nodes,
-    );
-    let retained_set: HashSet<(u32, u32)> = retained_introns
-        .iter()
-        .map(|ri| (ri.donor, ri.acceptor))
-        .collect();
-    let mut unretained_baselines: HashMap<(u32, u32), (Vec<f32>, Vec<f32>)> = HashMap::new();
-    for &(d, acc) in &unique_introns {
-        if !retained_set.contains(&(d, acc)) {
-            let base = compute_intron_mu_pre_and_flank(
-                d,
-                acc,
-                &sense_slices,
-                &nasc_10_slices,
-                has_nascent_locus,
-                &nasc_active_per_track,
-                calib,
-            );
-            unretained_baselines.insert((d, acc), base);
-        }
+    let (retained_introns, unretained_baselines, intron_cov_cache) =
+        filter_retained_introns_and_baselines(
+            &unique_introns,
+            &sense_slices,
+            &nasc_10_slices,
+            has_nascent_locus,
+            &nasc_active_per_track,
+            calib,
+            est_nodes,
+        );
+    let mut retained_set: FastHashSet<(u32, u32)> = FastHashSet::default();
+    retained_set.reserve(retained_introns.len());
+    for ri in &retained_introns {
+        retained_set.insert((ri.donor, ri.acceptor));
     }
 
     // 7. Extract TSS & TES peaks from BoundaryStrandPreds in O(log P + P_locus)
@@ -625,15 +662,26 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
     let mut kept_tss_cuts: BTreeSet<u32> = BTreeSet::new();
     let mut kept_tes_cuts: BTreeSet<u32> = BTreeSet::new();
     for pk in &tss_peaks {
-        if pk.pos > eff_start
-            && pk.pos < eff_end
-            && !near_any(&fixed_anchors, pk.pos, 5)
-            && should_keep_internal_boundary_cut(
+        if pk.pos > eff_start && pk.pos < eff_end && !near_any(&fixed_anchors, pk.pos, 5) && {
+            let local_nasc_pause = has_nascent_locus
+                && has_strong_local_nascent_tss_pause(
+                    pk.pos,
+                    strand,
+                    eff_start,
+                    eff_end,
+                    &matched_active_nascent_tracks,
+                    &proj.nasc_10bp,
+                    calib,
+                );
+            should_keep_internal_boundary_cut(
                 pk.pos,
                 pk.prob,
                 true,
                 strand,
                 has_nascent_locus,
+                0.0,
+                local_nasc_pause,
+                false,
                 &fixed_anchors,
                 &sense_slices,
                 &tss_peaks,
@@ -641,21 +689,38 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 calib,
                 &polya_ctx,
             )
-        {
+        } {
             cutpoints.entry(pk.pos).or_default().is_tss = true;
             kept_tss_cuts.insert(pk.pos);
         }
     }
     for pk in &tes_peaks {
-        if pk.pos > eff_start
-            && pk.pos < eff_end
-            && !near_any(&fixed_anchors, pk.pos, 5)
-            && should_keep_internal_boundary_cut(
+        if pk.pos > eff_start && pk.pos < eff_end && !near_any(&fixed_anchors, pk.pos, 5) && {
+            let local_ttz_drop = if has_nascent_locus {
+                compute_local_nascent_ttz_drop(
+                    pk.pos,
+                    strand,
+                    eff_start,
+                    eff_end,
+                    &matched_active_nascent_tracks,
+                    &proj.nasc_10bp,
+                    boundary_preds,
+                    nascent_tus,
+                    calib,
+                )
+            } else {
+                0.0
+            };
+            let strong_pas = has_strong_pas_at_tes(fasta, chrom_id, pk.pos, strand);
+            should_keep_internal_boundary_cut(
                 pk.pos,
                 pk.prob,
                 false,
                 strand,
                 has_nascent_locus,
+                local_ttz_drop,
+                false,
+                strong_pas,
                 &fixed_anchors,
                 &sense_slices,
                 &tss_peaks,
@@ -663,7 +728,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 calib,
                 &polya_ctx,
             )
-        {
+        } {
             cutpoints.entry(pk.pos).or_default().is_tes = true;
             kept_tes_cuts.insert(pk.pos);
         }
@@ -671,41 +736,43 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
 
     let cut_vec: Vec<(u32, CutpointFlags)> = cutpoints.into_iter().collect();
 
-    let mut junc_cov_map: HashMap<(u32, u32), Vec<f32>> =
-        HashMap::with_capacity(filtered_juncs.len());
-    let mut donor_max_cov: HashMap<u32, Vec<f32>> = HashMap::new();
-    let mut acceptor_max_cov: HashMap<u32, Vec<f32>> = HashMap::new();
-    for fj in &filtered_juncs {
-        junc_cov_map
-            .entry((fj.key.donor, fj.key.acceptor))
-            .and_modify(|v| {
-                for (s, &c) in fj.cov_per_sample.iter().enumerate() {
-                    if s < v.len() {
-                        v[s] = v[s].max(c);
+    let mut junc_cov_map: FastHashMap<(u32, u32), Vec<f32>> = FastHashMap::default();
+    let mut donor_max_cov: FastHashMap<u32, Vec<f32>> = FastHashMap::default();
+    let mut acceptor_max_cov: FastHashMap<u32, Vec<f32>> = FastHashMap::default();
+    if !unique_introns.is_empty() {
+        junc_cov_map.reserve(filtered_juncs.len());
+        for fj in &filtered_juncs {
+            junc_cov_map
+                .entry((fj.key.donor, fj.key.acceptor))
+                .and_modify(|v| {
+                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
+                        if s < v.len() {
+                            v[s] = v[s].max(c);
+                        }
                     }
-                }
-            })
-            .or_insert_with(|| fj.cov_per_sample.clone());
-        donor_max_cov
-            .entry(fj.key.donor)
-            .and_modify(|v| {
-                for (s, &c) in fj.cov_per_sample.iter().enumerate() {
-                    if s < v.len() {
-                        v[s] = v[s].max(c);
+                })
+                .or_insert_with(|| fj.cov_per_sample.clone());
+            donor_max_cov
+                .entry(fj.key.donor)
+                .and_modify(|v| {
+                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
+                        if s < v.len() {
+                            v[s] = v[s].max(c);
+                        }
                     }
-                }
-            })
-            .or_insert_with(|| fj.cov_per_sample.clone());
-        acceptor_max_cov
-            .entry(fj.key.acceptor)
-            .and_modify(|v| {
-                for (s, &c) in fj.cov_per_sample.iter().enumerate() {
-                    if s < v.len() {
-                        v[s] = v[s].max(c);
+                })
+                .or_insert_with(|| fj.cov_per_sample.clone());
+            acceptor_max_cov
+                .entry(fj.key.acceptor)
+                .and_modify(|v| {
+                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
+                        if s < v.len() {
+                            v[s] = v[s].max(c);
+                        }
                     }
-                }
-            })
-            .or_insert_with(|| fj.cov_per_sample.clone());
+                })
+                .or_insert_with(|| fj.cov_per_sample.clone());
+        }
     }
 
     // Identify which elementary segments [c_i, c_{i+1}) are exonic ExonNodes
@@ -729,20 +796,22 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
             continue;
         }
 
-        if is_pure_intronic_gap(
-            a,
-            b,
-            fl,
-            fr,
-            &unique_introns,
-            &retained_set,
-            &unretained_baselines,
-            &junc_cov_map,
-            &donor_max_cov,
-            &acceptor_max_cov,
-            &sense_slices,
-            calib,
-        ) {
+        if !unique_introns.is_empty()
+            && is_pure_intronic_gap(
+                a,
+                b,
+                fl,
+                fr,
+                &unique_introns,
+                &retained_set,
+                &unretained_baselines,
+                &junc_cov_map,
+                &donor_max_cov,
+                &acceptor_max_cov,
+                &sense_slices,
+                calib,
+            )
+        {
             continue;
         }
         exon_intervals.push((a, b));
@@ -761,8 +830,10 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
     // Build ExonNode structs with per-sample coverage stats
     let num_exons = exon_intervals.len();
     let mut exons: Vec<ExonNode> = Vec::with_capacity(num_exons);
-    let mut start_to_node: HashMap<u32, usize> = HashMap::with_capacity(num_exons);
-    let mut end_to_node: HashMap<u32, usize> = HashMap::with_capacity(num_exons);
+    let mut start_to_node: FastHashMap<u32, usize> = FastHashMap::default();
+    start_to_node.reserve(num_exons);
+    let mut end_to_node: FastHashMap<u32, usize> = FastHashMap::default();
+    end_to_node.reserve(num_exons);
 
     for (idx, &(es, ee)) in exon_intervals.iter().enumerate() {
         start_to_node.insert(es, idx);
@@ -770,31 +841,36 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
 
         let mut cov_per_sample = Vec::with_capacity(n_rna);
         let mut cov_cv_per_sample = Vec::with_capacity(n_rna);
-        let mut adj_intron_cov_per_sample = Vec::with_capacity(n_rna);
-
-        let adj_introns: Vec<(u32, u32)> = unique_introns
-            .iter()
-            .copied()
-            .filter(|&(d, a)| a == es || d == ee)
-            .collect();
-
-        for s in 0..n_rna {
-            let (m, cv) = rle_mean_and_cv(&proj.sense_covs[s], es, ee);
+        for sense_cov in proj.sense_covs.iter().take(n_rna) {
+            let (m, cv) = rle_mean_and_cv(sense_cov, es, ee);
             cov_per_sample.push(m);
             cov_cv_per_sample.push(cv);
-
-            let adj_cov = if adj_introns.is_empty() {
-                locus_bg_per_sample[s]
-            } else {
-                let mut sum = 0.0f32;
-                for &(d, a) in &adj_introns {
-                    let trim = if a - d >= 100 { 25 } else { 0 };
-                    sum += rle_mean(&proj.sense_covs[s], d + trim, a - trim);
-                }
-                sum / (adj_introns.len() as f32)
-            };
-            adj_intron_cov_per_sample.push(adj_cov);
         }
+
+        let adj_intron_cov_per_sample = if unique_introns.is_empty() {
+            locus_bg_per_sample.clone()
+        } else {
+            let mut adj_indices: SmallVec<[usize; 4]> = SmallVec::new();
+            for (u_idx, &(d, a)) in unique_introns.iter().enumerate() {
+                if a == es || d == ee {
+                    adj_indices.push(u_idx);
+                }
+            }
+            if adj_indices.is_empty() {
+                locus_bg_per_sample.clone()
+            } else {
+                let denom = adj_indices.len() as f32;
+                (0..n_rna)
+                    .map(|s| {
+                        let mut sum = 0.0f32;
+                        for &u_idx in &adj_indices {
+                            sum += intron_cov_cache[u_idx][s];
+                        }
+                        sum / denom
+                    })
+                    .collect()
+            }
+        };
 
         let (tss_pos, tes_pos) = match strand {
             Strand::Minus => (ee, es),
@@ -832,6 +908,56 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         });
     }
 
+    // 8b. Compute per-exon-node isoform-specific nascent TSS pause and downstream TTZ cleavage drop
+    //     using ONLY matched active nascent tracks (B2/B3).
+    let mut nascent_tss_pause_per_node = vec![0.0_f32; num_exons];
+    let mut nascent_ttz_drop_per_node = vec![0.0_f32; num_exons];
+    if has_nascent_locus && !matched_active_nascent_tracks.is_empty() {
+        for i in 0..num_exons {
+            let (tss_pos, tes_pos) = match strand {
+                Strand::Minus => (exons[i].end, exons[i].start),
+                Strand::Plus | Strand::Unstranded => (exons[i].start, exons[i].end),
+            };
+            nascent_tss_pause_per_node[i] = compute_local_nascent_tss_pause(
+                tss_pos,
+                strand,
+                &matched_active_nascent_tracks,
+                &proj.nasc_10bp,
+                calib,
+            );
+            nascent_ttz_drop_per_node[i] = compute_local_nascent_ttz_drop(
+                tes_pos,
+                strand,
+                eff_start,
+                eff_end,
+                &matched_active_nascent_tracks,
+                &proj.nasc_10bp,
+                boundary_preds,
+                nascent_tus,
+                calib,
+            );
+        }
+    }
+
+    // Detect deep intergenic tandem readthrough bridges between two higher-coverage exons
+    // (not spanned by any guide exon or splice junction) so Contiguous edges do not fuse tandem genes.
+    let broken_tandem_contig = detect_tandem_readthrough_contig_breaks(
+        &exons,
+        strand,
+        chrom_id,
+        eff_start,
+        eff_end,
+        has_nascent_locus,
+        &matched_active_nascent_tracks,
+        &proj.nasc_10bp,
+        &nascent_ttz_drop_per_node,
+        &unique_introns,
+        &local_guides,
+        &sense_slices,
+        calib,
+        fasta,
+    );
+
     // 9. Build GraphEdges (Contiguous, Splice, RetainedIntron, SourceToExon, ExonToSink)
     let source_node = num_exons;
     let sink_node = num_exons + 1;
@@ -848,17 +974,18 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 .any(|g| g.exons.iter().any(|&(es, ee)| es < bpos && bpos < ee));
 
             if !guide_covers_boundary
-                && !contiguous_crosses_unretained_safely(
-                    bpos,
-                    &cut_vec,
-                    &exons[i],
-                    &exons[i + 1],
-                    &unique_introns,
-                    &retained_set,
-                    &unretained_baselines,
-                    &sense_slices,
-                    calib,
-                )
+                && (broken_tandem_contig[i]
+                    || !contiguous_crosses_unretained_safely(
+                        bpos,
+                        &cut_vec,
+                        &exons[i],
+                        &exons[i + 1],
+                        &unique_introns,
+                        &retained_set,
+                        &unretained_baselines,
+                        &sense_slices,
+                        calib,
+                    ))
             {
                 continue;
             }
@@ -887,7 +1014,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         }
     }
 
-    let mut junc_to_edge_id: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut junc_to_edge_id: FastHashMap<(u32, u32), usize> = FastHashMap::default();
     for fj in &filtered_juncs {
         let Some(&u) = end_to_node.get(&fj.key.donor) else {
             continue;
@@ -964,16 +1091,44 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
 
     let mut has_contig_in = vec![false; num_exons];
     let mut has_contig_out = vec![false; num_exons];
-    for e in &edges {
+    let mut node_in_edges: Vec<SmallVec<[usize; 4]>> = if !edges.is_empty() {
+        vec![SmallVec::new(); num_exons]
+    } else {
+        Vec::new()
+    };
+    let mut node_out_edges: Vec<SmallVec<[usize; 4]>> = if !edges.is_empty() {
+        vec![SmallVec::new(); num_exons]
+    } else {
+        Vec::new()
+    };
+    for (eid, e) in edges.iter().enumerate() {
         if matches!(e.kind, EdgeKind::Splice | EdgeKind::Contiguous) {
-            if e.to < num_exons && e.kind == EdgeKind::Contiguous {
-                has_contig_in[e.to] = true;
+            if e.to < num_exons {
+                node_in_edges[e.to].push(eid);
+                if e.kind == EdgeKind::Contiguous {
+                    has_contig_in[e.to] = true;
+                }
             }
-            if e.from < num_exons && e.kind == EdgeKind::Contiguous {
-                has_contig_out[e.from] = true;
+            if e.from < num_exons {
+                node_out_edges[e.from].push(eid);
+                if e.kind == EdgeKind::Contiguous {
+                    has_contig_out[e.from] = true;
+                }
             }
         }
     }
+
+    let mut eff_w = vec![1.0f32; n_rna];
+    let mut in_edge_cov_per_sample = if n_rna >= 2 {
+        vec![0.0f32; n_rna]
+    } else {
+        Vec::new()
+    };
+    let mut out_edge_cov_per_sample = if n_rna >= 2 {
+        vec![0.0f32; n_rna]
+    } else {
+        Vec::new()
+    };
 
     for i in 0..num_exons {
         let es = exons[i].start;
@@ -985,10 +1140,18 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         let is_left_terminal = in_deg[i] == 0;
         let is_right_terminal = out_deg[i] == 0;
 
-        let kept_tss_near = near_any(&kept_tss_cuts, tss_pos, 15);
-        let kept_tes_near = near_any(&kept_tes_cuts, tes_pos, 15);
+        let kept_tss_near = !kept_tss_cuts.is_empty() && near_any(&kept_tss_cuts, tss_pos, 15);
+        let kept_tes_near = !kept_tes_cuts.is_empty() && near_any(&kept_tes_cuts, tes_pos, 15);
 
-        let eff_w = sample_eff_weights_for_covs(&exons[i].cov_per_sample, n_rna, calib, &polya_ctx);
+        if polya_ctx.is_mixed_cohort {
+            fill_sample_eff_weights_for_covs(
+                &exons[i].cov_per_sample,
+                n_rna,
+                calib,
+                &polya_ctx,
+                &mut eff_w,
+            );
+        }
 
         let end5_sum = read_end_support_sum_weighted(&proj.starts_5p, tss_pos, 10, &eff_w);
         let end3_sum = read_end_support_sum_weighted(&proj.ends_3p, tes_pos, 10, &eff_w);
@@ -999,16 +1162,33 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
 
         let mut in_edge_cov_sum_w = 0.0f32;
         let mut out_edge_cov_sum_w = 0.0f32;
-        for e in &edges {
-            if matches!(e.kind, EdgeKind::Splice | EdgeKind::Contiguous) {
+        if n_rna >= 2 {
+            in_edge_cov_per_sample.fill(0.0);
+            out_edge_cov_per_sample.fill(0.0);
+        }
+        if !node_in_edges.is_empty() {
+            for &eid in &node_in_edges[i] {
+                let e = &edges[eid];
                 let esum: f32 = (0..n_rna)
                     .map(|s| eff_w[s] * e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0))
                     .sum();
-                if e.to == i {
-                    in_edge_cov_sum_w += esum;
+                in_edge_cov_sum_w += esum;
+                if n_rna >= 2 {
+                    for (s, acc) in in_edge_cov_per_sample.iter_mut().enumerate() {
+                        *acc += e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0);
+                    }
                 }
-                if e.from == i {
-                    out_edge_cov_sum_w += esum;
+            }
+            for &eid in &node_out_edges[i] {
+                let e = &edges[eid];
+                let esum: f32 = (0..n_rna)
+                    .map(|s| eff_w[s] * e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0))
+                    .sum();
+                out_edge_cov_sum_w += esum;
+                if n_rna >= 2 {
+                    for (s, acc) in out_edge_cov_per_sample.iter_mut().enumerate() {
+                        *acc += e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0);
+                    }
                 }
             }
         }
@@ -1050,7 +1230,15 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
             Strand::Minus => is_left_terminal,
             Strand::Plus | Strand::Unstranded => is_right_terminal,
         };
-        let suppress_internal_tes = if !has_nascent_locus
+        let local_tss_pause = has_nascent_locus && nascent_tss_pause_per_node[i] >= 0.45;
+        let local_ttz_cleavage = has_nascent_locus && nascent_ttz_drop_per_node[i] >= 0.55;
+        let local_pas_cleavage = has_strong_pas_at_tes(fasta, chrom_id, tes_pos, strand)
+            && exons[i].p_tes >= 0.60
+            && end3_sum >= 3.0
+            && exon_cov_sum > down_cov_sum + surplus_floor
+            && down_cov_sum <= 0.80 * exon_cov_sum;
+        let suppress_internal_tes = if !local_ttz_cleavage
+            && !local_pas_cleavage
             && !is_tes_terminal
             && has_contig_down
             && !guide_ends.contains(&tes_pos)
@@ -1078,39 +1266,120 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 &tss_peaks,
                 &proj.starts_5p,
             );
-            cont.out_250_len >= 20
+            let clear_sustained_drop = exons[i].p_tes >= 0.55
+                && end3_sum >= 3.0
+                && exon_cov_sum > down_cov_sum + surplus_floor
+                && down_cov_sum <= 0.80 * exon_cov_sum
+                && cont.out_250_cov <= 0.82 * exon_cov_sum
+                && cont.out_50_250_cov <= 0.82 * exon_cov_sum;
+            !clear_sustained_drop
+                && cont.out_250_len >= 20
                 && cont.out_250_cov >= 0.45 * exon_cov_sum
                 && !cont.has_downstream_promoter_or_trough
         } else {
             false
         };
 
-        let boundary_flow_drop_tss = exons[i].p_tss >= 0.45
-            && end5_sum >= 3.0
+        let boundary_flow_drop_tss = (end5_sum >= 3.0
             && exon_cov_sum > up_cov_sum + surplus_floor
-            && up_cov_sum <= 0.50 * exon_cov_sum;
+            && ((exons[i].p_tss >= 0.45 && up_cov_sum <= 0.50 * exon_cov_sum)
+                || (exons[i].p_tss >= 0.55
+                    && up_cov_sum <= 0.80 * exon_cov_sum
+                    && (has_nascent_locus || end5_sum >= 0.02 * exon_cov_sum))))
+            || (local_tss_pause
+                && exons[i].p_tss >= 0.30
+                && exon_cov_sum > up_cov_sum + surplus_floor
+                && up_cov_sum <= 0.85 * exon_cov_sum);
         let boundary_flow_drop_tes = !suppress_internal_tes
-            && exons[i].p_tes >= 0.45
             && end3_sum >= 3.0
             && exon_cov_sum > down_cov_sum + surplus_floor
-            && down_cov_sum <= 0.50 * exon_cov_sum;
+            && ((exons[i].p_tes >= 0.45 && down_cov_sum <= 0.50 * exon_cov_sum)
+                || (exons[i].p_tes >= 0.55
+                    && down_cov_sum <= 0.80 * exon_cov_sum
+                    && (has_nascent_locus
+                        || local_pas_cleavage
+                        || end3_sum >= 0.02 * exon_cov_sum)));
+
+        let (sample_surplus_tss, sample_surplus_tes) = if n_rna >= 2 {
+            let max_cov_s = exons[i]
+                .cov_per_sample
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            let mut s_tss = false;
+            let mut s_tes = false;
+            for s in 0..n_rna {
+                let rc = calib.rna.get(s).unwrap_or(&default_rna_calib);
+                let cov_s = exons[i].cov_per_sample.get(s).copied().unwrap_or(0.0);
+                if cov_s < (10.0 * rc.mu_bg).max(8.0) || cov_s < 0.10 * max_cov_s {
+                    continue;
+                }
+                let pre_r = if rc.pre_mrna_ratio.is_finite() {
+                    rc.pre_mrna_ratio.clamp(1e-4, 0.95)
+                } else {
+                    0.02
+                };
+                let floor_s = (2.5 * (pre_r * cov_s + rc.mu_bg.max(0.0))).max(2.0);
+                let (up_s, down_s) = match strand {
+                    Strand::Minus => (out_edge_cov_per_sample[s], in_edge_cov_per_sample[s]),
+                    Strand::Plus | Strand::Unstranded => {
+                        (in_edge_cov_per_sample[s], out_edge_cov_per_sample[s])
+                    }
+                };
+                if !s_tss
+                    && up_s <= 0.25 * cov_s
+                    && cov_s > up_s + floor_s
+                    && exons[i].p_tss >= 0.65
+                {
+                    let end5_s =
+                        read_end_support_sum_weighted(&proj.starts_5p[s..=s], tss_pos, 10, &[1.0]);
+                    if end5_s >= 4.0 {
+                        s_tss = true;
+                    }
+                }
+                if !s_tes
+                    && !suppress_internal_tes
+                    && down_s <= 0.25 * cov_s
+                    && cov_s > down_s + floor_s
+                    && exons[i].p_tes >= 0.65
+                {
+                    let end3_s =
+                        read_end_support_sum_weighted(&proj.ends_3p[s..=s], tes_pos, 10, &[1.0]);
+                    if end3_s >= 4.0 {
+                        s_tes = true;
+                    }
+                }
+                if s_tss && (s_tes || suppress_internal_tes) {
+                    break;
+                }
+            }
+            (s_tss, s_tes)
+        } else {
+            (false, false)
+        };
 
         let flow_surplus_tss = (exon_cov_sum > up_cov_sum + surplus_floor
             && up_cov_sum <= 0.15 * exon_cov_sum
             && ((!has_contig_up && end5_sum >= 2.0) || exons[i].p_tss >= 0.25))
-            || boundary_flow_drop_tss;
+            || boundary_flow_drop_tss
+            || sample_surplus_tss;
         let flow_surplus_tes = !suppress_internal_tes
             && ((exon_cov_sum > down_cov_sum + surplus_floor
                 && down_cov_sum <= 0.15 * exon_cov_sum
                 && ((!has_contig_down && end3_sum >= 2.0) || exons[i].p_tes >= 0.25))
-                || boundary_flow_drop_tes);
+                || boundary_flow_drop_tes
+                || sample_surplus_tes);
 
         let strong_internal_tss =
             exons[i].p_tss >= 0.50 && end5_sum >= 4.0 && end5_sum >= 0.15 * exon_cov_sum;
         let strong_internal_tes = !suppress_internal_tes
             && exons[i].p_tes >= 0.50
             && end3_sum >= 4.0
-            && end3_sum >= 0.15 * exon_cov_sum;
+            && end3_sum >= 0.15 * exon_cov_sum
+            && (!has_contig_down
+                || down_cov_sum <= 0.85 * exon_cov_sum
+                || local_ttz_cleavage
+                || has_strong_pas_at_tes(fasta, chrom_id, tes_pos, strand));
 
         let is_tss_cand = match strand {
             Strand::Minus => {
@@ -1245,67 +1514,145 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
     }
 
     // 10. Map PhasedSubpaths in O(log H + H_locus) via pre-indexed phased_indexed
-    let mut phased_agg: BTreeMap<SmallVec<[usize; 6]>, Vec<f32>> = BTreeMap::new();
-    let ph_start = proj
-        .phased_indexed
-        .partition_point(|p| p.min_donor < eff_start);
-    for p in &proj.phased_indexed[ph_start..] {
-        if p.min_donor >= eff_end {
-            break;
-        }
-        if p.max_acceptor > eff_end {
-            continue;
-        }
-        let mut edge_seq: SmallVec<[usize; 6]> = SmallVec::with_capacity(p.chain.len());
-        let mut ok = true;
-        let mut prev_to: Option<usize> = None;
-        for &(d, a) in &p.chain {
-            let Some(&eid) = junc_to_edge_id.get(&(d, a)) else {
-                ok = false;
-                break;
-            };
-            let e_from = edges[eid].from;
-            let e_to = edges[eid].to;
-            if let Some(pt) = prev_to {
-                if pt > e_from {
-                    ok = false;
+    let phased_subpaths: Vec<PhasedSubpath> =
+        if junc_to_edge_id.is_empty() || proj.phased_indexed.is_empty() {
+            Vec::new()
+        } else {
+            let mut phased_agg: BTreeMap<SmallVec<[usize; 6]>, Vec<f32>> = BTreeMap::new();
+            let ph_start = proj
+                .phased_indexed
+                .partition_point(|p| p.min_donor < eff_start);
+            for p in &proj.phased_indexed[ph_start..] {
+                if p.min_donor >= eff_end {
                     break;
                 }
+                if p.max_acceptor > eff_end {
+                    continue;
+                }
+                let mut edge_seq: SmallVec<[usize; 6]> = SmallVec::with_capacity(p.chain.len());
+                let mut ok = true;
+                let mut prev_to: Option<usize> = None;
+                for &(d, a) in &p.chain {
+                    let Some(&eid) = junc_to_edge_id.get(&(d, a)) else {
+                        ok = false;
+                        break;
+                    };
+                    let e_from = edges[eid].from;
+                    let e_to = edges[eid].to;
+                    if let Some(pt) = prev_to {
+                        if pt > e_from {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    edge_seq.push(eid);
+                    prev_to = Some(e_to);
+                }
+                if ok && edge_seq.len() >= 2 {
+                    let entry = phased_agg
+                        .entry(edge_seq)
+                        .or_insert_with(|| vec![0.0f32; n_rna]);
+                    entry[p.sample_idx] += p.count as f32;
+                }
             }
-            edge_seq.push(eid);
-            prev_to = Some(e_to);
-        }
-        if ok && edge_seq.len() >= 2 {
-            let entry = phased_agg
-                .entry(edge_seq)
-                .or_insert_with(|| vec![0.0f32; n_rna]);
-            entry[p.sample_idx] += p.count as f32;
-        }
-    }
 
-    let mut phased_per_edge: HashMap<usize, f32> = HashMap::new();
-    let phased_subpaths: Vec<PhasedSubpath> = phased_agg
-        .into_iter()
-        .map(|(edge_seq, counts_per_sample)| {
-            let total_cnt: f32 = counts_per_sample.iter().sum();
-            for &eid in &edge_seq {
-                *phased_per_edge.entry(eid).or_insert(0.0) += total_cnt;
+            let mut phased_per_edge: FastHashMap<usize, f32> = FastHashMap::default();
+            let subpaths: Vec<PhasedSubpath> = phased_agg
+                .into_iter()
+                .map(|(edge_seq, counts_per_sample)| {
+                    let total_cnt: f32 = counts_per_sample.iter().sum();
+                    for &eid in &edge_seq {
+                        *phased_per_edge.entry(eid).or_insert(0.0) += total_cnt;
+                    }
+                    PhasedSubpath {
+                        edge_seq,
+                        counts_per_sample,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+
+            for e in &mut edges {
+                if e.kind == EdgeKind::Splice && e.junc_support > 0.0 {
+                    let ph = phased_per_edge.get(&e.id).copied().unwrap_or(0.0);
+                    e.junc_phasing_ratio = (ph / e.junc_support).clamp(0.0, 1.0);
+                }
             }
-            PhasedSubpath {
-                edge_seq,
-                counts_per_sample,
-            }
-        })
-        .collect();
+            subpaths
+        };
 
-    for e in &mut edges {
-        if e.kind == EdgeKind::Splice && e.junc_support > 0.0 {
-            let ph = phased_per_edge.get(&e.id).copied().unwrap_or(0.0);
-            e.junc_phasing_ratio = (ph / e.junc_support).clamp(0.0, 1.0);
-        }
-    }
+    // 11. Populate per-edge matched nascent signal (for coupled two-compartment kinetics)
+    //     and compute locus nascent summary fields using ONLY matched active nascent tracks.
+    let nascent_intron_rate_per_edge: Vec<Vec<f32>> = if n_nasc > 0 {
+        edges
+            .iter()
+            .map(|e| {
+                let mut row = vec![0.0_f32; n_nasc];
+                if !has_nascent_locus || matched_active_nascent_tracks.is_empty() {
+                    return row;
+                }
+                let (seg_s, seg_e) = match e.kind {
+                    EdgeKind::Splice | EdgeKind::RetainedIntron => {
+                        if e.from < exons.len() && e.to < exons.len() {
+                            let d = exons[e.from].end;
+                            let a = exons[e.to].start;
+                            if a > d {
+                                let ilen = a - d;
+                                let trim = if ilen >= 100 {
+                                    25
+                                } else if ilen >= 40 {
+                                    10
+                                } else {
+                                    0
+                                };
+                                (d + trim, a - trim)
+                            } else {
+                                (0, 0)
+                            }
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    EdgeKind::Contiguous => {
+                        if e.from < exons.len() && e.to < exons.len() {
+                            let bpos = exons[e.from].end;
+                            (
+                                bpos.saturating_sub(50).max(exons[e.from].start),
+                                bpos.saturating_add(50).min(exons[e.to].end),
+                            )
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    EdgeKind::SourceToExon => {
+                        if e.to < exons.len() {
+                            (exons[e.to].start, exons[e.to].end)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    EdgeKind::ExonToSink => {
+                        if e.from < exons.len() {
+                            (exons[e.from].start, exons[e.from].end)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                };
+                if seg_e > seg_s {
+                    for &m in &matched_active_nascent_tracks {
+                        if m < proj.nasc_10bp.len() && matched_nasc_mask[m] {
+                            row[m] = bins_10bp_mean(&proj.nasc_10bp[m], seg_s, seg_e);
+                        }
+                    }
+                }
+                row
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    // 11. Compute locus nascent summary fields
     let (nascent_rate_locus, pause_index_locus, ttz_end_locus, tss_pause_dist_locus) =
         compute_locus_nascent_summary(
             has_nascent_locus,
@@ -1314,7 +1661,8 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
             strand,
             &proj.nasc_10bp,
             &proj.nasc_1bp,
-            &nasc_active_per_track,
+            &proj.nasc_rle,
+            &matched_active_nascent_tracks,
             boundary_preds,
             nascent_tus,
             calib,
@@ -1337,6 +1685,10 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         pause_index_locus,
         ttz_end_locus,
         tss_pause_dist_locus,
+        nascent_intron_rate_per_edge,
+        nascent_tss_pause_per_node,
+        nascent_ttz_drop_per_node,
+        ..Default::default()
     }
 }
 
@@ -1445,6 +1797,7 @@ pub fn build_tile_group_splice_graphs(
             let mut plus_dirty = false;
             let mut minus_dirty = false;
             if let Some(fa) = fasta {
+                let mut unstr_junc_agg: BTreeMap<(u32, u32, u8), (u32, f32)> = BTreeMap::new();
                 for (s, sample_j) in pu.juncs_per_sample.iter().enumerate().take(pu.n_rna) {
                     let mode = calib
                         .rna
@@ -1456,14 +1809,9 @@ pub fn build_tile_group_splice_graphs(
                     }
                     for (jk, st) in sample_j {
                         if jk.donor >= jk.acceptor
-                            || jk.acceptor - jk.donor > 100_000
-                            || st.read_count < 3
-                            || st.total_weight() < 2.5
-                        {
-                            continue;
-                        }
-                        if span_contains_both(&plus_spans, jk.donor, jk.acceptor)
-                            || span_contains_both(&minus_spans, jk.donor, jk.acceptor)
+                            || jk.acceptor - jk.donor > 250_000
+                            || st.read_count == 0
+                            || st.total_weight() <= 0.0
                         {
                             continue;
                         }
@@ -1494,19 +1842,39 @@ pub fn build_tile_group_splice_graphs(
                                 }
                             }
                         };
-                        let ext_s = jk.donor.saturating_sub(150).max(tile_group.start);
-                        let ext_e = jk.acceptor.saturating_add(150).min(tile_group.end);
-                        match resolved {
-                            Strand::Plus => {
-                                plus_spans.push((ext_s, ext_e));
-                                plus_dirty = true;
-                            }
-                            Strand::Minus => {
-                                minus_spans.push((ext_s, ext_e));
-                                minus_dirty = true;
-                            }
-                            Strand::Unstranded => {}
+                        let st_code = match resolved {
+                            Strand::Plus => 1u8,
+                            Strand::Minus => 2u8,
+                            Strand::Unstranded => continue,
+                        };
+                        let entry = unstr_junc_agg
+                            .entry((jk.donor, jk.acceptor, st_code))
+                            .or_insert((0, 0.0));
+                        entry.0 = entry.0.saturating_add(st.read_count);
+                        entry.1 += st.total_weight();
+                    }
+                }
+                for ((donor, acceptor, st_code), (tot_reads, tot_w)) in unstr_junc_agg {
+                    let min_r = if acceptor.saturating_sub(donor) > 100_000 {
+                        3
+                    } else {
+                        2
+                    };
+                    if tot_reads < min_r || tot_w < (min_r as f32) {
+                        continue;
+                    }
+                    let ext_s = donor.saturating_sub(150).max(tile_group.start);
+                    let ext_e = acceptor.saturating_add(150).min(tile_group.end);
+                    match st_code {
+                        1 if !span_contains_both(&plus_spans, donor, acceptor) => {
+                            plus_spans.push((ext_s, ext_e));
+                            plus_dirty = true;
                         }
+                        2 if !span_contains_both(&minus_spans, donor, acceptor) => {
+                            minus_spans.push((ext_s, ext_e));
+                            minus_dirty = true;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1538,6 +1906,56 @@ pub fn build_tile_group_splice_graphs(
                             minus_dirty = true;
                         }
                         Strand::Unstranded => unstr_spans.push((us, ue)),
+                    }
+                } else if overlaps_plus && !overlaps_minus {
+                    let mut hit_idx: Option<usize> = None;
+                    let mut multi = false;
+                    for (idx, &(ps, pe)) in plus_spans.iter().enumerate() {
+                        if ps < ue && us < pe {
+                            if hit_idx.is_some() {
+                                multi = true;
+                                break;
+                            }
+                            hit_idx = Some(idx);
+                        }
+                    }
+                    if !multi {
+                        if let Some(pi) = hit_idx {
+                            let (ps, pe) = plus_spans[pi];
+                            let ext_s = us.max(ps.saturating_sub(2_500));
+                            let ext_e = ue.min(pe.saturating_add(2_500));
+                            if (ext_s < ps || ext_e > pe)
+                                && !spans_overlap(&minus_spans, ext_s, ext_e)
+                            {
+                                plus_spans[pi] = (ps.min(ext_s), pe.max(ext_e));
+                                plus_dirty = true;
+                            }
+                        }
+                    }
+                } else if overlaps_minus && !overlaps_plus {
+                    let mut hit_idx: Option<usize> = None;
+                    let mut multi = false;
+                    for (idx, &(ms, me)) in minus_spans.iter().enumerate() {
+                        if ms < ue && us < me {
+                            if hit_idx.is_some() {
+                                multi = true;
+                                break;
+                            }
+                            hit_idx = Some(idx);
+                        }
+                    }
+                    if !multi {
+                        if let Some(mi) = hit_idx {
+                            let (ms, me) = minus_spans[mi];
+                            let ext_s = us.max(ms.saturating_sub(2_500));
+                            let ext_e = ue.min(me.saturating_add(2_500));
+                            if (ext_s < ms || ext_e > me)
+                                && !spans_overlap(&plus_spans, ext_s, ext_e)
+                            {
+                                minus_spans[mi] = (ms.min(ext_s), me.max(ext_e));
+                                minus_dirty = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1574,16 +1992,17 @@ pub fn build_tile_group_splice_graphs(
             if let Some(fa) = fasta {
                 plus_juncs.clear();
                 minus_juncs.clear();
+                let mut raw_junc_cnt: BTreeMap<(u32, u32, u8), u32> = BTreeMap::new();
                 for juncs in pu.juncs_per_sample.iter().take(pu.n_rna) {
                     let start_idx = juncs.partition_point(|(jk, _)| jk.donor < ls);
                     for (jk, st) in &juncs[start_idx..] {
                         if jk.donor >= le {
                             break;
                         }
-                        if jk.acceptor <= le && jk.donor < jk.acceptor && st.read_count >= 2 {
-                            match jk.strand {
-                                Strand::Plus => plus_juncs.push((jk.donor, jk.acceptor)),
-                                Strand::Minus => minus_juncs.push((jk.donor, jk.acceptor)),
+                        if jk.acceptor <= le && jk.donor < jk.acceptor && st.read_count > 0 {
+                            let code = match jk.strand {
+                                Strand::Plus => 1u8,
+                                Strand::Minus => 2u8,
                                 Strand::Unstranded => {
                                     let p = crate::graph::filters::splice_dinucleotide_logodds(
                                         Some(fa),
@@ -1600,12 +2019,29 @@ pub fn build_tile_group_splice_graphs(
                                         Strand::Minus,
                                     );
                                     if p > m && p > 0.0 {
-                                        plus_juncs.push((jk.donor, jk.acceptor));
+                                        1u8
                                     } else if m > p && m > 0.0 {
-                                        minus_juncs.push((jk.donor, jk.acceptor));
+                                        2u8
+                                    } else {
+                                        0u8
                                     }
                                 }
+                            };
+                            if code != 0 {
+                                let entry = raw_junc_cnt
+                                    .entry((jk.donor, jk.acceptor, code))
+                                    .or_insert(0);
+                                *entry = entry.saturating_add(st.read_count);
                             }
+                        }
+                    }
+                }
+                for ((d, a, code), cnt) in raw_junc_cnt {
+                    if cnt >= 2 {
+                        if code == 1 {
+                            plus_juncs.push((d, a));
+                        } else if code == 2 {
+                            minus_juncs.push((d, a));
                         }
                     }
                 }
@@ -1674,6 +2110,18 @@ pub fn build_tile_group_splice_graphs(
         }
     }
 
+    let mut lr_spans: Vec<(u32, u32)> = Vec::new();
+    if !tile_group.long_read_samples.is_empty() {
+        for lr in &tile_group.long_read_samples {
+            for c in &lr.chains {
+                if c.start < c.end && c.support > 0.0 && c.support.is_finite() {
+                    lr_spans.push((c.start, c.end));
+                }
+            }
+        }
+        coalesce_spans(&mut lr_spans);
+    }
+
     let mut graphs = Vec::new();
 
     for (strand, opt_proj, mut raw_spans, split_pts, bpreds) in [
@@ -1728,14 +2176,53 @@ pub fn build_tile_group_splice_graphs(
         }
         all_sub_loci.sort_unstable();
 
-        // Keep raw ±2 kb min(left, right) flanking background in `build_tile_group_splice_graphs`:
-        // standalone 1-exon lncRNAs adjacent to a neighbor on one side already get min(high, 0)=0,
-        // while keeping both flanks unmasked prevents intronic pre-mRNA chunks and unstranded
-        // opposite-strand bleed-through sandwiched inside spliced host genes from bypassing locus_bg.
-        let no_excluded_bg: [(u32, u32); 0] = [];
+        // Exclude neighboring expressed SPLICED same-strand sub-loci within ±2 kb from `locus_bg`
+        // (B2 fix) so compact genomes are not penalized by adjacent expressed genes, while keeping
+        // unspliced smear flanks unmasked so intronic/smear fragments still trigger locus_bg.
+        let spliced_sub_loci: Vec<(u32, u32)> = if strand != Strand::Unstranded {
+            let mut j_cursors = vec![0usize; proj.juncs_per_sample.len()];
+            let mut out_spliced = Vec::new();
+            for &(ns, ne) in &all_sub_loci {
+                if ns >= ne {
+                    continue;
+                }
+                let mut has_splice_junc = false;
+                for (s_idx, juncs) in proj.juncs_per_sample.iter().enumerate() {
+                    while j_cursors[s_idx] < juncs.len() && juncs[j_cursors[s_idx]].0.donor < ns {
+                        j_cursors[s_idx] += 1;
+                    }
+                    if !has_splice_junc {
+                        for (jk, st) in &juncs[j_cursors[s_idx]..] {
+                            if jk.donor >= ne {
+                                break;
+                            }
+                            if jk.acceptor <= ne
+                                && jk.donor < jk.acceptor
+                                && st.read_count >= 2
+                                && strands_compatible(jk.strand, strand)
+                            {
+                                has_splice_junc = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if has_splice_junc
+                    || strand_guides
+                        .iter()
+                        .any(|g| !g.introns.is_empty() && g.start < ne && g.end > ns)
+                {
+                    out_spliced.push((ns, ne));
+                }
+            }
+            out_spliced
+        } else {
+            Vec::new()
+        };
 
         // Two-pointer cursor over strand_guides (sorted by g.start) to scope guides in O(L + G)
         let mut guide_start_cursor = 0usize;
+        let mut excluded_bg: Vec<(u32, u32)> = Vec::new();
         for (idx, &(ss, se)) in all_sub_loci.iter().enumerate() {
             if ss >= se {
                 continue;
@@ -1753,6 +2240,19 @@ pub fn build_tile_group_splice_graphs(
 
             let win_lo = ss.saturating_sub(2000);
             let win_hi = se.saturating_add(2000);
+            excluded_bg.clear();
+            if !spliced_sub_loci.is_empty() {
+                let s_lo = spliced_sub_loci.partition_point(|&(_, ne)| ne <= win_lo);
+                for &(ns, ne) in &spliced_sub_loci[s_lo..] {
+                    if ns >= win_hi {
+                        break;
+                    }
+                    if (ns, ne) == (ss, se) || (ns <= ss && se <= ne) {
+                        continue;
+                    }
+                    excluded_bg.push((ns, ne));
+                }
+            }
             while guide_start_cursor < strand_guides.len()
                 && strand_guides[guide_start_cursor].end <= win_lo
             {
@@ -1796,10 +2296,33 @@ pub fn build_tile_group_splice_graphs(
                 &scoped_guides,
                 calib,
                 fasta,
-                &no_excluded_bg,
+                &excluded_bg,
             );
-            if !g.exons.is_empty() {
+            if !g.exons.is_empty()
+                && (!g.guide_transcripts.is_empty()
+                    || spans_overlap(&lr_spans, g.start, g.end)
+                    || (g.edges.iter().any(|e| e.kind == EdgeKind::SourceToExon)
+                        && g.edges.iter().any(|e| e.kind == EdgeKind::ExonToSink)))
+            {
+                let start_idx = graphs.len();
                 graphs.extend(split_graph_into_components(g));
+                let mut write = start_idx;
+                for read in start_idx..graphs.len() {
+                    let keep = {
+                        let cg = &graphs[read];
+                        !cg.guide_transcripts.is_empty()
+                            || spans_overlap(&lr_spans, cg.start, cg.end)
+                            || (cg.edges.iter().any(|e| e.kind == EdgeKind::SourceToExon)
+                                && cg.edges.iter().any(|e| e.kind == EdgeKind::ExonToSink))
+                    };
+                    if keep {
+                        if write != read {
+                            graphs.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                graphs.truncate(write);
             }
         }
     }
@@ -1927,6 +2450,16 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
         let src_new = cn;
         let snk_new = cn + 1;
         let mut exons = Vec::with_capacity(cn);
+        let mut nascent_tss_pause_per_node = if g.nascent_tss_pause_per_node.len() == n {
+            Vec::with_capacity(cn)
+        } else {
+            Vec::new()
+        };
+        let mut nascent_ttz_drop_per_node = if g.nascent_ttz_drop_per_node.len() == n {
+            Vec::with_capacity(cn)
+        } else {
+            Vec::new()
+        };
         let mut c_start = u32::MAX;
         let mut c_end = 0u32;
         for (new_idx, &old_idx) in nodes.iter().enumerate() {
@@ -1936,11 +2469,19 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
             c_start = c_start.min(ex.start);
             c_end = c_end.max(ex.end);
             exons.push(ex);
+            if g.nascent_tss_pause_per_node.len() == n {
+                nascent_tss_pause_per_node.push(g.nascent_tss_pause_per_node[old_idx]);
+            }
+            if g.nascent_ttz_drop_per_node.len() == n {
+                nascent_ttz_drop_per_node.push(g.nascent_ttz_drop_per_node[old_idx]);
+            }
         }
 
-        let mut old_edge_to_new: HashMap<usize, usize> = HashMap::new();
+        let mut old_edge_to_new: FastHashMap<usize, usize> = FastHashMap::default();
         let mut edges = Vec::new();
-        for e in &g.edges {
+        let has_edge_nasc = g.nascent_intron_rate_per_edge.len() == g.edges.len();
+        let mut nascent_intron_rate_per_edge: Vec<Vec<f32>> = Vec::new();
+        for (orig_eidx, e) in g.edges.iter().enumerate() {
             let belongs = if e.kind == EdgeKind::SourceToExon {
                 e.to < n && old_to_new[e.to] != usize::MAX
             } else if e.kind == EdgeKind::ExonToSink {
@@ -1971,6 +2512,10 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
             ne.from = new_from;
             ne.to = new_to;
             edges.push(ne);
+            if has_edge_nasc {
+                nascent_intron_rate_per_edge
+                    .push(g.nascent_intron_rate_per_edge[orig_eidx].clone());
+            }
         }
 
         let mut phased_subpaths = Vec::new();
@@ -1989,6 +2534,7 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
                 phased_subpaths.push(PhasedSubpath {
                     edge_seq: new_seq,
                     counts_per_sample: ps.counts_per_sample.clone(),
+                    ..Default::default()
                 });
             }
         }
@@ -2021,6 +2567,10 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
             pause_index_locus: g.pause_index_locus,
             ttz_end_locus: g.ttz_end_locus,
             tss_pause_dist_locus: g.tss_pause_dist_locus,
+            nascent_intron_rate_per_edge,
+            nascent_tss_pause_per_node,
+            nascent_ttz_drop_per_node,
+            ..Default::default()
         });
     }
 
@@ -2567,17 +3117,20 @@ pub(crate) fn is_polya_sample_active(cov_s: f32, rc: &RnaCalibration) -> bool {
     cov_s > 2.0 * mu_bg.max(0.5) && (cov_s / norm) >= 0.15
 }
 
-fn sample_eff_weights_for_covs(
+fn fill_sample_eff_weights_for_covs(
     covs: &[f32],
     n_rna: usize,
     calib: &CohortCalibration,
     polya_ctx: &CohortPolyaWeights,
-) -> Vec<f32> {
+    out: &mut Vec<f32>,
+) {
+    out.resize(n_rna, 1.0);
     if n_rna == 0 {
-        return Vec::new();
+        return;
     }
     if !polya_ctx.is_mixed_cohort {
-        return vec![1.0; n_rna];
+        out.fill(1.0);
+        return;
     }
     let default_rc = RnaCalibration::default();
     let mut active_polya_norm_sum = 0.0f32;
@@ -2598,20 +3151,19 @@ fn sample_eff_weights_for_covs(
         }
     }
     if active_polya_cnt == 0 {
-        return vec![1.0; n_rna];
+        out.fill(1.0);
+        return;
     }
     let ref_norm = active_polya_norm_sum / (active_polya_cnt as f32);
-    (0..n_rna)
-        .map(|s| {
-            let rc = calib.rna.get(s).unwrap_or(&default_rc);
-            let norm = if rc.norm_factor.is_finite() {
-                rc.norm_factor.max(1e-3)
-            } else {
-                1.0
-            };
-            polya_ctx.polya_weight[s] * (ref_norm / norm)
-        })
-        .collect()
+    for (s, slot) in out.iter_mut().enumerate().take(n_rna) {
+        let rc = calib.rna.get(s).unwrap_or(&default_rc);
+        let norm = if rc.norm_factor.is_finite() {
+            rc.norm_factor.max(1e-3)
+        } else {
+            1.0
+        };
+        *slot = polya_ctx.polya_weight[s] * (ref_norm / norm);
+    }
 }
 
 /// Line-sweep piecewise-constant `(weighted_cov, polya_only_cov)` over `[seg_s, seg_e)`.
@@ -3366,6 +3918,10 @@ fn eval_downstream_polya_continuation(
 /// Guards continuous covered exons against spurious internal TSS/TES cuts caused by
 /// read-overhang bumps or weak BoundaryNet peaks (`prob < 0.55`) without a real coverage
 /// drop-off / step-up.
+///
+/// In Joint mode (`has_nascent_locus == true`), keeps the downstream RNA continuation guard
+/// active UNLESS local downstream nascent TTZ cleavage drop (`local_ttz_drop >= 0.55`) or
+/// strong canonical PAS cleavage supports cleavage at `pos` (B2 fix).
 #[allow(clippy::too_many_arguments)]
 fn should_keep_internal_boundary_cut(
     pos: u32,
@@ -3373,6 +3929,9 @@ fn should_keep_internal_boundary_cut(
     is_tss: bool,
     strand: Strand,
     has_nascent_locus: bool,
+    local_ttz_drop: f32,
+    has_local_nascent_tss_pause: bool,
+    has_strong_pas: bool,
     fixed_anchors: &BTreeSet<u32>,
     sense_slices: &[&[(u32, u32, f32)]],
     tss_peaks: &[BoundaryPeak],
@@ -3425,6 +3984,8 @@ fn should_keep_internal_boundary_cut(
     // Cuts very close (<= 60 bp) to a splice site on the inside are commonly overhang-length
     // step-downs; require a near-complete cleavage drop (<= 0.15) instead of 0.45.
     let allow_soft_drop = prob >= 0.55 && inside_anchor_dist > 60;
+    let nascent_tss_pause_step_ok =
+        is_tss && has_local_nascent_tss_pause && prob >= 0.25 && inside_anchor_dist > 60;
 
     let n_rna = sense_slices.len();
     let default_rc = RnaCalibration::default();
@@ -3435,7 +3996,8 @@ fn should_keep_internal_boundary_cut(
         out_covs.push(rle_mean(slice, out_s, out_e));
     }
 
-    let eff_w = sample_eff_weights_for_covs(&in_covs, n_rna, calib, polya_ctx);
+    let mut eff_w = Vec::new();
+    fill_sample_eff_weights_for_covs(&in_covs, n_rna, calib, polya_ctx, &mut eff_w);
     let use_polya = polya_ctx.is_mixed_cohort
         && (0..n_rna).any(|s| {
             polya_ctx.is_polya_like[s]
@@ -3450,7 +4012,51 @@ fn should_keep_internal_boundary_cut(
     }
 
     let mut effective_allow_soft_drop = allow_soft_drop;
-    if !is_tss && !has_nascent_locus && pooled_in > 0.0 {
+    let mut allow_gentle_step = is_tss
+        && allow_soft_drop
+        && ((has_nascent_locus
+            && prob >= 0.65
+            && (has_local_nascent_tss_pause
+                || read_end_support_sum_weighted(starts_5p, pos, 10, &eff_w) >= 3.0))
+            || (prob >= 0.70
+                && read_end_support_sum_weighted(starts_5p, pos, 10, &eff_w)
+                    >= 4.0_f32.max(0.03 * pooled_in)));
+
+    // 1-of-N per-sample sharp internal cleavage / initiation in heterogeneous multi-sample cohorts:
+    // when one expressed sample (not a trace sample) shows a <= 15% drop/step at a high-confidence
+    // BoundaryNet peak, allow the split even if other cohort tissues run straight through.
+    if n_rna >= 6 && prob >= 0.65 && inside_anchor_dist > 60 {
+        let max_in_cov = in_covs.iter().copied().fold(0.0f32, f32::max);
+        let one_of_n_hit = (0..n_rna).any(|s| {
+            if use_polya && polya_ctx.polya_weight[s] < 0.5 {
+                return false;
+            }
+            let rc = calib.rna.get(s).unwrap_or(&default_rc);
+            let in_c = in_covs[s];
+            let out_c = out_covs[s];
+            if in_c < (10.0 * rc.mu_bg).max(8.0) || in_c < 0.15 * max_in_cov || out_c > 0.15 * in_c
+            {
+                return false;
+            }
+            if is_tss {
+                read_end_support_sum_weighted(&starts_5p[s..=s], pos, 10, &[1.0]) >= 4.0
+            } else {
+                let (d_s, d_e) = if is_left_outside {
+                    (pos.saturating_sub(250).max(prev_anchor), pos)
+                } else {
+                    (pos, pos.saturating_add(250).min(next_anchor))
+                };
+                d_e.saturating_sub(d_s) < 20 || rle_mean(sense_slices[s], d_s, d_e) <= 0.25 * in_c
+            }
+        });
+        if one_of_n_hit {
+            return true;
+        }
+    }
+    let local_cleavage_override = !is_tss
+        && ((has_nascent_locus && local_ttz_drop >= 0.55)
+            || (has_strong_pas && prob >= 0.60 && pooled_out <= 0.78 * pooled_in));
+    if !is_tss && !local_cleavage_override && pooled_in > 0.0 {
         let cont = eval_downstream_polya_continuation(
             pos,
             is_left_outside,
@@ -3466,18 +4072,31 @@ fn should_keep_internal_boundary_cut(
             && cont.out_50_len > 0
             && cont.out_50_cov <= 0.30 * pooled_in
             && (cont.out_50_250_len < 20 || cont.out_50_250_cov <= 0.45 * pooled_in);
+        let sustained_apa_step = (has_nascent_locus || has_strong_pas)
+            && prob >= 0.68
+            && inside_anchor_dist > 60
+            && cont.out_50_len >= 20
+            && cont.out_50_cov <= 0.78 * pooled_in
+            && (cont.out_50_250_len < 20 || cont.out_50_250_cov <= 0.78 * pooled_in)
+            && (cont.out_250_len < 20 || cont.out_250_cov <= 0.78 * pooled_in);
 
         if !cont.has_downstream_promoter_or_trough {
             let micro_notch_recovers = (cont.out_50_250_len >= 20
                 && cont.out_50_250_cov >= 0.50 * pooled_in)
                 || (cont.out_250_len >= 20 && cont.out_250_cov >= 0.45 * pooled_in);
-            if micro_notch_recovers && !sharp_apa_override {
+            if micro_notch_recovers && !sharp_apa_override && !sustained_apa_step {
                 return false;
             }
             effective_allow_soft_drop = allow_soft_drop
                 && ((cont.out_250_len > 0 && cont.out_250_cov <= 0.40 * pooled_in)
-                    || sharp_apa_override);
+                    || sharp_apa_override
+                    || sustained_apa_step);
+            if sustained_apa_step {
+                allow_gentle_step = true;
+            }
         }
+    } else if local_cleavage_override && prob >= 0.60 && inside_anchor_dist > 60 {
+        allow_gentle_step = true;
     }
 
     let mut active_weight = 0.0f32;
@@ -3497,7 +4116,11 @@ fn should_keep_internal_boundary_cut(
                 1.0
             };
             active_weight += trust;
-            if out_cov <= 0.10 * in_cov || (effective_allow_soft_drop && out_cov <= 0.45 * in_cov) {
+            if out_cov <= 0.10 * in_cov
+                || (effective_allow_soft_drop && out_cov <= 0.45 * in_cov)
+                || (allow_gentle_step && out_cov <= 0.78 * in_cov)
+                || (nascent_tss_pause_step_ok && out_cov <= 0.25 * in_cov)
+            {
                 drop_weight += trust;
             }
         }
@@ -3508,7 +4131,9 @@ fn should_keep_internal_boundary_cut(
     }
 
     let pooled_steep = pooled_out <= 0.10 * pooled_in
-        || (effective_allow_soft_drop && pooled_out <= 0.45 * pooled_in);
+        || (effective_allow_soft_drop && pooled_out <= 0.45 * pooled_in)
+        || (allow_gentle_step && pooled_out <= 0.78 * pooled_in)
+        || (nascent_tss_pause_step_ok && pooled_out <= 0.25 * pooled_in);
     let majority_drop = drop_weight * 2.0 > active_weight;
 
     pooled_steep && majority_drop
@@ -3730,7 +4355,7 @@ fn bridge_pooled_cov_mappability_dips(
 fn is_constitutive_exitron_interval(
     a: u32,
     b: u32,
-    junc_cov_map: &HashMap<(u32, u32), Vec<f32>>,
+    junc_cov_map: &FastHashMap<(u32, u32), Vec<f32>>,
     sense_slices: &[&[(u32, u32, f32)]],
     calib: &CohortCalibration,
 ) -> bool {
@@ -3766,7 +4391,7 @@ fn is_constitutive_exitron_interval(
 }
 
 #[allow(clippy::too_many_arguments)]
-type IntronBaselineMap = HashMap<(u32, u32), (Vec<f32>, Vec<f32>)>;
+type IntronBaselineMap = UnretainedBaselineMap;
 
 #[allow(clippy::too_many_arguments)]
 fn is_pure_intronic_gap(
@@ -3775,11 +4400,11 @@ fn is_pure_intronic_gap(
     fl: CutpointFlags,
     fr: CutpointFlags,
     unique_introns: &[(u32, u32)],
-    retained_set: &HashSet<(u32, u32)>,
+    retained_set: &FastHashSet<(u32, u32)>,
     unretained_baselines: &IntronBaselineMap,
-    junc_cov_map: &HashMap<(u32, u32), Vec<f32>>,
-    donor_max_cov: &HashMap<u32, Vec<f32>>,
-    acceptor_max_cov: &HashMap<u32, Vec<f32>>,
+    junc_cov_map: &FastHashMap<(u32, u32), Vec<f32>>,
+    donor_max_cov: &FastHashMap<u32, Vec<f32>>,
+    acceptor_max_cov: &FastHashMap<u32, Vec<f32>>,
     sense_slices: &[&[(u32, u32, f32)]],
     calib: &CohortCalibration,
 ) -> bool {
@@ -3788,14 +4413,19 @@ fn is_pure_intronic_gap(
     let default_rc = RnaCalibration::default();
     let n_rna = sense_slices.len();
 
-    let containing_unretained: Vec<(u32, u32)> = unique_introns
-        .iter()
-        .copied()
-        .filter(|&(d, acc)| d <= a && b <= acc && !retained_set.contains(&(d, acc)))
-        .collect();
+    let intron_hi = unique_introns.partition_point(|&(d, _)| d <= a);
+    let mut containing_unretained: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+    let mut inside_any_intron = false;
+    for &(d, acc) in &unique_introns[..intron_hi] {
+        if b <= acc {
+            inside_any_intron = true;
+            if !retained_set.contains(&(d, acc)) {
+                containing_unretained.push((d, acc));
+            }
+        }
+    }
 
     if containing_unretained.is_empty() {
-        let inside_any_intron = unique_introns.iter().any(|&(d, acc)| d <= a && b <= acc);
         if !inside_any_intron {
             return false;
         }
@@ -3843,9 +4473,10 @@ fn is_pure_intronic_gap(
     // - (acceptor -> donor) cassette/internal exon: NEVER a pure intronic gap
     // - (donor -> donor) alt-donor 5' tip / (acceptor -> acceptor) alt-acceptor 3' tip / (donor -> acceptor) non-intron:
     //   keep whenever expressed above local pre-mRNA/bg or outer spanning intron weight.
-    let seg_covs: Vec<f32> = (0..n_rna)
-        .map(|s| rle_mean(sense_slices[s], a, b))
-        .collect();
+    let mut seg_covs: SmallVec<[f32; 16]> = SmallVec::with_capacity(n_rna);
+    for slice in sense_slices {
+        seg_covs.push(rle_mean(slice, a, b));
+    }
 
     if fl_is_splice && fr_is_splice {
         if fl.is_acceptor && fr.is_donor {
@@ -3917,7 +4548,11 @@ fn is_pure_intronic_gap(
                     let strong_anchor_ok = is_exonic_anchor
                         && attached_exon_junc_s >= 2.0
                         && seg_covs[s] > (2.0 * rc.mu_bg).max(1.5)
-                        && (seg_covs[s] > 0.05 * sw_s || attached_exon_junc_s >= sw_s.max(2.0));
+                        && (seg_covs[s] > 0.05 * sw_s
+                            || attached_exon_junc_s >= sw_s.max(2.0)
+                            || (attached_exon_junc_s >= 5.0
+                                && seg_covs[s] >= 0.65 * attached_exon_junc_s
+                                && seg_covs[s] > 1.5 * mu_pre_vec[s]));
                     std_ok || weak_outer_ok || strong_anchor_ok
                 });
             if !any_real {
@@ -3960,16 +4595,18 @@ fn contiguous_crosses_unretained_safely(
     left_exon: &ExonNode,
     right_exon: &ExonNode,
     unique_introns: &[(u32, u32)],
-    retained_set: &HashSet<(u32, u32)>,
+    retained_set: &FastHashSet<(u32, u32)>,
     unretained_baselines: &IntronBaselineMap,
     sense_slices: &[&[(u32, u32, f32)]],
     calib: &CohortCalibration,
 ) -> bool {
-    let touching_unretained: Vec<(u32, u32)> = unique_introns
-        .iter()
-        .copied()
-        .filter(|&(d, acc)| d <= bpos && bpos <= acc && !retained_set.contains(&(d, acc)))
-        .collect();
+    let intron_hi = unique_introns.partition_point(|&(d, _)| d <= bpos);
+    let mut touching_unretained: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+    for &(d, acc) in &unique_introns[..intron_hi] {
+        if bpos <= acc && !retained_set.contains(&(d, acc)) {
+            touching_unretained.push((d, acc));
+        }
+    }
 
     if touching_unretained.is_empty() {
         return true;
@@ -4036,8 +4673,9 @@ fn contiguous_crosses_unretained_safely(
             let local_mu_pre = rc.pre_mrna_ratio * local_max + rc.mu_bg;
 
             // Compute continuity threshold from the adjacent segments rather than distant outer flanks
-            // when bpos lies strictly inside an outer skipping intron or at an internal splice cut
-            // (and compare alt-splice exon tips directly against the tip coverage rather than a deep constitutive neighbor).
+            // when bpos lies strictly inside an outer skipping intron at an internal splice cut
+            // or inside an internal acceptor..donor cassette exon,
+            // and compare alt-splice exon tips directly against the tip coverage rather than a deep constitutive neighbor.
             let thresh = if is_alt_splice_tip {
                 let tip_cov = if bpos == acc { left_cov } else { right_cov };
                 (0.15 * tip_cov).max(2.0 * rc.mu_bg).max(0.5)
@@ -4326,6 +4964,400 @@ fn resolve_raw_junc_strand(
     }
 }
 
+#[inline]
+fn has_strong_pas_at_tes(
+    fasta: Option<&FastaStore>,
+    chrom_id: usize,
+    tes_pos: u32,
+    strand: Strand,
+) -> bool {
+    let Some(fa) = fasta else {
+        return false;
+    };
+    let lo = match strand {
+        Strand::Plus => crate::score::features::fasta_polya_logodds(
+            fa,
+            chrom_id,
+            tes_pos.saturating_sub(50),
+            tes_pos,
+            Strand::Plus,
+        ),
+        Strand::Minus => crate::score::features::fasta_polya_logodds(
+            fa,
+            chrom_id,
+            tes_pos,
+            tes_pos.saturating_add(50),
+            Strand::Minus,
+        ),
+        Strand::Unstranded => 0.0,
+    };
+    lo >= 1.6
+}
+
+/// Computes the peak depth-normalized 10-bp nascent TSS pause signal over `[tss, tss + 150]`
+/// (Plus/Unstranded) or `[tss - 150, tss]` (Minus) across ONLY `matched_tracks`
+/// (exact parity with `training/real_data.py` `[tss, tss + 150]` pause window).
+fn compute_local_nascent_tss_pause(
+    tss_pos: u32,
+    strand: Strand,
+    matched_tracks: &[usize],
+    nasc_10bp: &[Vec<(u32, f32)>],
+    calib: &CohortCalibration,
+) -> f32 {
+    if matched_tracks.is_empty() {
+        return 0.0;
+    }
+    let (win_s, win_e) = match strand {
+        Strand::Minus => (tss_pos.saturating_sub(150), tss_pos),
+        Strand::Plus | Strand::Unstranded => (tss_pos, tss_pos.saturating_add(150)),
+    };
+    if win_e <= win_s {
+        return 0.0;
+    }
+    let b0 = (win_s / 10) * 10;
+    let b1 = ((win_e.saturating_sub(1)) / 10) * 10;
+    let n_bins = ((b1.saturating_sub(b0)) / 10 + 1) as usize;
+    let mut mean_ns = vec![0.0_f32; n_bins];
+    let k = matched_tracks.len() as f32;
+
+    for &m in matched_tracks {
+        if m >= nasc_10bp.len() {
+            continue;
+        }
+        let norm_m = calib
+            .nascent
+            .get(m)
+            .map(|c| c.active_uq_norm.max(1e-3))
+            .unwrap_or(1.0);
+        let bins = &nasc_10bp[m];
+        let idx = bins.partition_point(|&(b, _)| b < b0);
+        for &(b, v) in &bins[idx..] {
+            if b > b1 {
+                break;
+            }
+            if v > 0.0 {
+                let slot = ((b - b0) / 10) as usize;
+                if slot < n_bins {
+                    mean_ns[slot] += (v / norm_m) / k;
+                }
+            }
+        }
+    }
+
+    mean_ns.into_iter().fold(0.0_f32, f32::max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn has_strong_local_nascent_tss_pause(
+    tss_pos: u32,
+    strand: Strand,
+    eff_start: u32,
+    eff_end: u32,
+    matched_tracks: &[usize],
+    nasc_10bp: &[Vec<(u32, f32)>],
+    calib: &CohortCalibration,
+) -> bool {
+    if matched_tracks.is_empty() || strand == Strand::Unstranded {
+        return false;
+    }
+    let pause_peak =
+        compute_local_nascent_tss_pause(tss_pos, strand, matched_tracks, nasc_10bp, calib);
+    let k = matched_tracks.len() as f32;
+    let mean_nf_norm: f32 = matched_tracks
+        .iter()
+        .map(|&m| {
+            calib
+                .nascent
+                .get(m)
+                .map(|c| c.noise_floor / c.active_uq_norm.max(1e-3))
+                .unwrap_or(0.01)
+        })
+        .sum::<f32>()
+        / k;
+    if pause_peak < (3.0 * mean_nf_norm).max(0.5) {
+        return false;
+    }
+    let (up_s, up_e, body_s, body_e) = match strand {
+        Strand::Minus => (
+            tss_pos,
+            tss_pos.saturating_add(300),
+            tss_pos.saturating_sub(650).max(eff_start),
+            tss_pos.saturating_sub(150).max(eff_start),
+        ),
+        Strand::Plus | Strand::Unstranded => (
+            tss_pos.saturating_sub(300),
+            tss_pos,
+            tss_pos.saturating_add(150).min(eff_end),
+            tss_pos.saturating_add(650).min(eff_end),
+        ),
+    };
+    let mut up_sum = 0.0_f32;
+    let mut body_sum = 0.0_f32;
+    for &m in matched_tracks {
+        if m >= nasc_10bp.len() {
+            continue;
+        }
+        let norm_m = calib
+            .nascent
+            .get(m)
+            .map(|c| c.active_uq_norm.max(1e-3))
+            .unwrap_or(1.0);
+        if up_e > up_s {
+            up_sum += bins_10bp_mean(&nasc_10bp[m], up_s, up_e) / norm_m;
+        }
+        if body_e > body_s {
+            body_sum += bins_10bp_mean(&nasc_10bp[m], body_s, body_e) / norm_m;
+        }
+    }
+    let up_sig = up_sum / k;
+    let body_sig = body_sum / k;
+    pause_peak >= 2.0 * up_sig && pause_peak >= 1.5 * body_sig
+}
+
+/// Computes isoform/node-specific downstream nascent TTZ cleavage drop score in `[0.0, 1.0]`
+/// at candidate TES position `tes_pos`, averaging strictly over `matched_tracks`.
+#[allow(clippy::too_many_arguments)]
+fn compute_local_nascent_ttz_drop(
+    tes_pos: u32,
+    strand: Strand,
+    eff_start: u32,
+    eff_end: u32,
+    matched_tracks: &[usize],
+    nasc_10bp: &[Vec<(u32, f32)>],
+    boundary_preds: Option<&BoundaryStrandPreds>,
+    nascent_tus: &[NascentTu],
+    calib: &CohortCalibration,
+) -> f32 {
+    if matched_tracks.is_empty() || strand == Strand::Unstranded {
+        return 0.0;
+    }
+    let is_internal_tes = match strand {
+        Strand::Minus => tes_pos > eff_start.saturating_add(100),
+        Strand::Plus | Strand::Unstranded => tes_pos.saturating_add(100) < eff_end,
+    };
+    let (up_s, up_e, dn_s, dn_e) = match strand {
+        Strand::Minus => {
+            let dn_lim = if is_internal_tes {
+                tes_pos.saturating_sub(600).max(eff_start)
+            } else {
+                tes_pos.saturating_sub(1500)
+            };
+            (
+                tes_pos,
+                tes_pos.saturating_add(500).min(eff_end),
+                dn_lim,
+                tes_pos.saturating_sub(50).max(dn_lim),
+            )
+        }
+        Strand::Plus | Strand::Unstranded => {
+            let dn_lim = if is_internal_tes {
+                tes_pos.saturating_add(600).min(eff_end)
+            } else {
+                tes_pos.saturating_add(1500)
+            };
+            (
+                tes_pos.saturating_sub(500).max(eff_start),
+                tes_pos,
+                tes_pos.saturating_add(50).min(dn_lim),
+                dn_lim,
+            )
+        }
+    };
+    if up_e <= up_s {
+        return 0.0;
+    }
+
+    let k = matched_tracks.len() as f32;
+    let mut up_sum = 0.0_f32;
+    let mut dn_sum = 0.0_f32;
+    let mut nf_sum = 0.0_f32;
+    for &m in matched_tracks {
+        if m >= nasc_10bp.len() {
+            continue;
+        }
+        let nc = calib.nascent.get(m);
+        let norm_m = nc.map(|c| c.active_uq_norm.max(1e-3)).unwrap_or(1.0);
+        let nf_m = nc.map(|c| c.noise_floor).unwrap_or(0.01);
+        up_sum += bins_10bp_mean(&nasc_10bp[m], up_s, up_e) / norm_m;
+        if dn_e > dn_s {
+            dn_sum += bins_10bp_mean(&nasc_10bp[m], dn_s, dn_e) / norm_m;
+        }
+        nf_sum += nf_m / norm_m;
+    }
+
+    let up_sig = up_sum / k;
+    let dn_sig = dn_sum / k;
+    let mean_nf_norm = nf_sum / k;
+
+    if up_sig <= (2.0 * mean_nf_norm).max(1e-3) {
+        return 0.0;
+    }
+
+    let raw_drop = ((up_sig - dn_sig) / (up_sig + 1e-4)).clamp(0.0, 1.0);
+
+    // Corroborating local TTZ probability within 500 bp downstream (only when signal actually drops)
+    let mut local_p_ttz = 0.0_f32;
+    if let Some(bp) = boundary_preds {
+        if !bp.p_ttz_coarse.is_empty() && bp.bin_size > 0 {
+            let (ts, te) = match strand {
+                Strand::Minus => (tes_pos.saturating_sub(500), tes_pos),
+                Strand::Plus | Strand::Unstranded => (tes_pos, tes_pos.saturating_add(500)),
+            };
+            if te >= bp.start {
+                let lo = (ts.saturating_sub(bp.start) / bp.bin_size) as usize;
+                let hi = ((te.saturating_sub(bp.start) / bp.bin_size) as usize)
+                    .min(bp.p_ttz_coarse.len().saturating_sub(1));
+                if lo <= hi && lo < bp.p_ttz_coarse.len() {
+                    for &p in &bp.p_ttz_coarse[lo..=hi] {
+                        local_p_ttz = local_p_ttz.max(p);
+                    }
+                }
+            }
+        }
+    }
+    let has_local_tu_ttz = nascent_tus.iter().any(|tu| {
+        strands_compatible(tu.strand, strand)
+            && tu.ttz_end.is_some_and(|ttz| match strand {
+                Strand::Minus => ttz <= tes_pos && tes_pos.saturating_sub(ttz) <= 500,
+                Strand::Plus | Strand::Unstranded => {
+                    ttz >= tes_pos && ttz.saturating_sub(tes_pos) <= 500
+                }
+            })
+    });
+
+    if dn_sig <= 0.60 * up_sig && (local_p_ttz >= 0.50 || has_local_tu_ttz) {
+        raw_drop
+            .max(local_p_ttz)
+            .max(if has_local_tu_ttz { 0.65 } else { 0.0 })
+            .clamp(0.0, 1.0)
+    } else {
+        raw_drop
+    }
+}
+
+/// Identifies `Contiguous` boundaries inside deep tandem readthrough bridges (`50..=2000 bp`
+/// low-coverage valley `<= 25%` of flanking exons with `min_20bp <= 15%`, not spanned by any
+/// splice junction or guide exon, and supported by cleavage or downstream promoter initiation)
+/// so tandem genes do not fuse through low-level readthrough RNA.
+#[allow(clippy::too_many_arguments)]
+fn detect_tandem_readthrough_contig_breaks(
+    exons: &[ExonNode],
+    strand: Strand,
+    chrom_id: usize,
+    eff_start: u32,
+    eff_end: u32,
+    has_nascent_locus: bool,
+    matched_tracks: &[usize],
+    nasc_10bp: &[Vec<(u32, f32)>],
+    nascent_ttz_drop_per_node: &[f32],
+    unique_introns: &[(u32, u32)],
+    local_guides: &[GuideTranscript],
+    sense_slices: &[&[(u32, u32, f32)]],
+    calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
+) -> Vec<bool> {
+    let n = exons.len();
+    let mut broken = vec![false; n];
+    if n < 3 || sense_slices.is_empty() {
+        return broken;
+    }
+
+    let exon_tot: Vec<f32> = exons
+        .iter()
+        .map(|ex| ex.cov_per_sample.iter().copied().sum::<f32>().max(0.0))
+        .collect();
+    let pooled_mean = |a: u32, b: u32| -> f32 {
+        if b <= a {
+            return 0.0;
+        }
+        sense_slices.iter().map(|s| rle_mean(s, a, b)).sum()
+    };
+
+    for u in 0..(n - 2) {
+        if exon_tot[u] < 5.0 {
+            continue;
+        }
+        // Scan contiguous runs u -> u+1 -> ... -> w (bridge nodes u+1..w)
+        let mut w = u + 1;
+        let mut bridge_end = exons[u].end;
+        let bridge_start = exons[u].end;
+        while w < n - 1 && exons[w].start == bridge_end {
+            bridge_end = exons[w].end;
+            let bridge_len = bridge_end.saturating_sub(bridge_start);
+            if bridge_len > 2_000 {
+                break;
+            }
+            let dn = w + 1;
+            if exons[dn].start == bridge_end && bridge_len >= 50 && exon_tot[dn] >= 5.0 {
+                let flank_min = exon_tot[u].min(exon_tot[dn]);
+                let all_bridge_low = ((u + 1)..=w).all(|b| exon_tot[b] <= 0.25 * flank_min);
+                if all_bridge_low {
+                    let spanned_by_intron = unique_introns
+                        .iter()
+                        .any(|&(d, a)| d < bridge_end && a > bridge_start);
+                    let spanned_by_guide = local_guides.iter().any(|g| {
+                        g.exons
+                            .iter()
+                            .any(|&(es, ee)| es < bridge_start && ee > bridge_end)
+                    });
+                    if !spanned_by_intron && !spanned_by_guide {
+                        // Compute minimum 20-bp trough depth inside the bridge
+                        let mut min_20 = f32::INFINITY;
+                        let mut p = bridge_start;
+                        while p + 20 <= bridge_end {
+                            min_20 = min_20.min(pooled_mean(p, p + 20));
+                            if p + 20 == bridge_end {
+                                break;
+                            }
+                            p = (p + 20).min(bridge_end - 20);
+                        }
+                        if min_20 <= 0.15 * flank_min {
+                            let (tes_node, tss_node, tes_pos, tss_pos) = match strand {
+                                Strand::Minus => (dn, u, exons[dn].start, exons[u].end),
+                                Strand::Plus | Strand::Unstranded => {
+                                    (u, dn, exons[u].end, exons[dn].start)
+                                }
+                            };
+                            let deep_trough = min_20 <= 0.10 * flank_min;
+                            let has_cleavage =
+                                has_strong_pas_at_tes(fasta, chrom_id, tes_pos, strand)
+                                    || exons[tes_node].p_tes
+                                        >= if deep_trough { 0.30 } else { 0.40 }
+                                    || (has_nascent_locus
+                                        && nascent_ttz_drop_per_node
+                                            .get(tes_node)
+                                            .copied()
+                                            .unwrap_or(0.0)
+                                            >= if deep_trough { 0.35 } else { 0.45 });
+                            let has_promoter = exons[tss_node].p_tss >= 0.55
+                                || (has_nascent_locus
+                                    && exons[tss_node].p_tss >= 0.25
+                                    && has_strong_local_nascent_tss_pause(
+                                        tss_pos,
+                                        strand,
+                                        eff_start,
+                                        eff_end,
+                                        matched_tracks,
+                                        nasc_10bp,
+                                        calib,
+                                    ));
+                            if has_cleavage || has_promoter {
+                                for slot in broken.iter_mut().take(w + 1).skip(u) {
+                                    *slot = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            w += 1;
+        }
+    }
+
+    broken
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_locus_nascent_summary(
     has_nascent_locus: bool,
@@ -4334,21 +5366,13 @@ fn compute_locus_nascent_summary(
     strand: Strand,
     nasc_10bp: &[Vec<(u32, f32)>],
     nasc_1bp: &[Vec<(u32, f32)>],
-    nasc_active_per_track: &[bool],
+    nasc_rle: &[Vec<(u32, u32, f32)>],
+    matched_active_tracks: &[usize],
     boundary_preds: Option<&BoundaryStrandPreds>,
     nascent_tus: &[NascentTu],
     calib: &CohortCalibration,
 ) -> (f32, f32, Option<u32>, f32) {
-    if !has_nascent_locus || locus_end <= locus_start {
-        return (0.0, 0.0, None, 0.0);
-    }
-
-    let active_tracks: Vec<usize> = nasc_active_per_track
-        .iter()
-        .enumerate()
-        .filter_map(|(m, &act)| if act { Some(m) } else { None })
-        .collect();
-    if active_tracks.is_empty() {
+    if !has_nascent_locus || locus_end <= locus_start || matched_active_tracks.is_empty() {
         return (0.0, 0.0, None, 0.0);
     }
 
@@ -4358,10 +5382,12 @@ fn compute_locus_nascent_summary(
     };
 
     let mut rate_sum = 0.0f32;
-    let mut pause_sig_sum = 0.0f32;
     let mut body_sig_sum = 0.0f32;
 
-    for &m in &active_tracks {
+    for &m in matched_active_tracks {
+        if m >= nasc_10bp.len() {
+            continue;
+        }
         let norm_m = calib
             .nascent
             .get(m)
@@ -4370,65 +5396,118 @@ fn compute_locus_nascent_summary(
         let raw_rate = bins_10bp_mean(&nasc_10bp[m], locus_start, locus_end);
         rate_sum += raw_rate / norm_m;
 
-        let (pause_s, pause_e, body_s, body_e) = match strand {
-            Strand::Minus => (
-                tss_pos.saturating_sub(250).max(locus_start),
-                tss_pos,
-                locus_start,
-                tss_pos.saturating_sub(250).max(locus_start),
-            ),
-            Strand::Plus | Strand::Unstranded => (
-                tss_pos,
-                tss_pos.saturating_add(250).min(locus_end),
-                tss_pos.saturating_add(250).min(locus_end),
-                locus_end,
-            ),
+        let (body_s, body_e) = match strand {
+            Strand::Minus => (locus_start, tss_pos.saturating_sub(150).max(locus_start)),
+            Strand::Plus | Strand::Unstranded => {
+                (tss_pos.saturating_add(150).min(locus_end), locus_end)
+            }
         };
-        pause_sig_sum += bins_10bp_mean(&nasc_10bp[m], pause_s, pause_e) / norm_m;
         if body_e > body_s {
             body_sig_sum += bins_10bp_mean(&nasc_10bp[m], body_s, body_e) / norm_m;
+        } else {
+            body_sig_sum += raw_rate / norm_m;
         }
     }
 
-    let k = active_tracks.len() as f32;
+    let k = matched_active_tracks.len() as f32;
     let nascent_rate = rate_sum / k;
-    let pause_mean = pause_sig_sum / k;
     let body_mean = body_sig_sum / k;
-    let pause_index = (pause_mean / (body_mean + 0.05)).max(0.0);
+    let pause_peak =
+        compute_local_nascent_tss_pause(tss_pos, strand, matched_active_tracks, nasc_10bp, calib);
+    let pause_index = (pause_peak / (body_mean.max(0.05))).max(0.0);
 
+    // Search strictly in [tss, tss + 150] (Plus/Unstranded) or [tss - 150, tss] (Minus)
+    // matching `training/real_data.py` pause peak window.
     let (win_s, win_e) = match strand {
-        Strand::Minus => (tss_pos.saturating_sub(1000), tss_pos.saturating_add(100)),
-        Strand::Plus | Strand::Unstranded => {
-            (tss_pos.saturating_sub(100), tss_pos.saturating_add(1000))
-        }
+        Strand::Minus => (tss_pos.saturating_sub(150), tss_pos),
+        Strand::Plus | Strand::Unstranded => (tss_pos, tss_pos.saturating_add(150)),
     };
     let mut peak_pos: Option<(u32, f32)> = None;
-    for &m in &active_tracks {
-        if !nasc_1bp[m].is_empty() {
+    let mut agg_1bp: BTreeMap<u32, f32> = BTreeMap::new();
+    for &m in matched_active_tracks {
+        if m >= nasc_1bp.len() {
+            continue;
+        }
+        let norm_m = calib
+            .nascent
+            .get(m)
+            .map(|c| c.active_uq_norm.max(1e-3))
+            .unwrap_or(1.0);
+        if m < nasc_1bp.len() && !nasc_1bp[m].is_empty() {
             let idx = nasc_1bp[m].partition_point(|&(p, _)| p < win_s);
             for &(p, v) in &nasc_1bp[m][idx..] {
                 if p >= win_e {
                     break;
                 }
-                if peak_pos.map(|(_, bv)| v > bv).unwrap_or(true) {
-                    peak_pos = Some((p, v));
+                if v > 0.0 {
+                    *agg_1bp.entry(p).or_insert(0.0) += (v / norm_m) / k;
                 }
             }
-        } else {
+        } else if m < nasc_rle.len() && !nasc_rle[m].is_empty() {
+            let idx = nasc_rle[m].partition_point(|&(_, e, _)| e <= win_s);
+            for &(s, e, v) in &nasc_rle[m][idx..] {
+                if s >= win_e {
+                    break;
+                }
+                if v > 0.0 {
+                    let cs = s.max(win_s);
+                    let ce = e.min(win_e);
+                    let add = (v / norm_m) / k;
+                    for p in cs..ce {
+                        *agg_1bp.entry(p).or_insert(0.0) += add;
+                    }
+                }
+            }
+        }
+    }
+    if !agg_1bp.is_empty() {
+        for (p, v) in agg_1bp {
+            let better = match peak_pos {
+                None => true,
+                Some((bp, bv)) => {
+                    v > bv || ((v - bv).abs() <= 1e-6 && p.abs_diff(tss_pos) < bp.abs_diff(tss_pos))
+                }
+            };
+            if better {
+                peak_pos = Some((p, v));
+            }
+        }
+    } else {
+        let mut agg_10bp: BTreeMap<u32, f32> = BTreeMap::new();
+        for &m in matched_active_tracks {
+            if m >= nasc_10bp.len() {
+                continue;
+            }
+            let norm_m = calib
+                .nascent
+                .get(m)
+                .map(|c| c.active_uq_norm.max(1e-3))
+                .unwrap_or(1.0);
             let idx = nasc_10bp[m].partition_point(|&(p, _)| p < (win_s / 10) * 10);
             for &(b, v) in &nasc_10bp[m][idx..] {
                 if b >= win_e {
                     break;
                 }
-                let mid = b + 5;
-                if peak_pos.map(|(_, bv)| v > bv).unwrap_or(true) {
-                    peak_pos = Some((mid, v));
+                if v > 0.0 {
+                    let mid = (b + 5).clamp(win_s, win_e.saturating_sub(1).max(win_s));
+                    *agg_10bp.entry(mid).or_insert(0.0) += (v / norm_m) / k;
                 }
+            }
+        }
+        for (p, v) in agg_10bp {
+            let better = match peak_pos {
+                None => true,
+                Some((bp, bv)) => {
+                    v > bv || ((v - bv).abs() <= 1e-6 && p.abs_diff(tss_pos) < bp.abs_diff(tss_pos))
+                }
+            };
+            if better {
+                peak_pos = Some((p, v));
             }
         }
     }
     let tss_pause_dist = match peak_pos {
-        Some((p, v)) if v > 0.0 => (p.abs_diff(tss_pos) as f32).min(1000.0),
+        Some((p, v)) if v > 0.0 => (p.abs_diff(tss_pos) as f32).min(150.0),
         _ => 0.0,
     };
 
@@ -4517,6 +5596,7 @@ mod tests {
             is_secondary: false,
             xs_strand: None,
             mismatches: 0,
+            ..Default::default()
         }
     }
 
@@ -5415,8 +6495,9 @@ mod tests {
         });
         let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
 
-        // 1) build_tile_group_splice_graphs preserves raw ±2 kb min(left, right) flanking bg
-        //    so sandwiched intronic/unstranded fragments keep inflated locus_bg (> 40).
+        // 1) build_tile_group_splice_graphs excludes SPLICED adjacent neighbors within ±2 kb
+        //    so compact genomes do not penalize single-exon genes flanked by expressed spliced genes,
+        //    while unspliced smear flanks remain unmasked so smear fragments still trigger locus_bg.
         let graphs =
             build_tile_group_splice_graphs(&tg, &BoundaryOutput::default(), &[], &calib, None);
         let center_graph = graphs
@@ -5424,8 +6505,8 @@ mod tests {
             .find(|g| g.strand == Strand::Plus && g.start == 5_050 && g.end == 5_550)
             .expect("expected central single-exon locus [5050, 5550)");
         assert!(
-            center_graph.locus_bg_per_sample[0] > 40.0,
-            "expected build_tile_group_splice_graphs to preserve raw flanking locus_bg > 40, got {}",
+            (center_graph.locus_bg_per_sample[0] - 0.05).abs() < 1e-6,
+            "expected build_tile_group_splice_graphs to exclude spliced neighbors and yield mu_bg=0.05, got {}",
             center_graph.locus_bg_per_sample[0]
         );
 
@@ -5476,6 +6557,887 @@ mod tests {
             (both_occupied_g.locus_bg_per_sample[0] - 0.05).abs() < 1e-6,
             "expected fully-occupied flanks to fall back to mu_bg=0.05, got {}",
             both_occupied_g.locus_bg_per_sample[0]
+        );
+    }
+
+    #[test]
+    fn b2_joint_mode_keeps_continuation_guard_unless_local_ttz_drop_supports_cleavage() {
+        use crate::sketch::NascentTileBuilder;
+        use crate::types::{
+            NascentCalibration, NascentPolarity, NascentResolution, SampleAffinityMatrix,
+        };
+
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 40_000);
+        let mut store = SketchStore::new(1, 1).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        let mut rna = RnaTileBuilder::new(0);
+        // Gene A (Plus): exon1 [1000, 1300) -> intron (1300, 1600) -> continuous 3' UTR [1600, 2400)
+        // with a 50-bp micro-notch [1900, 1950) dipping from 20x to 6x then resuming 20x.
+        for _ in 0..20 {
+            rna.ingest_read_streaming(
+                &test_read(
+                    chr1,
+                    vec![(1_000, 1_300), (1_600, 1_700)],
+                    vec![(1_300, 1_600)],
+                    vec![300],
+                    vec![100],
+                ),
+                &mut store,
+            )
+            .unwrap();
+        }
+        for _ in 0..6 {
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(1_600, 2_400)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+        }
+        for _ in 0..14 {
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(1_600, 1_900)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(1_950, 2_400)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+        }
+
+        // Gene B (Plus): identical RNA layout at [11_000, 12_400), EXCEPT nascent Pol II drops
+        // sharply right after 11_900 (genuine cleavage / TTZ drop)!
+        for _ in 0..20 {
+            rna.ingest_read_streaming(
+                &test_read(
+                    chr1,
+                    vec![(11_000, 11_300), (11_600, 11_700)],
+                    vec![(11_300, 11_600)],
+                    vec![300],
+                    vec![100],
+                ),
+                &mut store,
+            )
+            .unwrap();
+        }
+        for _ in 0..6 {
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(11_600, 12_400)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+        }
+        for _ in 0..14 {
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(11_600, 11_900)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(11_950, 12_400)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+        }
+        rna.finish_into_store(&mut store).unwrap();
+
+        let mut nasc = NascentTileBuilder::new(0);
+        // Gene A: continuous Pol II elongation across 1000..2600 (NO cleavage drop at 1900!)
+        nasc.ingest_nascent_track_intervals(chr1, Strand::Plus, &[(1_000, 2_600, 4.0)]);
+        // Gene B: Pol II elongates across 11000..11900 then drops to 0 after 11900 (TTZ drop = 1.0!)
+        nasc.ingest_nascent_track_intervals(chr1, Strand::Plus, &[(11_000, 11_900, 4.0)]);
+        nasc.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "rna0".into(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            ..Default::default()
+        });
+        calib.nascent.push(NascentCalibration {
+            sample_name: "pro0".into(),
+            polarity: NascentPolarity::PairedTrack,
+            resolution: NascentResolution::FragmentBody,
+            noise_floor: 0.05,
+            active_uq_norm: 1.0,
+            total_signal: 1000.0,
+        });
+        let mut aff = SampleAffinityMatrix::new(1, 1);
+        aff.matched[0][0] = true;
+        aff.beta_nasc[0][0] = 0.5;
+        calib.affinity = aff;
+
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+
+        // Gene A: Joint mode with continuous nascent signal MUST protect micro-notch at 1900!
+        let bp_a = BoundaryStrandPreds {
+            strand: Strand::Plus,
+            start: 900,
+            end: 2_600,
+            bin_size: 10,
+            p_tss_coarse: vec![0.0; 170],
+            p_tes_coarse: vec![0.0; 170],
+            p_ttz_coarse: vec![0.0; 170],
+            p_split_coarse: vec![0.0; 170],
+            state_probs_coarse: vec![[1.0, 0.0, 0.0, 0.0]; 170],
+            refined_tss: vec![(1_000, 0.90)],
+            refined_tes: vec![(1_900, 0.70), (2_400, 0.90)],
+            refined_split: vec![],
+        };
+        let g_a = build_splice_graph(
+            &tg,
+            chr1,
+            1_000,
+            2_400,
+            Strand::Plus,
+            Some(&bp_a),
+            &[],
+            &[],
+            &calib,
+            None,
+        );
+        assert!(g_a.has_nascent_locus);
+        assert!(
+            !g_a.exons
+                .iter()
+                .any(|e| e.end == 1_900 && e.is_tes_candidate),
+            "Joint mode MUST NOT truncate continuous 3' UTR at 1900 when nascent Pol II continues downstream: {:?}",
+            g_a.exons
+        );
+
+        // Gene B: Joint mode WITH sharp local nascent TTZ drop after 11_900 MUST keep cleavage cut!
+        let bp_b = BoundaryStrandPreds {
+            strand: Strand::Plus,
+            start: 10_900,
+            end: 12_600,
+            bin_size: 10,
+            p_tss_coarse: vec![0.0; 170],
+            p_tes_coarse: vec![0.0; 170],
+            p_ttz_coarse: vec![0.0; 170],
+            p_split_coarse: vec![0.0; 170],
+            state_probs_coarse: vec![[1.0, 0.0, 0.0, 0.0]; 170],
+            refined_tss: vec![(11_000, 0.90)],
+            refined_tes: vec![(11_900, 0.70), (12_400, 0.90)],
+            refined_split: vec![],
+        };
+        let g_b = build_splice_graph(
+            &tg,
+            chr1,
+            11_000,
+            12_400,
+            Strand::Plus,
+            Some(&bp_b),
+            &[],
+            &[],
+            &calib,
+            None,
+        );
+        assert!(g_b.has_nascent_locus);
+        let node_cleave = g_b
+            .exons
+            .iter()
+            .find(|e| e.end == 11_900)
+            .expect("expected internal TES cut at 11_900 when local nascent TTZ drops sharply");
+        assert!(node_cleave.is_tes_candidate);
+        assert!(
+            g_b.nascent_ttz_drop_per_node[node_cleave.id] >= 0.80,
+            "expected high local TTZ drop >= 0.80 at 11_900, got {}",
+            g_b.nascent_ttz_drop_per_node[node_cleave.id]
+        );
+    }
+
+    #[test]
+    fn b3_matched_only_nascent_node_and_edge_stats_exclude_unmatched_track() {
+        use crate::sketch::NascentTileBuilder;
+        use crate::types::{
+            NascentCalibration, NascentPolarity, NascentResolution, SampleAffinityMatrix,
+        };
+
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 30_000);
+        let mut store = SketchStore::new(1, 2).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        let mut rna = RnaTileBuilder::new(0);
+        for _ in 0..25 {
+            rna.ingest_read_streaming(
+                &test_read(
+                    chr1,
+                    vec![(1_000, 1_300), (2_000, 2_300), (3_000, 3_500)],
+                    vec![(1_300, 2_000), (2_300, 3_000)],
+                    vec![200, 200],
+                    vec![200, 300],
+                ),
+                &mut store,
+            )
+            .unwrap();
+        }
+        rna.finish_into_store(&mut store).unwrap();
+
+        // Track 0 (MATCHED to RNA 0): strong pause peak at [1030, 1050) = 12.0, body [1050, 3500) = 2.0, drops to 0 after 3500
+        let mut nasc0 = NascentTileBuilder::new(0);
+        nasc0.ingest_nascent_track_intervals(
+            chr1,
+            Strand::Plus,
+            &[(1_030, 1_050, 12.0), (1_050, 3_500, 2.0)],
+        );
+        nasc0.finish_into_store(&mut store).unwrap();
+
+        // Track 1 (UNMATCHED!): huge confounding signal 100.0 everywhere including downstream of 3500
+        let mut nasc1 = NascentTileBuilder::new(1);
+        nasc1.ingest_nascent_track_intervals(chr1, Strand::Plus, &[(500, 6_000, 100.0)]);
+        nasc1.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "rna0".into(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            ..Default::default()
+        });
+        for m in 0..2 {
+            calib.nascent.push(NascentCalibration {
+                sample_name: format!("nasc{m}"),
+                polarity: NascentPolarity::PairedTrack,
+                resolution: NascentResolution::FragmentBody,
+                noise_floor: 0.05,
+                active_uq_norm: 1.0,
+                total_signal: 1000.0,
+            });
+        }
+        let mut aff = SampleAffinityMatrix::new(1, 2);
+        aff.matched[0][0] = true;
+        aff.matched[0][1] = false; // track 1 is UNMATCHED!
+        aff.beta_nasc[0][0] = 0.5;
+        calib.affinity = aff;
+
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+        let g = build_splice_graph(
+            &tg,
+            chr1,
+            1_000,
+            3_500,
+            Strand::Plus,
+            None,
+            &[],
+            &[],
+            &calib,
+            None,
+        );
+
+        assert!(g.has_nascent_locus);
+        assert_eq!(g.exons.len(), 3);
+        assert_eq!(g.nascent_tss_pause_per_node.len(), 3);
+        assert_eq!(g.nascent_ttz_drop_per_node.len(), 3);
+        assert_eq!(g.nascent_intron_rate_per_edge.len(), g.edges.len());
+
+        // Track 1 (100.0) must NOT contaminate locus rate, pause, TTZ drop, or per-edge rates!
+        assert!(
+            g.nascent_rate_locus < 5.0,
+            "unmatched track 1 (100.0) contaminated nascent_rate_locus={}",
+            g.nascent_rate_locus
+        );
+        assert!(
+            (g.nascent_tss_pause_per_node[0] - 12.0).abs() < 0.2,
+            "TSS exon 0 pause should be ~12.0 from matched track 0, got {}",
+            g.nascent_tss_pause_per_node[0]
+        );
+        assert!(
+            (g.nascent_tss_pause_per_node[1] - 2.0).abs() < 0.2,
+            "internal exon 1 pause should be ~2.0 (flat elongation), got {}",
+            g.nascent_tss_pause_per_node[1]
+        );
+        assert!(
+            g.nascent_ttz_drop_per_node[0] < 0.2,
+            "internal exon 0 TTZ drop should be low (~0), got {}",
+            g.nascent_ttz_drop_per_node[0]
+        );
+        assert!(
+            g.nascent_ttz_drop_per_node[2] > 0.9,
+            "terminal TES exon 2 TTZ drop should be >0.9 (unmatched track 1 excluded!), got {}",
+            g.nascent_ttz_drop_per_node[2]
+        );
+        assert!(
+            g.tss_pause_dist_locus >= 25.0 && g.tss_pause_dist_locus <= 55.0,
+            "expected [tss, tss+150] pause dist ~35-40 bp, got {}",
+            g.tss_pause_dist_locus
+        );
+
+        for (eid, row) in g.nascent_intron_rate_per_edge.iter().enumerate() {
+            assert_eq!(row.len(), 2);
+            assert_eq!(
+                row[1], 0.0,
+                "unmatched track 1 must be 0.0 on edge {eid}, got {}",
+                row[1]
+            );
+            if g.edges[eid].kind == EdgeKind::Splice {
+                assert!(
+                    (row[0] - 2.0).abs() < 0.1,
+                    "expected matched intron rate 2.0 on splice edge {eid}, got {}",
+                    row[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b2_tandem_readthrough_bridge_with_pas_and_proseq_pause_splits_cleanly() {
+        use crate::sketch::NascentTileBuilder;
+        use crate::types::{
+            NascentCalibration, NascentPolarity, NascentResolution, SampleAffinityMatrix,
+        };
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fa_path = tmp.path().join("tandem.fa");
+        let fai_path = tmp.path().join("tandem.fa.fai");
+        let mut seq = vec![b'C'; 20_000];
+        // Upstream gene introns (GT-AG) + AATAAA upstream of TES 12_420
+        seq[10_400..10_402].copy_from_slice(b"GT");
+        seq[11_998..12_000].copy_from_slice(b"AG");
+        seq[12_395..12_401].copy_from_slice(b"AATAAA");
+        // Downstream gene intron (GT-AG)
+        seq[13_200..13_202].copy_from_slice(b"GT");
+        seq[14_798..14_800].copy_from_slice(b"AG");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(f, "chr1\t20000\t6\t20000\t20001").unwrap();
+        }
+        let fasta = FastaStore::open(&fa_path).unwrap();
+
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 20_000);
+        let mut store = SketchStore::new(1, 1).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        let mut rna = RnaTileBuilder::new(0);
+        // Upstream gene: [10_000, 10_400) -> [12_000, 12_420) at 40x
+        for _ in 0..40 {
+            rna.ingest_read_streaming(
+                &test_read(
+                    chr1,
+                    vec![(10_000, 10_400), (12_000, 12_420)],
+                    vec![(10_400, 12_000)],
+                    vec![200],
+                    vec![200],
+                ),
+                &mut store,
+            )
+            .unwrap();
+        }
+        // 450-bp low-coverage readthrough bridge [12_420, 12_870): 5x flanks, 2x middle valley
+        for _ in 0..2 {
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(12_420, 12_870)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+        }
+        for _ in 0..3 {
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(12_420, 12_520)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+            rna.ingest_read_streaming(
+                &test_read(chr1, vec![(12_770, 12_870)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+        }
+        // Downstream gene: [12_870, 13_200) -> [14_800, 15_400) at 50x
+        for _ in 0..50 {
+            rna.ingest_read_streaming(
+                &test_read(
+                    chr1,
+                    vec![(12_870, 13_200), (14_800, 15_400)],
+                    vec![(13_200, 14_800)],
+                    vec![200],
+                    vec![200],
+                ),
+                &mut store,
+            )
+            .unwrap();
+        }
+        rna.finish_into_store(&mut store).unwrap();
+
+        let mut nasc = NascentTileBuilder::new(0);
+        // Upstream elongation + TTZ + sharp downstream PRO-seq pause peak at 12_910 (40 bp after 12_870)
+        nasc.ingest_nascent_track_intervals(
+            chr1,
+            Strand::Plus,
+            &[
+                (10_000, 12_420, 2.0),
+                (12_420, 12_870, 0.8),
+                (12_900, 12_920, 14.0),
+                (12_920, 15_400, 2.5),
+            ],
+        );
+        nasc.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "rna0".into(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            ..Default::default()
+        });
+        calib.nascent.push(NascentCalibration {
+            sample_name: "pro0".into(),
+            polarity: NascentPolarity::PairedTrack,
+            resolution: NascentResolution::FragmentBody,
+            noise_floor: 0.05,
+            active_uq_norm: 1.0,
+            total_signal: 1000.0,
+        });
+        let mut aff = SampleAffinityMatrix::new(1, 1);
+        aff.matched[0][0] = true;
+        aff.beta_nasc[0][0] = 0.5;
+        calib.affinity = aff;
+
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+        // Even with muted BoundaryNet p_tss = 0.30 at 12_870 and no split_points,
+        // the tandem readthrough valley + PAS + PRO-seq pause peak must break Contiguous edges!
+        let b_out = BoundaryOutput {
+            plus: Some(BoundaryStrandPreds {
+                strand: Strand::Plus,
+                start: 9_900,
+                end: 15_600,
+                bin_size: 10,
+                p_tss_coarse: vec![0.0; 570],
+                p_tes_coarse: vec![0.0; 570],
+                p_ttz_coarse: vec![0.0; 570],
+                p_split_coarse: vec![0.0; 570],
+                state_probs_coarse: vec![[1.0, 0.0, 0.0, 0.0]; 570],
+                refined_tss: vec![(10_000, 0.90), (12_870, 0.30)],
+                refined_tes: vec![(12_420, 0.70), (15_400, 0.90)],
+                refined_split: vec![],
+            }),
+            ..Default::default()
+        };
+
+        let graphs = build_tile_group_splice_graphs(&tg, &b_out, &[], &calib, Some(&fasta));
+        let all_cands: Vec<_> = graphs
+            .iter()
+            .flat_map(|g| crate::flow::solve_nmf_flow(g, &calib))
+            .collect();
+
+        assert!(
+            all_cands
+                .iter()
+                .all(|t| !(t.start <= 10_200 && t.end >= 15_000)),
+            "tandem genes bridged by 450 bp readthrough valley must NOT fuse into a chimeric transcript: {:?}",
+            all_cands.iter().map(|t| (t.start, t.end, &t.exons)).collect::<Vec<_>>()
+        );
+        assert!(
+            all_cands
+                .iter()
+                .any(|t| t.exons == vec![(10_000, 10_400), (12_000, 12_420)]),
+            "upstream gene must be cleanly recovered: {:?}",
+            all_cands.iter().map(|t| &t.exons).collect::<Vec<_>>()
+        );
+        assert!(
+            all_cands
+                .iter()
+                .any(|t| t.exons == vec![(12_870, 13_200), (14_800, 15_400)]),
+            "downstream gene must be cleanly recovered: {:?}",
+            all_cands.iter().map(|t| &t.exons).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn mixed_unstranded_plus_junction_not_blocked_by_antisense_minus_span() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fa_path = tmp.path().join("mixed.fa");
+        let fai_path = tmp.path().join("mixed.fa.fai");
+        let mut seq = vec![b'C'; 20_000];
+        // Plus gene intron (10_400, 12_000): GT-AG
+        seq[10_400..10_402].copy_from_slice(b"GT");
+        seq[11_998..12_000].copy_from_slice(b"AG");
+        // Antisense minus gene intron (9_800, 13_200): CT-AC on forward strand
+        seq[9_800..9_802].copy_from_slice(b"CT");
+        seq[13_198..13_200].copy_from_slice(b"AC");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(f, "chr1\t20000\t6\t20000\t20001").unwrap();
+        }
+        let fasta = FastaStore::open(&fa_path).unwrap();
+
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 20_000);
+        let mut store = SketchStore::new(2, 0).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        // Sample 0 (Rf): Plus exons [10_000,10_400) and [12_000,12_400) separated by intron gap,
+        // plus an overlapping Minus antisense transcript spanning [9_500, 13_500).
+        let mut r0 = RnaTileBuilder::new(0);
+        for _ in 0..10 {
+            r0.ingest_read_streaming(
+                &test_read(chr1, vec![(10_000, 10_400)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+            r0.ingest_read_streaming(
+                &test_read(chr1, vec![(12_000, 12_400)], vec![], vec![], vec![]),
+                &mut store,
+            )
+            .unwrap();
+            let mut anti = test_read(
+                chr1,
+                vec![(9_500, 9_800), (13_200, 13_500)],
+                vec![(9_800, 13_200)],
+                vec![100],
+                vec![100],
+            );
+            anti.raw_orient = RawOrient::R1Fwd;
+            r0.ingest_read_streaming(&anti, &mut store).unwrap();
+        }
+        r0.finish_into_store(&mut store).unwrap();
+
+        // Sample 1 (Unstranded): 4 reads spanning the Plus GT-AG intron (10_400, 12_000)
+        // with no XS tag so it must still bridge the two Plus spans despite the antisense Minus span.
+        let mut r1 = RnaTileBuilder::new(1);
+        for _ in 0..4 {
+            let mut jr = test_read(
+                chr1,
+                vec![(10_200, 10_400), (12_000, 12_200)],
+                vec![(10_400, 12_000)],
+                vec![100],
+                vec![100],
+            );
+            jr.xs_strand = None;
+            r1.ingest_read_streaming(&jr, &mut store).unwrap();
+        }
+        r1.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "rf0".into(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            ..Default::default()
+        });
+        calib.rna.push(RnaCalibration {
+            sample_name: "unstr1".into(),
+            strand_mode: StrandMode::Unstranded,
+            mu_bg: 0.05,
+            ..Default::default()
+        });
+
+        let tg = store.materialize_tile_group(chr1, &[0, 1], &calib).unwrap();
+        let graphs = build_tile_group_splice_graphs(
+            &tg,
+            &BoundaryOutput::default(),
+            &[],
+            &calib,
+            Some(&fasta),
+        );
+        let plus_graphs: Vec<_> = graphs.iter().filter(|g| g.strand == Strand::Plus).collect();
+        assert_eq!(
+            plus_graphs.len(),
+            1,
+            "antisense minus span must not split plus spans linked by unstranded junction: {:?}",
+            plus_graphs
+                .iter()
+                .map(|g| (g.start, g.end))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            plus_graphs[0].edges.iter().any(|e| {
+                e.kind == EdgeKind::Splice
+                    && plus_graphs[0].exons[e.from].end == 10_400
+                    && plus_graphs[0].exons[e.to].start == 12_000
+            }),
+            "plus graph must contain (10_400, 12_000) splice edge"
+        );
+    }
+
+    #[test]
+    fn minor_splice_anchored_exon_inside_deep_intron_rescued() {
+        // Exon [10_500, 10_650) with 8x coverage attached to donor at 10_650 (8x splice)
+        // inside a 1000x unretained outer intron (10_000, 12_000) with mu_pre = 4.0:
+        // seg_cov 8.0 <= 2.5*mu_pre (10.0) and <= 0.05*1000 (50.0), yet >= 0.65*8.0 and > 1.5*4.0.
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "s0".into(),
+            mu_bg: 0.05,
+            pre_mrna_ratio: 0.02,
+            ..Default::default()
+        });
+
+        let rna_cov = vec![
+            (9_800, 10_000, 1000.0),
+            (10_500, 10_650, 8.0),
+            (12_000, 12_200, 1000.0),
+        ];
+        let sense_slices: Vec<&[(u32, u32, f32)]> = vec![rna_cov.as_slice()];
+
+        let mut junc_cov_map: FastHashMap<(u32, u32), Vec<f32>> = FastHashMap::default();
+        junc_cov_map.insert((10_000, 12_000), vec![1000.0]);
+        junc_cov_map.insert((10_650, 12_000), vec![8.0]);
+
+        let mut donor_max_cov: FastHashMap<u32, Vec<f32>> = FastHashMap::default();
+        donor_max_cov.insert(10_650, vec![8.0]);
+        let acceptor_max_cov: FastHashMap<u32, Vec<f32>> = FastHashMap::default();
+
+        let mut unretained_baselines: IntronBaselineMap = FastHashMap::default();
+        unretained_baselines.insert((10_000, 12_000), (vec![4.0], vec![1000.0]));
+
+        let fl = CutpointFlags {
+            is_cov_start: true,
+            ..Default::default()
+        };
+        let fr = CutpointFlags {
+            is_donor: true,
+            ..Default::default()
+        };
+        let is_gap = is_pure_intronic_gap(
+            10_500,
+            10_650,
+            fl,
+            fr,
+            &[(10_000, 12_000), (10_650, 12_000)],
+            &FastHashSet::default(),
+            &unretained_baselines,
+            &junc_cov_map,
+            &donor_max_cov,
+            &acceptor_max_cov,
+            &sense_slices,
+            &calib,
+        );
+        assert!(
+            !is_gap,
+            "minor 8x alt-first exon attached to 8x splice inside 1000x intron must be preserved"
+        );
+    }
+
+    #[test]
+    fn mixed_unstranded_utr_extension_extends_single_gene_without_crossing_antisense() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fa_path = tmp.path().join("utr_ext.fa");
+        let fai_path = tmp.path().join("utr_ext.fa.fai");
+        let mut seq = vec![b'C'; 20_000];
+        seq[10_400..10_402].copy_from_slice(b"GT");
+        seq[11_098..11_100].copy_from_slice(b"AG");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(f, "chr1\t20000\t6\t20000\t20001").unwrap();
+        }
+        let fasta = FastaStore::open(&fa_path).unwrap();
+
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 20_000);
+        let mut store = SketchStore::new(2, 0).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        // Sample 0 (Rf): Plus gene [10_000, 10_400) -> [11_100, 11_500) ending at 11_500.
+        let mut r0 = RnaTileBuilder::new(0);
+        for _ in 0..10 {
+            r0.ingest_read_streaming(
+                &test_read(
+                    chr1,
+                    vec![(10_000, 10_400), (11_100, 11_500)],
+                    vec![(10_400, 11_100)],
+                    vec![100],
+                    vec![100],
+                ),
+                &mut store,
+            )
+            .unwrap();
+        }
+        r0.finish_into_store(&mut store).unwrap();
+
+        // Sample 1 (Unstranded): deep continuous 3' UTR coverage extending [11_100, 12_800).
+        let mut r1 = RnaTileBuilder::new(1);
+        for _ in 0..12 {
+            let mut ur = test_read(chr1, vec![(11_100, 12_800)], vec![], vec![], vec![]);
+            ur.xs_strand = None;
+            r1.ingest_read_streaming(&ur, &mut store).unwrap();
+        }
+        r1.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "rf0".into(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            ..Default::default()
+        });
+        calib.rna.push(RnaCalibration {
+            sample_name: "unstr1".into(),
+            strand_mode: StrandMode::Unstranded,
+            mu_bg: 0.05,
+            ..Default::default()
+        });
+
+        let tg = store.materialize_tile_group(chr1, &[0, 1], &calib).unwrap();
+        let graphs = build_tile_group_splice_graphs(
+            &tg,
+            &BoundaryOutput::default(),
+            &[],
+            &calib,
+            Some(&fasta),
+        );
+        let plus_graphs: Vec<_> = graphs.iter().filter(|g| g.strand == Strand::Plus).collect();
+        assert_eq!(plus_graphs.len(), 1);
+        assert!(
+            plus_graphs[0].end >= 12_700,
+            "unstranded 3' UTR extension must be incorporated into plus locus: end={}",
+            plus_graphs[0].end
+        );
+    }
+
+    #[test]
+    fn one_of_n_cohort_sharp_internal_cut_splits_despite_other_tissues() {
+        // 6-sample cohort: samples 0..5 run continuously at 30x across [10_000, 10_600);
+        // sample 5 has an internal TSS at 10_300 (in=25x, out=0x, >=5 5' read ends at 10_300).
+        // With prob = 0.70 and inside_anchor_dist = 300 > 60, 1-of-N must keep the cut at 10_300.
+        let fixed_anchors: BTreeSet<u32> = [10_000, 10_600].into_iter().collect();
+        let mut sense: Vec<Vec<(u32, u32, f32)>> = vec![vec![(10_000, 10_600, 30.0)]; 5];
+        sense.push(vec![(10_300, 10_600, 25.0)]);
+        let sense_slices: Vec<&[(u32, u32, f32)]> = sense.iter().map(|v| v.as_slice()).collect();
+
+        let mut starts_5p: Vec<Vec<(u32, f32)>> = vec![Vec::new(); 6];
+        starts_5p[5] = vec![(10_300, 6.0)];
+
+        let mut calib = CohortCalibration::default();
+        for s in 0..6 {
+            calib.rna.push(RnaCalibration {
+                sample_name: format!("s{s}"),
+                mu_bg: 0.05,
+                ..Default::default()
+            });
+        }
+        let polya_ctx = compute_cohort_polya_weights(&calib, 6);
+
+        assert!(
+            should_keep_internal_boundary_cut(
+                10_300,
+                0.70,
+                true,
+                Strand::Plus,
+                false,
+                0.0,
+                false,
+                false,
+                &fixed_anchors,
+                &sense_slices,
+                &[],
+                &starts_5p,
+                &calib,
+                &polya_ctx,
+            ),
+            "1-of-6 tissue sharp internal TSS cut must survive despite 5 continuous tissues"
+        );
+    }
+
+    #[test]
+    fn all_unstranded_multi_sample_splits_overlapping_genes_on_pooled_two_reads() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fa_path = tmp.path().join("unstr_pool.fa");
+        let fai_path = tmp.path().join("unstr_pool.fa.fai");
+        let mut seq = vec![b'C'; 20_000];
+        // Plus gene intron (10_400, 11_200): GT-AG
+        seq[10_400..10_402].copy_from_slice(b"GT");
+        seq[11_198..11_200].copy_from_slice(b"AG");
+        // Overlapping Minus gene intron (10_600, 11_800): CT-AC
+        seq[10_600..10_602].copy_from_slice(b"CT");
+        seq[11_798..11_800].copy_from_slice(b"AC");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(f, "chr1\t20000\t6\t20000\t20001").unwrap();
+        }
+        let fasta = FastaStore::open(&fa_path).unwrap();
+
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 20_000);
+        let mut store = SketchStore::new(2, 0).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        // Each unstranded sample contributes only 1 read for the Plus intron and 1 for the Minus intron
+        // (2 pooled across samples < per-sample 2), plus overlapping exon coverage across [10_000, 12_200).
+        for si in 0..2 {
+            let mut r = RnaTileBuilder::new(si);
+            let mut jp = test_read(
+                chr1,
+                vec![(10_000, 10_400), (11_200, 11_500)],
+                vec![(10_400, 11_200)],
+                vec![100],
+                vec![100],
+            );
+            jp.xs_strand = None;
+            r.ingest_read_streaming(&jp, &mut store).unwrap();
+            let mut jm = test_read(
+                chr1,
+                vec![(10_200, 10_600), (11_800, 12_200)],
+                vec![(10_600, 11_800)],
+                vec![100],
+                vec![100],
+            );
+            jm.xs_strand = None;
+            r.ingest_read_streaming(&jm, &mut store).unwrap();
+            r.finish_into_store(&mut store).unwrap();
+        }
+
+        let mut calib = CohortCalibration::default();
+        for si in 0..2 {
+            calib.rna.push(RnaCalibration {
+                sample_name: format!("u{si}"),
+                strand_mode: StrandMode::Unstranded,
+                mu_bg: 0.05,
+                ..Default::default()
+            });
+        }
+
+        let tg = store.materialize_tile_group(chr1, &[0, 1], &calib).unwrap();
+        let graphs = build_tile_group_splice_graphs(
+            &tg,
+            &BoundaryOutput::default(),
+            &[],
+            &calib,
+            Some(&fasta),
+        );
+        assert!(
+            graphs.iter().any(|g| g.strand == Strand::Plus),
+            "pooled 2-read unstranded Plus junction must resolve Plus locus"
+        );
+        assert!(
+            graphs.iter().any(|g| g.strand == Strand::Minus),
+            "pooled 2-read unstranded Minus junction must resolve Minus locus"
         );
     }
 }

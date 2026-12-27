@@ -1,17 +1,21 @@
 //! PathScorerNet feature extraction, inference, and calibrated Empirical Bayes cutoff.
 
 pub mod features;
+#[rustfmt::skip]
+#[allow(clippy::excessive_precision, clippy::needless_range_loop)]
+pub mod residual_cal;
 pub mod scorer;
 
 pub use features::{
-    fasta_atract_penalty, fasta_polya_logodds, fasta_splice_dinuc_logodds,
-    is_contiguous_intron_subchain, partition_candidates_loci, populate_locus_path_features,
-    populate_locus_relative_features, populate_locus_relative_features_group,
-    populate_path_features,
+    compute_locus_pair_relations, compute_locus_pair_relations_subset, fasta_atract_penalty,
+    fasta_polya_logodds, fasta_splice_dinuc_logodds, is_contiguous_intron_subchain,
+    partition_candidates_loci, populate_locus_path_features, populate_locus_relative_features,
+    populate_locus_relative_features_group, populate_path_features,
 };
 pub use scorer::{
-    bayes_expected_f1_threshold, refresh_cohort_tpm_features, renormalize_passed_tpm,
-    score_candidates, score_nascent_tus, ScoredNascentTu, SE_MIN_TAU,
+    bayes_expected_f1_threshold, bayes_expected_f1_threshold_with_alpha,
+    refresh_cohort_tpm_features, renormalize_passed_tpm, score_candidates, score_nascent_tus,
+    ScoredNascentTu, SE_MIN_TAU, V9_BAYES_EF1_ALPHA,
 };
 
 #[cfg(test)]
@@ -85,6 +89,7 @@ mod tests {
             fpkm: 0.0,
             tpm_mean: 0.0,
             tpm_per_sample: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -158,7 +163,7 @@ mod tests {
                 kind: EdgeKind::Splice,
                 cov_per_sample: vec![40.0, 0.0],
                 eff_len: 1.0,
-                overhang_entropy: 1.8,
+                overhang_entropy: 0.85,
                 junc_canonical_logodds: 0.0,
                 junc_active_sample_frac: 0.5,
                 junc_support: 40.0,
@@ -172,6 +177,7 @@ mod tests {
             pause_index_locus: 6.0,
             ttz_end_locus: Some(360),
             tss_pause_dist_locus: 45.0,
+            ..Default::default()
         };
 
         let mut cand = make_base_candidate(
@@ -205,7 +211,7 @@ mod tests {
         assert!((cand.token_features[0][4] - 1.0).abs() < 1e-6); // is_first
         assert!((cand.token_features[0][6] - 1.0).abs() < 1e-6); // has_next
         assert!((cand.token_features[0][7] - 40.0_f32.ln_1p()).abs() < 1e-6);
-        assert!((cand.token_features[0][8] - 1.8).abs() < 1e-6);
+        assert!((cand.token_features[0][8] - 0.85).abs() < 1e-6);
         assert!((cand.token_features[0][9] - 2.5).abs() < 1e-6); // GT-AG
         assert!((cand.token_features[0][10] - 0.75).abs() < 1e-6);
         assert!((cand.token_features[0][11] - 0.5).abs() < 1e-6);
@@ -218,7 +224,7 @@ mod tests {
         assert!((cand.global_features[2] - 0.5).abs() < 1e-6); // 1 of 2 active
         assert!((cand.global_features[3] - (6.0_f32.ln_1p() * 0.99)).abs() < 1e-5);
         assert!((cand.global_features[5] - 1.0).abs() < 1e-6); // active_samples < 2 -> 1.0
-        assert!((cand.global_features[6] - 6.0_f32.ln_1p()).abs() < 1e-6); // log1p(-(-12) / 2)
+        assert!((cand.global_features[6] - 6.0_f32.asinh()).abs() < 1e-6); // asinh(-(-12) / 2)
         assert!((cand.global_features[7] - 0.5).abs() < 1e-6); // 2-exon neutral 0.5
         assert!((cand.global_features[11] - 2.2).abs() < 1e-6); // AATAAA
         assert_eq!(cand.global_features[12], 0.0); // suppressed by polyA
@@ -236,6 +242,13 @@ mod tests {
         assert_eq!(cand.global_features[26], 0.0);
         assert_eq!(cand.global_features[27], 0.0);
         assert!((cand.global_features[28] - 2.0_f32.ln()).abs() < 1e-6);
+        assert_eq!(cand.global_features[29], 1.0); // default identifiability_score
+        assert_eq!(cand.global_features[30], 1.0); // default safe_core_frac
+        assert_eq!(cand.global_features[31], 1.0); // default phased_bubble_frac (0 bubbles)
+        assert_eq!(cand.global_features[32], 0.0); // no long read support
+        assert_eq!(cand.global_features[33], 0.0); // no long read cohort
+        assert_eq!(cand.global_features[34], 0.0); // no kinetics
+        assert_eq!(cand.global_features[35], 0.0); // no kinetics
 
         // Minus-strand internal priming A-tract (no polyA hexamer)
         let mut seq_m = vec![b'G'; 300];
@@ -256,12 +269,14 @@ mod tests {
     }
 
     fn make_bias_scorer_net(bias: f32, temp: f32) -> crate::nn::PathScorerNet {
-        use crate::nn::{CflwWeights, SCORER_D_FF, SCORER_D_MODEL, SCORER_MLP_DIM};
+        use crate::nn::{
+            CflwWeights, PATH_GLOBAL_DIM_V7, SCORER_D_FF, SCORER_D_MODEL, SCORER_MLP_DIM,
+        };
         use half::f16;
         let d = SCORER_D_MODEL;
         let ff = SCORER_D_FF;
         let mlp = SCORER_MLP_DIM;
-        let fusion = d + PATH_GLOBAL_DIM;
+        let fusion = d + PATH_GLOBAL_DIM_V7;
 
         let mut tensors: Vec<(&str, Vec<u32>, Vec<f32>)> = vec![
             (
@@ -547,6 +562,7 @@ mod tests {
             per_sample_rate: vec![3.5],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
         let distal_tu = NascentTu {
             chrom_id: 0,
@@ -562,6 +578,7 @@ mod tests {
             per_sample_rate: vec![1.5],
             per_sample_prob: vec![0.85],
             samples_active: 1,
+            ..Default::default()
         };
 
         let scored = score_nascent_tus(vec![distal_tu.clone(), prompt_tu.clone()], &[mature]);
@@ -588,6 +605,7 @@ mod tests {
             per_sample_rate: vec![2.0],
             per_sample_prob: vec![0.9],
             samples_active: 1,
+            ..Default::default()
         };
         let right_p = NascentTu {
             chrom_id: 0,
@@ -603,6 +621,7 @@ mod tests {
             per_sample_rate: vec![2.2],
             per_sample_prob: vec![0.92],
             samples_active: 1,
+            ..Default::default()
         };
         let n0 = score_nascent_tus(vec![left_m, right_p, distal_tu], &[]);
         assert_eq!(n0[0].tu.tu_class, TuClass::BidirectionalErna);
@@ -645,6 +664,7 @@ mod tests {
             per_sample_rate: vec![4.0],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
 
         // 2. Distal TU carrying a stale MATURE_ placeholder -> kept, placeholder cleared
@@ -662,6 +682,7 @@ mod tests {
             per_sample_rate: vec![2.0],
             per_sample_prob: vec![0.9],
             samples_active: 1,
+            ..Default::default()
         };
 
         // 3. Opposite-strand TU overlapping >= 50% of active mature -> kept as AntisenseTu, placeholder cleared
@@ -679,6 +700,7 @@ mod tests {
             per_sample_rate: vec![2.5],
             per_sample_prob: vec![0.9],
             samples_active: 1,
+            ..Default::default()
         };
 
         // 4. Divergent PROMPT with stale placeholder -> kept, placeholder replaced by CONF.G1
@@ -696,6 +718,7 @@ mod tests {
             per_sample_rate: vec![3.0],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
 
         let out = score_nascent_tus(
@@ -774,6 +797,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
 
         // Case 1: loc_bg <= 2 * 0.05 -> 1.0 even though mu_bg = 1e-4
@@ -874,6 +898,7 @@ mod tests {
             pause_index_locus: 0.0,
             ttz_end_locus: None,
             tss_pause_dist_locus: 0.0,
+            ..Default::default()
         };
         let mut c4 = make_base_candidate(
             0,
@@ -1394,6 +1419,7 @@ mod tests {
             per_sample_rate: vec![3.0],
             per_sample_prob: vec![0.95],
             samples_active: 1,
+            ..Default::default()
         };
 
         // 1. Intronic TU completely inside intron [1200, 5000): exonic_ov == 0 -> preserved
@@ -1549,12 +1575,14 @@ mod tests {
         se_bias: f32,
         se_temp: f32,
     ) -> crate::nn::PathScorerNet {
-        use crate::nn::{CflwWeights, SCORER_D_FF, SCORER_D_MODEL, SCORER_MLP_DIM};
+        use crate::nn::{
+            CflwWeights, PATH_GLOBAL_DIM_V7, SCORER_D_FF, SCORER_D_MODEL, SCORER_MLP_DIM,
+        };
         use half::f16;
         let d = SCORER_D_MODEL;
         let ff = SCORER_D_FF;
         let mlp = SCORER_MLP_DIM;
-        let fusion = d + PATH_GLOBAL_DIM;
+        let fusion = d + PATH_GLOBAL_DIM_V7;
 
         let mut tensors: Vec<(&str, Vec<u32>, Vec<f32>)> = vec![
             (
@@ -1743,6 +1771,7 @@ mod tests {
                 pause_index_locus: 0.0,
                 ttz_end_locus: None,
                 tss_pause_dist_locus: 0.0,
+                ..Default::default()
             }
         };
 
@@ -1856,5 +1885,21 @@ mod tests {
             .find(|s| s.candidate.start == 160 * 10_000)
             .unwrap();
         assert!(!pass_v7.passed_cutoff, "legacy v7 without se_head anchors tau_1ex at tau_global (~0.36), rejecting p={p_pass:.2}");
+    }
+
+    #[test]
+    fn bayes_expected_f1_threshold_with_alpha_monotonic_and_clamped() {
+        let mut probs = vec![0.85_f32; 40];
+        probs.extend(vec![0.15_f32; 60]);
+        let tau_low_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 0.50);
+        let tau_mid_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 0.75);
+        let tau_hi_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 1.00);
+        let tau_v9_alpha = bayes_expected_f1_threshold_with_alpha(&probs, V9_BAYES_EF1_ALPHA);
+        assert!(tau_low_alpha < tau_mid_alpha && tau_mid_alpha < tau_hi_alpha);
+        assert!((0.50..=1.00).contains(&V9_BAYES_EF1_ALPHA));
+        assert!((0.15..=0.50).contains(&tau_low_alpha));
+        assert!((0.15..=0.50).contains(&tau_mid_alpha));
+        assert!((0.15..=0.50).contains(&tau_hi_alpha));
+        assert!((0.15..=0.50).contains(&tau_v9_alpha));
     }
 }

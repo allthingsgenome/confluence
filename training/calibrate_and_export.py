@@ -21,9 +21,28 @@ from torch.utils.data import DataLoader
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from training.features import PATH_GLOBAL_DIM, VAL_CHROMS
-from training.models import BoundaryNet, MIN_TEMPERATURE, PathScorerNet, eval_fp16_parity_mode
-from training.train_boundary import BoundaryCoarseDataset, BoundaryFineDataset, evaluate_boundary
+from training.features import (
+    FINE_WINDOW_LEN,
+    NUM_BOUNDARY_CHANNELS,
+    PAIR_REL_DIM,
+    PATH_GLOBAL_DIM,
+    VAL_CHROMS,
+)
+from training.models import (
+    BoundaryNet,
+    MIN_TEMPERATURE,
+    PathScorerNet,
+    SCORER_D_MODEL,
+    eval_fp16_parity_mode,
+)
+from training.train_boundary import (
+    BoundaryCoarseDataset,
+    BoundaryFineDataset,
+    evaluate_boundary,
+    extract_live_coarse_ctx,
+    extract_nms_peaks_1d,
+    match_peaks_1to1,
+)
 from training.train_scorer import (
     LocusBatchSampler,
     ScorerShardDataset,
@@ -183,6 +202,103 @@ def sweep_se_min_tau_val(
     }
 
 
+def bayes_expected_f1_threshold_with_alpha(
+    probs: np.ndarray, alpha: float
+) -> Tuple[float, float]:
+    """Exact Python mirror of `src/score/scorer.rs::bayes_expected_f1_threshold_with_alpha`.
+
+    Returns `(tau, best_expected_f1)`.
+    """
+    arr = np.asarray(probs, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return 0.50, 0.0
+    clean = np.sort(np.clip(arr, 0.0, 1.0))[::-1]
+    sum_p = float(np.sum(clean))
+    if sum_p < 1.0:
+        return 0.50, 0.0
+    alpha_eff = max(0.1, min(2.0, float(alpha))) if math.isfinite(alpha) else 1.0
+    adj_sum_p = sum_p / alpha_eff
+    cum_p = np.cumsum(clean)
+    k = np.arange(1, clean.size + 1, dtype=np.float64)
+    ef1 = (2.0 * cum_p) / (k + adj_sum_p)
+    best_ef1 = float(np.max(ef1))
+    tau = float(max(0.15, min(0.50, best_ef1 * 0.5)))
+    return tau, best_ef1
+
+
+def sweep_bayes_ef1_alpha_val(
+    probs: np.ndarray,
+    labels: np.ndarray,
+    *,
+    grid: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Sweep `alpha in [0.50, 0.55, ..., 1.00]` strictly on Val (chr8, chr12) multi-exon
+    candidates to select the Val-optimal Bayes Expected-F1 prevalence scale `best_alpha`.
+    """
+    alpha_grid = (
+        [float(a) for a in grid]
+        if grid is not None
+        else [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00]
+    )
+    probs_arr = np.asarray(probs, dtype=np.float64)
+    labels_arr = np.asarray(labels, dtype=np.float64)
+    if probs_arr.size == 0:
+        return {
+            "best_alpha": 0.75,
+            "best_tau": 0.50,
+            "best_f1": 0.0,
+            "best_expected_f1": 0.0,
+            "best_precision": 0.0,
+            "best_recall": 0.0,
+            "n_multi_val": 0,
+            "n_multi_pos": 0,
+            "sweep": [],
+        }
+
+    gold = labels_arr >= 0.5
+    n_pos = int(np.sum(gold))
+    sweep_rows: List[Dict[str, Any]] = []
+    for alpha in alpha_grid:
+        tau, expected_f1 = bayes_expected_f1_threshold_with_alpha(probs_arr, alpha)
+        pred = probs_arr >= tau
+        tp = int(np.sum(pred & gold))
+        fp = int(np.sum(pred & ~gold))
+        fn = int(np.sum(~pred & gold))
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        f1 = (2.0 * tp) / max(1, 2 * tp + fp + fn)
+        sweep_rows.append(
+            {
+                "alpha": float(alpha),
+                "tau": float(tau),
+                "f1": float(f1),
+                "expected_f1": float(expected_f1),
+                "precision": float(prec),
+                "recall": float(rec),
+                "tp": tp,
+                "fp": fp,
+                "fn": fn,
+            }
+        )
+
+    best = max(
+        sweep_rows,
+        key=lambda r: (round(r["f1"], 6), round(r["precision"], 6), -abs(r["alpha"] - 0.75)),
+    )
+    return {
+        "best_alpha": float(best["alpha"]),
+        "best_tau": float(best["tau"]),
+        "best_f1": float(best["f1"]),
+        "best_expected_f1": float(best["expected_f1"]),
+        "best_precision": float(best["precision"]),
+        "best_recall": float(best["recall"]),
+        "n_multi_val": int(labels_arr.size),
+        "n_multi_pos": n_pos,
+        "sweep": sweep_rows,
+    }
+
+
 def fit_scorer_temp_and_bias_val(
     raw_logits: np.ndarray,
     bg_ratios: np.ndarray,
@@ -292,13 +408,135 @@ def _fit_single_head_bias_val(
     }
 
 
+def _fit_tolerance_peak_head_bias_val(
+    logits: np.ndarray,
+    targets: np.ndarray,
+    *,
+    nms_radius: int,
+    match_tol: int,
+    bound: float,
+    min_precision: float = 0.45,
+    min_recall: float = 0.30,
+) -> Dict[str, float]:
+    """Tolerance-aware NMS peak-F1 calibration over scalar bias shifts in `[-bound, +bound]`.
+
+    Uses exact greedy-NMS shift invariance: extracts candidate local maxima >= `-bound`
+    once per window, then sweeps bias offsets and evaluates 1-to-1 greedy peak matching
+    within `±match_tol` subject to precision and recall floors.
+    """
+    l_arr = np.asarray(logits, dtype=np.float64)
+    t_arr = np.asarray(targets, dtype=np.float64)
+    if l_arr.ndim == 1:
+        l_arr = l_arr[None, :]
+        t_arr = t_arr[None, :]
+    n_win = int(l_arr.shape[0])
+    if n_win == 0 or int(l_arr.shape[1]) == 0:
+        return {
+            "delta_b": 0.0,
+            "pre_f1": 0.0,
+            "post_f1": 0.0,
+            "pre_prec": 0.0,
+            "post_prec": 0.0,
+            "pre_rec": 0.0,
+            "post_rec": 0.0,
+            "nms_radius": float(nms_radius),
+            "match_tol": float(match_tol),
+            "bound": float(bound),
+        }
+
+    gold_per_win: List[List[int]] = []
+    cand_per_win: List[List[Tuple[int, float]]] = []
+    total_gold = 0
+    for w in range(n_win):
+        g_pks = [
+            pos
+            for pos, _ in extract_nms_peaks_1d(t_arr[w], min_score=0.5, nms_radius=nms_radius)
+        ]
+        c_pks = extract_nms_peaks_1d(l_arr[w], min_score=-float(bound), nms_radius=nms_radius)
+        gold_per_win.append(g_pks)
+        cand_per_win.append(c_pks)
+        total_gold += len(g_pks)
+
+    if total_gold == 0:
+        return {
+            "delta_b": 0.0,
+            "pre_f1": 0.0,
+            "post_f1": 0.0,
+            "pre_prec": 0.0,
+            "post_prec": 0.0,
+            "pre_rec": 0.0,
+            "post_rec": 0.0,
+            "nms_radius": float(nms_radius),
+            "match_tol": float(match_tol),
+            "bound": float(bound),
+        }
+
+    def eval_offset(db: float) -> Tuple[float, float, float]:
+        tp = fp = fn = 0
+        thr = -db
+        for w in range(n_win):
+            cands = cand_per_win[w]
+            if cands:
+                active = [(pos, sc + db) for pos, sc in cands if sc >= thr]
+            else:
+                active = []
+            a, b_fp, c_fn = match_peaks_1to1(active, gold_per_win[w], match_tol=match_tol)
+            tp += a
+            fp += b_fp
+            fn += c_fn
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        f1 = (2.0 * tp) / max(1, 2 * tp + fp + fn)
+        return prec, rec, f1
+
+    pre_prec, pre_rec, pre_f1 = eval_offset(0.0)
+    grid = np.unique(np.concatenate([np.linspace(-bound, bound, 161), np.array([0.0])]))
+    records = [(float(db), *eval_offset(float(db))) for db in grid]
+
+    p_floor = float(min_precision) - 1e-9
+    r_floor = float(min_recall) - 1e-9
+
+    valid = [r for r in records if r[3] >= pre_f1 - 1e-9 and r[1] >= p_floor and r[2] >= r_floor]
+    if not valid:
+        valid = [r for r in records if r[1] >= p_floor and r[2] >= r_floor]
+    if not valid:
+        valid = [r for r in records if r[3] >= pre_f1 - 1e-9 and r[1] >= p_floor]
+    if not valid:
+        valid = [r for r in records if r[1] >= p_floor and (r[3] > 0.0 or pre_f1 == 0.0)]
+    if not valid and pre_prec > 0.0:
+        valid = [
+            r
+            for r in records
+            if r[0] <= 0.0 and r[3] >= pre_f1 - 1e-9 and r[1] >= pre_prec - 1e-9
+        ]
+    if not valid:
+        valid = [(0.0, pre_prec, pre_rec, pre_f1)]
+
+    chosen = max(
+        valid,
+        key=lambda r: (round(r[3], 6), round(r[1], 6), round(r[2], 6), -abs(r[0])),
+    )
+    return {
+        "delta_b": float(chosen[0]),
+        "pre_f1": float(pre_f1),
+        "post_f1": float(chosen[3]),
+        "pre_prec": float(pre_prec),
+        "post_prec": float(chosen[1]),
+        "pre_rec": float(pre_rec),
+        "post_rec": float(chosen[2]),
+        "nms_radius": float(nms_radius),
+        "match_tol": float(match_tol),
+        "bound": float(bound),
+    }
+
+
 def calibrate_boundary_biases_val(
     bnet: BoundaryNet,
     val_c_loader: DataLoader,
     val_f_loader: Optional[DataLoader],
     device: torch.device,
 ) -> Dict[str, Dict[str, float]]:
-    """Fit and fold Val (chr8, chr12) scalar logit biases into BoundaryNet event heads."""
+    """Fit and fold Val (chr8, chr12) tolerance-aware NMS peak-F1 biases into BoundaryNet v5 heads."""
     bnet.eval()
     c_tss_l, c_tes_l, c_ttz_l, c_spl_l = [], [], [], []
     c_tss_t, c_tes_t, c_ttz_t, c_spl_t = [], [], [], []
@@ -317,40 +555,60 @@ def calibrate_boundary_biases_val(
 
     stats: Dict[str, Dict[str, float]] = {}
     if c_tss_l:
-        for name, head, ls, ts, min_p in (
-            ("coarse.head_tss", bnet.coarse.head_tss, c_tss_l, c_tss_t, 0.52),
-            ("coarse.head_tes", bnet.coarse.head_tes, c_tes_l, c_tes_t, 0.52),
-            ("coarse.head_ttz", bnet.coarse.head_ttz, c_ttz_l, c_ttz_t, 0.52),
-            ("coarse.head_split", bnet.coarse.head_split, c_spl_l, c_spl_t, 0.55),
+        for name, head, ls, ts, min_p, min_r, h_bound in (
+            ("coarse.head_tss", bnet.coarse.head_tss, c_tss_l, c_tss_t, 0.45, 0.52, 0.35),
+            ("coarse.head_tes", bnet.coarse.head_tes, c_tes_l, c_tes_t, 0.45, 0.30, 0.50),
+            ("coarse.head_ttz", bnet.coarse.head_ttz, c_ttz_l, c_ttz_t, 0.45, 0.25, 0.50),
+            ("coarse.head_split", bnet.coarse.head_split, c_spl_l, c_spl_t, 0.50, 0.78, 0.35),
         ):
-            res = _fit_single_head_bias_val(
-                np.concatenate(ls, axis=0), np.concatenate(ts, axis=0), min_precision=min_p
+            res = _fit_tolerance_peak_head_bias_val(
+                np.concatenate(ls, axis=0),
+                np.concatenate(ts, axis=0),
+                nms_radius=2,
+                match_tol=2,
+                bound=h_bound,
+                min_precision=min_p,
+                min_recall=min_r,
             )
             with torch.no_grad():
                 head.bias[0] += float(res["delta_b"])
             stats[name] = res
 
     if val_f_loader is not None and len(val_f_loader) > 0:
+        coarse_x_arr = getattr(val_c_loader.dataset, "x_arr", None)
         f_tss_l, f_tes_l, f_spl_l = [], [], []
         f_tss_t, f_tes_t, f_spl_t = [], [], []
         with torch.no_grad():
-            for fx, ftss, ftes, fspl in val_f_loader:
-                fltss, fltes, flspl = bnet.forward_fine(fx.to(device))
+            for batch in val_f_loader:
+                fx, ftss, ftes, fspl = batch[0], batch[1], batch[2], batch[3]
+                if len(batch) >= 6:
+                    c_ctx = extract_live_coarse_ctx(
+                        bnet, coarse_x_arr, batch[4], batch[5], device
+                    )
+                else:
+                    c_ctx = None
+                fltss, fltes, flspl = bnet.forward_fine(fx.to(device), coarse_ctx=c_ctx)
                 f_tss_l.append(fltss.cpu().numpy())
                 f_tes_l.append(fltes.cpu().numpy())
                 f_spl_l.append(flspl.cpu().numpy())
                 f_tss_t.append(ftss.numpy())
                 f_tes_t.append(ftes.numpy())
                 f_spl_t.append(fspl.numpy())
-        for idx, (name, ls, ts, min_p) in enumerate(
+        for idx, (name, ls, ts, min_p, min_r, f_bound) in enumerate(
             (
-                ("fine.head[tss]", f_tss_l, f_tss_t, 0.52),
-                ("fine.head[tes]", f_tes_l, f_tes_t, 0.52),
-                ("fine.head[split]", f_spl_l, f_spl_t, 0.55),
+                ("fine.head[tss]", f_tss_l, f_tss_t, 0.45, 0.35, 0.60),
+                ("fine.head[tes]", f_tes_l, f_tes_t, 0.45, 0.35, 0.60),
+                ("fine.head[split]", f_spl_l, f_spl_t, 0.50, 0.78, 0.35),
             )
         ):
-            res = _fit_single_head_bias_val(
-                np.concatenate(ls, axis=0), np.concatenate(ts, axis=0), min_precision=min_p
+            res = _fit_tolerance_peak_head_bias_val(
+                np.concatenate(ls, axis=0),
+                np.concatenate(ts, axis=0),
+                nms_radius=25,
+                match_tol=15,
+                bound=f_bound,
+                min_precision=min_p,
+                min_recall=min_r,
             )
             with torch.no_grad():
                 bnet.fine.head.bias[idx] += float(res["delta_b"])
@@ -367,8 +625,12 @@ def check_fp16_parity(
 ) -> Dict[str, float]:
     """Verify CFLW fp16 reload matches eval_fp16_parity_mode bit-for-bit (< 1e-5)."""
     rng = np.random.default_rng(20261218)
-    cx = torch.from_numpy(rng.normal(0.0, 1.0, size=(2, 16, 128)).astype(np.float32))
-    fx = torch.from_numpy(rng.normal(0.0, 1.0, size=(2, 16, 513)).astype(np.float32))
+    cx = torch.from_numpy(
+        rng.normal(0.0, 1.0, size=(2, NUM_BOUNDARY_CHANNELS, 128)).astype(np.float32)
+    )
+    fx = torch.from_numpy(
+        rng.normal(0.0, 1.0, size=(2, NUM_BOUNDARY_CHANNELS, FINE_WINDOW_LEN)).astype(np.float32)
+    )
     tok = torch.from_numpy(rng.uniform(-0.5, 2.0, size=(2, 5, 12)).astype(np.float32))
     gf = torch.from_numpy(rng.uniform(-0.5, 2.0, size=(2, PATH_GLOBAL_DIM)).astype(np.float32))
     tok_loc = torch.from_numpy(rng.uniform(-0.5, 2.0, size=(2, 4, 5, 12)).astype(np.float32))
@@ -383,17 +645,29 @@ def check_fp16_parity(
         b_loaded.load_state_dict(load_cflw_fp16(boundary_bin), strict=True)
         b_loaded.eval()
         with torch.no_grad():
-            bc_ref = b_fp16_ref.forward_coarse(cx)
-            bc_cflw = b_loaded.forward_coarse(cx)
-            max_b_roundtrip = max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bc_ref, bc_cflw))
+            bc_ref = b_fp16_ref.forward_coarse_with_fused(cx)
+            bc_cflw = b_loaded.forward_coarse_with_fused(cx)
+            max_b_roundtrip = max(
+                float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bc_ref, bc_cflw)
+            )
 
-            bf_ref = b_fp16_ref.forward_fine(fx)
-            bf_cflw = b_loaded.forward_fine(fx)
-            max_bf_roundtrip = max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bf_ref, bf_cflw))
+            ctx_ref = bc_ref[5][:, :, 64]
+            ctx_cflw = bc_cflw[5][:, :, 64]
+            bf_none_ref = b_fp16_ref.forward_fine(fx, coarse_ctx=None)
+            bf_none_cflw = b_loaded.forward_fine(fx, coarse_ctx=None)
+            bf_ctx_ref = b_fp16_ref.forward_fine(fx, coarse_ctx=ctx_ref)
+            bf_ctx_cflw = b_loaded.forward_fine(fx, coarse_ctx=ctx_cflw)
+            max_bf_roundtrip = max(
+                max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bf_none_ref, bf_none_cflw)),
+                max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bf_ctx_ref, bf_ctx_cflw)),
+            )
 
             bnet.eval()
             bc_32 = bnet.forward_coarse(cx)
-            max_b_fp32_vs_fp16 = max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bc_32, bc_cflw))
+            bc_cflw_p = b_loaded.forward_coarse(cx)
+            max_b_fp32_vs_fp16 = max(
+                float(torch.max(torch.abs(a - b)).item()) for a, b in zip(bc_32, bc_cflw_p)
+            )
 
         assert max_b_roundtrip < 1e-5, f"BoundaryNet CFLW roundtrip mismatch: {max_b_roundtrip}"
         assert max_bf_roundtrip < 1e-5, f"BoundaryNet fine CFLW roundtrip mismatch: {max_bf_roundtrip}"
@@ -404,11 +678,16 @@ def check_fp16_parity(
     if pnet is not None and scorer_bin is not None:
         p_fp16_ref = eval_fp16_parity_mode(pnet)
         p_sd = load_cflw_fp16(scorer_bin)
-        p_loaded = PathScorerNet(use_se_head=("se_head.out.weight" in p_sd))
+        p_gdim = int(p_sd["mlp_in.weight"].shape[1]) - SCORER_D_MODEL
+        p_loaded = PathScorerNet(
+            use_se_head=("se_head.out.weight" in p_sd),
+            use_pair_bias=("locus_enc.0.pair_bias.weight" in p_sd),
+            global_dim=p_gdim,
+        )
         p_loaded.load_state_dict(p_sd, strict=True)
         p_loaded.eval()
 
-        # Mixed K=1 (se_head) + K=5 (head) locus parity check
+        # Mixed K=1 (se_head) + K=5 (head) locus parity check with pairwise structural relations
         tmask_mix = torch.zeros((2, 4, 5), dtype=torch.bool)
         tmask_mix[:, 0:2, :1] = True
         tmask_mix[:, 2:4, :5] = True
@@ -418,16 +697,29 @@ def check_fp16_parity(
         tok_se = tok[:, :1, :].clone()
         gf_se = gf.clone()
         gf_se[:, 19] = 1.0
+        pr_np = rng.uniform(-1.0, 1.0, size=(2, 4, 4, PAIR_REL_DIM)).astype(np.float32)
+        for bi in range(2):
+            for mi in range(4):
+                pr_np[bi, mi, mi, :] = [1.0, 0.0, 0.0, 0.0]
+        pair_rel_loc = torch.from_numpy(pr_np)
 
         with torch.no_grad():
             pr_ref, ps_ref = p_fp16_ref(tok, gf)
             pr_cflw, ps_cflw = p_loaded(tok, gf)
             pr_se_ref, ps_se_ref = p_fp16_ref(tok_se, gf_se)
             pr_se_cflw, ps_se_cflw = p_loaded(tok_se, gf_se)
-            prl_ref, psl_ref = p_fp16_ref(tok_loc, gf_loc, token_mask=tmask_mix, locus_mask=lmask)
-            prl_cflw, psl_cflw = p_loaded(tok_loc, gf_loc, token_mask=tmask_mix, locus_mask=lmask)
-            prm_ref, psm_ref = p_fp16_ref(tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask)
-            prm_cflw, psm_cflw = p_loaded(tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask)
+            prl_ref, psl_ref = p_fp16_ref(
+                tok_loc, gf_loc, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
+            prl_cflw, psl_cflw = p_loaded(
+                tok_loc, gf_loc, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
+            prm_ref, psm_ref = p_fp16_ref(
+                tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
+            prm_cflw, psm_cflw = p_loaded(
+                tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
             max_p_roundtrip = max(
                 float(torch.max(torch.abs(pr_ref - pr_cflw)).item()),
                 float(torch.max(torch.abs(ps_ref - ps_cflw)).item()),
@@ -439,7 +731,9 @@ def check_fp16_parity(
                 float(torch.max(torch.abs(psm_ref - psm_cflw)).item()),
             )
             pnet.eval()
-            pr_32, ps_32 = pnet(tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask)
+            pr_32, ps_32 = pnet(
+                tok_loc, gf_mix, token_mask=tmask_mix, locus_mask=lmask, pair_rel=pair_rel_loc
+            )
             max_p_fp32_vs_fp16 = max(
                 float(torch.max(torch.abs(pr_32 - prm_cflw)).item()),
                 float(torch.max(torch.abs(ps_32 - psm_cflw)).item()),
@@ -512,7 +806,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p_ckpt = torch.load(args.scorer_ckpt, map_location="cpu", weights_only=True)
         p_state = p_ckpt["model_state"] if isinstance(p_ckpt, dict) and "model_state" in p_ckpt else p_ckpt
         use_se_head = "se_head.out.weight" in p_state
-        pnet = PathScorerNet(use_se_head=use_se_head)
+        use_pair_bias = "locus_enc.0.pair_bias.weight" in p_state
+        p_global_dim = int(p_state["mlp_in.weight"].shape[1]) - SCORER_D_MODEL
+        pnet = PathScorerNet(
+            use_se_head=use_se_head,
+            use_pair_bias=use_pair_bias,
+            global_dim=p_global_dim,
+        )
         pnet.load_state_dict(p_state, strict=True)
         pnet.eval()
 
@@ -621,7 +921,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verify_cflw_fp16(args.scorer_out, {k: tuple(v.shape) for k, v in pnet_cpu.state_dict().items()})
 
         p_sd = load_cflw_fp16(args.scorer_out)
-        p_fp16 = PathScorerNet(use_se_head=("se_head.out.weight" in p_sd))
+        p_fp16 = PathScorerNet(
+            use_se_head=("se_head.out.weight" in p_sd),
+            use_pair_bias=("locus_enc.0.pair_bias.weight" in p_sd),
+            global_dim=int(p_sd["mlp_in.weight"].shape[1]) - SCORER_D_MODEL,
+        )
         p_fp16.load_state_dict(p_sd, strict=True)
         p_fp16.to(device).eval()
 
@@ -672,16 +976,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), min_se_precision=args.min_se_precision
             )
 
+        if np.any(multi_q):
+            adj_multi = raw_q[multi_q] / max(MIN_TEMPERATURE, t_eff) - np.log(
+                np.maximum(1.0, bgr_q[multi_q])
+            )
+            probs_multi = 1.0 / (1.0 + np.exp(-np.clip(adj_multi, -40.0, 40.0)))
+            bayes_alpha_sweep = sweep_bayes_ef1_alpha_val(probs_multi, y_q[multi_q])
+        else:
+            bayes_alpha_sweep = sweep_bayes_ef1_alpha_val(
+                np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+            )
+
         report_weights["path_scorer_net"] = {"path": str(args.scorer_out), "tensors": p_cnt, "bytes": p_bytes}
         report["scorer_val_uncalibrated_T1"] = uncalib_metrics
         report["scorer_val_calibrated_fp16"] = calib_fp16_metrics
         report["scorer_val_multi_calibrated_fp16"] = multi_fp16_metrics
         report["scorer_val_se_calibrated_fp16"] = se_fp16_metrics
         report["se_min_tau_sweep"] = se_tau_sweep
+        report["bayes_ef1_alpha_sweep"] = bayes_alpha_sweep
         summary_parts.append(
             f"T*={t_eff:.4f} se_T*={se_t_eff:.4f} delta_b={delta_b_multi:+.4f} se_delta_b={delta_b_se:+.4f} "
             f"val_nll={calib_fp16_metrics['nll']:.4f} ece10={calib_fp16_metrics['ece_10']:.4f} "
             f"val_f1={calib_fp16_metrics['val_f1_at_0_5']:.4f} "
+            f"alpha*={bayes_alpha_sweep['best_alpha']:.2f}(tau={bayes_alpha_sweep['best_tau']:.3f},me_f1={bayes_alpha_sweep['best_f1']:.4f}) "
             f"SE_MIN_TAU={se_tau_sweep['best_se_min_tau']:.2f}(se_f1={se_tau_sweep['best_se_f1']:.4f},se_pr={se_tau_sweep['best_se_pr']:.4f})"
         )
 

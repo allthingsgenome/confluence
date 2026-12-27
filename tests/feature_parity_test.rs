@@ -3,12 +3,15 @@ mod common;
 use common::write_fasta_with_fai;
 use confluence::boundary::{reverse_features_time_axis, BoundaryFeatureExtractor};
 use confluence::io::FastaStore;
-use confluence::score::{populate_locus_path_features, populate_path_features};
+use confluence::score::{
+    compute_locus_pair_relations, populate_locus_path_features, populate_path_features,
+};
 use confluence::types::{
     CandidateTranscript, ChromRegistry, CohortCalibration, EdgeKind, ExonNode, GraphEdge,
-    JunctionStats, NascentCalibration, NascentPolarity, NascentResolution, NascentTileSketch,
-    RawJunctionKey, RawOrient, RnaCalibration, SampleAffinityMatrix, SampleTileSketch, SpliceGraph,
-    Strand, StrandMode, TileGroup, TssSupport, PATH_GLOBAL_DIM, PATH_TOKEN_DIM,
+    IdentifiabilityCert, IsoformKineticMetrics, JunctionStats, LongReadCalibration,
+    NascentCalibration, NascentPolarity, NascentResolution, NascentTileSketch, RawJunctionKey,
+    RawOrient, RnaCalibration, SampleAffinityMatrix, SampleTileSketch, SpliceGraph, Strand,
+    StrandMode, TileGroup, TssSupport, PATH_GLOBAL_DIM, PATH_TOKEN_DIM,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -232,6 +235,7 @@ fn build_parity_tile_group_and_calib() -> (TileGroup, CohortCalibration) {
         tile_indices: vec![0],
         rna_samples: vec![s0, s1],
         nascent_samples: vec![n0, n1],
+        ..Default::default()
     };
 
     let mut affinity = SampleAffinityMatrix::new(2, 2);
@@ -239,6 +243,7 @@ fn build_parity_tile_group_and_calib() -> (TileGroup, CohortCalibration) {
     affinity.matched[0][1] = true;
 
     let calib = CohortCalibration {
+        long_reads: Vec::new(),
         rna: vec![
             RnaCalibration {
                 sample_name: "s0".into(),
@@ -356,6 +361,7 @@ fn build_path_case(
         pause_index_locus: pause_index,
         ttz_end_locus: ttz_end,
         tss_pause_dist_locus: tss_pause_dist,
+        ..Default::default()
     };
 
     let introns: Vec<(u32, u32)> = exons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
@@ -395,6 +401,7 @@ fn build_path_case(
         fpkm: 0.0,
         tpm_mean: 0.0,
         tpm_per_sample: tpm,
+        ..Default::default()
     };
 
     let mut calib = CohortCalibration::default();
@@ -430,7 +437,7 @@ fn build_locus_m3_case() -> (SpliceGraph, Vec<CandidateTranscript>, CohortCalibr
         vec![2.5, 5.0],
     ];
     let junc_sup = [12.0, 32.0, 28.0];
-    let junc_ent = [1.1, 1.6, 1.4];
+    let junc_ent = [0.53, 0.77, 0.67];
     let junc_ph = [0.25, 0.75, 0.0];
     let junc_act = [0.5, 1.0, 0.5];
     let norms = [10.0, 20.0];
@@ -482,6 +489,7 @@ fn build_locus_m3_case() -> (SpliceGraph, Vec<CandidateTranscript>, CohortCalibr
         pause_index_locus: 6.4,
         ttz_end_locus: Some(4500),
         tss_pause_dist_locus: 45.0,
+        ..Default::default()
     };
 
     let specs = [
@@ -554,6 +562,7 @@ fn build_locus_m3_case() -> (SpliceGraph, Vec<CandidateTranscript>, CohortCalibr
                     fpkm: 0.0,
                     tpm_mean: 0.0,
                     tpm_per_sample: tpm,
+                    ..Default::default()
                 }
             },
         )
@@ -606,6 +615,7 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
     let mut fine_count = 0usize;
     let mut path_count = 0usize;
     let mut locus_path_count = 0usize;
+    let mut pair_rel_count = 0usize;
 
     while i < lines.len() {
         let parts: Vec<&str> = lines[i].split_whitespace().collect();
@@ -675,7 +685,7 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                             vec![vec![0.25, 0.15], vec![0.20, 0.10], vec![0.30, 0.20]],
                             vec![vec![2.0, 4.0], vec![1.5, 3.0], vec![2.5, 5.0]],
                             vec![32.0, 28.0],
-                            vec![1.6, 1.4],
+                            vec![0.77, 0.67],
                             vec![0.75, 0.0],
                             vec![1.0, 0.5],
                             vec![40.0, 80.0],
@@ -705,7 +715,7 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                             vec![vec![0.3, 0.4], vec![0.1, 0.2], vec![0.15, 0.25]],
                             vec![vec![1.0, 0.5], vec![2.0, 1.0], vec![1.5, 1.0]],
                             vec![22.0, 19.0],
-                            vec![1.2, 1.8],
+                            vec![0.58, 0.86],
                             vec![0.5, 0.8],
                             vec![1.0, 1.0],
                             vec![35.0, 10.0],
@@ -735,7 +745,7 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                             vec![vec![0.25, 0.15], vec![0.20, 0.10], vec![0.30, 0.20]],
                             vec![vec![2.0, 4.0], vec![1.5, 3.0], vec![2.5, 5.0]],
                             vec![32.0, 28.0],
-                            vec![1.6, 1.4],
+                            vec![0.77, 0.67],
                             vec![0.75, 0.0],
                             vec![1.0, 0.5],
                             vec![40.0, 80.0],
@@ -881,6 +891,56 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                         cal.rna[0].pre_mrna_ratio = 0.02;
                         ((g, c, cal), None)
                     }
+                    "path_track_c_signed_mdl" => {
+                        let (g, mut c, mut cal) = build_path_case(
+                            Strand::Plus,
+                            vec![(1000, 1300), (2000, 2300)],
+                            vec![vec![45.0, 90.0], vec![60.0, 110.0]],
+                            vec![vec![0.25, 0.15], vec![0.20, 0.10]],
+                            vec![vec![2.0, 4.0], vec![1.5, 3.0]],
+                            vec![32.0],
+                            vec![0.82],
+                            vec![0.75],
+                            vec![1.0],
+                            vec![40.0, 80.0],
+                            vec![0.95, 0.90],
+                            vec![350000.0, 420000.0],
+                            vec![10.0, 20.0],
+                            vec![0.3, 0.8],
+                            14.0,
+                            0.88,
+                            0.81,
+                            true,
+                            3.2,
+                            6.4,
+                            Some(2600),
+                            1000,
+                            2300,
+                            45.0,
+                            false,
+                        );
+                        c.identifiability = IdentifiabilityCert {
+                            identifiability_score: 0.73,
+                            safe_core_frac: 0.84,
+                            phased_bubbles: 2,
+                            total_bubbles: 3,
+                            solver_exact: true,
+                        };
+                        c.long_read_support = 19.5;
+                        c.kinetics = Some(IsoformKineticMetrics {
+                            synthesis_rate: 3.2,
+                            relative_half_life: 5.2,
+                            cotx_splicing_eff: 0.78,
+                            pause_release_ratio: 0.5,
+                            ..Default::default()
+                        });
+                        cal.long_reads.push(LongReadCalibration {
+                            sample_name: "lr0".into(),
+                            read_count: 500,
+                            ..Default::default()
+                        });
+                        ((g, c, cal), Some(&fasta))
+                    }
                     other => panic!("unknown path case {other}"),
                 };
 
@@ -947,12 +1007,61 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                 locus_path_count += 1;
                 i = cursor;
             }
+            "PAIR_REL" => {
+                let name = parts[1];
+                let m: usize = parts[2].parse().unwrap();
+                assert_eq!(name, "pair_rel_m4_mixed");
+                assert_eq!(m, 4);
+                let exp_rel = parse_floats(lines[i + 1], "REL ");
+                assert_eq!(exp_rel.len(), m * m * 4);
+
+                let specs: [(Vec<(u32, u32)>, f32); 4] = [
+                    (
+                        vec![(500, 800), (1000, 1300), (2000, 2300), (3500, 4000)],
+                        4.5,
+                    ),
+                    (vec![(1000, 1300), (2000, 2300), (3500, 4000)], 2.2),
+                    (vec![(1050, 1280)], 1.1),
+                    (vec![(1150, 1450)], 0.4),
+                ];
+                let cands: Vec<CandidateTranscript> = specs
+                    .into_iter()
+                    .map(|(exons, g4)| {
+                        let introns = exons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+                        let mut c = CandidateTranscript {
+                            start: exons[0].0,
+                            end: exons.last().unwrap().1,
+                            exons,
+                            introns,
+                            ..Default::default()
+                        };
+                        c.global_features[4] = g4;
+                        c
+                    })
+                    .collect();
+                let grp = [0usize, 1, 2, 3];
+                let got_rel: Vec<f32> = compute_locus_pair_relations(&cands, &grp)
+                    .into_iter()
+                    .flat_map(|r| r.into_iter())
+                    .collect();
+                assert_eq!(got_rel.len(), exp_rel.len());
+                for (idx, (&g, &e)) in got_rel.iter().zip(exp_rel.iter()).enumerate() {
+                    assert!(
+                        (g - e).abs() < 1e-5,
+                        "{name}[{idx}]: pair_rel parity mismatch rust={g} vs python={e}"
+                    );
+                }
+
+                pair_rel_count += 1;
+                i += 2;
+            }
             other => panic!("unexpected golden directive {other}"),
         }
     }
 
     assert_eq!(coarse_count, 4);
     assert_eq!(fine_count, 3);
-    assert_eq!(path_count, 7);
+    assert_eq!(path_count, 8);
     assert_eq!(locus_path_count, 1);
+    assert_eq!(pair_rel_count, 1);
 }

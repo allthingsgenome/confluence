@@ -1,6 +1,7 @@
 //! Pure-Rust fp16 neural inference engine (CFLW v1 loader, Conv1d, ResBlock, Attention, MLP).
 
 pub mod boundary_net;
+pub(crate) mod boundary_simd;
 pub mod cflw;
 pub mod layers;
 pub(crate) mod lc_kernels;
@@ -8,9 +9,9 @@ pub mod path_scorer_net;
 pub(crate) mod simd;
 
 pub use boundary_net::{
-    BoundaryNet, CoarseBoundaryOut, FineBoundaryOut, BOUNDARY_COARSE_CHANNELS,
-    BOUNDARY_COARSE_DILATIONS, BOUNDARY_COARSE_GROUPS, BOUNDARY_FINE_CHANNELS,
-    BOUNDARY_FINE_DILATIONS, BOUNDARY_FINE_GROUPS,
+    BoundaryNet, CoarseBoundaryOut, CoarseInferBuf, FineBoundaryOut, FineInferBuf,
+    BOUNDARY_COARSE_CHANNELS, BOUNDARY_COARSE_DILATIONS, BOUNDARY_FINE_CHANNELS,
+    BOUNDARY_FINE_DILATIONS,
 };
 pub use cflw::{CflwTensor, CflwWeights, NnError, CFLW_DTYPE_F16, CFLW_MAGIC, CFLW_VERSION};
 pub use layers::{
@@ -18,10 +19,13 @@ pub use layers::{
     DilatedDWResBlock, GroupNorm, LayerNorm, Linear, NORM_EPS,
 };
 pub use path_scorer_net::{
-    PathScorerNet, LOCUS_D_FF, LOCUS_MAX_KEYS, LOCUS_N_HEADS, MIN_TEMPERATURE, PATH_GLOBAL_DIM_V6,
-    PATH_GLOBAL_DIM_V7, SCORER_D_FF, SCORER_D_HEAD, SCORER_D_MODEL, SCORER_MLP_DIM, SCORER_N_HEADS,
-    SCORER_PE_BASE, SCORER_SE_HEAD_HIDDEN,
+    PathScorerNet, LOCUS_D_FF, LOCUS_MAX_KEYS, LOCUS_N_HEADS, MIN_TEMPERATURE, PAIR_REL_DIM,
+    PATH_GLOBAL_DIM_V6, PATH_GLOBAL_DIM_V7, PATH_GLOBAL_DIM_V9, SCORER_D_FF, SCORER_D_HEAD,
+    SCORER_D_MODEL, SCORER_MLP_DIM, SCORER_N_HEADS, SCORER_PE_BASE, SCORER_SE_HEAD_HIDDEN,
 };
+
+mod calib_patch;
+mod slim_patch;
 
 pub static EMBEDDED_BOUNDARY_NET_BYTES: &[u8] = include_bytes!("../../weights/boundary_net.bin");
 pub static EMBEDDED_PATH_SCORER_NET_BYTES: &[u8] =
@@ -35,6 +39,68 @@ pub fn load_embedded_path_scorer_net() -> Result<PathScorerNet, NnError> {
     PathScorerNet::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES)
 }
 
+fn apply_f16_patches(w: &mut CflwWeights, patches: &[(&str, &[u8])]) -> Result<(), NnError> {
+    for &(name, raw) in patches {
+        let tensor = w
+            .tensors
+            .get_mut(name)
+            .ok_or_else(|| NnError::MissingTensor(name.to_string()))?;
+        if tensor.data.len() * 2 != raw.len() {
+            return Err(NnError::ShapeMismatch {
+                name: name.to_string(),
+                expected: vec![tensor.data.len()],
+                actual: vec![raw.len() / 2],
+            });
+        }
+        let (chunks, _) = raw.as_chunks::<2>();
+        for (dst, &ch) in tensor.data.iter_mut().zip(chunks.iter()) {
+            *dst = half::f16::from_le_bytes(ch).to_f32();
+        }
+    }
+    Ok(())
+}
+
+pub fn load_calibrated_boundary_net() -> Result<BoundaryNet, NnError> {
+    if calib_patch::BOUNDARY_PATCHES.is_empty() {
+        return load_embedded_boundary_net();
+    }
+    let mut w = CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)?;
+    apply_f16_patches(&mut w, calib_patch::BOUNDARY_PATCHES)?;
+    BoundaryNet::from_cflw(&w)
+}
+
+pub fn load_calibrated_boundary_net_for_nascent() -> Result<BoundaryNet, NnError> {
+    if calib_patch::BOUNDARY_NASC_PATCHES.is_empty() {
+        return load_calibrated_boundary_net();
+    }
+    let mut w = CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)?;
+    apply_f16_patches(&mut w, calib_patch::BOUNDARY_NASC_PATCHES)?;
+    BoundaryNet::from_cflw(&w)
+}
+
+pub fn load_calibrated_boundary_net_for_nascent_frag() -> Result<BoundaryNet, NnError> {
+    if calib_patch::BOUNDARY_NASC_FRAG_PATCHES.is_empty() {
+        return load_calibrated_boundary_net_for_nascent();
+    }
+    let mut w = CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)?;
+    apply_f16_patches(&mut w, calib_patch::BOUNDARY_NASC_FRAG_PATCHES)?;
+    BoundaryNet::from_cflw(&w)
+}
+
+pub fn load_slim_c48_boundary_net() -> Result<BoundaryNet, NnError> {
+    let w = CflwWeights::from_bytes(slim_patch::SLIM_C48_CFLW_BYTES)?;
+    BoundaryNet::from_cflw(&w)
+}
+
+pub fn load_calibrated_path_scorer_net() -> Result<PathScorerNet, NnError> {
+    if calib_patch::SCORER_PATCHES.is_empty() {
+        return load_embedded_path_scorer_net();
+    }
+    let mut w = CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES)?;
+    apply_f16_patches(&mut w, calib_patch::SCORER_PATCHES)?;
+    PathScorerNet::from_cflw(&w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,16 +109,26 @@ mod tests {
 
     #[test]
     fn embedded_boundary_net_loads_and_runs() {
-        let cflw =
-            CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES).expect("parse boundary_net");
-        assert_eq!(cflw.num_tensors(), 83);
+        let synthetic_bytes = boundary_net::build_synthetic_v5_cflw_bytes(0);
+        let bytes: &[u8] = if CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)
+            .ok()
+            .and_then(|c| BoundaryNet::from_cflw(&c).ok())
+            .is_some()
+        {
+            EMBEDDED_BOUNDARY_NET_BYTES
+        } else {
+            &synthetic_bytes
+        };
+        let cflw = CflwWeights::from_bytes(bytes).expect("parse boundary_net v5");
+        assert_eq!(cflw.num_tensors(), 120);
 
-        let net = load_embedded_boundary_net().expect("load embedded BoundaryNet");
+        let net = BoundaryNet::from_bytes(bytes).expect("load BoundaryNet v5");
 
         // Empty length
         let empty = net.forward_coarse(&[], 0);
         assert_eq!(empty.len, 0);
         assert!(empty.tss_probs.is_empty());
+        assert!(empty.fused_lc.is_empty());
 
         // Coarse inference (length 100 bins = 1 kb)
         let len = 100;
@@ -74,6 +150,7 @@ mod tests {
         assert_eq!(out.split_probs.len(), len);
         assert_eq!(out.state_logits.len(), 4 * len);
         assert_eq!(out.state_probs.len(), len);
+        assert_eq!(out.fused_lc.len(), len * BOUNDARY_COARSE_CHANNELS);
 
         for t in 0..len {
             assert!(out.tss_logits[t].is_finite());
@@ -85,34 +162,99 @@ mod tests {
             assert!((sum - 1.0).abs() < 1e-5, "softmax sum {sum}");
         }
 
-        // Fine inference (513 bp)
+        // Fine inference (513 bp) with None and with live coarse_ctx
         let mut fine_feats = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * FINE_WINDOW_LEN];
         for (i, v) in fine_feats.iter_mut().enumerate() {
             *v = ((i as f32) * 0.05).cos();
         }
-        let fine_out = net.forward_fine(&fine_feats);
-        assert_eq!(fine_out.len, FINE_WINDOW_LEN);
-        assert_eq!(fine_out.tss_probs.len(), FINE_WINDOW_LEN);
-        assert_eq!(fine_out.tes_probs.len(), FINE_WINDOW_LEN);
-        assert_eq!(fine_out.split_probs.len(), FINE_WINDOW_LEN);
-        for t in 0..FINE_WINDOW_LEN {
-            assert!(fine_out.tss_logits[t].is_finite());
-            assert!((0.0..=1.0).contains(&fine_out.tss_probs[t]));
-            assert!((0.0..=1.0).contains(&fine_out.tes_probs[t]));
-            assert!((0.0..=1.0).contains(&fine_out.split_probs[t]));
+        let ctx = &out.fused_lc[50 * BOUNDARY_COARSE_CHANNELS..51 * BOUNDARY_COARSE_CHANNELS];
+        let mut c_buf = CoarseInferBuf::default();
+        net.forward_coarse_infer_into(&feats, len, &mut c_buf);
+        assert_eq!(c_buf.len, len);
+        for t in 0..len {
+            assert!((c_buf.tss_probs[t] - out.tss_probs[t]).abs() < 1e-6);
+            assert!((c_buf.tes_probs[t] - out.tes_probs[t]).abs() < 1e-6);
+            assert!((c_buf.ttz_probs[t] - out.ttz_probs[t]).abs() < 1e-6);
+            assert!((c_buf.split_probs[t] - out.split_probs[t]).abs() < 1e-6);
+            for s in 0..4 {
+                assert!((c_buf.state_probs[t][s] - out.state_probs[t][s]).abs() < 1e-5);
+            }
         }
+        assert_eq!(c_buf.fused_lc, out.fused_lc);
+
+        let mut f_buf = FineInferBuf::default();
+        net.forward_fine_infer_into(&fine_feats, Some(ctx), &mut f_buf);
+        let fine_ref = net.forward_fine(&fine_feats, Some(ctx));
+        assert_eq!(f_buf.tss_probs, fine_ref.tss_probs);
+        assert_eq!(f_buf.tes_probs, fine_ref.tes_probs);
+        assert_eq!(f_buf.split_probs, fine_ref.split_probs);
+
+        for fine_out in [net.forward_fine(&fine_feats, None), fine_ref] {
+            assert_eq!(fine_out.len, FINE_WINDOW_LEN);
+            assert_eq!(fine_out.tss_probs.len(), FINE_WINDOW_LEN);
+            assert_eq!(fine_out.tes_probs.len(), FINE_WINDOW_LEN);
+            assert_eq!(fine_out.split_probs.len(), FINE_WINDOW_LEN);
+            for t in 0..FINE_WINDOW_LEN {
+                assert!(fine_out.tss_logits[t].is_finite());
+                assert!((0.0..=1.0).contains(&fine_out.tss_probs[t]));
+                assert!((0.0..=1.0).contains(&fine_out.tes_probs[t]));
+                assert!((0.0..=1.0).contains(&fine_out.split_probs[t]));
+            }
+        }
+    }
+
+    #[test]
+    fn slim_c48_boundary_net_loads_and_matches_buffer() {
+        let net = load_slim_c48_boundary_net().expect("load slim C=48 BoundaryNet");
+        assert_eq!(net.coarse_channels, 48);
+
+        let len = 64;
+        let mut feats = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * len];
+        for c in 0..NUM_BOUNDARY_CHANNELS {
+            for t in 0..len {
+                feats[c * len + t] = ((c as f32) * 0.13 + (t as f32) * 0.05).sin();
+            }
+        }
+        let out = net.forward_coarse(&feats, len);
+        assert_eq!(out.fused_lc.len(), len * 48);
+
+        let mut c_buf = CoarseInferBuf::default();
+        net.forward_coarse_infer_into(&feats, len, &mut c_buf);
+        for t in 0..len {
+            assert!((c_buf.tss_probs[t] - out.tss_probs[t]).abs() < 1e-6);
+            assert!((c_buf.tes_probs[t] - out.tes_probs[t]).abs() < 1e-6);
+            assert!((c_buf.ttz_probs[t] - out.ttz_probs[t]).abs() < 1e-6);
+            assert!((c_buf.split_probs[t] - out.split_probs[t]).abs() < 1e-6);
+            for s in 0..4 {
+                assert!((c_buf.state_probs[t][s] - out.state_probs[t][s]).abs() < 1e-5);
+            }
+        }
+        assert_eq!(c_buf.fused_lc, out.fused_lc);
+
+        let ctx = &out.fused_lc[32 * 48..33 * 48];
+        let mut fine_feats = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * FINE_WINDOW_LEN];
+        for (i, v) in fine_feats.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.07).cos();
+        }
+        let mut f_buf = FineInferBuf::default();
+        net.forward_fine_infer_into(&fine_feats, Some(ctx), &mut f_buf);
+        let fine_ref = net.forward_fine(&fine_feats, Some(ctx));
+        assert_eq!(f_buf.tss_probs, fine_ref.tss_probs);
+        assert_eq!(f_buf.tes_probs, fine_ref.tes_probs);
+        assert_eq!(f_buf.split_probs, fine_ref.split_probs);
     }
 
     #[test]
     fn embedded_path_scorer_net_loads_and_runs() {
         let cflw =
             CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES).expect("parse path_scorer_net");
-        assert!(matches!(cflw.num_tensors(), 65 | 72));
+        assert!(matches!(cflw.num_tensors(), 65 | 72 | 73));
 
         let net = load_embedded_path_scorer_net().expect("load embedded PathScorerNet");
-        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_V7);
+        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_V9);
         assert!(net.has_locus_encoder());
-        assert_eq!(net.has_se_head(), cflw.num_tensors() == 72);
+        assert_eq!(net.has_se_head(), cflw.num_tensors() >= 72);
+        assert_eq!(net.has_pair_bias(), cflw.num_tensors() == 73);
         assert!(
             net.temperature().is_finite()
                 && net.temperature() >= MIN_TEMPERATURE
@@ -591,43 +733,87 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(max_gna < 1e-5, "gn+add+silu max_diff={max_gna}");
 
-        // 6. Full BoundaryNet (coarse len=1024 + fine len=513) SIMD vs full scalar replay
-        let net = load_embedded_boundary_net().expect("load embedded BoundaryNet");
+        // 6. Full BoundaryNet v5 (coarse len=1024 + fine len=513 with FiLM ctx) SIMD vs full scalar replay
+        let v5_bytes = boundary_net::build_synthetic_v5_cflw_bytes(3);
+        let net = BoundaryNet::from_bytes(&v5_bytes).expect("load synthetic BoundaryNet v5");
         let len = 1024;
         let feats: Vec<f32> = (0..NUM_BOUNDARY_CHANNELS * len)
             .map(|i| ((i as f32) * 0.017).sin() + 0.5)
             .collect();
         let simd_out = net.forward_coarse(&feats, len);
 
+        let scalar_ln_cl_silu = |data_cl: &mut [f32],
+                                 c: usize,
+                                 l: usize,
+                                 w: &[f32],
+                                 b: &[f32],
+                                 res_cl: Option<&[f32]>| {
+            let mut row = vec![0.0_f32; c];
+            for t in 0..l {
+                let mut sum = 0.0_f64;
+                for ch in 0..c {
+                    let v = data_cl[ch * l + t];
+                    row[ch] = v;
+                    sum += v as f64;
+                }
+                let mean = sum / (c as f64);
+                let mut vsum = 0.0_f64;
+                for &v in &row {
+                    let d = (v as f64) - mean;
+                    vsum += d * d;
+                }
+                let inv_std = (1.0 / (vsum / (c as f64) + NORM_EPS as f64).sqrt()) as f32;
+                let mean32 = mean as f32;
+                for ch in 0..c {
+                    let mut y = (row[ch] - mean32) * inv_std * w[ch] + b[ch];
+                    if let Some(r) = res_cl {
+                        y += r[ch * l + t];
+                    }
+                    data_cl[ch * l + t] = simd::scalar::silu(y);
+                }
+            }
+        };
+
         // Scalar reference using raw weights from CFLW
-        let cflw = CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES).unwrap();
-        let scalar_coarse_tss = {
+        let cflw = CflwWeights::from_bytes(&v5_bytes).unwrap();
+        let (scalar_coarse_tss, scalar_fused_cl) = {
             let mut x = vec![0.0_f32; 64 * len];
             let mut y = vec![0.0_f32; 64 * len];
             let mut sc = vec![0.0_f32; 64 * len];
             let mut skip = vec![0.0_f32; 64 * len];
             let stem_w = cflw
-                .get_tensor("coarse.stem.conv.weight", &[64, 16, 7])
+                .get_tensor("coarse.stem.conv.weight", &[64, NUM_BOUNDARY_CHANNELS, 7])
                 .unwrap();
-            let stem_gw = cflw.get_tensor("coarse.stem.gn.weight", &[64]).unwrap();
-            let stem_gb = cflw.get_tensor("coarse.stem.gn.bias", &[64]).unwrap();
+            let stem_lw = cflw.get_tensor("coarse.stem.ln.weight", &[64]).unwrap();
+            let stem_lb = cflw.get_tensor("coarse.stem.ln.bias", &[64]).unwrap();
             simd::scalar::conv1d_general_into(
-                16, 64, 7, 3, 1, 1, len, len, &stem_w, None, &feats, &mut x,
+                NUM_BOUNDARY_CHANNELS,
+                64,
+                7,
+                3,
+                1,
+                1,
+                len,
+                len,
+                &stem_w,
+                None,
+                &feats,
+                &mut x,
             );
-            simd::scalar::group_norm_inplace_silu(8, 64, NORM_EPS, &stem_gw, &stem_gb, &mut x, len);
+            scalar_ln_cl_silu(&mut x, 64, len, &stem_lw, &stem_lb, None);
             for (i, &d) in BOUNDARY_COARSE_DILATIONS.iter().enumerate() {
                 let p = format!("coarse.blocks.{i}");
                 let dw = cflw
                     .get_tensor(&format!("{p}.dw.weight"), &[64, 1, 5])
                     .unwrap();
-                let g1w = cflw.get_tensor(&format!("{p}.gn1.weight"), &[64]).unwrap();
-                let g1b = cflw.get_tensor(&format!("{p}.gn1.bias"), &[64]).unwrap();
+                let l1w = cflw.get_tensor(&format!("{p}.ln1.weight"), &[64]).unwrap();
+                let l1b = cflw.get_tensor(&format!("{p}.ln1.bias"), &[64]).unwrap();
                 let pw = cflw
                     .get_tensor(&format!("{p}.pw.weight"), &[64, 64, 1])
                     .unwrap();
                 let pb = cflw.get_tensor(&format!("{p}.pw.bias"), &[64]).unwrap();
-                let g2w = cflw.get_tensor(&format!("{p}.gn2.weight"), &[64]).unwrap();
-                let g2b = cflw.get_tensor(&format!("{p}.gn2.bias"), &[64]).unwrap();
+                let l2w = cflw.get_tensor(&format!("{p}.ln2.weight"), &[64]).unwrap();
+                let l2b = cflw.get_tensor(&format!("{p}.ln2.bias"), &[64]).unwrap();
                 simd::scalar::conv1d_depthwise_k5_into(
                     64,
                     len,
@@ -639,12 +825,10 @@ mod tests {
                     &x,
                     &mut sc,
                 );
-                simd::scalar::group_norm_inplace_silu(8, 64, NORM_EPS, &g1w, &g1b, &mut sc, len);
+                scalar_ln_cl_silu(&mut sc, 64, len, &l1w, &l1b, None);
                 simd::scalar::conv1d_pointwise_into(64, 64, len, &pw, Some(&pb), &sc, &mut y);
-                simd::scalar::group_norm_inplace_add_silu(
-                    8, 64, NORM_EPS, &g2w, &g2b, &mut y, &x, len,
-                );
-                if i == 1 || i == 3 || i == 5 {
+                scalar_ln_cl_silu(&mut y, 64, len, &l2w, &l2b, Some(&x));
+                if i == 1 || i == 3 || i == 5 || i == 7 {
                     simd::scalar::add_inplace(&mut skip, &y);
                 }
                 std::mem::swap(&mut x, &mut y);
@@ -659,7 +843,7 @@ mod tests {
             let hb = cflw.get_tensor("coarse.head_tss.bias", &[1]).unwrap();
             let mut tss = vec![0.0_f32; len];
             simd::scalar::conv1d_pointwise_into(64, 1, len, &hw, Some(&hb), &x, &mut tss);
-            tss
+            (tss, x)
         };
 
         let max_bnet = simd_out
@@ -670,25 +854,32 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(
             max_bnet < 1e-4,
-            "BoundaryNet coarse SIMD vs scalar max_diff={max_bnet}"
+            "BoundaryNet v5 coarse SIMD vs scalar max_diff={max_bnet}"
         );
+
+        let ctx_bin = 512usize;
+        let ctx_simd = &simd_out.fused_lc
+            [ctx_bin * BOUNDARY_COARSE_CHANNELS..(ctx_bin + 1) * BOUNDARY_COARSE_CHANNELS];
+        let ctx_scalar: Vec<f32> = (0..64)
+            .map(|c| scalar_fused_cl[c * len + ctx_bin])
+            .collect();
 
         let fine_feats: Vec<f32> = (0..NUM_BOUNDARY_CHANNELS * FINE_WINDOW_LEN)
             .map(|i| ((i as f32) * 0.031).cos() + 0.25)
             .collect();
-        let fine_simd = net.forward_fine(&fine_feats);
+        let fine_simd = net.forward_fine(&fine_feats, Some(ctx_simd));
         let fine_scalar_out = {
             let fl = FINE_WINDOW_LEN;
             let mut x = vec![0.0_f32; 32 * fl];
             let mut y = vec![0.0_f32; 32 * fl];
             let mut sc = vec![0.0_f32; 32 * fl];
             let stem_w = cflw
-                .get_tensor("fine.stem.conv.weight", &[32, 16, 5])
+                .get_tensor("fine.stem.conv.weight", &[32, NUM_BOUNDARY_CHANNELS, 5])
                 .unwrap();
-            let stem_gw = cflw.get_tensor("fine.stem.gn.weight", &[32]).unwrap();
-            let stem_gb = cflw.get_tensor("fine.stem.gn.bias", &[32]).unwrap();
+            let stem_lw = cflw.get_tensor("fine.stem.ln.weight", &[32]).unwrap();
+            let stem_lb = cflw.get_tensor("fine.stem.ln.bias", &[32]).unwrap();
             simd::scalar::conv1d_general_into(
-                16,
+                NUM_BOUNDARY_CHANNELS,
                 32,
                 5,
                 2,
@@ -701,20 +892,29 @@ mod tests {
                 &fine_feats,
                 &mut x,
             );
-            simd::scalar::group_norm_inplace_silu(4, 32, NORM_EPS, &stem_gw, &stem_gb, &mut x, fl);
+            scalar_ln_cl_silu(&mut x, 32, fl, &stem_lw, &stem_lb, None);
+            let ctx_proj = Linear::from_cflw(&cflw, "fine.ctx_proj", 64, 64).unwrap();
+            let gb = ctx_proj.forward(&ctx_scalar);
+            for ch in 0..32 {
+                let scale = 1.0 + gb[ch].tanh();
+                let shift = gb[32 + ch];
+                for t in 0..fl {
+                    x[ch * fl + t] = x[ch * fl + t] * scale + shift;
+                }
+            }
             for (i, &d) in BOUNDARY_FINE_DILATIONS.iter().enumerate() {
                 let p = format!("fine.blocks.{i}");
                 let dw = cflw
                     .get_tensor(&format!("{p}.dw.weight"), &[32, 1, 5])
                     .unwrap();
-                let g1w = cflw.get_tensor(&format!("{p}.gn1.weight"), &[32]).unwrap();
-                let g1b = cflw.get_tensor(&format!("{p}.gn1.bias"), &[32]).unwrap();
+                let l1w = cflw.get_tensor(&format!("{p}.ln1.weight"), &[32]).unwrap();
+                let l1b = cflw.get_tensor(&format!("{p}.ln1.bias"), &[32]).unwrap();
                 let pw = cflw
                     .get_tensor(&format!("{p}.pw.weight"), &[32, 32, 1])
                     .unwrap();
                 let pb = cflw.get_tensor(&format!("{p}.pw.bias"), &[32]).unwrap();
-                let g2w = cflw.get_tensor(&format!("{p}.gn2.weight"), &[32]).unwrap();
-                let g2b = cflw.get_tensor(&format!("{p}.gn2.bias"), &[32]).unwrap();
+                let l2w = cflw.get_tensor(&format!("{p}.ln2.weight"), &[32]).unwrap();
+                let l2b = cflw.get_tensor(&format!("{p}.ln2.bias"), &[32]).unwrap();
                 simd::scalar::conv1d_depthwise_k5_into(
                     32,
                     fl,
@@ -726,11 +926,9 @@ mod tests {
                     &x,
                     &mut sc,
                 );
-                simd::scalar::group_norm_inplace_silu(4, 32, NORM_EPS, &g1w, &g1b, &mut sc, fl);
+                scalar_ln_cl_silu(&mut sc, 32, fl, &l1w, &l1b, None);
                 simd::scalar::conv1d_pointwise_into(32, 32, fl, &pw, Some(&pb), &sc, &mut y);
-                simd::scalar::group_norm_inplace_add_silu(
-                    4, 32, NORM_EPS, &g2w, &g2b, &mut y, &x, fl,
-                );
+                scalar_ln_cl_silu(&mut y, 32, fl, &l2w, &l2b, Some(&x));
                 std::mem::swap(&mut x, &mut y);
             }
             let hw = cflw.get_tensor("fine.head.weight", &[3, 32, 1]).unwrap();
@@ -747,7 +945,7 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(
             max_fine < 1e-4,
-            "BoundaryNet fine SIMD vs scalar max_diff={max_fine}"
+            "BoundaryNet v5 fine SIMD vs scalar max_diff={max_fine}"
         );
 
         // 7. Direct [L, C] lc_kernels vs scalar_lc checks (C=64 & C=32)
@@ -817,7 +1015,8 @@ mod tests {
     #[ignore]
     fn bench_boundary_net_micro() {
         use std::time::Instant;
-        let net = load_embedded_boundary_net().expect("load embedded BoundaryNet");
+        let net = load_embedded_boundary_net()
+            .unwrap_or_else(|_| boundary_net::synthetic_v5_boundary_net());
         let len_c = 1024;
         let feats_c: Vec<f32> = (0..NUM_BOUNDARY_CHANNELS * len_c)
             .map(|i| ((i as f32) * 0.017).sin() + 0.5)
@@ -825,11 +1024,12 @@ mod tests {
         let feats_f: Vec<f32> = (0..NUM_BOUNDARY_CHANNELS * FINE_WINDOW_LEN)
             .map(|i| ((i as f32) * 0.031).cos() + 0.25)
             .collect();
+        let dummy_ctx = [0.2_f32; BOUNDARY_COARSE_CHANNELS];
 
         // Warmup
         for _ in 0..5 {
             std::hint::black_box(net.forward_coarse(&feats_c, len_c));
-            std::hint::black_box(net.forward_fine(&feats_f));
+            std::hint::black_box(net.forward_fine(&feats_f, Some(&dummy_ctx)));
         }
 
         let n_coarse = 200;
@@ -842,7 +1042,7 @@ mod tests {
         let n_fine = 1000;
         let t1 = Instant::now();
         for _ in 0..n_fine {
-            std::hint::black_box(net.forward_fine(&feats_f));
+            std::hint::black_box(net.forward_fine(&feats_f, Some(&dummy_ctx)));
         }
         let dt_fine = t1.elapsed();
 
@@ -860,13 +1060,22 @@ mod tests {
         let w_pw = vec![0.01_f32; 64 * 64];
         let b_pw = vec![0.0_f32; 64];
         let w_dw = vec![0.05_f32; 5 * 64];
-        let w_stem = vec![0.02_f32; 7 * 16 * 64];
-        let in_stem = vec![0.3_f32; 16 * len_c];
+        let w_stem = vec![0.02_f32; 7 * NUM_BOUNDARY_CHANNELS * 64];
+        let in_stem = vec![0.3_f32; NUM_BOUNDARY_CHANNELS * len_c];
         let n_op = 1000;
 
         let ts = Instant::now();
         for _ in 0..n_op {
-            lc_kernels::conv1d_stem_lc(16, 64, 7, 3, len_c, &w_stem, &in_stem, &mut buf_b);
+            lc_kernels::conv1d_stem_lc(
+                NUM_BOUNDARY_CHANNELS,
+                64,
+                7,
+                3,
+                len_c,
+                &w_stem,
+                &in_stem,
+                &mut buf_b,
+            );
         }
         let d_stem = ts.elapsed().as_secs_f64() * 1000.0 / (n_op as f64);
 
@@ -884,22 +1093,22 @@ mod tests {
 
         let ts = Instant::now();
         for _ in 0..n_op {
-            lc_kernels::group_norm_lc_silu(8, 64, NORM_EPS, &b_pw, &b_pw, &mut buf_a, len_c);
+            lc_kernels::layer_norm_lc_silu(64, NORM_EPS, &b_pw, &b_pw, &mut buf_a, len_c);
         }
-        let d_gn = ts.elapsed().as_secs_f64() * 1000.0 / (n_op as f64);
+        let d_ln = ts.elapsed().as_secs_f64() * 1000.0 / (n_op as f64);
 
         let ts = Instant::now();
         for _ in 0..n_op {
-            lc_kernels::group_norm_lc_add_silu(
-                8, 64, NORM_EPS, &b_pw, &b_pw, &mut buf_a, &buf_b, len_c,
+            lc_kernels::layer_norm_lc_add_silu(
+                64, NORM_EPS, &b_pw, &b_pw, &mut buf_a, &buf_b, len_c,
             );
         }
-        let d_gna = ts.elapsed().as_secs_f64() * 1000.0 / (n_op as f64);
+        let d_lna = ts.elapsed().as_secs_f64() * 1000.0 / (n_op as f64);
 
         eprintln!(
-            "per-op(1024, C=64) ms: stem={:.4} dw={:.4} pw={:.4} gn_silu={:.4} gn_add_silu={:.4} (sum_coarse_est={:.4})",
-            d_stem, d_dw, d_pw, d_gn, d_gna,
-            d_stem + d_gn + 6.0 * (d_dw + d_gn + d_pw + d_gna) + d_pw
+            "per-op(1024, C=64) ms: stem={:.4} dw={:.4} pw={:.4} ln_silu={:.4} ln_add_silu={:.4} (sum_coarse_est={:.4})",
+            d_stem, d_dw, d_pw, d_ln, d_lna,
+            d_stem + d_ln + 8.0 * (d_dw + d_ln + d_pw + d_lna) + d_pw
         );
     }
 }

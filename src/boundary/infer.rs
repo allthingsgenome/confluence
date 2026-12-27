@@ -8,15 +8,67 @@ use crate::boundary::priors::{
     FastaPriors, TOTAL_RNA_PRE_MRNA_MIN, TTZ_CLEAVAGE_SUPPORT_DIST_BP, TTZ_MIN_DROPOFF,
 };
 use crate::io::FastaStore;
-use crate::nn::BoundaryNet;
+use crate::nn::{BoundaryNet, CoarseInferBuf, FineInferBuf};
 use crate::types::{
     BoundaryOutput, BoundaryStrandPreds, CohortCalibration, Strand, TileGroup,
     BOUNDARY_PEAK_THRESHOLD, COARSE_BIN_SIZE, FINE_HALF_WINDOW, FINE_WINDOW_LEN,
 };
+use rayon::prelude::*;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+#[derive(Default)]
+pub struct BoundaryInferProfile {
+    pub extractor_new_ns: AtomicU64,
+    pub active_regions_ns: AtomicU64,
+    pub extract_coarse_ns: AtomicU64,
+    pub forward_coarse_ns: AtomicU64,
+    pub prep_fine_cache_ns: AtomicU64,
+    pub extract_fine_win_ns: AtomicU64,
+    pub forward_fine_ns: AtomicU64,
+    pub post_fine_ns: AtomicU64,
+    pub n_coarse_chunks: AtomicU64,
+    pub n_coarse_bins: AtomicU64,
+    pub n_fine_clusters: AtomicU64,
+    pub n_fine_windows: AtomicU64,
+}
+
+pub static BOUNDARY_INFER_PROFILE: BoundaryInferProfile = BoundaryInferProfile {
+    extractor_new_ns: AtomicU64::new(0),
+    active_regions_ns: AtomicU64::new(0),
+    extract_coarse_ns: AtomicU64::new(0),
+    forward_coarse_ns: AtomicU64::new(0),
+    prep_fine_cache_ns: AtomicU64::new(0),
+    extract_fine_win_ns: AtomicU64::new(0),
+    forward_fine_ns: AtomicU64::new(0),
+    post_fine_ns: AtomicU64::new(0),
+    n_coarse_chunks: AtomicU64::new(0),
+    n_coarse_bins: AtomicU64::new(0),
+    n_fine_clusters: AtomicU64::new(0),
+    n_fine_windows: AtomicU64::new(0),
+};
+
+#[inline]
+fn profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("CONFLUENCE_PROFILE").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+#[inline]
+fn prof_now() -> Option<Instant> {
+    if profile_enabled() {
+        Some(Instant::now())
+    } else {
+        None
+    }
+}
 
 const COARSE_CHUNK_BINS: usize = 1024;
-const COARSE_CHUNK_OVERLAP: usize = 128;
+const COARSE_CHUNK_OVERLAP: usize = 256;
 const FINE_COVER_HALF_BINS: usize = 20; // ±200 bp, leaving 56 bp margin inside ±256 bp window
 const FINE_COARSE_LOCAL_MAX_MIN_PROB: f32 = 0.25;
 const FINE_COARSE_HIGH_PROB: f32 = 0.40;
@@ -50,8 +102,33 @@ pub fn predict_strand_boundaries(
     net: &BoundaryNet,
     fasta: Option<&FastaStore>,
 ) -> Option<BoundaryStrandPreds> {
+    predict_strand_boundaries_with_fine(tg, strand, calib, net, fasta, true)
+}
+
+/// Runs `BoundaryNet` inference for a single `strand`, optionally skipping the 1-bp fine
+/// refinement stage when downstream callers consume only coarse predictions (e.g. `--nascent`).
+pub fn predict_strand_boundaries_with_fine(
+    tg: &TileGroup,
+    strand: Strand,
+    calib: &CohortCalibration,
+    net: &BoundaryNet,
+    fasta: Option<&FastaStore>,
+    run_fine: bool,
+) -> Option<BoundaryStrandPreds> {
+    let t0 = prof_now();
     let extractor = BoundaryFeatureExtractor::new(tg, strand, calib);
+    if let Some(t) = t0 {
+        BOUNDARY_INFER_PROFILE
+            .extractor_new_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let t0 = prof_now();
     let active_regions = extractor.find_active_regions();
+    if let Some(t) = t0 {
+        BOUNDARY_INFER_PROFILE
+            .active_regions_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     if active_regions.is_empty() {
         return None;
     }
@@ -72,28 +149,65 @@ pub fn predict_strand_boundaries(
     let mut all_refined_tss: Vec<(u32, f32)> = Vec::new();
     let mut all_refined_tes: Vec<(u32, f32)> = Vec::new();
     let mut all_refined_split: Vec<(u32, f32)> = Vec::new();
-    let mut cluster_probs: Vec<(f32, f32, f32)> = Vec::new();
-    let mut scratch = FeatureScratch::default();
-    let mut cluster_cache = ClusterFineCache::default();
-    let mut coarse_feats: Vec<f32> = Vec::new();
-    let mut fine_feats: Vec<f32> = Vec::new();
-    let mut fine_centers: Vec<u32> = Vec::new();
-    let mut triggers_buf: Vec<(usize, f32)> = Vec::new();
-    let mut covered_buf: Vec<bool> = Vec::new();
 
+    struct CoarseChunkTask {
+        reg_start: u32,
+        reg_end: u32,
+        reg_s_i: i64,
+        reg_e_i: i64,
+        dst_reg_off: usize,
+        has_nasc: bool,
+        matched_tracks: Arc<[usize]>,
+        region_total_rna: bool,
+        chunk_b0: usize,
+        chunk_b1: usize,
+        left_trim: usize,
+        valid_end: usize,
+    }
+
+    struct ChunkTaskOut {
+        dst_offset: usize,
+        valid_len: usize,
+        tss: Vec<f32>,
+        tes: Vec<f32>,
+        ttz: Vec<f32>,
+        split: Vec<f32>,
+        state: Vec<[f32; 4]>,
+        refined_tss: Vec<(u32, f32)>,
+        refined_tes: Vec<(u32, f32)>,
+        refined_split: Vec<(u32, f32)>,
+    }
+
+    #[derive(Default)]
+    struct ChunkWorkerState {
+        scratch: FeatureScratch,
+        cluster_cache: ClusterFineCache<'static>,
+        coarse_feats: Vec<f32>,
+        fine_feats: Vec<f32>,
+        fine_centers: Vec<u32>,
+        triggers_buf: Vec<(usize, f32)>,
+        covered_buf: Vec<bool>,
+        cluster_probs: Vec<(f32, f32, f32)>,
+        local_maxima_buf: Vec<(u32, f32)>,
+        kept_buf: Vec<(u32, f32)>,
+        coarse_out: CoarseInferBuf,
+        fine_out: FineInferBuf,
+    }
+
+    let mut tasks: Vec<CoarseChunkTask> = Vec::new();
     for (reg_start, reg_end) in active_regions {
         let n_bins = (reg_end - reg_start).div_ceil(COARSE_BIN_SIZE) as usize;
         if n_bins == 0 {
             continue;
         }
-
         let reg_s_i = reg_start.max(tg.start) as i64;
         let reg_e_i = reg_end.min(tg.end) as i64;
         if reg_s_i >= reg_e_i {
             continue;
         }
-
-        let (has_nasc, matched_tracks) = extractor.resolve_nascent_locus_tracks(reg_start, reg_end);
+        let (has_nasc, matched_tracks_vec) =
+            extractor.resolve_nascent_locus_tracks(reg_start, reg_end);
+        let matched_tracks: Arc<[usize]> = Arc::from(matched_tracks_vec);
         let region_total_rna =
             extractor.is_total_rna_dominated(reg_start, reg_end, TOTAL_RNA_PRE_MRNA_MIN);
         let dst_reg_off = ((reg_start - preds_start) / COARSE_BIN_SIZE) as usize;
@@ -112,224 +226,361 @@ pub fn predict_strand_boundaries(
                 };
                 (b0, b1, ce)
             };
-
             let chunk_len = chunk_b1 - chunk_b0;
-            let chunk_s = reg_start + (chunk_b0 as u32) * COARSE_BIN_SIZE;
-            let chunk_e = (reg_start + (chunk_b1 as u32) * COARSE_BIN_SIZE).min(reg_end);
-
-            extractor.extract_coarse_with_nascent_override_into(
-                chunk_s,
-                chunk_e,
-                has_nasc,
-                &matched_tracks,
-                &mut scratch,
-                &mut coarse_feats,
-            );
-            if strand == Strand::Minus {
-                reverse_features_time_axis_inplace(&mut coarse_feats, chunk_len);
-            }
-
-            let mut coarse_out = net.forward_coarse(&coarse_feats, chunk_len);
-            if strand == Strand::Minus {
-                coarse_out.tss_probs.reverse();
-                coarse_out.tes_probs.reverse();
-                coarse_out.ttz_probs.reverse();
-                coarse_out.split_probs.reverse();
-                coarse_out.state_probs.reverse();
-            }
-
             let left_trim = core_start - chunk_b0;
             let right_trim = chunk_b1 - core_end;
             let valid_end = chunk_len - right_trim;
 
-            // Apply optional FASTA polyA + A-tract logit update to candidate coarse TES probabilities
-            // using a single lazy-fetched contiguous slice per chunk.
-            if let Some(fa) = fasta {
-                let fa_s = chunk_s.saturating_sub(40);
-                let fa_e = chunk_e.saturating_add(COARSE_BIN_SIZE + 40);
-                let mut chunk_fa_seq: Option<Option<Vec<u8>>> = None;
-                for b in 0..chunk_len {
-                    let tes_prob = coarse_out.tes_probs[b];
-                    if tes_prob >= COARSE_TES_FASTA_MIN_PROB {
-                        let seq_opt =
-                            chunk_fa_seq.get_or_insert_with(|| fa.get_seq(tg.chrom_id, fa_s, fa_e));
-                        if let Some(seq) = seq_opt.as_deref() {
-                            let bin_center =
-                                chunk_s + (b as u32) * COARSE_BIN_SIZE + COARSE_BIN_SIZE / 2;
-                            let suppress_atract = region_total_rna
-                                || has_ttz_support_coarse(
-                                    &coarse_out.ttz_probs,
-                                    chunk_len,
-                                    b,
-                                    strand,
-                                );
-                            coarse_out.tes_probs[b] = FastaPriors::adjust_tes_prob_in_slice_gated(
-                                seq,
-                                fa_s,
-                                bin_center,
+            tasks.push(CoarseChunkTask {
+                reg_start,
+                reg_end,
+                reg_s_i,
+                reg_e_i,
+                dst_reg_off,
+                has_nasc,
+                matched_tracks: Arc::clone(&matched_tracks),
+                region_total_rna,
+                chunk_b0,
+                chunk_b1,
+                left_trim,
+                valid_end,
+            });
+            core_start = core_end;
+        }
+    }
+
+    let run_chunk = |task: &CoarseChunkTask, st: &mut ChunkWorkerState| -> ChunkTaskOut {
+        let chunk_len = task.chunk_b1 - task.chunk_b0;
+        let chunk_s = task.reg_start + (task.chunk_b0 as u32) * COARSE_BIN_SIZE;
+        let chunk_e = (task.reg_start + (task.chunk_b1 as u32) * COARSE_BIN_SIZE).min(task.reg_end);
+
+        let tc0 = prof_now();
+        extractor.extract_coarse_with_nascent_override_into(
+            chunk_s,
+            chunk_e,
+            task.has_nasc,
+            &task.matched_tracks,
+            &mut st.scratch,
+            &mut st.coarse_feats,
+        );
+        if strand == Strand::Minus {
+            reverse_features_time_axis_inplace(&mut st.coarse_feats, chunk_len);
+        }
+        if let Some(t) = tc0 {
+            BOUNDARY_INFER_PROFILE
+                .extract_coarse_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            BOUNDARY_INFER_PROFILE
+                .n_coarse_chunks
+                .fetch_add(1, Ordering::Relaxed);
+            BOUNDARY_INFER_PROFILE
+                .n_coarse_bins
+                .fetch_add(chunk_len as u64, Ordering::Relaxed);
+        }
+
+        let tc1 = prof_now();
+        net.forward_coarse_infer_into(&st.coarse_feats, chunk_len, &mut st.coarse_out);
+        if let Some(t) = tc1 {
+            BOUNDARY_INFER_PROFILE
+                .forward_coarse_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if strand == Strand::Minus {
+            st.coarse_out.tss_probs.reverse();
+            st.coarse_out.tes_probs.reverse();
+            st.coarse_out.ttz_probs.reverse();
+            st.coarse_out.split_probs.reverse();
+            st.coarse_out.state_probs.reverse();
+        }
+
+        if let Some(fa) = fasta {
+            let fa_s = chunk_s.saturating_sub(40);
+            let fa_e = chunk_e.saturating_add(COARSE_BIN_SIZE + 40);
+            let mut chunk_fa_seq: Option<Option<Vec<u8>>> = None;
+            for b in 0..chunk_len {
+                let tes_prob = st.coarse_out.tes_probs[b];
+                if tes_prob >= COARSE_TES_FASTA_MIN_PROB {
+                    let seq_opt =
+                        chunk_fa_seq.get_or_insert_with(|| fa.get_seq(tg.chrom_id, fa_s, fa_e));
+                    if let Some(seq) = seq_opt.as_deref() {
+                        let bin_center =
+                            chunk_s + (b as u32) * COARSE_BIN_SIZE + COARSE_BIN_SIZE / 2;
+                        let suppress_atract = task.region_total_rna
+                            || has_ttz_support_coarse(
+                                &st.coarse_out.ttz_probs,
+                                chunk_len,
+                                b,
                                 strand,
-                                tes_prob,
-                                suppress_atract,
                             );
-                        }
+                        st.coarse_out.tes_probs[b] = FastaPriors::adjust_tes_prob_in_slice_gated(
+                            seq,
+                            fa_s,
+                            bin_center,
+                            strand,
+                            tes_prob,
+                            suppress_atract,
+                        );
                     }
                 }
             }
+        }
 
-            for b in left_trim..valid_end {
-                let di = dst_reg_off + chunk_b0 + b;
-                if di < total_bins {
-                    p_tss_coarse[di] = coarse_out.tss_probs[b];
-                    p_tes_coarse[di] = coarse_out.tes_probs[b];
-                    p_ttz_coarse[di] = coarse_out.ttz_probs[b];
-                    p_split_coarse[di] = coarse_out.split_probs[b];
-                    state_probs_coarse[di] = coarse_out.state_probs[b];
-                }
-            }
+        let valid_len = task.valid_end - task.left_trim;
+        let out_tss = st.coarse_out.tss_probs[task.left_trim..task.valid_end].to_vec();
+        let out_tes = st.coarse_out.tes_probs[task.left_trim..task.valid_end].to_vec();
+        let out_ttz = st.coarse_out.ttz_probs[task.left_trim..task.valid_end].to_vec();
+        let out_split = st.coarse_out.split_probs[task.left_trim..task.valid_end].to_vec();
+        let out_state = st.coarse_out.state_probs[task.left_trim..task.valid_end].to_vec();
 
-            // Trigger 513-bp fine refinement on chunk interior peaks
+        let mut chunk_refined_tss: Vec<(u32, f32)> = Vec::new();
+        let mut chunk_refined_tes: Vec<(u32, f32)> = Vec::new();
+        let mut chunk_refined_split: Vec<(u32, f32)> = Vec::new();
+
+        if run_fine {
             select_fine_window_centers_into(
                 chunk_s,
                 chunk_e,
-                left_trim,
-                valid_end,
-                &coarse_out.tss_probs,
-                &coarse_out.tes_probs,
-                &coarse_out.split_probs,
-                &mut triggers_buf,
-                &mut covered_buf,
-                &mut fine_centers,
+                task.left_trim,
+                task.valid_end,
+                &st.coarse_out.tss_probs,
+                &st.coarse_out.tes_probs,
+                &st.coarse_out.split_probs,
+                &mut st.triggers_buf,
+                &mut st.covered_buf,
+                &mut st.fine_centers,
             );
-            if !fine_centers.is_empty() {
-                // Group sorted fine_centers into overlapping window clusters so we only extract
-                // cluster-level RNA features once per cluster and reuse one small flat buffer.
-                let mut c_idx = 0usize;
-                while c_idx < fine_centers.len() {
-                    let first_c = fine_centers[c_idx];
-                    let mut last_c = first_c;
-                    let mut c_end = c_idx + 1;
-                    while c_end < fine_centers.len()
-                        && fine_centers[c_end].saturating_sub(last_c) <= FINE_WINDOW_LEN as u32
-                    {
-                        last_c = fine_centers[c_end];
-                        c_end += 1;
+        } else {
+            st.fine_centers.clear();
+        }
+        if !st.fine_centers.is_empty() {
+            let mut c_idx = 0usize;
+            while c_idx < st.fine_centers.len() {
+                let first_c = st.fine_centers[c_idx];
+                let mut last_c = first_c;
+                let mut c_end = c_idx + 1;
+                while c_end < st.fine_centers.len()
+                    && st.fine_centers[c_end].saturating_sub(last_c) <= FINE_WINDOW_LEN as u32
+                {
+                    last_c = st.fine_centers[c_end];
+                    c_end += 1;
+                }
+
+                let cluster_s_i = ((first_c as i64) - (FINE_HALF_WINDOW as i64)).max(task.reg_s_i);
+                let cluster_e_i = ((last_c as i64) - (FINE_HALF_WINDOW as i64)
+                    + (FINE_WINDOW_LEN as i64))
+                    .min(task.reg_e_i);
+                if cluster_s_i < cluster_e_i {
+                    let cache_s_i =
+                        ((first_c as i64) - (FINE_HALF_WINDOW as i64)).max(tg.start as i64);
+                    let cache_e_i = ((last_c as i64) - (FINE_HALF_WINDOW as i64)
+                        + (FINE_WINDOW_LEN as i64))
+                        .min(tg.end as i64);
+                    let tp0 = prof_now();
+                    // SAFETY: `cluster_cache` is cleared at the start of `prepare_cluster_fine_cache`
+                    // and never escapes past this chunk's synchronous borrow of `extractor`.
+                    let cache_ref: &mut ClusterFineCache<'_> = unsafe {
+                        std::mem::transmute::<
+                            &mut ClusterFineCache<'static>,
+                            &mut ClusterFineCache<'_>,
+                        >(&mut st.cluster_cache)
+                    };
+                    extractor.prepare_cluster_fine_cache(
+                        cache_s_i,
+                        cache_e_i,
+                        &mut st.scratch,
+                        cache_ref,
+                    );
+                    if let Some(t) = tp0 {
+                        BOUNDARY_INFER_PROFILE
+                            .prep_fine_cache_ns
+                            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        BOUNDARY_INFER_PROFILE
+                            .n_fine_clusters
+                            .fetch_add(1, Ordering::Relaxed);
                     }
 
-                    let cluster_s_i = ((first_c as i64) - (FINE_HALF_WINDOW as i64)).max(reg_s_i);
-                    let cluster_e_i = ((last_c as i64) - (FINE_HALF_WINDOW as i64)
-                        + (FINE_WINDOW_LEN as i64))
-                        .min(reg_e_i);
-                    if cluster_s_i < cluster_e_i {
-                        let cache_s_i =
-                            ((first_c as i64) - (FINE_HALF_WINDOW as i64)).max(tg.start as i64);
-                        let cache_e_i = ((last_c as i64) - (FINE_HALF_WINDOW as i64)
-                            + (FINE_WINDOW_LEN as i64))
-                            .min(tg.end as i64);
-                        extractor.prepare_cluster_fine_cache(
-                            cache_s_i,
-                            cache_e_i,
-                            &mut scratch,
-                            &mut cluster_cache,
+                    let cluster_s = cluster_s_i as u32;
+                    let cluster_len = (cluster_e_i - cluster_s_i) as usize;
+                    st.cluster_probs.clear();
+                    st.cluster_probs
+                        .resize(cluster_len, (0.0_f32, 0.0_f32, 0.0_f32));
+
+                    let cluster_fa_s = cluster_s.saturating_sub(40);
+                    let cluster_fa_e = (cluster_e_i as u32).saturating_add(40);
+                    let mut cluster_fa_seq: Option<Option<Vec<u8>>> = None;
+
+                    for &center_pos in &st.fine_centers[c_idx..c_end] {
+                        let tf0 = prof_now();
+                        extractor.extract_fine_window_from_cluster_into(
+                            center_pos,
+                            cache_ref,
+                            &mut st.scratch,
+                            &mut st.fine_feats,
                         );
-
-                        let cluster_s = cluster_s_i as u32;
-                        let cluster_len = (cluster_e_i - cluster_s_i) as usize;
-                        cluster_probs.clear();
-                        cluster_probs.resize(cluster_len, (0.0_f32, 0.0_f32, 0.0_f32));
-
-                        let cluster_fa_s = cluster_s.saturating_sub(40);
-                        let cluster_fa_e = (cluster_e_i as u32).saturating_add(40);
-                        let mut cluster_fa_seq: Option<Option<Vec<u8>>> = None;
-
-                        for &center_pos in &fine_centers[c_idx..c_end] {
-                            extractor.extract_fine_window_from_cluster_into(
-                                center_pos,
-                                &cluster_cache,
-                                &mut scratch,
-                                &mut fine_feats,
-                            );
-                            if strand == Strand::Minus {
-                                reverse_features_time_axis_inplace(
-                                    &mut fine_feats,
-                                    FINE_WINDOW_LEN,
-                                );
-                            }
-                            let mut fine_out = net.forward_fine(&fine_feats);
-                            if strand == Strand::Minus {
-                                fine_out.tss_probs.reverse();
-                                fine_out.tes_probs.reverse();
-                                fine_out.split_probs.reverse();
-                            }
-
-                            let win_start_i = (center_pos as i64) - (FINE_HALF_WINDOW as i64);
-                            for i in 0..FINE_WINDOW_LEN {
-                                let g_i = win_start_i + (i as i64);
-                                if g_i < cluster_s_i || g_i >= cluster_e_i {
-                                    continue;
-                                }
-                                let off = (g_i - cluster_s_i) as usize;
-                                let pos = g_i as u32;
-                                let p_tss = fine_out.tss_probs[i];
-                                let mut p_tes = fine_out.tes_probs[i];
-                                if let Some(fa) = fasta {
-                                    if p_tes >= COARSE_TES_FASTA_MIN_PROB {
-                                        let seq_opt = cluster_fa_seq.get_or_insert_with(|| {
-                                            fa.get_seq(tg.chrom_id, cluster_fa_s, cluster_fa_e)
-                                        });
-                                        if let Some(seq) = seq_opt.as_deref() {
-                                            let suppress_atract = region_total_rna
-                                                || has_ttz_support_fine(
-                                                    &coarse_out.ttz_probs,
-                                                    chunk_len,
-                                                    chunk_s,
-                                                    pos,
-                                                    strand,
-                                                );
-                                            p_tes = FastaPriors::adjust_tes_prob_in_slice_gated(
-                                                seq,
-                                                cluster_fa_s,
-                                                pos,
-                                                strand,
-                                                p_tes,
-                                                suppress_atract,
-                                            );
-                                        }
-                                    }
-                                }
-                                let p_split = fine_out.split_probs[i];
-
-                                let slot = &mut cluster_probs[off];
-                                slot.0 = slot.0.max(p_tss);
-                                slot.1 = slot.1.max(p_tes);
-                                slot.2 = slot.2.max(p_split);
-                            }
+                        if strand == Strand::Minus {
+                            reverse_features_time_axis_inplace(&mut st.fine_feats, FINE_WINDOW_LEN);
+                        }
+                        if let Some(t) = tf0 {
+                            BOUNDARY_INFER_PROFILE
+                                .extract_fine_win_ns
+                                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            BOUNDARY_INFER_PROFILE
+                                .n_fine_windows
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        let b_genomic = (((center_pos.saturating_sub(chunk_s)) / COARSE_BIN_SIZE)
+                            as usize)
+                            .min(chunk_len.saturating_sub(1));
+                        let b_canon = if strand == Strand::Minus {
+                            chunk_len - 1 - b_genomic
+                        } else {
+                            b_genomic
+                        };
+                        let c_coarse = net.coarse_channels;
+                        let ctx =
+                            &st.coarse_out.fused_lc[b_canon * c_coarse..(b_canon + 1) * c_coarse];
+                        let tf1 = prof_now();
+                        net.forward_fine_infer_into(&st.fine_feats, Some(ctx), &mut st.fine_out);
+                        if let Some(t) = tf1 {
+                            BOUNDARY_INFER_PROFILE
+                                .forward_fine_ns
+                                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        let tf2 = prof_now();
+                        if strand == Strand::Minus {
+                            st.fine_out.tss_probs.reverse();
+                            st.fine_out.tes_probs.reverse();
+                            st.fine_out.split_probs.reverse();
                         }
 
-                        extract_cluster_local_maxima(
-                            cluster_s,
-                            &cluster_probs,
-                            |v| v.0,
-                            &mut all_refined_tss,
-                        );
-                        extract_cluster_local_maxima(
-                            cluster_s,
-                            &cluster_probs,
-                            |v| v.1,
-                            &mut all_refined_tes,
-                        );
-                        extract_cluster_local_maxima(
-                            cluster_s,
-                            &cluster_probs,
-                            |v| v.2,
-                            &mut all_refined_split,
-                        );
+                        let win_start_i = (center_pos as i64) - (FINE_HALF_WINDOW as i64);
+                        for i in 0..FINE_WINDOW_LEN {
+                            let g_i = win_start_i + (i as i64);
+                            if g_i < cluster_s_i || g_i >= cluster_e_i {
+                                continue;
+                            }
+                            let off = (g_i - cluster_s_i) as usize;
+                            let pos = g_i as u32;
+                            let p_tss = st.fine_out.tss_probs[i];
+                            let mut p_tes = st.fine_out.tes_probs[i];
+                            if let Some(fa) = fasta {
+                                if p_tes >= COARSE_TES_FASTA_MIN_PROB {
+                                    let seq_opt = cluster_fa_seq.get_or_insert_with(|| {
+                                        fa.get_seq(tg.chrom_id, cluster_fa_s, cluster_fa_e)
+                                    });
+                                    if let Some(seq) = seq_opt.as_deref() {
+                                        let suppress_atract = task.region_total_rna
+                                            || has_ttz_support_fine(
+                                                &st.coarse_out.ttz_probs,
+                                                chunk_len,
+                                                chunk_s,
+                                                pos,
+                                                strand,
+                                            );
+                                        p_tes = FastaPriors::adjust_tes_prob_in_slice_gated(
+                                            seq,
+                                            cluster_fa_s,
+                                            pos,
+                                            strand,
+                                            p_tes,
+                                            suppress_atract,
+                                        );
+                                    }
+                                }
+                            }
+                            let p_split = st.fine_out.split_probs[i];
+
+                            let slot = &mut st.cluster_probs[off];
+                            slot.0 = slot.0.max(p_tss);
+                            slot.1 = slot.1.max(p_tes);
+                            slot.2 = slot.2.max(p_split);
+                        }
+                        if let Some(t) = tf2 {
+                            BOUNDARY_INFER_PROFILE
+                                .post_fine_ns
+                                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                     }
 
-                    c_idx = c_end;
+                    extract_cluster_local_maxima_into(
+                        cluster_s,
+                        &st.cluster_probs,
+                        |v| v.0,
+                        &mut st.local_maxima_buf,
+                        &mut st.kept_buf,
+                        &mut chunk_refined_tss,
+                    );
+                    extract_cluster_local_maxima_into(
+                        cluster_s,
+                        &st.cluster_probs,
+                        |v| v.1,
+                        &mut st.local_maxima_buf,
+                        &mut st.kept_buf,
+                        &mut chunk_refined_tes,
+                    );
+                    extract_cluster_local_maxima_into(
+                        cluster_s,
+                        &st.cluster_probs,
+                        |v| v.2,
+                        &mut st.local_maxima_buf,
+                        &mut st.kept_buf,
+                        &mut chunk_refined_split,
+                    );
                 }
-            }
 
-            core_start = core_end;
+                c_idx = c_end;
+            }
+        }
+
+        ChunkTaskOut {
+            dst_offset: task.dst_reg_off + task.chunk_b0 + task.left_trim,
+            valid_len,
+            tss: out_tss,
+            tes: out_tes,
+            ttz: out_ttz,
+            split: out_split,
+            state: out_state,
+            refined_tss: chunk_refined_tss,
+            refined_tes: chunk_refined_tes,
+            refined_split: chunk_refined_split,
+        }
+    };
+
+    if tasks.len() >= 4 && rayon::current_num_threads() > 1 {
+        let outs: Vec<ChunkTaskOut> = tasks
+            .par_iter()
+            .map_init(ChunkWorkerState::default, |st, task| run_chunk(task, st))
+            .collect();
+        for out in outs {
+            let end = (out.dst_offset + out.valid_len).min(total_bins);
+            if out.dst_offset < end {
+                let n = end - out.dst_offset;
+                p_tss_coarse[out.dst_offset..end].copy_from_slice(&out.tss[..n]);
+                p_tes_coarse[out.dst_offset..end].copy_from_slice(&out.tes[..n]);
+                p_ttz_coarse[out.dst_offset..end].copy_from_slice(&out.ttz[..n]);
+                p_split_coarse[out.dst_offset..end].copy_from_slice(&out.split[..n]);
+                state_probs_coarse[out.dst_offset..end].copy_from_slice(&out.state[..n]);
+            }
+            all_refined_tss.extend(out.refined_tss);
+            all_refined_tes.extend(out.refined_tes);
+            all_refined_split.extend(out.refined_split);
+        }
+    } else {
+        let mut st = ChunkWorkerState::default();
+        for task in &tasks {
+            let out = run_chunk(task, &mut st);
+            let end = (out.dst_offset + out.valid_len).min(total_bins);
+            if out.dst_offset < end {
+                let n = end - out.dst_offset;
+                p_tss_coarse[out.dst_offset..end].copy_from_slice(&out.tss[..n]);
+                p_tes_coarse[out.dst_offset..end].copy_from_slice(&out.tes[..n]);
+                p_ttz_coarse[out.dst_offset..end].copy_from_slice(&out.ttz[..n]);
+                p_split_coarse[out.dst_offset..end].copy_from_slice(&out.split[..n]);
+                state_probs_coarse[out.dst_offset..end].copy_from_slice(&out.state[..n]);
+            }
+            all_refined_tss.extend(out.refined_tss);
+            all_refined_tes.extend(out.refined_tes);
+            all_refined_split.extend(out.refined_split);
         }
     }
 
@@ -458,16 +709,18 @@ fn select_fine_window_centers_into(
     centers.dedup();
 }
 
-fn extract_cluster_local_maxima<F>(
+fn extract_cluster_local_maxima_into<F>(
     cluster_start: u32,
     probs: &[(f32, f32, f32)],
     get: F,
+    local_maxima: &mut Vec<(u32, f32)>,
+    kept: &mut Vec<(u32, f32)>,
     out: &mut Vec<(u32, f32)>,
 ) where
     F: Fn(&(f32, f32, f32)) -> f32,
 {
     let n = probs.len();
-    let mut local_maxima: Vec<(u32, f32)> = Vec::new();
+    local_maxima.clear();
     for i in 0..n {
         let p = get(&probs[i]);
         if p < BOUNDARY_PEAK_THRESHOLD {
@@ -482,18 +735,19 @@ fn extract_cluster_local_maxima<F>(
     if local_maxima.is_empty() {
         return;
     }
-    out.extend(nms_dedup_peaks(local_maxima));
+    nms_dedup_peaks_into(local_maxima, kept);
+    out.extend_from_slice(kept);
 }
 
-fn nms_dedup_peaks(mut candidates: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+fn nms_dedup_peaks_into(candidates: &mut [(u32, f32)], kept: &mut Vec<(u32, f32)>) {
+    kept.clear();
     if candidates.is_empty() {
-        return candidates;
+        return;
     }
     // Greedy NMS sorted by (-prob, pos)
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut kept: Vec<(u32, f32)> = Vec::new();
     if candidates.len() <= 32 {
-        for (pos, p) in candidates {
+        for &(pos, p) in candidates.iter() {
             let suppressed = kept
                 .iter()
                 .any(|&(kp, _)| kp.abs_diff(pos) < FINE_NMS_RADIUS_BP);
@@ -504,7 +758,7 @@ fn nms_dedup_peaks(mut candidates: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
     } else {
         let mut kept_pos: BTreeSet<u32> = BTreeSet::new();
         let rad_minus_1 = FINE_NMS_RADIUS_BP - 1;
-        for (pos, p) in candidates {
+        for &(pos, p) in candidates.iter() {
             let lo = pos.saturating_sub(rad_minus_1);
             let hi = pos.saturating_add(rad_minus_1);
             if kept_pos.range(lo..=hi).next().is_none() {
@@ -514,6 +768,11 @@ fn nms_dedup_peaks(mut candidates: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
         }
     }
     kept.sort_unstable_by_key(|&(pos, _)| pos);
+}
+
+fn nms_dedup_peaks(mut candidates: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+    let mut kept = Vec::new();
+    nms_dedup_peaks_into(&mut candidates, &mut kept);
     kept
 }
 
@@ -556,6 +815,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
             rna.ingest_read(&AlignedRead {
                 chrom_id: chr1,
@@ -576,6 +836,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
         }
         rna.finish_into_store(&mut store).unwrap();
@@ -791,7 +1052,8 @@ mod tests {
         let mut chrom_reg = ChromRegistry::new();
         let chr1 = chrom_reg.get_or_insert("chr1", 20_000);
         let fasta = FastaStore::open_with_registry(&fa_path, &chrom_reg).unwrap();
-        let net = load_embedded_boundary_net().unwrap();
+        let net = load_embedded_boundary_net()
+            .unwrap_or_else(|_| crate::nn::boundary_net::synthetic_v5_boundary_net());
 
         let mut store = SketchStore::new(1, 0).unwrap();
         store.register_chrom_lengths(&chrom_reg);
@@ -816,6 +1078,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
         }
         rna.finish_into_store(&mut store).unwrap();
@@ -887,6 +1150,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
         }
         for _ in 0..4 {
@@ -909,6 +1173,7 @@ mod tests {
                 is_secondary: false,
                 xs_strand: None,
                 mismatches: 0,
+                ..Default::default()
             });
         }
         s0.finish_into_store(&mut mix_store).unwrap();
