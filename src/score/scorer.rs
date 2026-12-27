@@ -288,7 +288,11 @@ pub fn score_candidates(
         pre.push((c, raw_logit, adj_logit, p_present, is_expressed_guide));
     }
 
-    if net.global_dim() >= PATH_GLOBAL_DIM_FULL && net.has_se_head() && net.has_pair_bias() {
+    let is_legacy_rescal_net = !net.is_unified()
+        && net.global_dim() >= PATH_GLOBAL_DIM_FULL
+        && net.has_se_head()
+        && net.has_pair_bias();
+    if is_legacy_rescal_net {
         crate::score::residual_cal::apply_residual_calibration_pre(&mut pre);
     }
 
@@ -332,9 +336,7 @@ pub fn score_candidates(
     } else {
         tau_global
     };
-    let use_residual_cal = net.global_dim() >= PATH_GLOBAL_DIM_FULL
-        && net.has_se_head()
-        && net.has_pair_bias()
+    let use_residual_cal = is_legacy_rescal_net
         && pre
             .iter()
             .any(|(c, _, _, _, _)| !c.token_features.is_empty());

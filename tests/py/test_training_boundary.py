@@ -1105,11 +1105,18 @@ def test_boundary_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Pat
     cargo_bin = shutil.which("cargo")
     env = dict(os.environ)
     if cargo_bin is None:
-        for base in (REPO_ROOT, REPO_ROOT.parent.parent):
-            pixi_bin = base / ".pixi" / "envs" / "default" / "bin"
-            if (pixi_bin / "cargo").is_file():
-                cargo_bin = str(pixi_bin / "cargo")
-                env["PATH"] = f"{pixi_bin}:{env.get('PATH', '')}"
+        search_bases = [REPO_ROOT, REPO_ROOT.parent.parent]
+        pixi_root = os.environ.get("PIXI_PROJECT_ROOT")
+        if pixi_root:
+            search_bases.insert(0, Path(pixi_root))
+        for base in search_bases:
+            for env_name in ("default", "rust"):
+                pixi_bin = base / ".pixi" / "envs" / env_name / "bin"
+                if (pixi_bin / "cargo").is_file():
+                    cargo_bin = str(pixi_bin / "cargo")
+                    env["PATH"] = f"{pixi_bin}:{env.get('PATH', '')}"
+                    break
+            if cargo_bin is not None:
                 break
     assert cargo_bin is not None, "cargo executable not found for Rust parity verification"
     env["CONFLUENCE_BOUNDARY_PARITY_DIR"] = str(tmp_path)
@@ -1134,3 +1141,18 @@ def test_boundary_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Pat
     assert proc.returncode == 0, (
         f"Rust BoundaryNet parity test failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+def test_boundary_depth_dropout_thins_rna_and_updates_step_contrast():
+    torch.manual_seed(7)
+    bx = torch.zeros((2, 24, 128), dtype=torch.float32)
+    bx[:, 13, :] = 1.0  # has_rna
+    bx[:, 0, 32:96] = math.log1p(20.0)
+    bx[:, 1, 32:96] = math.log1p(30.0)
+    bx[:, 3, 32] = math.log1p(15.0)
+    bx[:, 7, 32:96] = 1.0
+    bx_thin = train_boundary.apply_boundary_depth_dropout(bx, drop_prob=1.0, step_w=20)
+    assert float(bx_thin[:, 1, 32:96].mean()) < float(bx[:, 1, 32:96].mean())
+    assert float(bx_thin[:, 20, 32].mean()) > 0.5  # positive 5' rise preserved in ch[20]
+    assert float(bx_thin[:, 20, 96].mean()) < -0.5  # negative 3' drop preserved in ch[20]
+    assert torch.all(bx_thin[:, 13, :] == 1.0)

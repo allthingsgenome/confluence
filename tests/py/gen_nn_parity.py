@@ -25,11 +25,18 @@ if str(REPO_ROOT) not in sys.path:
 
 from training.models import (  # noqa: E402
     BoundaryNet,
+    LOCUS_COMP_IN_DIM,
+    LOCUS_COMP_ME_HIDDEN,
+    LOCUS_COMP_SE_HIDDEN,
+    LOCUS_N_HEADS,
     NUM_BOUNDARY_CHANNELS,
     PAIR_REL_DIM,
     PATH_GLOBAL_DIM,
+    PATH_GLOBAL_DIM_EXTENDED,
     PathScorerNet,
     SCORER_D_MODEL,
+    SCORER_MULTIVIEW_POOL_DIM,
+    SCORER_MV_PROJ_DIM,
     eval_fp16_parity_mode,
 )
 
@@ -82,6 +89,134 @@ def fmt_floats(arr: np.ndarray) -> str:
     return " ".join(f"{float(v):.9g}" for v in flat)
 
 
+def _lcg_exact_f16_tensor(shape: tuple[int, ...], seed: int, center: float = 0.0) -> torch.Tensor:
+    """Exact power-of-2 binary fractions representable with 0 ULP error in both f16 and f32."""
+    n = 1
+    for d in shape:
+        n *= d
+    s = seed & 0xFFFFFFFF
+    vals = np.empty(n, dtype=np.float32)
+    for idx in range(n):
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        k = (s >> 23) - 256
+        vals[idx] = center + (k / 1024.0)
+    return torch.from_numpy(vals.reshape(shape)).half().float()
+
+
+def build_deterministic_unified_state_dict(
+    *,
+    global_dim: int = PATH_GLOBAL_DIM_EXTENDED,
+    temp: float = 1.25,
+    se_temp: float = 0.625,
+    me_post_bias: float = 0.125,
+    se_post_bias: float = -0.1875,
+) -> Dict[str, torch.Tensor]:
+    """Deterministic zero-ULP exact-f16 state_dict matching Rust's parity builder."""
+    seed = 2026
+    state: Dict[str, torch.Tensor] = {}
+
+    def next_w(shape: tuple[int, ...]) -> torch.Tensor:
+        nonlocal seed
+        seed = (seed + 31) & 0xFFFFFFFF
+        return _lcg_exact_f16_tensor(shape, seed, 0.0)
+
+    def next_ln(shape: tuple[int, ...]) -> torch.Tensor:
+        nonlocal seed
+        seed = (seed + 31) & 0xFFFFFFFF
+        return _lcg_exact_f16_tensor(shape, seed, 1.0)
+
+    state["tok_proj.weight"] = next_w((64, 12))
+    state["tok_proj.bias"] = next_w((64,))
+    state["tok_ln.weight"] = next_ln((64,))
+    state["tok_ln.bias"] = next_w((64,))
+
+    for i in range(2):
+        p = f"enc.{i}"
+        state[f"{p}.ln1.weight"] = next_ln((64,))
+        state[f"{p}.ln1.bias"] = next_w((64,))
+        state[f"{p}.qkv.weight"] = next_w((192, 64))
+        state[f"{p}.qkv.bias"] = next_w((192,))
+        state[f"{p}.out_proj.weight"] = next_w((64, 64))
+        state[f"{p}.out_proj.bias"] = next_w((64,))
+        state[f"{p}.ln2.weight"] = next_ln((64,))
+        state[f"{p}.ln2.bias"] = next_w((64,))
+        state[f"{p}.ff1.weight"] = next_w((128, 64))
+        state[f"{p}.ff1.bias"] = next_w((128,))
+        state[f"{p}.ff2.weight"] = next_w((64, 128))
+        state[f"{p}.ff2.bias"] = next_w((64,))
+
+    state["pool.attn.weight"] = next_w((1, 64))
+    state["pool.attn.bias"] = next_w((1,))
+    state["pool.junc_proj.weight"] = next_w((SCORER_MV_PROJ_DIM, 64))
+    state["pool.junc_proj.bias"] = next_w((SCORER_MV_PROJ_DIM,))
+    state["pool.first_proj.weight"] = next_w((SCORER_MV_PROJ_DIM, 64))
+    state["pool.first_proj.bias"] = next_w((SCORER_MV_PROJ_DIM,))
+    state["pool.last_proj.weight"] = next_w((SCORER_MV_PROJ_DIM, 64))
+    state["pool.last_proj.bias"] = next_w((SCORER_MV_PROJ_DIM,))
+
+    fusion_in = SCORER_MULTIVIEW_POOL_DIM + global_dim
+    state["mlp_in.weight"] = next_w((128, fusion_in))
+    state["mlp_in.bias"] = next_w((128,))
+    state["mlp_in_ln.weight"] = next_ln((128,))
+    state["mlp_in_ln.bias"] = next_w((128,))
+
+    for i in range(2):
+        p = f"res.{i}"
+        state[f"{p}.ln1.weight"] = next_ln((128,))
+        state[f"{p}.ln1.bias"] = next_w((128,))
+        state[f"{p}.fc1.weight"] = next_w((128, 128))
+        state[f"{p}.fc1.bias"] = next_w((128,))
+        state[f"{p}.ln2.weight"] = next_ln((128,))
+        state[f"{p}.ln2.bias"] = next_w((128,))
+        state[f"{p}.fc2.weight"] = next_w((128, 128))
+        state[f"{p}.fc2.bias"] = next_w((128,))
+
+    for li in range(2):
+        lp = f"locus_enc.{li}"
+        state[f"{lp}.ln1.weight"] = next_ln((128,))
+        state[f"{lp}.ln1.bias"] = next_w((128,))
+        state[f"{lp}.qkv.weight"] = next_w((384, 128))
+        state[f"{lp}.qkv.bias"] = next_w((384,))
+        state[f"{lp}.pair_bias.weight"] = next_w((LOCUS_N_HEADS, PAIR_REL_DIM))
+        state[f"{lp}.out_proj.weight"] = next_w((128, 128))
+        state[f"{lp}.out_proj.bias"] = next_w((128,))
+        state[f"{lp}.ln2.weight"] = next_ln((128,))
+        state[f"{lp}.ln2.bias"] = next_w((128,))
+        state[f"{lp}.ff1.weight"] = next_w((256, 128))
+        state[f"{lp}.ff1.bias"] = next_w((256,))
+        state[f"{lp}.ff2.weight"] = next_w((128, 256))
+        state[f"{lp}.ff2.bias"] = next_w((128,))
+
+    state["head.weight"] = next_w((1, 128))
+    state["head.bias"] = next_w((1,))
+    state["temperature"] = torch.tensor([temp], dtype=torch.float32).half().float()
+
+    state["se_head.ln.weight"] = next_ln((128,))
+    state["se_head.ln.bias"] = next_w((128,))
+    state["se_head.fc1.weight"] = next_w((64, 128))
+    state["se_head.fc1.bias"] = next_w((64,))
+    state["se_head.out.weight"] = next_w((1, 64))
+    state["se_head.out.bias"] = next_w((1,))
+    state["se_temperature"] = torch.tensor([se_temp], dtype=torch.float32).half().float()
+
+    state["comp_head.ln.weight"] = next_ln((LOCUS_COMP_IN_DIM,))
+    state["comp_head.ln.bias"] = next_w((LOCUS_COMP_IN_DIM,))
+    state["comp_head.fc1.weight"] = next_w((LOCUS_COMP_ME_HIDDEN, LOCUS_COMP_IN_DIM))
+    state["comp_head.fc1.bias"] = next_w((LOCUS_COMP_ME_HIDDEN,))
+    state["comp_head.out.weight"] = next_w((1, LOCUS_COMP_ME_HIDDEN))
+    state["comp_head.out.bias"] = next_w((1,))
+    state["comp_head.post_bias"] = torch.tensor([me_post_bias], dtype=torch.float32).half().float()
+
+    state["se_comp_head.ln.weight"] = next_ln((LOCUS_COMP_IN_DIM,))
+    state["se_comp_head.ln.bias"] = next_w((LOCUS_COMP_IN_DIM,))
+    state["se_comp_head.fc1.weight"] = next_w((LOCUS_COMP_SE_HIDDEN, LOCUS_COMP_IN_DIM))
+    state["se_comp_head.fc1.bias"] = next_w((LOCUS_COMP_SE_HIDDEN,))
+    state["se_comp_head.out.weight"] = next_w((1, LOCUS_COMP_SE_HIDDEN))
+    state["se_comp_head.out.bias"] = next_w((1,))
+    state["se_comp_head.post_bias"] = torch.tensor([se_post_bias], dtype=torch.float32).half().float()
+    return state
+
+
 @torch.no_grad()
 def generate_golden_lines(repo_root: Path) -> List[str]:
     bnet = BoundaryNet()
@@ -89,14 +224,8 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
     bnet.eval()
 
     p_tensors = load_cflw_v1(repo_root / "weights" / "path_scorer_net.bin")
-    has_se = any(k.startswith("se_head.") for k in p_tensors)
-    has_pair_bias = "locus_enc.0.pair_bias.weight" in p_tensors
-    p_gdim = int(p_tensors["mlp_in.weight"].shape[1]) - SCORER_D_MODEL
-    pnet = PathScorerNet(
-        use_se_head=has_se,
-        use_pair_bias=has_pair_bias,
-        global_dim=p_gdim,
-    )
+    pnet = PathScorerNet.from_state_dict_config(p_tensors)
+    p_gdim = pnet.global_dim
     load_into_module(pnet, p_tensors)
     pnet.eval()
 
@@ -328,6 +457,70 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         lines.append(f"TOKENS {fmt_floats(pair_cand_toks[ci])}")
         lines.append(f"GLOBAL {fmt_floats(pair_glob[ci])}")
         lines.append(f"OUT {float(pair_raw[ci]):.9g} {float(pair_scaled[ci]):.9g}")
+
+    # Explicit Unified PathScorerNet parity case:
+    # multi-view pooling (180) + 48-dim globals + 2-layer pair-biased locus encoder
+    # + dual ME/SE heads + residual locus-relative competition (comp_head + se_comp_head)
+    uni_sd = build_deterministic_unified_state_dict(
+        global_dim=PATH_GLOBAL_DIM_EXTENDED,
+        temp=1.25,
+        se_temp=0.625,
+        me_post_bias=0.125,
+        se_post_bias=-0.1875,
+    )
+    pnet_uni = PathScorerNet.from_state_dict_config(uni_sd)
+    load_into_module(pnet_uni, uni_sd)
+    pnet_uni.eval()
+
+    uni_rng = np.random.default_rng(20261227)
+    uni_lens = [1, 2, 5, 1, 3]
+    uni_m = len(uni_lens)
+    uni_max_t = max(uni_lens)
+    uni_tok = np.zeros((uni_m, uni_max_t, 12), dtype=np.float32)
+    uni_mask = np.zeros((uni_m, uni_max_t), dtype=bool)
+    uni_glob = uni_rng.uniform(-0.5, 2.5, size=(uni_m, PATH_GLOBAL_DIM_EXTENDED)).astype(np.float32)
+    uni_cand_toks = []
+    for ci, k_ex in enumerate(uni_lens):
+        t_ci = uni_rng.uniform(-1.0, 3.0, size=(k_ex, 12)).astype(np.float32)
+        uni_cand_toks.append(t_ci)
+        uni_tok[ci, :k_ex, :] = t_ci
+        uni_mask[ci, :k_ex] = True
+        uni_glob[ci, 19] = 1.0 if k_ex <= 1 else 0.0
+    uni_pr = np.zeros((uni_m, uni_m, PAIR_REL_DIM), dtype=np.float32)
+    for ii in range(uni_m):
+        for jj in range(uni_m):
+            if ii == jj:
+                uni_pr[ii, jj] = [1.0, 0.0, 0.0, 0.0]
+            else:
+                uni_pr[ii, jj] = [
+                    float(uni_rng.uniform(0.0, 1.0)),
+                    1.0 if (ii == 1 and jj == 2) or (ii == 0 and jj == 2) else 0.0,
+                    1.0 if (ii == 2 and jj in (0, 1)) else 0.0,
+                    float(np.clip((uni_glob[ii, 4] - uni_glob[jj, 4]) / 5.0, -1.0, 1.0)),
+                ]
+
+    uni_raw, uni_scaled = pnet_uni(
+        torch.from_numpy(uni_tok),
+        torch.from_numpy(uni_glob),
+        token_mask=torch.from_numpy(uni_mask),
+        joint_locus=True,
+        pair_rel=torch.from_numpy(uni_pr),
+    )
+    # Also evaluate candidate 2 as an M=1 singleton to verify M=1 multi-view + comp_head parity
+    uni_s1_raw, uni_s1_scaled = pnet_uni(
+        torch.from_numpy(uni_cand_toks[2][None, :, :]),
+        torch.from_numpy(uni_glob[2:3]),
+    )
+    lines.append(
+        f"PATH_LOCUS_UNIFIED locus_unified_48dim {PATH_GLOBAL_DIM_EXTENDED} {uni_m}"
+    )
+    lines.append(f"PAIR_REL {fmt_floats(uni_pr)}")
+    for ci, k_ex in enumerate(uni_lens):
+        lines.append(f"CAND {k_ex}")
+        lines.append(f"TOKENS {fmt_floats(uni_cand_toks[ci])}")
+        lines.append(f"GLOBAL {fmt_floats(uni_glob[ci])}")
+        lines.append(f"OUT {float(uni_raw[ci]):.9g} {float(uni_scaled[ci]):.9g}")
+    lines.append(f"OUT_SINGLETON2 {float(uni_s1_raw[0]):.9g} {float(uni_s1_scaled[0]):.9g}")
 
     return lines
 

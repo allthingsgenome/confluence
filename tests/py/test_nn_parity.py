@@ -87,9 +87,72 @@ def test_path_scorer_net_dual_head_routing_and_t_scaling():
     assert torch.allclose(raw_se, torch.tensor([-0.8, -0.8]), atol=1e-5)
     assert torch.allclose(scaled_se, torch.tensor([-1.6, -1.6]), atol=1e-5)
 
-    # 4. Tensor counts: single-head=65, dual-head=72, dual-head+pair-bias=73
+    # 4. Tensor counts: single-head=65, dual-head=72, dual-head+pair-bias=73, unified=106
     net_single = gen_nn_parity.PathScorerNet(use_se_head=False, use_pair_bias=False)
     net_dual = gen_nn_parity.PathScorerNet(use_se_head=True, use_pair_bias=False)
     assert len(net_single.state_dict()) == 65
     assert len(net_dual.state_dict()) == 72
     assert len(net.state_dict()) == 73
+
+    net_unified = gen_nn_parity.PathScorerNet(
+        use_se_head=True,
+        use_pair_bias=True,
+        global_dim=gen_nn_parity.PATH_GLOBAL_DIM_EXTENDED,
+        use_multiview_pool=True,
+        num_locus_layers=2,
+        use_locus_comp=True,
+    )
+    assert net_unified.has_multiview_pool()
+    assert net_unified.num_locus_layers() == 2
+    assert net_unified.has_locus_comp()
+    assert net_unified.is_unified()
+    assert len(net_unified.state_dict()) == 106
+
+
+def test_unified_path_scorer_cflw_roundtrip_and_invariants(tmp_path):
+    import torch
+    from training.weight_io import load_cflw_fp16, save_cflw_fp16
+
+    torch.manual_seed(20261227)
+    sd = gen_nn_parity.build_deterministic_unified_state_dict()
+    net = gen_nn_parity.PathScorerNet.from_state_dict_config(sd)
+    net.load_state_dict(sd, strict=True)
+    net.eval()
+
+    bin_path = tmp_path / "unified_scorer.bin"
+    cnt, _ = save_cflw_fp16(net.state_dict(), bin_path)
+    assert cnt == 106
+    reloaded_sd = load_cflw_fp16(bin_path)
+    net2 = gen_nn_parity.PathScorerNet.from_state_dict_config(reloaded_sd)
+    net2.load_state_dict(reloaded_sd, strict=True)
+    net2.eval()
+
+    # Check M=1 matches padded M=4 with locus_mask=[True, False, False, False]
+    tok1 = torch.randn(1, 3, 12)
+    gf1 = torch.randn(1, gen_nn_parity.PATH_GLOBAL_DIM_EXTENDED)
+    gf1[0, 19] = 0.0
+    tok4 = torch.zeros(1, 4, 5, 12)
+    tok4[0, 0, :3, :] = tok1[0]
+    tmask4 = torch.zeros(1, 4, 5, dtype=torch.bool)
+    tmask4[0, 0, :3] = True
+    gf4 = torch.zeros(1, 4, gen_nn_parity.PATH_GLOBAL_DIM_EXTENDED)
+    gf4[0, 0] = gf1[0]
+    lmask4 = torch.tensor([[True, False, False, False]])
+    pr4 = torch.zeros(1, 4, 4, gen_nn_parity.PAIR_REL_DIM)
+    pr4[0, 0, 0, 0] = 1.0
+
+    with torch.no_grad():
+        r1, s1 = net(tok1, gf1)
+        r2, s2 = net2(tok1, gf1)
+        r4, s4 = net2(tok4, gf4, token_mask=tmask4, locus_mask=lmask4, pair_rel=pr4)
+    assert torch.allclose(r1, r2, atol=1e-6)
+    assert torch.allclose(s1, s2, atol=1e-6)
+    assert abs(float(r1[0]) - float(r4[0, 0])) < 5e-5
+    assert abs(float(s1[0]) - float(s4[0, 0])) < 5e-5
+    assert float(r4[0, 1]) == 0.0 and float(s4[0, 1]) == 0.0
+
+    # Check linear post_bias folding shifts raw_logit linearly without disturbing base competition
+    with torch.no_grad():
+        net2.comp_head.post_bias.add_(0.75)
+        r4_shift, _ = net2(tok4, gf4, token_mask=tmask4, locus_mask=lmask4, pair_rel=pr4)
+    assert abs((float(r4_shift[0, 0]) - float(r4[0, 0])) - 0.75) < 5e-5

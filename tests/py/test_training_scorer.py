@@ -1305,3 +1305,117 @@ def test_scorer_exon_coords_shard_pair_rel_collation_me_augment_and_val_alpha_sw
     assert sw_res["best_f1"] >= 0.80
     assert sw_res["best_expected_f1"] > 0.0
     assert sw_res["n_multi_val"] == len(labels_v) and sw_res["n_multi_pos"] == 6
+
+
+def test_unified_scorer_depth_modality_augmentations_and_e2e_train_calibrate(tmp_path: Path):
+    torch.manual_seed(20261227)
+
+    # 1. Depth-dropout, nascent-dropout, and FASTA-dropout augmentations on 48-dim globals
+    gdim = 48
+    tok = torch.zeros((2, 3, 3, PATH_TOKEN_DIM), dtype=torch.float32)
+    tok[:, :, :, 0] = math.log1p(200.0)
+    tok[:, :, :, 1] = math.log1p(2.0)
+    tok[:, :, 0:2, 6] = 1.0  # internal junctions
+    tok[:, :, 0:2, 7] = math.log1p(100.0)  # strong junction support
+    tok[:, :, 0:2, 8] = 0.90  # overhang entropy
+    tok[:, :, 0:2, 9] = 4.0  # canonical splice logodds
+    tok[:, :, 0:2, 10] = 0.80  # phasing ratio
+    tmask = torch.ones((2, 3, 3), dtype=torch.bool)
+    lmask = torch.tensor([[True, True, True], [True, True, False]], dtype=torch.bool)
+    sw = torch.ones((2, 3), dtype=torch.float32)
+    gf = torch.zeros((2, 3, gdim), dtype=torch.float32)
+    gf[:, :, 0] = 4.5
+    gf[:, :, 3] = 2.0
+    gf[:, :, 4] = 1.8
+    gf[:, :, 6] = math.asinh(50.0)
+    gf[:, :, 7] = 0.80
+    gf[:, :, 9] = 0.85
+    gf[:, :, 10] = 0.80
+    gf[:, :, 11] = 3.2  # polya
+    gf[:, :, 12] = 0.5  # atract
+    gf[:, :, 13:18] = 1.0  # nascent active
+    gf[:, :, 18] = 1.0  # has_fasta
+    gf[:, :, 34:36] = 0.7  # kinetics
+    gf[:, :, 36] = math.log1p(80.0)  # mapped_reads_m
+
+    tok_d, gf_d = train_scorer.augment_depth_and_modality_batch(
+        tok, tmask, gf, lmask, sw, depth_drop_prob=1.0, nascent_drop_prob=0.0, fasta_drop_prob=0.0
+    )
+    # Junction support tok[7], delta_mdl g[6], and mapped_reads_m g[36] must strictly thin
+    assert float(tok_d[0, 0, 0, 7]) < float(tok[0, 0, 0, 7])
+    assert float(gf_d[0, 0, 6]) < float(gf[0, 0, 6])
+    assert float(gf_d[0, 0, 36]) < float(gf[0, 0, 36])
+    # TPM g[0] stays invariant under depth thinning
+    assert float(gf_d[0, 0, 0]) == pytest.approx(float(gf[0, 0, 0]))
+
+    tok_m, gf_m = train_scorer.augment_depth_and_modality_batch(
+        tok, tmask, gf, lmask, sw, depth_drop_prob=0.0, nascent_drop_prob=1.0, fasta_drop_prob=1.0
+    )
+    assert torch.all(gf_m[0, :, 13:18] == 0.0)
+    assert torch.all(gf_m[0, :, 34:36] == 0.0)
+    assert torch.all(gf_m[0, :, 11] == 0.0)
+    assert torch.all(gf_m[0, :, 12] == 0.0)
+    assert torch.all(gf_m[0, :, 18] == 0.0)
+    assert torch.all(tok_m[0, :, :, 9] == 0.0)
+
+    # 2. Mini E2E unified train_scorer.py -> calibrate_and_export.py roundtrip
+    shard_dir = tmp_path / "shards"
+    out_dir = tmp_path / "out"
+    shard_dir.mkdir()
+    rng = np.random.default_rng(42)
+    train_recs: List[Dict[str, Any]] = []
+    val_recs: List[Dict[str, Any]] = []
+    for i in range(18):
+        _, _, s_tr = prepare_shards._simulate_locus_boundary_and_paths(
+            rng, chrom="chr2", split="train", cohort_size=2, regime="matched_joint"
+        )
+        train_recs.extend(s_tr)
+    for i in range(10):
+        _, _, s_va = prepare_shards._simulate_locus_boundary_and_paths(
+            rng, chrom="chr8", split="val", cohort_size=2, regime="matched_joint"
+        )
+        val_recs.extend(s_va)
+    prepare_shards.write_scorer_shards(shard_dir, "train", train_recs)
+    prepare_shards.write_scorer_shards(shard_dir, "val", val_recs)
+
+    rc_train = train_scorer.main(
+        [
+            "--shard-dir", str(shard_dir),
+            "--out-dir", str(out_dir),
+            "--epochs", "2",
+            "--batch-loci", "8",
+            "--num-workers", "0",
+            "--unified",
+            "--depth-drop", "0.35",
+            "--rna-drop", "0.20",
+            "--lr-sparse-drop", "0.40",
+            "--se-mono-weight", "0.20",
+            "--no-amp",
+        ]
+    )
+    assert rc_train == 0
+    best_pt = out_dir / "scorer_best.pt"
+    assert best_pt.is_file()
+
+    scorer_bin = out_dir / "unified_scorer.bin"
+    calib_json = out_dir / "calib_report.json"
+    rc_cal = calibrate_and_export.main(
+        [
+            "--shard-dir", str(shard_dir),
+            "--scorer-ckpt", str(best_pt),
+            "--scorer-out", str(scorer_bin),
+            "--out-report", str(calib_json),
+            "--fit-bias",
+        ]
+    )
+    assert rc_cal == 0
+    assert scorer_bin.is_file() and calib_json.is_file()
+    sd = load_cflw_fp16(scorer_bin)
+    assert len(sd) == 106
+    reloaded = PathScorerNet.from_state_dict_config(sd)
+    assert reloaded.is_unified()
+    assert reloaded.has_multiview_pool()
+    assert reloaded.num_locus_layers() == 2
+    assert reloaded.has_locus_comp()
+    rep = json.loads(calib_json.read_text(encoding="utf-8"))
+    assert rep["parity"]["scorer_cflw_roundtrip_max_abs"] < 1e-5

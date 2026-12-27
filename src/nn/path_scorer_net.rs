@@ -10,12 +10,20 @@ pub const SCORER_D_HEAD: usize = 16;
 pub const SCORER_D_FF: usize = 128;
 pub const SCORER_MLP_DIM: usize = 128;
 pub const SCORER_SE_HEAD_HIDDEN: usize = 64;
+pub const SCORER_MV_PROJ_DIM: usize = 32;
+pub const SCORER_MULTIVIEW_POOL_DIM: usize = SCORER_D_MODEL + 3 * SCORER_MV_PROJ_DIM + 20;
 pub const LOCUS_N_HEADS: usize = 4;
 pub const LOCUS_D_FF: usize = 256;
 pub const LOCUS_MAX_KEYS: usize = 128;
+pub const LOCUS_COMP_FEAT_DIM: usize = 6;
+pub const LOCUS_COMP_IN_DIM: usize = SCORER_MLP_DIM + LOCUS_COMP_FEAT_DIM;
+pub const LOCUS_COMP_ME_HIDDEN: usize = 64;
+pub const LOCUS_COMP_SE_HIDDEN: usize = 32;
+pub const LOCUS_COMP_BOUND: f32 = 4.0;
 pub const PATH_GLOBAL_DIM_BASE: usize = 22;
 pub const PATH_GLOBAL_DIM_LOCUS: usize = 29;
 pub const PATH_GLOBAL_DIM_FULL: usize = 36;
+pub const PATH_GLOBAL_DIM_EXTENDED: usize = 48;
 pub const PAIR_REL_DIM: usize = 4;
 pub const SCORER_PE_BASE: f64 = 10000.0;
 pub const MIN_TEMPERATURE: f32 = 1e-3;
@@ -444,34 +452,157 @@ impl SeHead {
     }
 }
 
+#[derive(Clone, Debug)]
+struct MultiViewPool {
+    junc_proj: Linear,
+    first_proj: Linear,
+    last_proj: Linear,
+}
+
+impl MultiViewPool {
+    fn from_cflw(w: &CflwWeights) -> Result<Self, NnError> {
+        Ok(Self {
+            junc_proj: Linear::from_cflw(w, "pool.junc_proj", SCORER_D_MODEL, SCORER_MV_PROJ_DIM)?,
+            first_proj: Linear::from_cflw(
+                w,
+                "pool.first_proj",
+                SCORER_D_MODEL,
+                SCORER_MV_PROJ_DIM,
+            )?,
+            last_proj: Linear::from_cflw(w, "pool.last_proj", SCORER_D_MODEL, SCORER_MV_PROJ_DIM)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LocusCompHead {
+    ln: LayerNorm,
+    fc1: Linear,
+    out: Linear,
+    post_bias: f32,
+}
+
+impl LocusCompHead {
+    fn from_cflw(w: &CflwWeights, prefix: &str, hidden_dim: usize) -> Result<Self, NnError> {
+        let post_bias_key = format!("{prefix}.post_bias");
+        let post_bias = if w.tensors.contains_key(&post_bias_key) {
+            w.get_scalar(&post_bias_key)?
+        } else {
+            0.0
+        };
+        Ok(Self {
+            ln: LayerNorm::from_cflw(w, &format!("{prefix}.ln"), LOCUS_COMP_IN_DIM)?,
+            fc1: Linear::from_cflw(w, &format!("{prefix}.fc1"), LOCUS_COMP_IN_DIM, hidden_dim)?,
+            out: Linear::from_cflw(w, &format!("{prefix}.out"), hidden_dim, 1)?,
+            post_bias,
+        })
+    }
+
+    #[inline]
+    fn forward(&self, comp_in: &[f32; LOCUS_COMP_IN_DIM]) -> f32 {
+        let mut normed = [0.0_f32; LOCUS_COMP_IN_DIM];
+        let mut hidden_buf = [0.0_f32; LOCUS_COMP_ME_HIDDEN];
+        let hidden = &mut hidden_buf[..self.fc1.out_dim];
+        let mut out = [0.0_f32; 1];
+        self.ln.forward_into(comp_in, &mut normed);
+        self.fc1.forward_into(&normed, hidden);
+        silu_inplace(hidden);
+        self.out.forward_into(hidden, &mut out);
+        LOCUS_COMP_BOUND * (out[0] / LOCUS_COMP_BOUND).tanh() + self.post_bias
+    }
+}
+
+/// Fill direct raw token summary views into `dst[0..20]` for multi-view pooling:
+/// `[junc_min_raw(5), junc_mean_raw(5), exon_min_raw(4), exon_max_raw(4), ln(K), is_2ex]`.
+#[inline]
+fn fill_multiview_raw_summary(flat_tokens: &[f32], seq_len: usize, dst: &mut [f32]) {
+    debug_assert_eq!(dst.len(), 20);
+    if seq_len == 0 {
+        dst.fill(0.0);
+        return;
+    }
+
+    let mut e_min = [f32::INFINITY; 4];
+    let mut e_max = [f32::NEG_INFINITY; 4];
+    for pos in 0..seq_len {
+        let tok = &flat_tokens[pos * PATH_TOKEN_DIM..(pos + 1) * PATH_TOKEN_DIM];
+        for j in 0..4 {
+            let v = tok[j];
+            if v < e_min[j] {
+                e_min[j] = v;
+            }
+            if v > e_max[j] {
+                e_max[j] = v;
+            }
+        }
+    }
+
+    if seq_len >= 2 {
+        let n_int = seq_len - 1;
+        let mut j_min = [f32::INFINITY; 5];
+        let mut j_sum = [0.0_f32; 5];
+        for pos in 0..n_int {
+            let tok = &flat_tokens[pos * PATH_TOKEN_DIM..(pos + 1) * PATH_TOKEN_DIM];
+            for j in 0..5 {
+                let v = tok[7 + j];
+                if v < j_min[j] {
+                    j_min[j] = v;
+                }
+                j_sum[j] += v;
+            }
+        }
+        let inv_n_int = 1.0_f32 / (n_int as f32);
+        for j in 0..5 {
+            dst[j] = j_min[j];
+            dst[5 + j] = j_sum[j] * inv_n_int;
+        }
+    } else {
+        dst[0..10].fill(0.0);
+    }
+
+    dst[10..14].copy_from_slice(&e_min);
+    dst[14..18].copy_from_slice(&e_max);
+    dst[18] = (seq_len as f32).ln();
+    dst[19] = if seq_len == 2 { 1.0 } else { 0.0 };
+}
+
 /// Pure-Rust calibrated exon-chain & locus-level cross-candidate transcript scorer.
 ///
 /// Architecture contract (must match `training/models.py` bit-for-bit):
 /// - Token stem: `tok_proj(12 -> 64)` -> `tok_ln(64)` -> `SiLU` + sinusoidal PE (`base=10000.0`,
 ///   interleaved `pe[2*i] = sin(pos / 10000^(2*i/64))`, `pe[2*i+1] = cos(...)`)
 /// - 2-layer Pre-LN Transformer encoder (`d_model=64, n_heads=4, d_head=16, d_ff=128`, `SiLU`)
-/// - Attention pooling (`pool.attn(64 -> 1)` -> `softmax` over tokens -> weighted sum)
-/// - Fusion: `concat[path_embed(64), global(22, 29, or 36)]` (`86`, `93`, or `100`) -> `mlp_in` -> `mlp_in_ln(128)` -> `SiLU`
+/// - Exon/junction pooling:
+///   - Standard: attention pooling (`pool.attn(64 -> 1)` -> `64`)
+///   - Unified multi-view (`has_multiview_pool()`): `concat[attn_pool(64), junc_min_h(32),
+///     first_h(32), last_h(32), junc_min_raw(5), junc_mean_raw(5), exon_min_raw(4),
+///     exon_max_raw(4), ln(K), is_2ex]` (`180`)
+/// - Fusion: `concat[path_embed(64 or 180), global(22, 29, 36, or 48)]` -> `mlp_in` -> `mlp_in_ln(128)` -> `SiLU`
 /// - 2x `ResMlpBlock`: `x + fc2(silu(ln2(fc1(silu(ln1(x))))))`
-/// - Optional locus Set-Transformer `locus_enc.0` (`d_model=128, n_heads=4, d_ff=256`, no PE, unmasked),
-///   with optional pairwise structural attention bias `locus_enc.0.pair_bias.weight [4, 4]`
-/// - Multi-exon head: `head(128 -> 1)` -> `(raw_logit, raw_logit / temperature.max(1e-3))`
-/// - Optional single-exon head (`K <= 1`): `se_head.{ln(128) -> fc1(128->64) -> SiLU -> out(64->1)}` -> `(raw_logit, raw_logit / se_temperature.max(1e-3))`
+/// - Stacked locus Set-Transformer `locus_enc.0..L` (`d_model=128, n_heads=4, d_ff=256`, no PE, unmasked),
+///   each with optional pairwise structural attention bias `locus_enc.<i>.pair_bias.weight [4, 4]`
+/// - Multi-exon head: `head(128 -> 1)` and optional single-exon head (`K <= 1`):
+///   `se_head.{ln(128) -> fc1(128->64) -> SiLU -> out(64->1)}`
+/// - Optional end-to-end residual locus-relative competition (`comp_head` / `se_comp_head`)
+///   over `[h_locus(128), c_locus(6)]` with bounded `4*tanh` refinement + linear `post_bias`
 #[derive(Clone, Debug)]
 pub struct PathScorerNet {
     tok_proj: Linear,
     tok_ln: LayerNorm,
     enc: [TransformerEncoderLayer; 2],
     pool_attn: Linear,
+    multiview_pool: Option<MultiViewPool>,
     global_dim: usize,
     mlp_in: Linear,
     mlp_in_ln: LayerNorm,
     res: [ResMlpBlock; 2],
-    locus_enc: Option<TransformerEncoderLayer>,
+    locus_enc: Vec<TransformerEncoderLayer>,
     head: Linear,
     temperature: f32,
     se_head: Option<SeHead>,
     se_temperature: f32,
+    comp_head: Option<LocusCompHead>,
+    se_comp_head: Option<LocusCompHead>,
 }
 
 impl PathScorerNet {
@@ -484,24 +615,37 @@ impl PathScorerNet {
         let d = SCORER_D_MODEL;
         let mlp_d = SCORER_MLP_DIM;
 
+        let has_mv = w.tensors.contains_key("pool.junc_proj.weight");
+        let multiview_pool = if has_mv {
+            Some(MultiViewPool::from_cflw(w)?)
+        } else {
+            None
+        };
+        let pool_dim = if has_mv { SCORER_MULTIVIEW_POOL_DIM } else { d };
+
         let mlp_in_t = w
             .tensors
             .get("mlp_in.weight")
             .ok_or_else(|| NnError::MissingTensor("mlp_in.weight".to_owned()))?;
-        let fusion_in = if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_FULL] {
-            d + PATH_GLOBAL_DIM_FULL
-        } else if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_LOCUS] {
-            d + PATH_GLOBAL_DIM_LOCUS
-        } else if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_BASE] {
-            d + PATH_GLOBAL_DIM_BASE
+        let fusion_in = if mlp_in_t.shape.len() == 2
+            && mlp_in_t.shape[0] == mlp_d
+            && mlp_in_t.shape[1] >= pool_dim
+            && matches!(
+                mlp_in_t.shape[1] - pool_dim,
+                PATH_GLOBAL_DIM_BASE
+                    | PATH_GLOBAL_DIM_LOCUS
+                    | PATH_GLOBAL_DIM_FULL
+                    | PATH_GLOBAL_DIM_EXTENDED
+            ) {
+            mlp_in_t.shape[1]
         } else {
             return Err(NnError::ShapeMismatch {
                 name: "mlp_in.weight".to_owned(),
-                expected: vec![mlp_d, d + PATH_GLOBAL_DIM_FULL],
+                expected: vec![mlp_d, pool_dim + PATH_GLOBAL_DIM_FULL],
                 actual: mlp_in_t.shape.clone(),
             });
         };
-        let global_dim = fusion_in - d;
+        let global_dim = fusion_in - pool_dim;
 
         let tok_proj = Linear::from_cflw(w, "tok_proj", PATH_TOKEN_DIM, d)?;
         let tok_ln = LayerNorm::from_cflw(w, "tok_ln", d)?;
@@ -513,18 +657,22 @@ impl PathScorerNet {
         let res0 = ResMlpBlock::from_cflw(w, "res.0")?;
         let res1 = ResMlpBlock::from_cflw(w, "res.1")?;
 
-        let has_locus_enc = w.tensors.keys().any(|k| k.starts_with("locus_enc.0."));
-        let locus_enc = if has_locus_enc {
-            Some(TransformerEncoderLayer::from_cflw(
+        let mut locus_enc = Vec::new();
+        let mut layer_idx = 0usize;
+        while w
+            .tensors
+            .keys()
+            .any(|k| k.starts_with(&format!("locus_enc.{layer_idx}.")))
+        {
+            locus_enc.push(TransformerEncoderLayer::from_cflw(
                 w,
-                "locus_enc.0",
+                &format!("locus_enc.{layer_idx}"),
                 mlp_d,
                 LOCUS_N_HEADS,
                 LOCUS_D_FF,
-            )?)
-        } else {
-            None
-        };
+            )?);
+            layer_idx += 1;
+        }
 
         let head = Linear::from_cflw(w, "head", mlp_d, 1)?;
         let temperature = w.get_scalar("temperature")?;
@@ -538,11 +686,33 @@ impl PathScorerNet {
             (None, temperature)
         };
 
+        let has_comp_head = w.tensors.keys().any(|k| k.starts_with("comp_head."));
+        let comp_head = if has_comp_head {
+            Some(LocusCompHead::from_cflw(
+                w,
+                "comp_head",
+                LOCUS_COMP_ME_HIDDEN,
+            )?)
+        } else {
+            None
+        };
+        let has_se_comp_head = w.tensors.keys().any(|k| k.starts_with("se_comp_head."));
+        let se_comp_head = if has_se_comp_head {
+            Some(LocusCompHead::from_cflw(
+                w,
+                "se_comp_head",
+                LOCUS_COMP_SE_HIDDEN,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             tok_proj,
             tok_ln,
             enc: [enc0, enc1],
             pool_attn,
+            multiview_pool,
             global_dim,
             mlp_in,
             mlp_in_ln,
@@ -552,6 +722,8 @@ impl PathScorerNet {
             temperature,
             se_head,
             se_temperature,
+            comp_head,
+            se_comp_head,
         })
     }
 
@@ -561,20 +733,47 @@ impl PathScorerNet {
     }
 
     #[inline]
+    pub fn has_multiview_pool(&self) -> bool {
+        self.multiview_pool.is_some()
+    }
+
+    #[inline]
+    pub fn num_locus_layers(&self) -> usize {
+        self.locus_enc.len()
+    }
+
+    #[inline]
     pub fn has_locus_encoder(&self) -> bool {
-        self.locus_enc.is_some()
+        !self.locus_enc.is_empty()
     }
 
     #[inline]
     pub fn has_pair_bias(&self) -> bool {
-        self.locus_enc
-            .as_ref()
-            .is_some_and(|layer| layer.pair_bias.is_some())
+        self.locus_enc.iter().any(|layer| layer.pair_bias.is_some())
     }
 
     #[inline]
     pub fn has_se_head(&self) -> bool {
         self.se_head.is_some()
+    }
+
+    #[inline]
+    pub fn has_locus_comp(&self) -> bool {
+        self.comp_head.is_some()
+    }
+
+    #[inline]
+    pub fn is_unified(&self) -> bool {
+        self.has_multiview_pool() || self.num_locus_layers() >= 2 || self.has_locus_comp()
+    }
+
+    #[inline]
+    fn pool_dim(&self) -> usize {
+        if self.multiview_pool.is_some() {
+            SCORER_MULTIVIEW_POOL_DIM
+        } else {
+            SCORER_D_MODEL
+        }
     }
 
     /// Deterministically select up to `LOCUS_MAX_KEYS` key indices ranked descending by
@@ -633,7 +832,9 @@ impl PathScorerNet {
 
         let seq_len = flat_tokens.len() / PATH_TOKEN_DIM;
         let d = SCORER_D_MODEL;
-        let mut path_embed = [0.0_f32; SCORER_D_MODEL];
+        let pool_dim = self.pool_dim();
+        let mut fused_buf = [0.0_f32; SCORER_MULTIVIEW_POOL_DIM + PATH_GLOBAL_DIM_EXTENDED];
+        let fused = &mut fused_buf[..pool_dim + self.global_dim];
 
         if seq_len > 0 {
             SCORER_WS.with(|cell| {
@@ -656,14 +857,13 @@ impl PathScorerNet {
                     add_sinusoidal_pe(out_slice, pos);
                 }
 
-                // Temporarily take `h` out or split borrow? Use ptr/swap or split struct!
                 let mut h_buf = std::mem::take(&mut ws.h);
                 let h_slice = &mut h_buf[..need_h];
                 self.enc[0].forward_inplace_with_ws(h_slice, seq_len, None, &mut ws);
                 self.enc[1].forward_inplace_with_ws(h_slice, seq_len, None, &mut ws);
 
                 if seq_len == 1 {
-                    path_embed.copy_from_slice(&h_slice[..d]);
+                    fused[..d].copy_from_slice(&h_slice[..d]);
                 } else {
                     let attn_logits = &mut ws.attn_logits[..seq_len];
                     let mut scalar_buf = [0.0_f32; 1];
@@ -678,18 +878,45 @@ impl PathScorerNet {
                         attn_logits,
                         &h_slice[..seq_len * d],
                         d,
-                        &mut path_embed,
+                        &mut fused[..d],
+                    );
+                }
+
+                if let Some(ref mv) = self.multiview_pool {
+                    if seq_len >= 2 {
+                        let mut jmin = [f32::INFINITY; SCORER_MV_PROJ_DIM];
+                        let mut jp_tmp = [0.0_f32; SCORER_MV_PROJ_DIM];
+                        for pos in 0..(seq_len - 1) {
+                            mv.junc_proj
+                                .forward_into(&h_slice[pos * d..(pos + 1) * d], &mut jp_tmp);
+                            for k in 0..SCORER_MV_PROJ_DIM {
+                                if jp_tmp[k] < jmin[k] {
+                                    jmin[k] = jp_tmp[k];
+                                }
+                            }
+                        }
+                        fused[d..d + SCORER_MV_PROJ_DIM].copy_from_slice(&jmin);
+                    }
+                    mv.first_proj.forward_into(
+                        &h_slice[..d],
+                        &mut fused[d + SCORER_MV_PROJ_DIM..d + 2 * SCORER_MV_PROJ_DIM],
+                    );
+                    mv.last_proj.forward_into(
+                        &h_slice[(seq_len - 1) * d..seq_len * d],
+                        &mut fused[d + 2 * SCORER_MV_PROJ_DIM..d + 3 * SCORER_MV_PROJ_DIM],
+                    );
+                    fill_multiview_raw_summary(
+                        flat_tokens,
+                        seq_len,
+                        &mut fused[d + 3 * SCORER_MV_PROJ_DIM..pool_dim],
                     );
                 }
                 ws.h = h_buf;
             });
         }
 
-        // Fusion + ResMLP (uses &[..self.global_dim] so narrower 22/29-dim checkpoints work cleanly with 36-dim inputs)
-        let mut fused_buf = [0.0_f32; SCORER_D_MODEL + PATH_GLOBAL_DIM_FULL];
-        let fused = &mut fused_buf[..d + self.global_dim];
-        fused[..d].copy_from_slice(&path_embed);
-        fused[d..].copy_from_slice(&global[..self.global_dim]);
+        // Fusion + ResMLP (uses &[..self.global_dim] so narrower checkpoints work cleanly with wider inputs)
+        fused[pool_dim..].copy_from_slice(&global[..self.global_dim]);
 
         self.mlp_in.forward_into(fused, out);
         self.mlp_in_ln.forward_inplace(out);
@@ -713,7 +940,7 @@ impl PathScorerNet {
             return Ok(Vec::new());
         }
         assert_eq!(is_se.len(), m);
-        if let Some(ref locus_layer) = self.locus_enc {
+        if !self.locus_enc.is_empty() {
             if let Some(keys) = key_indices {
                 if keys.iter().any(|&idx| idx >= m) {
                     return Err(NnError::InvalidConfig(format!(
@@ -730,7 +957,9 @@ impl PathScorerNet {
                         )));
                     }
                 }
-                locus_layer.forward_with_key_subset_inplace(h_cand, m, keys, pair_rel);
+                for locus_layer in &self.locus_enc {
+                    locus_layer.forward_with_key_subset_inplace(h_cand, m, keys, pair_rel);
+                }
             } else if m <= LOCUS_MAX_KEYS {
                 if let Some(pr) = pair_rel {
                     if pr.len() != m * m {
@@ -742,7 +971,9 @@ impl PathScorerNet {
                         )));
                     }
                 }
-                locus_layer.forward_inplace_with_pair_rel(h_cand, m, pair_rel);
+                for locus_layer in &self.locus_enc {
+                    locus_layer.forward_inplace_with_pair_rel(h_cand, m, pair_rel);
+                }
             } else {
                 // Pathological mega-locus safeguard: rank descending by global[0] (log1p_max_tpm),
                 // select top LOCUS_MAX_KEYS keys/values, and let all M queries attend to them.
@@ -769,42 +1000,115 @@ impl PathScorerNet {
                     }
                     None => None,
                 };
-                locus_layer.forward_with_key_subset_inplace(
-                    h_cand,
-                    m,
-                    &order,
-                    subset_pr.as_deref(),
-                );
+                for locus_layer in &self.locus_enc {
+                    locus_layer.forward_with_key_subset_inplace(
+                        h_cand,
+                        m,
+                        &order,
+                        subset_pr.as_deref(),
+                    );
+                }
             }
         }
 
         let temp = self.temperature();
         let se_temp = self.se_temperature();
-        let mut results = Vec::with_capacity(m);
         let has_any_se = self.se_head.is_some() && is_se.iter().any(|&v| v);
+
+        // Compute base raw logits for all M candidates in the locus
+        let mut base_logits = vec![0.0_f32; m];
         if !has_any_se {
-            let mut raw_logits = vec![0.0_f32; m];
             self.head
-                .forward_batch_into(&h_cand[..m * SCORER_MLP_DIM], m, &mut raw_logits);
-            let inv_temp = 1.0_f32 / temp;
-            for raw_logit in raw_logits {
-                results.push((raw_logit, raw_logit * inv_temp));
+                .forward_batch_into(&h_cand[..m * SCORER_MLP_DIM], m, &mut base_logits);
+        } else {
+            let mut out = [0.0_f32; 1];
+            for i in 0..m {
+                let emb = &h_cand[i * SCORER_MLP_DIM..(i + 1) * SCORER_MLP_DIM];
+                if let Some(ref se_h) = self.se_head {
+                    if is_se[i] {
+                        base_logits[i] = se_h.forward(emb);
+                        continue;
+                    }
+                }
+                self.head.forward_into(emb, &mut out);
+                base_logits[i] = out[0];
+            }
+        }
+
+        // Optional end-to-end residual locus-relative competition head
+        let mut results = Vec::with_capacity(m);
+        if let Some(ref comp_h) = self.comp_head {
+            let mut max1 = f32::NEG_INFINITY;
+            let mut max2 = f32::NEG_INFINITY;
+            let mut max1_pos = 0usize;
+            let mut sum_s = 0.0_f32;
+            for (i, &s) in base_logits.iter().enumerate() {
+                sum_s += s;
+                if s > max1 {
+                    max2 = max1;
+                    max1 = s;
+                    max1_pos = i;
+                } else if s > max2 {
+                    max2 = s;
+                }
+            }
+            let mean_s = sum_s / (m as f32);
+            let mut sum_exp = 0.0_f32;
+            for &s in &base_logits {
+                sum_exp += (s - max1).clamp(-30.0, 0.0).exp();
+            }
+            let inv_sum_exp = 1.0_f32 / sum_exp.max(1e-12_f32);
+            let ln_m = (m as f32).ln();
+
+            let mut comp_in = [0.0_f32; LOCUS_COMP_IN_DIM];
+            for i in 0..m {
+                let s = base_logits[i];
+                let diff_max1 = (s - max1).clamp(-10.0, 10.0);
+                let margin_other = if m <= 1 {
+                    2.0_f32
+                } else if i == max1_pos {
+                    (s - max2).clamp(-10.0, 10.0)
+                } else {
+                    (s - max1).clamp(-10.0, 10.0)
+                };
+                let sm_prob = (s - max1).clamp(-30.0, 0.0).exp() * inv_sum_exp;
+                let diff_mean = (s - mean_s).clamp(-10.0, 10.0);
+
+                comp_in[..SCORER_MLP_DIM]
+                    .copy_from_slice(&h_cand[i * SCORER_MLP_DIM..(i + 1) * SCORER_MLP_DIM]);
+                comp_in[SCORER_MLP_DIM] = s.clamp(-15.0, 15.0);
+                comp_in[SCORER_MLP_DIM + 1] = diff_max1;
+                comp_in[SCORER_MLP_DIM + 2] = margin_other;
+                comp_in[SCORER_MLP_DIM + 3] = sm_prob;
+                comp_in[SCORER_MLP_DIM + 4] = diff_mean;
+                comp_in[SCORER_MLP_DIM + 5] = ln_m;
+
+                let use_se_comp = is_se[i] && self.se_head.is_some();
+                let delta = if use_se_comp {
+                    if let Some(ref se_ch) = self.se_comp_head {
+                        se_ch.forward(&comp_in)
+                    } else {
+                        comp_h.forward(&comp_in)
+                    }
+                } else {
+                    comp_h.forward(&comp_in)
+                };
+                let raw_logit = s + delta;
+                let t = if use_se_comp { se_temp } else { temp };
+                results.push((raw_logit, raw_logit / t));
             }
             return Ok(results);
         }
-        let mut out = [0.0_f32; 1];
-        for i in 0..m {
-            let emb = &h_cand[i * SCORER_MLP_DIM..(i + 1) * SCORER_MLP_DIM];
-            if let Some(ref se_h) = self.se_head {
-                if is_se[i] {
-                    let raw_logit = se_h.forward(emb);
-                    results.push((raw_logit, raw_logit / se_temp));
-                    continue;
-                }
-            }
-            self.head.forward_into(emb, &mut out);
-            let raw_logit = out[0];
-            results.push((raw_logit, raw_logit / temp));
+
+        let inv_temp = 1.0_f32 / temp;
+        let inv_se_temp = 1.0_f32 / se_temp;
+        for (i, raw_logit) in base_logits.into_iter().enumerate() {
+            let inv_t = if is_se[i] && self.se_head.is_some() {
+                inv_se_temp
+            } else {
+                inv_temp
+            };
+            results.push((raw_logit, raw_logit * inv_t));
         }
         Ok(results)
     }
@@ -833,7 +1137,8 @@ impl PathScorerNet {
         }
 
         let d = SCORER_D_MODEL;
-        let fusion_in = d + self.global_dim;
+        let pool_dim = self.pool_dim();
+        let fusion_in = pool_dim + self.global_dim;
         let scale = 1.0_f32 / (SCORER_D_HEAD as f32).sqrt();
 
         #[derive(Default)]
@@ -846,6 +1151,7 @@ impl PathScorerNet {
             attn: Vec<f32>,
             ff: Vec<f32>,
             pool_logits: Vec<f32>,
+            mv_junc: Vec<f32>,
             scores: Vec<f32>,
             fused: Vec<f32>,
             res_h: Vec<f32>,
@@ -882,7 +1188,7 @@ impl PathScorerNet {
                 let off = ws.tok_flat.len() / PATH_TOKEN_DIM;
                 ws.spans.push((off, seq_len));
                 ws.tok_flat.extend_from_slice(flat_tokens);
-                ws.fused[i * fusion_in + d..(i + 1) * fusion_in]
+                ws.fused[i * fusion_in + pool_dim..(i + 1) * fusion_in]
                     .copy_from_slice(&global[..self.global_dim]);
                 global_tpm0.push(global[0]);
                 is_se.push(seq_len <= 1);
@@ -912,6 +1218,12 @@ impl PathScorerNet {
                 if ws.pool_logits.len() < n_tok_total {
                     ws.pool_logits.resize(n_tok_total, 0.0);
                 }
+                if self.multiview_pool.is_some() {
+                    let n_mv = n_tok_total * SCORER_MV_PROJ_DIM;
+                    if ws.mv_junc.len() < n_mv {
+                        ws.mv_junc.resize(n_mv, 0.0);
+                    }
+                }
                 if ws.scores.len() < max_seq {
                     ws.scores.resize(max_seq, 0.0);
                 }
@@ -925,6 +1237,7 @@ impl PathScorerNet {
                     ref mut attn,
                     ref mut ff,
                     ref mut pool_logits,
+                    ref mut mv_junc,
                     ref mut scores,
                     ref mut fused,
                     ..
@@ -995,26 +1308,65 @@ impl PathScorerNet {
 
                 self.pool_attn
                     .forward_batch_into(&h_tok[..n_d], n_tok_total, &mut pool_logits[..n_tok_total]);
+                if let Some(ref mv) = self.multiview_pool {
+                    mv.junc_proj.forward_batch_into(
+                        &h_tok[..n_d],
+                        n_tok_total,
+                        &mut mv_junc[..n_tok_total * SCORER_MV_PROJ_DIM],
+                    );
+                }
                 for (i, &(off, seq_len)) in spans.iter().enumerate() {
-                    let pe_out = &mut fused[i * fusion_in..i * fusion_in + d];
+                    let pe_out = &mut fused[i * fusion_in..i * fusion_in + pool_dim];
                     if seq_len == 0 {
                         pe_out.fill(0.0);
-                    } else if seq_len == 1 {
-                        pe_out.copy_from_slice(&h_tok[off * d..(off + 1) * d]);
                     } else {
-                        let al = &mut pool_logits[off..off + seq_len];
-                        softmax_inplace(al);
-                        crate::nn::simd::weighted_sum_rows_into(
-                            al,
-                            &h_tok[off * d..(off + seq_len) * d],
-                            d,
-                            pe_out,
-                        );
+                        if seq_len == 1 {
+                            pe_out[..d].copy_from_slice(&h_tok[off * d..(off + 1) * d]);
+                        } else {
+                            let al = &mut pool_logits[off..off + seq_len];
+                            softmax_inplace(al);
+                            crate::nn::simd::weighted_sum_rows_into(
+                                al,
+                                &h_tok[off * d..(off + seq_len) * d],
+                                d,
+                                &mut pe_out[..d],
+                            );
+                        }
+                        if let Some(ref mv) = self.multiview_pool {
+                            if seq_len >= 2 {
+                                let mut jmin = [f32::INFINITY; SCORER_MV_PROJ_DIM];
+                                for pos in 0..(seq_len - 1) {
+                                    let row = &mv_junc[(off + pos) * SCORER_MV_PROJ_DIM
+                                        ..(off + pos + 1) * SCORER_MV_PROJ_DIM];
+                                    for k in 0..SCORER_MV_PROJ_DIM {
+                                        if row[k] < jmin[k] {
+                                            jmin[k] = row[k];
+                                        }
+                                    }
+                                }
+                                pe_out[d..d + SCORER_MV_PROJ_DIM].copy_from_slice(&jmin);
+                            } else {
+                                pe_out[d..d + SCORER_MV_PROJ_DIM].fill(0.0);
+                            }
+                            mv.first_proj.forward_into(
+                                &h_tok[off * d..(off + 1) * d],
+                                &mut pe_out[d + SCORER_MV_PROJ_DIM..d + 2 * SCORER_MV_PROJ_DIM],
+                            );
+                            mv.last_proj.forward_into(
+                                &h_tok[(off + seq_len - 1) * d..(off + seq_len) * d],
+                                &mut pe_out[d + 2 * SCORER_MV_PROJ_DIM..d + 3 * SCORER_MV_PROJ_DIM],
+                            );
+                            fill_multiview_raw_summary(
+                                &tok_flat[off * PATH_TOKEN_DIM..(off + seq_len) * PATH_TOKEN_DIM],
+                                seq_len,
+                                &mut pe_out[d + 3 * SCORER_MV_PROJ_DIM..pool_dim],
+                            );
+                        }
                     }
                 }
             } else {
                 for i in 0..m {
-                    ws.fused[i * fusion_in..i * fusion_in + d].fill(0.0);
+                    ws.fused[i * fusion_in..i * fusion_in + pool_dim].fill(0.0);
                 }
             }
 
@@ -1390,7 +1742,7 @@ mod tests {
         );
 
         // 4. Key-subset kernel matches full forward_inplace when key_indices == 0..M
-        let layer = net.locus_enc.as_ref().unwrap();
+        let layer = &net.locus_enc[0];
         let mut x_full: Vec<f32> = (0..4 * SCORER_MLP_DIM)
             .map(|i| ((i as f32) * 0.05).sin())
             .collect();
@@ -1802,6 +2154,383 @@ mod tests {
         let out_b = net_no_pb.forward_locus_batch(&batch_abc).unwrap();
         for (a, b) in out_a.iter().zip(out_b.iter()) {
             assert!((a.0 - b.0).abs() < 1e-6);
+        }
+    }
+
+    fn lcg_exact_f16_vals(n: usize, seed: u32, center: f32) -> Vec<f32> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let k = ((s >> 23) as i32) - 256;
+            out.push(center + (k as f32) / 1024.0);
+        }
+        out
+    }
+
+    fn build_synthetic_unified_cflw_bytes(
+        global_dim: usize,
+        temp: f32,
+        se_temp: f32,
+        me_post_bias: f32,
+        se_post_bias: f32,
+    ) -> Vec<u8> {
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let seed = std::cell::Cell::new(100_u32);
+        let next_w = |n: usize| -> Vec<f32> {
+            let s = seed.get().wrapping_add(17);
+            seed.set(s);
+            lcg_exact_f16_vals(n, s, 0.0)
+        };
+        let next_ln = |n: usize| -> Vec<f32> {
+            let s = seed.get().wrapping_add(17);
+            seed.set(s);
+            lcg_exact_f16_vals(n, s, 1.0)
+        };
+
+        tensors.push(("tok_proj.weight".into(), vec![64, 12], next_w(64 * 12)));
+        tensors.push(("tok_proj.bias".into(), vec![64], next_w(64)));
+        tensors.push(("tok_ln.weight".into(), vec![64], next_ln(64)));
+        tensors.push(("tok_ln.bias".into(), vec![64], next_w(64)));
+
+        for i in 0..2 {
+            let p = format!("enc.{i}");
+            tensors.push((format!("{p}.ln1.weight"), vec![64], next_ln(64)));
+            tensors.push((format!("{p}.ln1.bias"), vec![64], next_w(64)));
+            tensors.push((format!("{p}.qkv.weight"), vec![192, 64], next_w(192 * 64)));
+            tensors.push((format!("{p}.qkv.bias"), vec![192], next_w(192)));
+            tensors.push((
+                format!("{p}.out_proj.weight"),
+                vec![64, 64],
+                next_w(64 * 64),
+            ));
+            tensors.push((format!("{p}.out_proj.bias"), vec![64], next_w(64)));
+            tensors.push((format!("{p}.ln2.weight"), vec![64], next_ln(64)));
+            tensors.push((format!("{p}.ln2.bias"), vec![64], next_w(64)));
+            tensors.push((format!("{p}.ff1.weight"), vec![128, 64], next_w(128 * 64)));
+            tensors.push((format!("{p}.ff1.bias"), vec![128], next_w(128)));
+            tensors.push((format!("{p}.ff2.weight"), vec![64, 128], next_w(64 * 128)));
+            tensors.push((format!("{p}.ff2.bias"), vec![64], next_w(64)));
+        }
+
+        tensors.push(("pool.attn.weight".into(), vec![1, 64], next_w(64)));
+        tensors.push(("pool.attn.bias".into(), vec![1], next_w(1)));
+        tensors.push((
+            "pool.junc_proj.weight".into(),
+            vec![SCORER_MV_PROJ_DIM, 64],
+            next_w(SCORER_MV_PROJ_DIM * 64),
+        ));
+        tensors.push((
+            "pool.junc_proj.bias".into(),
+            vec![SCORER_MV_PROJ_DIM],
+            next_w(SCORER_MV_PROJ_DIM),
+        ));
+        tensors.push((
+            "pool.first_proj.weight".into(),
+            vec![SCORER_MV_PROJ_DIM, 64],
+            next_w(SCORER_MV_PROJ_DIM * 64),
+        ));
+        tensors.push((
+            "pool.first_proj.bias".into(),
+            vec![SCORER_MV_PROJ_DIM],
+            next_w(SCORER_MV_PROJ_DIM),
+        ));
+        tensors.push((
+            "pool.last_proj.weight".into(),
+            vec![SCORER_MV_PROJ_DIM, 64],
+            next_w(SCORER_MV_PROJ_DIM * 64),
+        ));
+        tensors.push((
+            "pool.last_proj.bias".into(),
+            vec![SCORER_MV_PROJ_DIM],
+            next_w(SCORER_MV_PROJ_DIM),
+        ));
+
+        let fusion_in = SCORER_MULTIVIEW_POOL_DIM + global_dim;
+        tensors.push((
+            "mlp_in.weight".into(),
+            vec![128, fusion_in],
+            next_w(128 * fusion_in),
+        ));
+        tensors.push(("mlp_in.bias".into(), vec![128], next_w(128)));
+        tensors.push(("mlp_in_ln.weight".into(), vec![128], next_ln(128)));
+        tensors.push(("mlp_in_ln.bias".into(), vec![128], next_w(128)));
+
+        for i in 0..2 {
+            let p = format!("res.{i}");
+            tensors.push((format!("{p}.ln1.weight"), vec![128], next_ln(128)));
+            tensors.push((format!("{p}.ln1.bias"), vec![128], next_w(128)));
+            tensors.push((format!("{p}.fc1.weight"), vec![128, 128], next_w(128 * 128)));
+            tensors.push((format!("{p}.fc1.bias"), vec![128], next_w(128)));
+            tensors.push((format!("{p}.ln2.weight"), vec![128], next_ln(128)));
+            tensors.push((format!("{p}.ln2.bias"), vec![128], next_w(128)));
+            tensors.push((format!("{p}.fc2.weight"), vec![128, 128], next_w(128 * 128)));
+            tensors.push((format!("{p}.fc2.bias"), vec![128], next_w(128)));
+        }
+
+        for li in 0..2 {
+            let lp = format!("locus_enc.{li}");
+            tensors.push((format!("{lp}.ln1.weight"), vec![128], next_ln(128)));
+            tensors.push((format!("{lp}.ln1.bias"), vec![128], next_w(128)));
+            tensors.push((
+                format!("{lp}.qkv.weight"),
+                vec![384, 128],
+                next_w(384 * 128),
+            ));
+            tensors.push((format!("{lp}.qkv.bias"), vec![384], next_w(384)));
+            tensors.push((
+                format!("{lp}.pair_bias.weight"),
+                vec![LOCUS_N_HEADS, PAIR_REL_DIM],
+                next_w(LOCUS_N_HEADS * PAIR_REL_DIM),
+            ));
+            tensors.push((
+                format!("{lp}.out_proj.weight"),
+                vec![128, 128],
+                next_w(128 * 128),
+            ));
+            tensors.push((format!("{lp}.out_proj.bias"), vec![128], next_w(128)));
+            tensors.push((format!("{lp}.ln2.weight"), vec![128], next_ln(128)));
+            tensors.push((format!("{lp}.ln2.bias"), vec![128], next_w(128)));
+            tensors.push((
+                format!("{lp}.ff1.weight"),
+                vec![256, 128],
+                next_w(256 * 128),
+            ));
+            tensors.push((format!("{lp}.ff1.bias"), vec![256], next_w(256)));
+            tensors.push((
+                format!("{lp}.ff2.weight"),
+                vec![128, 256],
+                next_w(128 * 256),
+            ));
+            tensors.push((format!("{lp}.ff2.bias"), vec![128], next_w(128)));
+        }
+
+        tensors.push(("head.weight".into(), vec![1, 128], next_w(128)));
+        tensors.push(("head.bias".into(), vec![1], next_w(1)));
+        tensors.push(("temperature".into(), vec![1], vec![temp]));
+
+        tensors.push(("se_head.ln.weight".into(), vec![128], next_ln(128)));
+        tensors.push(("se_head.ln.bias".into(), vec![128], next_w(128)));
+        tensors.push(("se_head.fc1.weight".into(), vec![64, 128], next_w(64 * 128)));
+        tensors.push(("se_head.fc1.bias".into(), vec![64], next_w(64)));
+        tensors.push(("se_head.out.weight".into(), vec![1, 64], next_w(64)));
+        tensors.push(("se_head.out.bias".into(), vec![1], next_w(1)));
+        tensors.push(("se_temperature".into(), vec![1], vec![se_temp]));
+
+        tensors.push((
+            "comp_head.ln.weight".into(),
+            vec![LOCUS_COMP_IN_DIM],
+            next_ln(LOCUS_COMP_IN_DIM),
+        ));
+        tensors.push((
+            "comp_head.ln.bias".into(),
+            vec![LOCUS_COMP_IN_DIM],
+            next_w(LOCUS_COMP_IN_DIM),
+        ));
+        tensors.push((
+            "comp_head.fc1.weight".into(),
+            vec![LOCUS_COMP_ME_HIDDEN, LOCUS_COMP_IN_DIM],
+            next_w(LOCUS_COMP_ME_HIDDEN * LOCUS_COMP_IN_DIM),
+        ));
+        tensors.push((
+            "comp_head.fc1.bias".into(),
+            vec![LOCUS_COMP_ME_HIDDEN],
+            next_w(LOCUS_COMP_ME_HIDDEN),
+        ));
+        tensors.push((
+            "comp_head.out.weight".into(),
+            vec![1, LOCUS_COMP_ME_HIDDEN],
+            next_w(LOCUS_COMP_ME_HIDDEN),
+        ));
+        tensors.push(("comp_head.out.bias".into(), vec![1], next_w(1)));
+        tensors.push(("comp_head.post_bias".into(), vec![1], vec![me_post_bias]));
+
+        tensors.push((
+            "se_comp_head.ln.weight".into(),
+            vec![LOCUS_COMP_IN_DIM],
+            next_ln(LOCUS_COMP_IN_DIM),
+        ));
+        tensors.push((
+            "se_comp_head.ln.bias".into(),
+            vec![LOCUS_COMP_IN_DIM],
+            next_w(LOCUS_COMP_IN_DIM),
+        ));
+        tensors.push((
+            "se_comp_head.fc1.weight".into(),
+            vec![LOCUS_COMP_SE_HIDDEN, LOCUS_COMP_IN_DIM],
+            next_w(LOCUS_COMP_SE_HIDDEN * LOCUS_COMP_IN_DIM),
+        ));
+        tensors.push((
+            "se_comp_head.fc1.bias".into(),
+            vec![LOCUS_COMP_SE_HIDDEN],
+            next_w(LOCUS_COMP_SE_HIDDEN),
+        ));
+        tensors.push((
+            "se_comp_head.out.weight".into(),
+            vec![1, LOCUS_COMP_SE_HIDDEN],
+            next_w(LOCUS_COMP_SE_HIDDEN),
+        ));
+        tensors.push(("se_comp_head.out.bias".into(), vec![1], next_w(1)));
+        tensors.push(("se_comp_head.post_bias".into(), vec![1], vec![se_post_bias]));
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"CFLW");
+        blob.extend_from_slice(&1_u16.to_le_bytes());
+        blob.extend_from_slice(&(tensors.len() as u32).to_le_bytes());
+        for (name, shape, vals) in &tensors {
+            append_cflw_tensor(&mut blob, name, shape, vals);
+        }
+        blob
+    }
+
+    #[test]
+    fn unified_multiview_2layer_comp_equivariance_post_bias_and_mega_locus() {
+        let blob_a =
+            build_synthetic_unified_cflw_bytes(PATH_GLOBAL_DIM_EXTENDED, 1.25, 0.625, 0.125, -0.25);
+        let blob_b =
+            build_synthetic_unified_cflw_bytes(PATH_GLOBAL_DIM_EXTENDED, 1.25, 0.625, 0.625, 0.25);
+        let net_a = PathScorerNet::from_bytes(&blob_a).expect("load unified 48-dim PathScorerNet");
+        let net_b = PathScorerNet::from_bytes(&blob_b).expect("load shifted unified PathScorerNet");
+
+        assert_eq!(net_a.global_dim(), PATH_GLOBAL_DIM_EXTENDED);
+        assert!(net_a.has_multiview_pool());
+        assert_eq!(net_a.num_locus_layers(), 2);
+        assert!(net_a.has_pair_bias());
+        assert!(net_a.has_se_head());
+        assert!(net_a.has_locus_comp());
+        assert!(net_a.is_unified());
+
+        // Legacy embedded v1.0 checkpoint must report !is_unified()
+        let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
+        assert!(!embedded.has_multiview_pool());
+        assert_eq!(embedded.num_locus_layers(), 1);
+        assert!(!embedded.has_locus_comp());
+        assert!(!embedded.is_unified());
+
+        let tok_se = [[0.4_f32; PATH_TOKEN_DIM]];
+        let tok_2ex = [[0.2_f32; PATH_TOKEN_DIM], [0.9_f32; PATH_TOKEN_DIM]];
+        let tok_4ex = [
+            [0.3_f32; PATH_TOKEN_DIM],
+            [0.7_f32; PATH_TOKEN_DIM],
+            [-0.2_f32; PATH_TOKEN_DIM],
+            [0.5_f32; PATH_TOKEN_DIM],
+        ];
+        let mut g_se = [0.15_f32; PATH_GLOBAL_DIM_EXTENDED];
+        let mut g_2ex = [0.45_f32; PATH_GLOBAL_DIM_EXTENDED];
+        let mut g_4ex = [-0.10_f32; PATH_GLOBAL_DIM_EXTENDED];
+        g_se[0] = 2.0;
+        g_se[19] = 1.0;
+        g_2ex[0] = 4.0;
+        g_4ex[0] = 5.5;
+        g_4ex[47] = 1.5;
+
+        // M=1 matches across forward / predict_logits / batch
+        let (r1, s1) = net_a.forward(&tok_4ex, &g_4ex);
+        let b1 = net_a.forward_locus_batch(&[(&tok_4ex, &g_4ex)]).unwrap();
+        assert!((r1 - b1[0].0).abs() < 1e-6 && (s1 - b1[0].1).abs() < 1e-6);
+
+        // Linear post_bias invariance: shifting post_bias by +0.5 shifts raw_logit by exact +0.5
+        let rel3: Vec<[f32; PAIR_REL_DIM]> = vec![
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, -0.4],
+            [0.0, 1.0, 0.0, -0.6],
+            [0.0, 0.0, 1.0, 0.4],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0, -0.2],
+            [0.0, 0.0, 1.0, 0.6],
+            [0.5, 0.0, 1.0, 0.2],
+            [1.0, 0.0, 0.0, 0.0],
+        ];
+        let batch_abc: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> =
+            vec![(&tok_se, &g_se), (&tok_2ex, &g_2ex), (&tok_4ex, &g_4ex)];
+        let out_a = net_a
+            .forward_locus_batch_with_relations(&batch_abc, Some(&rel3))
+            .unwrap();
+        let out_b = net_b
+            .forward_locus_batch_with_relations(&batch_abc, Some(&rel3))
+            .unwrap();
+        for i in 0..3 {
+            assert!(
+                ((out_b[i].0 - out_a[i].0) - 0.5).abs() < 1e-5,
+                "post_bias shift should be exact linear +0.5 at cand {i}: a={}, b={}",
+                out_a[i].0,
+                out_b[i].0
+            );
+        }
+
+        // Permutation equivariance under (0, 1, 2) -> (2, 0, 1)
+        let perm = [2usize, 0, 1];
+        let mut rel_perm = Vec::with_capacity(9);
+        for &pi in &perm {
+            for &pj in &perm {
+                rel_perm.push(rel3[pi * 3 + pj]);
+            }
+        }
+        let batch_perm: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> =
+            vec![(&tok_4ex, &g_4ex), (&tok_se, &g_se), (&tok_2ex, &g_2ex)];
+        let out_perm = net_a
+            .forward_locus_batch_with_relations(&batch_perm, Some(&rel_perm))
+            .unwrap();
+        assert!((out_a[0].0 - out_perm[1].0).abs() < 1e-5);
+        assert!((out_a[1].0 - out_perm[2].0).abs() < 1e-5);
+        assert!((out_a[2].0 - out_perm[0].0).abs() < 1e-5);
+
+        // Weakest internal junction min-pool sensitivity: altering a single internal junction
+        // token shifts logits cleanly even in a 4-exon chain
+        let mut tok_4ex_weak = tok_4ex;
+        tok_4ex_weak[1][7] = -3.5; // drop junction 1 support sharply
+        let out_weak = net_a
+            .forward_locus_batch_with_relations(
+                &[
+                    (&tok_se, &g_se),
+                    (&tok_2ex, &g_2ex),
+                    (&tok_4ex_weak, &g_4ex),
+                ],
+                Some(&rel3),
+            )
+            .unwrap();
+        assert!((out_weak[2].0 - out_a[2].0).abs() > 1e-4);
+
+        // Mega-locus M=140 > LOCUS_MAX_KEYS with 2-layer pair-biased locus encoder + comp_head
+        let mut mega_toks: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(140);
+        let mut mega_globs: Vec<[f32; PATH_GLOBAL_DIM_EXTENDED]> = Vec::with_capacity(140);
+        let mut g0_vals: Vec<f32> = Vec::with_capacity(140);
+        for i in 0..140 {
+            let k = (i % 4) + 1;
+            mega_toks.push(vec![[((i as f32) * 0.03).sin(); PATH_TOKEN_DIM]; k]);
+            let mut g = [0.2_f32; PATH_GLOBAL_DIM_EXTENDED];
+            g[0] = ((i * 53) % 140) as f32;
+            g[19] = if k <= 1 { 1.0 } else { 0.0 };
+            g0_vals.push(g[0]);
+            mega_globs.push(g);
+        }
+        let keys = PathScorerNet::select_locus_key_indices(&g0_vals);
+        let mut sub_pr = Vec::with_capacity(140 * keys.len());
+        let mut full_pr = Vec::with_capacity(140 * 140);
+        for i in 0..140 {
+            for j in 0..140 {
+                full_pr.push([if i == j { 1.0 } else { 0.0 }, 0.0, 0.0, 0.1]);
+            }
+            for &j in &keys {
+                sub_pr.push([if i == j { 1.0 } else { 0.0 }, 0.0, 0.0, 0.1]);
+            }
+        }
+        let mega_refs: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> = mega_toks
+            .iter()
+            .zip(mega_globs.iter())
+            .map(|(t, g)| (t.as_slice(), g.as_slice()))
+            .collect();
+        let out_mega_key = net_a
+            .forward_locus_batch_with_key_relations(&mega_refs, &keys, Some(&sub_pr))
+            .unwrap();
+        let out_mega_full = net_a
+            .forward_locus_batch_with_relations(&mega_refs, Some(&full_pr))
+            .unwrap();
+        assert_eq!(out_mega_key.len(), 140);
+        for (a, b) in out_mega_key.iter().zip(out_mega_full.iter()) {
+            assert!(a.0.is_finite() && a.1.is_finite());
+            assert!((a.0 - b.0).abs() < 1e-6);
+            assert!((a.1 - b.1).abs() < 1e-6);
         }
     }
 }
