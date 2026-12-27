@@ -136,6 +136,21 @@ class ScorerShardDataset(Dataset):
                         )
                     )
 
+        self.locus_pair_rel: Dict[int, np.ndarray] = {}
+        for uid, grp in enumerate(self.locus_groups):
+            m_grp = len(grp)
+            if 2 <= m_grp <= 128:
+                exons_list: List[List[Tuple[int, int]]] = []
+                g4_vals: List[float] = []
+                for sidx in grp:
+                    item = self.samples[sidx]
+                    k = item[0].shape[0]
+                    ec = np.asarray(item[7], dtype=np.int32).reshape(-1, 2)
+                    exons_list.append([(int(s), int(e)) for s, e in ec[:k] if int(e) > int(s)])
+                    g = item[2]
+                    g4_vals.append(float(g[4]) if len(g) > 4 else 0.0)
+                self.locus_pair_rel[uid] = compute_locus_pair_relations(exons_list, g4_vals)
+
     def __len__(self) -> int:
         return len(self.samples)
 
@@ -251,12 +266,28 @@ class LocusBatchSampler(Sampler[List[int]]):
         self._cached_len = len(batches)
         return iter(batches)
 
+        self.locus_pair_rel: Dict[int, np.ndarray] = {}
+        for uid, grp in enumerate(self.locus_groups):
+            m_grp = len(grp)
+            if 2 <= m_grp <= 128:
+                exons_list: List[List[Tuple[int, int]]] = []
+                g4_vals: List[float] = []
+                for sidx in grp:
+                    item = self.samples[sidx]
+                    k = item[0].shape[0]
+                    ec = np.asarray(item[7], dtype=np.int32).reshape(-1, 2)
+                    exons_list.append([(int(s), int(e)) for s, e in ec[:k] if int(e) > int(s)])
+                    g = item[2]
+                    g4_vals.append(float(g[4]) if len(g) > 4 else 0.0)
+                self.locus_pair_rel[uid] = compute_locus_pair_relations(exons_list, g4_vals)
+
     def __len__(self) -> int:
         return self._cached_len
 
 
 def collate_locus_batch(
-    batch: Sequence[Tuple[Any, ...]]
+    batch: Sequence[Tuple[Any, ...]],
+    pair_rel_cache: Optional[Dict[int, np.ndarray]] = None,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
@@ -271,6 +302,7 @@ def collate_locus_batch(
     and exact pairwise structural relations `pair_rel: [B_loci, M_max, M_max, 4]`.
     """
     groups: List[List[Tuple[Any, ...]]] = []
+    group_uids: List[int] = []
     uid_pos: Dict[int, int] = {}
     for item in batch:
         uid = int(item[5])
@@ -279,6 +311,7 @@ def collate_locus_batch(
             pos = len(groups)
             uid_pos[uid] = pos
             groups.append([])
+            group_uids.append(uid)
         groups[pos].append(item)
 
     b_loci = len(groups)
@@ -297,6 +330,10 @@ def collate_locus_batch(
     pair_rel = torch.zeros((b_loci, m_max, m_max, PAIR_REL_DIM), dtype=torch.float32)
 
     for bi, grp in enumerate(groups):
+        m_grp = len(grp)
+        uid = group_uids[bi]
+        cached_pr = pair_rel_cache.get(uid) if (pair_rel_cache is not None and m_grp > 1) else None
+        need_compute_pr = (m_grp > 1) and (cached_pr is None or cached_pr.shape[0] != m_grp)
         exons_list: List[List[Tuple[int, int]]] = []
         g4_vals: List[float] = []
         for mi, item in enumerate(grp):
@@ -311,22 +348,32 @@ def collate_locus_batch(
             lmask[bi, mi] = True
             sweights[bi, mi] = sw
 
-            if len(item) >= 8 and item[7] is not None:
-                ec = np.asarray(item[7], dtype=np.int32).reshape(-1, 2)
-                ex_mi = [(int(s), int(e)) for s, e in ec[:k] if int(e) > int(s)]
-            else:
-                ex_mi = []
-            exons_list.append(ex_mi)
-            g4_vals.append(float(g[4]) if len(g) > 4 else 0.0)
+            if need_compute_pr:
+                if len(item) >= 8 and item[7] is not None:
+                    ec = np.asarray(item[7], dtype=np.int32).reshape(-1, 2)
+                    ex_mi = [(int(s), int(e)) for s, e in ec[:k] if int(e) > int(s)]
+                else:
+                    ex_mi = []
+                exons_list.append(ex_mi)
+                g4_vals.append(float(g[4]) if len(g) > 4 else 0.0)
 
-        m_grp = len(grp)
         if m_grp == 1:
             pair_rel[bi, 0, 0, 0] = 1.0
+        elif cached_pr is not None and cached_pr.shape[0] == m_grp:
+            pair_rel[bi, :m_grp, :m_grp, :] = torch.from_numpy(cached_pr)
         elif m_grp > 1:
             pr_np = compute_locus_pair_relations(exons_list, g4_vals)
             pair_rel[bi, :m_grp, :m_grp, :] = torch.from_numpy(pr_np)
 
     return tokens, tmask, gfeats, bg_ratio, labels, lmask, sweights, pair_rel
+
+
+class _CachedLocusCollate:
+    def __init__(self, cache: Dict[int, np.ndarray]) -> None:
+        self.cache = cache
+
+    def __call__(self, batch: Sequence[Tuple[Any, ...]]):
+        return collate_locus_batch(batch, pair_rel_cache=self.cache)
 
 
 def class_balanced_focal_bce(
@@ -1235,7 +1282,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_loader = DataLoader(
         train_ds,
         batch_sampler=train_sampler,
-        collate_fn=collate_locus_batch,
+        collate_fn=_CachedLocusCollate(train_ds.locus_pair_rel),
         num_workers=args.num_workers,
         pin_memory=pin,
         persistent_workers=(args.num_workers > 0),
@@ -1243,7 +1290,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     val_loader = DataLoader(
         val_ds,
         batch_sampler=val_sampler,
-        collate_fn=collate_locus_batch,
+        collate_fn=_CachedLocusCollate(val_ds.locus_pair_rel),
         num_workers=args.num_workers,
         pin_memory=pin,
         persistent_workers=(args.num_workers > 0),
