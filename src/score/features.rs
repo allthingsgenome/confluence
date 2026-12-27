@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::io::FastaStore;
 use crate::types::{
-    CandidateTranscript, CohortCalibration, EdgeKind, ExonNode, GraphEdge, SpliceGraph, Strand,
-    PATH_GLOBAL_DIM, PATH_TOKEN_DIM,
+    CandidateTranscript, CohortCalibration, EdgeKind, ExonNode, GraphEdge, IdentifiabilityCert,
+    SpliceGraph, Strand, PATH_GLOBAL_DIM, PATH_TOKEN_DIM,
 };
 
 const MAX_TTZ_DOWNSTREAM_DIST: u32 = 100_000;
@@ -571,6 +571,26 @@ pub fn populate_path_features(
     }
 
     candidate.global_features = g;
+}
+
+/// Compute the 2 Track-1 SNV haplotype phasing features reserved for Stage-2
+/// extended `PathScorerNet` slots `g[40..42]`:
+/// - `g[40] = snv_phased_bubble_frac`: `snv_phased_bubbles / total_bubbles` in `[0, 1]`
+///   when `total_bubbles > 0`, else `0.0`.
+/// - `g[41] = log1p_snv_haplotype_support`: `ln(1 + max(0, snv_haplotype_support))`.
+#[inline]
+pub fn compute_snv_phasing_features(cert: &IdentifiabilityCert) -> [f32; 2] {
+    let frac = if cert.total_bubbles > 0 {
+        ((cert.snv_phased_bubbles as f32) / (cert.total_bubbles as f32)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let log_sup = if cert.snv_haplotype_support.is_finite() {
+        cert.snv_haplotype_support.max(0.0).ln_1p()
+    } else {
+        0.0
+    };
+    [frac, log_sup]
 }
 
 /// Convenience helper to populate features for all candidates in a locus `SpliceGraph`.
@@ -2352,6 +2372,7 @@ mod tests {
             phased_bubbles: 3,
             total_bubbles: 4,
             solver_exact: true,
+            ..Default::default()
         };
         c_pos.long_read_support = 15.0;
         c_pos.kinetics = Some(IsoformKineticMetrics {

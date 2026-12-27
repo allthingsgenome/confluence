@@ -7,9 +7,10 @@ pub mod residual_cal;
 pub mod scorer;
 
 pub use features::{
-    compute_locus_pair_relations, compute_locus_pair_relations_subset, fasta_atract_penalty,
-    fasta_polya_logodds, fasta_splice_dinuc_logodds, is_contiguous_intron_subchain,
-    partition_candidates_loci, populate_locus_path_features, populate_locus_relative_features,
+    compute_locus_pair_relations, compute_locus_pair_relations_subset,
+    compute_snv_phasing_features, fasta_atract_penalty, fasta_polya_logodds,
+    fasta_splice_dinuc_logodds, is_contiguous_intron_subchain, partition_candidates_loci,
+    populate_locus_path_features, populate_locus_relative_features,
     populate_locus_relative_features_group, populate_path_features,
 };
 pub use scorer::{
@@ -1901,5 +1902,31 @@ mod tests {
         assert!((0.15..=0.50).contains(&tau_mid_alpha));
         assert!((0.15..=0.50).contains(&tau_hi_alpha));
         assert!((0.15..=0.50).contains(&tau_default_alpha));
+    }
+
+    #[test]
+    fn snv_phasing_stage2_feature_helper_handles_zero_partial_and_nonfinite() {
+        use crate::types::IdentifiabilityCert;
+        let zero = IdentifiabilityCert::default();
+        assert_eq!(compute_snv_phasing_features(&zero), [0.0, 0.0]);
+
+        let phased = IdentifiabilityCert {
+            total_bubbles: 4,
+            phased_bubbles: 3,
+            snv_phased_bubbles: 2,
+            snv_haplotype_support: 15.0,
+            ..IdentifiabilityCert::default()
+        };
+        let [f0, f1] = compute_snv_phasing_features(&phased);
+        assert!((f0 - 0.5).abs() < 1e-6);
+        assert!((f1 - 16.0_f32.ln()).abs() < 1e-6);
+
+        let weird = IdentifiabilityCert {
+            total_bubbles: 2,
+            snv_phased_bubbles: 5,
+            snv_haplotype_support: f32::NAN,
+            ..IdentifiabilityCert::default()
+        };
+        assert_eq!(compute_snv_phasing_features(&weird), [1.0, 0.0]);
     }
 }
