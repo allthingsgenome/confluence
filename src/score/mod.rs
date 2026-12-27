@@ -1,6 +1,9 @@
 //! PathScorerNet feature extraction, inference, and calibrated Empirical Bayes cutoff.
 
 pub mod features;
+#[rustfmt::skip]
+#[allow(clippy::excessive_precision, clippy::needless_range_loop)]
+pub mod residual_cal;
 pub mod scorer;
 
 pub use features::{

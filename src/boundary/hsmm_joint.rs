@@ -201,8 +201,10 @@ pub fn decode_joint_two_strand_hsmm(
         };
 
         // Run simultaneous 25-state (5 x 5) coupled semi-Markov Viterbi decoding.
+        let joint_mode = !calib.rna.is_empty();
         let (st_plus, st_minus) = viterbi_joint_25state_decode(
             &p_probs, &p_tss, &p_ttz, &p_sig, &m_probs, &m_tss, &m_ttz, &m_sig, &ndr_field,
+            joint_mode,
         );
 
         // Scatter window results back into strand-native coordinate arrays.
@@ -293,7 +295,15 @@ pub fn decode_joint_two_strand_hsmm(
 
     let mut tus: Vec<NascentTu> = Vec::with_capacity(emitted_all.len());
     let mut is_unstable_flags: Vec<bool> = Vec::with_capacity(emitted_all.len());
+    let mut post_meta: Vec<(bool, f32, f32, u32, f32)> = Vec::with_capacity(emitted_all.len());
     for item in emitted_all {
+        post_meta.push((
+            item.has_active_fragment_body,
+            item.tss_peak_p,
+            item.neural_conf,
+            item.orig_tss,
+            item.snapped_tss_pr,
+        ));
         tus.push(item.tu);
         is_unstable_flags.push(item.is_unstable);
     }
@@ -304,6 +314,182 @@ pub fn decode_joint_two_strand_hsmm(
         mature_genes,
         calib.num_rna() > 0,
     );
+
+    let mut orig_tss_info: Vec<(u32, f32)> = post_meta.iter().map(|m| (m.3, m.4)).collect();
+    if m_nasc == 1 && calib.rna.is_empty() {
+        let mut idx = 0usize;
+        let mut kept_info: Vec<(u32, f32)> = Vec::with_capacity(tus.len());
+        tus.retain(|tu| {
+            let (has_frag, tss_peak_p, neural_conf, orig_tss, snapped_pr) = post_meta[idx];
+            let is_unstab = is_unstable_flags[idx];
+            idx += 1;
+            let len_bp = tu.end.saturating_sub(tu.start);
+            let keep = match tu.tu_class {
+                TuClass::BidirectionalErna | TuClass::DivergentPrompt => true,
+                TuClass::UnidirectionalErna => {
+                    if !has_frag {
+                        true
+                    } else {
+                        tu.conf >= 0.86
+                            || (!is_unstab
+                                && tss_peak_p >= 0.50
+                                && neural_conf >= 0.36
+                                && (len_bp >= 500 || tss_peak_p >= 0.60)
+                                && tu.nascent_rate <= 0.65)
+                    }
+                }
+                _ => {
+                    if !has_frag {
+                        true
+                    } else {
+                        tu.conf >= 0.84
+                    }
+                }
+            };
+            if keep {
+                kept_info.push((orig_tss, snapped_pr));
+            }
+            keep
+        });
+        orig_tss_info = kept_info;
+    }
+
+    // Post-filter 5' TSS recovery for surviving FragmentBody TUs lacking a local TSS peak
+    // (SingleNt3Prime already handles up to 320 bp inside extract_strand_joint_tus).
+    if !tus.is_empty() && (calib.rna.is_empty() || m_nasc >= 2) {
+        let has_frag_any = calib
+            .nascent
+            .iter()
+            .any(|c| c.resolution == crate::types::NascentResolution::FragmentBody);
+        if has_frag_any {
+            let refine_strand_post = |preds: &BoundaryStrandPreds,
+                                      strand: Strand,
+                                      tus: &mut [NascentTu]| {
+                let mut sorted_tss = preds.refined_tss.clone();
+                sorted_tss.sort_unstable_by_key(|&(p, _)| p);
+                let bin_size = preds.bin_size.max(1);
+                for (tu_idx, tu) in tus.iter_mut().enumerate() {
+                    if tu.strand != strand {
+                        continue;
+                    }
+                    let orig_hsmm = orig_tss_info[tu_idx].0;
+                    match strand {
+                        Strand::Plus | Strand::Unstranded => {
+                            let orig = tu.start;
+                            let at_lo = orig.saturating_sub(50);
+                            let at_hi = orig.saturating_add(80).min(tu.end);
+                            let i_at = sorted_tss.partition_point(|&(p, _)| p < at_lo);
+                            let has_tss_at_orig = sorted_tss[i_at..]
+                                .iter()
+                                .take_while(|&&(p, _)| p <= at_hi)
+                                .any(|&(_, pr)| pr >= 0.45);
+                            if has_tss_at_orig {
+                                continue;
+                            }
+                            let lo = orig.saturating_sub(240).max(orig_hsmm.saturating_sub(340));
+                            let i0 = sorted_tss.partition_point(|&(p, _)| p < lo);
+                            let mut best_ext: Option<(u32, f32)> = None;
+                            for &(p, pr) in &sorted_tss[i0..] {
+                                if p >= orig {
+                                    break;
+                                }
+                                if pr >= 0.32 && best_ext.is_none_or(|b| pr > b.1) {
+                                    best_ext = Some((p, pr));
+                                }
+                            }
+                            if let Some((p, _)) = best_ext {
+                                tu.start = p.saturating_sub(20).max(preds.start);
+                            } else {
+                                let b_orig =
+                                    ((orig.saturating_sub(preds.start)) / bin_size) as usize;
+                                let min_p =
+                                    orig.saturating_sub(240).max(orig_hsmm.saturating_sub(340));
+                                let b_lo =
+                                    ((min_p.saturating_sub(preds.start)) / bin_size) as usize;
+                                let mut best_c: Option<(usize, f32)> = None;
+                                for (bi, &pr) in preds
+                                    .p_tss_coarse
+                                    .iter()
+                                    .enumerate()
+                                    .take(b_orig)
+                                    .skip(b_lo)
+                                {
+                                    if pr >= 0.35 && best_c.is_none_or(|b| pr > b.1) {
+                                        best_c = Some((bi, pr));
+                                    }
+                                }
+                                if let Some((bi, _)) = best_c {
+                                    let p = preds.start + (bi as u32) * bin_size;
+                                    tu.start = p.saturating_sub(20).max(preds.start);
+                                }
+                            }
+                        }
+                        Strand::Minus => {
+                            let orig = tu.end;
+                            let at_lo = orig.saturating_sub(80).max(tu.start);
+                            let at_hi = orig.saturating_add(50);
+                            let i_at = sorted_tss.partition_point(|&(p, _)| p < at_lo);
+                            let has_tss_at_orig = sorted_tss[i_at..]
+                                .iter()
+                                .take_while(|&&(p, _)| p <= at_hi)
+                                .any(|&(_, pr)| pr >= 0.45);
+                            if has_tss_at_orig {
+                                continue;
+                            }
+                            let hi = orig.saturating_add(240).min(orig_hsmm.saturating_add(340));
+                            let i0 = sorted_tss.partition_point(|&(p, _)| p <= orig);
+                            let mut best_ext: Option<(u32, f32)> = None;
+                            for &(p, pr) in &sorted_tss[i0..] {
+                                if p > hi {
+                                    break;
+                                }
+                                if pr >= 0.32 && best_ext.is_none_or(|b| pr > b.1) {
+                                    best_ext = Some((p, pr));
+                                }
+                            }
+                            if let Some((p, _)) = best_ext {
+                                tu.end = p.saturating_add(20).min(preds.end);
+                            } else {
+                                let n_bins = preds.p_tss_coarse.len();
+                                let b_orig = ((orig.saturating_sub(preds.start)) / bin_size)
+                                    .min(n_bins as u32)
+                                    as usize;
+                                let max_p =
+                                    orig.saturating_add(240).min(orig_hsmm.saturating_add(340));
+                                let b_hi =
+                                    (((max_p.saturating_sub(preds.start)) / bin_size) as usize + 1)
+                                        .min(n_bins);
+                                let mut best_c: Option<(usize, f32)> = None;
+                                for (bi, &pr) in preds
+                                    .p_tss_coarse
+                                    .iter()
+                                    .enumerate()
+                                    .take(b_hi)
+                                    .skip(b_orig)
+                                {
+                                    if pr >= 0.35 && best_c.is_none_or(|b| pr > b.1) {
+                                        best_c = Some((bi, pr));
+                                    }
+                                }
+                                if let Some((bi, _)) = best_c {
+                                    let p =
+                                        (preds.start + (bi as u32 + 1) * bin_size).min(preds.end);
+                                    tu.end = p.saturating_add(20).min(preds.end);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(preds) = boundary.plus.as_ref() {
+                refine_strand_post(preds, Strand::Plus, &mut tus);
+                refine_strand_post(preds, Strand::Unstranded, &mut tus);
+            }
+            if let Some(preds) = boundary.minus.as_ref() {
+                refine_strand_post(preds, Strand::Minus, &mut tus);
+            }
+        }
+    }
 
     // Deterministic coordinate sort.
     let mut order: Vec<usize> = (0..tus.len()).collect();
@@ -643,6 +829,7 @@ fn viterbi_joint_25state_decode(
     m_ttz: &[f32],
     m_sig: &[f32],
     ndr: &NdrCouplingField,
+    joint_mode: bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let n = p_probs.len();
     if n == 0 {
@@ -701,8 +888,9 @@ fn viterbi_joint_25state_decode(
         ];
 
         for (s, slot) in em.iter_mut().enumerate().skip(1) {
-            if !has_local_sig && (s == 4 || probs[0] >= 0.15) {
-                *slot -= 3.0;
+            if !has_local_sig && (s == 4 || probs[0] >= 0.15 || (joint_mode && probs[0] >= 0.02)) {
+                let pen = if probs[0] >= 0.15 || s == 4 { 3.0 } else { 2.0 };
+                *slot -= pen;
             } else if sig > 0.05 && probs[0] < 0.85 {
                 *slot += 0.3 * sig.ln_1p().min(3.0);
             }
@@ -898,12 +1086,15 @@ struct JointEmittedTu {
     is_unstable: bool,
     has_active_fragment_body: bool,
     tss_peak_p: f32,
+    neural_conf: f32,
     max_sig: f32,
     bs: usize,
     be: usize,
     active_len: f64,
     ndr_boost_max: f32,
     is_ndr_rescued_candidate: bool,
+    orig_tss: u32,
+    snapped_tss_pr: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -984,7 +1175,38 @@ fn extract_strand_joint_tus(
     }
 
     let mut emitted: Vec<JointEmittedTu> = Vec::new();
-    for (bs, be, is_unstable) in segs {
+    for (mut bs, mut be, is_unstable) in segs {
+        if !calib.rna.is_empty() && be > bs {
+            if let Some(rel_first) = mean_norm_sig[bs..be].iter().position(|&v| v > 0.0) {
+                let rel_last = mean_norm_sig[bs..be]
+                    .iter()
+                    .rposition(|&v| v > 0.0)
+                    .unwrap_or(rel_first);
+                if m_nasc == 1 {
+                    let new_bs = (bs + rel_first).saturating_sub(1).max(bs);
+                    let new_be = (bs + rel_last + 2).min(be);
+                    if new_be > new_bs {
+                        bs = new_bs;
+                        be = new_be;
+                    }
+                } else {
+                    match preds.strand {
+                        Strand::Plus | Strand::Unstranded => {
+                            let new_bs = (bs + rel_first).saturating_sub(1).max(bs);
+                            if be > new_bs {
+                                bs = new_bs;
+                            }
+                        }
+                        Strand::Minus => {
+                            let new_be = (bs + rel_last + 2).min(be);
+                            if new_be > bs {
+                                be = new_be;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let len_bins = be - bs;
         if len_bins < MIN_STRONG_TU_BINS {
             continue;
@@ -1040,6 +1262,7 @@ fn extract_strand_joint_tus(
         let mut per_sample_prob = Vec::with_capacity(m_nasc);
         let mut samples_active = 0usize;
         let mut samples_active_base = 0usize;
+        let mut base_active_rate_sum = 0.0_f32;
         let mut max_sample_prob_base = 0.0_f32;
         let mut has_active_fragment_body = false;
         let mut is_body_continuation_candidate = false;
@@ -1086,6 +1309,7 @@ fn extract_strand_joint_tus(
             max_sample_prob_base = max_sample_prob_base.max(base_prob);
             if base_prob >= 0.5 {
                 samples_active_base += 1;
+                base_active_rate_sum += rate;
             }
             let mut prob = base_prob;
 
@@ -1144,7 +1368,9 @@ fn extract_strand_joint_tus(
 
         let ttz_end = find_tu_ttz_end(preds, bs, be, tu_start, tu_end);
         let max_sample_prob = per_sample_prob.iter().copied().fold(0.0_f32, f32::max);
-        let tss_p = if has_active_fragment_body {
+        let tss_p = if m_nasc == 1 && has_active_fragment_body {
+            effective_tss_p
+        } else if has_active_fragment_body {
             tss_peak_win
         } else {
             // B8a fix: ±50 bp window-pooled TSS probability for SingleNt3Prime.
@@ -1159,7 +1385,18 @@ fn extract_strand_joint_tus(
         }
         // Only mark `is_ndr_rescued_candidate` if this TU would NOT have passed on its own
         // without NDR coupling — self-sufficient TUs must NEVER be dropped if unpaired!
-        let is_ndr_rescued_candidate = samples_active_base == 0 || base_conf < MIN_EMIT_TU_CONF;
+        let base_nascent_rate = if samples_active_base > 0 {
+            base_active_rate_sum / (samples_active_base as f32)
+        } else {
+            0.0
+        };
+        let base_passes_joint = !calib.rna.is_empty()
+            && m_nasc >= 2
+            && samples_active_base >= 2
+            && base_conf >= 0.785
+            && (effective_tss_p >= 0.25 || base_nascent_rate >= 0.65);
+        let is_ndr_rescued_candidate =
+            samples_active_base == 0 || (base_conf < MIN_EMIT_TU_CONF && !base_passes_joint);
         if samples_active > 0 && conf < MIN_PRE_COALESCE_CONF {
             continue;
         }
@@ -1203,12 +1440,18 @@ fn extract_strand_joint_tus(
             is_unstable,
             has_active_fragment_body,
             tss_peak_p: effective_tss_p,
+            neural_conf: (0.35 * mean_non_bg_p + 0.15 * tss_p),
             max_sig,
             bs,
             be,
             active_len: (tu_end - tu_start) as f64,
             ndr_boost_max,
             is_ndr_rescued_candidate,
+            orig_tss: match preds.strand {
+                Strand::Plus | Strand::Unstranded => tu_start,
+                Strand::Minus => tu_end,
+            },
+            snapped_tss_pr: 0.0,
         });
     }
 
@@ -1245,22 +1488,47 @@ fn extract_strand_joint_tus(
                 };
                 let has_ttz_in_gap =
                     (ttz_lo..ttz_hi).any(|g| preds.p_ttz_coarse[g] >= tandem_thresh);
-                let (down_tss_peak_p, down_pause_idx, down_max_sig) = match preds.strand {
-                    Strand::Minus => (prev.tss_peak_p, prev.tu.pause_index, prev.max_sig),
-                    Strand::Plus | Strand::Unstranded => {
-                        (curr.tss_peak_p, curr.tu.pause_index, curr.max_sig)
-                    }
-                };
+                let (down_tss_peak_p, down_pause_idx, down_max_sig, down_ndr_boost, down_act) =
+                    match preds.strand {
+                        Strand::Minus => (
+                            prev.tss_peak_p,
+                            prev.tu.pause_index,
+                            prev.max_sig,
+                            prev.ndr_boost_max,
+                            prev.tu.samples_active,
+                        ),
+                        Strand::Plus | Strand::Unstranded => (
+                            curr.tss_peak_p,
+                            curr.tu.pause_index,
+                            curr.max_sig,
+                            curr.ndr_boost_max,
+                            curr.tu.samples_active,
+                        ),
+                    };
                 let split_for_tandem = if both_frag {
-                    has_ttz_in_gap && down_tss_peak_p >= tandem_thresh
+                    (has_ttz_in_gap && down_tss_peak_p >= tandem_thresh)
+                        || (m_nasc >= 2
+                            && down_act > 0
+                            && (down_tss_peak_p >= 0.42 || down_ndr_boost >= 0.25))
                 } else {
-                    // For SingleNt3Prime (PRO-seq), a crisp downstream TSS or promoter pause spike
-                    // marks a distinct initiation site (not an internal repeat dropout).
+                    // For SingleNt3Prime (PRO-seq), a crisp downstream TSS, divergent NDR initiation
+                    // (multi-sample), or promoter pause spike marks a distinct initiation site.
                     down_tss_peak_p >= 0.35
                         || (down_pause_idx >= 2.5 && down_max_sig >= 1.5)
+                        || (m_nasc >= 2 && down_act > 0 && down_ndr_boost >= 0.25)
                         || has_ttz_in_gap
                 };
 
+                let crosses_same_mature_boundary = !mature_genes.is_empty()
+                    && !both_frag
+                    && mature_genes.iter().any(|g| {
+                        g.chrom_id == tg.chrom_id
+                            && g.strand == preds.strand
+                            && ((prev.tu.end <= g.start.saturating_add(300)
+                                && curr.tu.end > g.start.saturating_add(500))
+                                || (prev.tu.start < g.end.saturating_sub(500)
+                                    && curr.tu.start.saturating_add(300) >= g.end))
+                    });
                 let crosses_opp_mature_tss = mature_genes.iter().any(|g| {
                     g.chrom_id == tg.chrom_id
                         && g.strand == preds.strand.flip()
@@ -1281,6 +1549,7 @@ fn extract_strand_joint_tus(
                     && prev.is_unstable == curr.is_unstable
                     && gap_bp <= max_gap_bp
                     && !split_for_tandem
+                    && !crosses_same_mature_boundary
                     && !crosses_opp_mature_tss
                     && !crosses_opp_pred_tss
             } else {
@@ -1318,6 +1587,7 @@ fn extract_strand_joint_tus(
                     .filter(|&&p| p >= 0.5)
                     .count();
                 prev.tu.conf = prev.tu.conf.max(curr.tu.conf);
+                prev.neural_conf = prev.neural_conf.max(curr.neural_conf);
                 prev.tu.ttz_end = match preds.strand {
                     Strand::Minus => prev.tu.ttz_end,
                     Strand::Plus | Strand::Unstranded => curr.tu.ttz_end,
@@ -1360,7 +1630,283 @@ fn extract_strand_joint_tus(
         emitted = coalesced;
     }
 
-    emitted.retain(|e| e.tu.samples_active > 0 && e.tu.conf >= MIN_EMIT_TU_CONF);
+    // Refine 5' TSS boundaries against 1-bp `preds.refined_tss` peaks (with coarse `p_tss_coarse`
+    // fallback for FragmentBody GRO-seq) so slight quantization misses still anchor on the true TSS.
+    // Skip for N=1 joint mode (RNA-conditioned refined_tss can pull enhancer TSS into mature exons).
+    if !emitted.is_empty() && (calib.rna.is_empty() || m_nasc >= 2) {
+        let mut sorted_tss = preds.refined_tss.clone();
+        sorted_tss.sort_unstable_by_key(|&(p, _)| p);
+        for item in &mut emitted {
+            if item.tu.samples_active == 0 {
+                continue;
+            }
+            let ext_thresh = if item.has_active_fragment_body {
+                0.32
+            } else {
+                0.50
+            };
+            let in_thresh = 0.60;
+            let len_bp = item.tu.end.saturating_sub(item.tu.start);
+            match preds.strand {
+                Strand::Plus | Strand::Unstranded => {
+                    let orig = item.tu.start;
+                    item.orig_tss = orig;
+                    let has_tss_at_orig = if !item.has_active_fragment_body {
+                        let at_lo = orig.saturating_sub(50);
+                        let at_hi = orig.saturating_add(80).min(item.tu.end);
+                        let i_at = sorted_tss.partition_point(|&(p, _)| p < at_lo);
+                        sorted_tss[i_at..]
+                            .iter()
+                            .take_while(|&&(p, _)| p <= at_hi)
+                            .any(|&(_, pr)| pr >= 0.45)
+                    } else {
+                        true
+                    };
+                    let look_up = if has_tss_at_orig { 120 } else { 320 };
+                    let lo = orig.saturating_sub(look_up);
+                    let hi = orig.saturating_add(80).min(item.tu.end);
+                    let i0 = sorted_tss.partition_point(|&(p, _)| p < lo);
+                    let mut best_ext: Option<(u32, f32)> = None;
+                    for &(p, pr) in &sorted_tss[i0..] {
+                        if p > hi {
+                            break;
+                        }
+                        if pr >= ext_thresh && p < orig && best_ext.is_none_or(|b| pr > b.1) {
+                            best_ext = Some((p, pr));
+                        }
+                    }
+                    if let Some((p, pr)) = best_ext {
+                        item.tu.start = p.saturating_sub(20).max(preds.start);
+                        item.snapped_tss_pr = pr;
+                    } else if item.has_active_fragment_body || !has_tss_at_orig {
+                        let b_orig = ((orig.saturating_sub(preds.start)) / bin_size) as usize;
+                        let coarse_up = if has_tss_at_orig { 80 } else { 320 };
+                        let b_lo = b_orig.saturating_sub((coarse_up / bin_size) as usize);
+                        let c_thresh = if item.has_active_fragment_body {
+                            0.35
+                        } else {
+                            0.40
+                        };
+                        let mut best_c: Option<(usize, f32)> = None;
+                        for (bi, &pr) in preds
+                            .p_tss_coarse
+                            .iter()
+                            .enumerate()
+                            .take(b_orig)
+                            .skip(b_lo)
+                        {
+                            if pr >= c_thresh && best_c.is_none_or(|b| pr > b.1) {
+                                best_c = Some((bi, pr));
+                            }
+                        }
+                        if let Some((bi, pr)) = best_c {
+                            let p = preds.start + (bi as u32) * bin_size;
+                            item.tu.start = p.saturating_sub(20).max(preds.start);
+                            item.snapped_tss_pr = pr;
+                        }
+                    }
+                    if item.tu.start == orig && len_bp >= 450 {
+                        let in_lo = orig.saturating_add(120);
+                        let in_hi = orig
+                            .saturating_add(650)
+                            .min(item.tu.end.saturating_sub(180));
+                        if in_lo < in_hi {
+                            let i1 = sorted_tss.partition_point(|&(p, _)| p < in_lo);
+                            let mut best_in: Option<(u32, f32)> = None;
+                            for &(p, pr) in &sorted_tss[i1..] {
+                                if p > in_hi {
+                                    break;
+                                }
+                                if pr >= in_thresh && best_in.is_none_or(|b| pr > b.1) {
+                                    best_in = Some((p, pr));
+                                }
+                            }
+                            if let Some((p, _)) = best_in {
+                                let b_orig =
+                                    ((orig.saturating_sub(preds.start)) / bin_size) as usize;
+                                let b_p = ((p.saturating_sub(preds.start)) / bin_size) as usize;
+                                if b_p > b_orig + 2 && b_p < n_bins {
+                                    let pre_max = mean_norm_sig[b_orig..b_p]
+                                        .iter()
+                                        .copied()
+                                        .fold(0.0_f32, f32::max);
+                                    let at_hi = (b_p + 10).min(n_bins);
+                                    let at_max = mean_norm_sig[b_p..at_hi]
+                                        .iter()
+                                        .copied()
+                                        .fold(0.0_f32, f32::max);
+                                    if pre_max <= 0.25 * at_max {
+                                        item.tu.start = p.saturating_sub(20).max(orig);
+                                        item.snapped_tss_pr = 1.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Strand::Minus => {
+                    let orig = item.tu.end;
+                    item.orig_tss = orig;
+                    let has_tss_at_orig = if !item.has_active_fragment_body {
+                        let at_lo = orig.saturating_sub(80).max(item.tu.start);
+                        let at_hi = orig.saturating_add(50);
+                        let i_at = sorted_tss.partition_point(|&(p, _)| p < at_lo);
+                        sorted_tss[i_at..]
+                            .iter()
+                            .take_while(|&&(p, _)| p <= at_hi)
+                            .any(|&(_, pr)| pr >= 0.45)
+                    } else {
+                        true
+                    };
+                    let look_up = if has_tss_at_orig { 120 } else { 320 };
+                    let lo = orig.saturating_sub(80).max(item.tu.start);
+                    let hi = orig.saturating_add(look_up);
+                    let i0 = sorted_tss.partition_point(|&(p, _)| p < lo);
+                    let mut best_ext: Option<(u32, f32)> = None;
+                    for &(p, pr) in &sorted_tss[i0..] {
+                        if p > hi {
+                            break;
+                        }
+                        if pr >= ext_thresh && p > orig && best_ext.is_none_or(|b| pr > b.1) {
+                            best_ext = Some((p, pr));
+                        }
+                    }
+                    if let Some((p, pr)) = best_ext {
+                        item.tu.end = p.saturating_add(20).min(preds.end);
+                        item.snapped_tss_pr = pr;
+                    } else if item.has_active_fragment_body || !has_tss_at_orig {
+                        let b_orig = ((orig.saturating_sub(preds.start)) / bin_size)
+                            .min(n_bins as u32) as usize;
+                        let coarse_up = if has_tss_at_orig { 80 } else { 320 };
+                        let b_hi = (b_orig + (coarse_up / bin_size) as usize + 1).min(n_bins);
+                        let c_thresh = if item.has_active_fragment_body {
+                            0.35
+                        } else {
+                            0.40
+                        };
+                        let mut best_c: Option<(usize, f32)> = None;
+                        for (bi, &pr) in preds
+                            .p_tss_coarse
+                            .iter()
+                            .enumerate()
+                            .take(b_hi)
+                            .skip(b_orig)
+                        {
+                            if pr >= c_thresh && best_c.is_none_or(|b| pr > b.1) {
+                                best_c = Some((bi, pr));
+                            }
+                        }
+                        if let Some((bi, pr)) = best_c {
+                            let p = (preds.start + (bi as u32 + 1) * bin_size).min(preds.end);
+                            item.tu.end = p.saturating_add(20).min(preds.end);
+                            item.snapped_tss_pr = pr;
+                        }
+                    }
+                    if item.tu.end == orig && len_bp >= 450 {
+                        let in_lo = item
+                            .tu
+                            .start
+                            .saturating_add(180)
+                            .max(orig.saturating_sub(650));
+                        let in_hi = orig.saturating_sub(120);
+                        if in_lo < in_hi {
+                            let i1 = sorted_tss.partition_point(|&(p, _)| p < in_lo);
+                            let mut best_in: Option<(u32, f32)> = None;
+                            for &(p, pr) in &sorted_tss[i1..] {
+                                if p > in_hi {
+                                    break;
+                                }
+                                if pr >= in_thresh && best_in.is_none_or(|b| pr > b.1) {
+                                    best_in = Some((p, pr));
+                                }
+                            }
+                            if let Some((p, _)) = best_in {
+                                let b_orig = ((orig.saturating_sub(preds.start)) / bin_size)
+                                    .min(n_bins as u32)
+                                    as usize;
+                                let b_p = ((p.saturating_sub(preds.start)) / bin_size)
+                                    .min(n_bins as u32)
+                                    as usize;
+                                if b_orig > b_p + 2 && b_p >= 10 {
+                                    let pre_max = mean_norm_sig[b_p..b_orig]
+                                        .iter()
+                                        .copied()
+                                        .fold(0.0_f32, f32::max);
+                                    let at_lo = b_p.saturating_sub(10);
+                                    let at_max = mean_norm_sig[at_lo..b_p]
+                                        .iter()
+                                        .copied()
+                                        .fold(0.0_f32, f32::max);
+                                    if pre_max <= 0.25 * at_max {
+                                        item.tu.end = p.saturating_add(20).min(orig);
+                                        item.snapped_tss_pr = 1.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let overlaps_same_mature = |tu: &NascentTu| -> bool {
+        let tu_len = tu.end.saturating_sub(tu.start).max(1);
+        !mature_genes.is_empty()
+            && mature_genes.iter().any(|g| {
+                if g.chrom_id == tu.chrom_id && g.strand == tu.strand {
+                    let ov = g.end.min(tu.end).saturating_sub(g.start.max(tu.start));
+                    ov * 4 >= tu_len
+                } else {
+                    false
+                }
+            })
+    };
+
+    if m_nasc == 1 {
+        emitted.retain(|e| {
+            if e.tu.samples_active == 0 {
+                return false;
+            }
+            if calib.rna.is_empty() {
+                if e.tu.conf < MIN_EMIT_TU_CONF {
+                    return false;
+                }
+                if !e.is_unstable && !e.is_ndr_rescued_candidate && e.tu.nascent_rate < 0.35 {
+                    return false;
+                }
+                if e.has_active_fragment_body && !e.is_unstable {
+                    let is_paused = e.tu.ndr_meta.as_ref().is_some_and(|m| m.is_paused_only);
+                    if !is_paused && e.tu.end.saturating_sub(e.tu.start) < 350 {
+                        return false;
+                    }
+                }
+                true
+            } else {
+                e.tu.conf >= 0.835
+                    || (e.tu.conf >= MIN_EMIT_TU_CONF
+                        && e.tss_peak_p >= 0.35
+                        && !e.is_ndr_rescued_candidate)
+            }
+        });
+    } else if calib.rna.is_empty() {
+        emitted.retain(|e| e.tu.samples_active > 0 && e.tu.conf >= MIN_EMIT_TU_CONF);
+    } else {
+        emitted.retain(|e| {
+            e.tu.samples_active > 0
+                && if overlaps_same_mature(&e.tu) {
+                    e.tu.conf >= 0.835
+                        || (e.tu.conf >= MIN_EMIT_TU_CONF
+                            && e.tss_peak_p >= 0.35
+                            && !e.is_ndr_rescued_candidate)
+                } else {
+                    e.tu.conf >= MIN_EMIT_TU_CONF
+                        || (e.tu.conf >= 0.785
+                            && e.tu.samples_active >= 2
+                            && (e.tss_peak_p >= 0.25 || e.tu.nascent_rate >= 0.65))
+                }
+        });
+    }
     emitted
 }
 

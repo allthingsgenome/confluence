@@ -2,12 +2,12 @@
 
 use crate::sketch::store::SketchStore;
 use crate::types::{
-    AlignedRead, CrossTileBridge, JunctionKey, JunctionStats, RawJunctionKey, RawOrient,
-    SampleTileSketch, Strand, StrandMode, BOUNDARY_BRIDGE_MARGIN, TILE_SIZE,
+    AlignedRead, CrossTileBridge, FastHashMap, JunctionKey, JunctionStats, RawJunctionKey,
+    RawOrient, SampleTileSketch, Strand, StrandMode, BOUNDARY_BRIDGE_MARGIN, TILE_SIZE,
 };
 use anyhow::Result;
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 const MAX_MATE_BRIDGE_SPAN: u32 = 100_000;
 const MAX_PENDING_MATES: usize = 32_768;
@@ -15,6 +15,80 @@ const MAX_PENDING_MATES: usize = 32_768;
 pub type RleSeg = (u32, u32, f32);
 pub type RlePair = (Vec<RleSeg>, Vec<RleSeg>);
 type CrossTilePhasedMap = BTreeMap<(usize, u32), BTreeMap<SmallVec<[RawJunctionKey; 4]>, u32>>;
+
+/// Opaque unfinalized RNA tile accumulator extracted cleanly outside `SketchStore`.
+pub struct RawRnaTile {
+    pub chrom_id: usize,
+    pub tile_idx: u32,
+    accum: RnaTileAccum,
+}
+
+impl RawRnaTile {
+    pub fn finalize(self) -> (usize, u32, SampleTileSketch) {
+        (self.chrom_id, self.tile_idx, finalize_rna_tile(self.accum))
+    }
+
+    pub fn finalize_into_concurrent(self, sample_idx: usize, store: &SketchStore) -> Result<()> {
+        let sketch = finalize_rna_tile(self.accum);
+        store.insert_rna_sample_tile_concurrent(self.chrom_id, self.tile_idx, sample_idx, sketch)
+    }
+}
+
+/// Unfinalized RNA tile batch plus bridges/cross-tile subpaths for optional worker offloading.
+pub struct RawRnaFlush {
+    pub sample_idx: usize,
+    pub tiles: Vec<RawRnaTile>,
+    pub cross_tile_phased: Vec<(usize, SmallVec<[RawJunctionKey; 4]>, u32)>,
+    pub bridges: Vec<CrossTileBridge>,
+}
+
+impl RawRnaFlush {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty() && self.cross_tile_phased.is_empty() && self.bridges.is_empty()
+    }
+
+    pub fn insert_metadata_concurrent(&mut self, store: &SketchStore) {
+        for (c, chain, cnt) in self.cross_tile_phased.drain(..) {
+            store.insert_cross_tile_phased_concurrent(c, self.sample_idx, chain, cnt);
+        }
+        for b in self.bridges.drain(..) {
+            store.insert_bridge_concurrent(b);
+        }
+    }
+}
+
+/// Pre-finalized RNA tiles, bridges, and cross-tile phased subpaths produced outside any `SketchStore` lock.
+pub struct PreparedRnaFlush {
+    pub sample_idx: usize,
+    pub tiles: Vec<(usize, u32, SampleTileSketch)>,
+    pub cross_tile_phased: Vec<(usize, SmallVec<[RawJunctionKey; 4]>, u32)>,
+    pub bridges: Vec<CrossTileBridge>,
+}
+
+impl PreparedRnaFlush {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty() && self.cross_tile_phased.is_empty() && self.bridges.is_empty()
+    }
+
+    pub fn insert_into(self, store: &mut SketchStore) -> Result<()> {
+        self.insert_into_concurrent(store)
+    }
+
+    pub fn insert_into_concurrent(self, store: &SketchStore) -> Result<()> {
+        for (c, t, sketch) in self.tiles {
+            store.insert_rna_sample_tile_concurrent(c, t, self.sample_idx, sketch)?;
+        }
+        for (c, chain, cnt) in self.cross_tile_phased {
+            store.insert_cross_tile_phased_concurrent(c, self.sample_idx, chain, cnt);
+        }
+        for b in self.bridges {
+            store.insert_bridge_concurrent(b);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 struct PendingMate {
@@ -39,20 +113,24 @@ struct RnaTileAccum {
     cov_intervals: [Vec<(u32, u32, f32)>; 4],
     starts_5p: Vec<(u32, RawOrient, f32)>,
     ends_3p: Vec<(u32, RawOrient, f32)>,
-    junctions: HashMap<RawJunctionKey, JunctionStats>,
-    raw_subpaths: BTreeMap<SmallVec<[RawJunctionKey; 4]>, u32>,
+    junctions: FastHashMap<RawJunctionKey, JunctionStats>,
+    raw_subpaths: FastHashMap<SmallVec<[RawJunctionKey; 4]>, u32>,
 }
 
 /// Per-sample streaming fixed 2 Mb tile builder for RNA-seq alignments.
 pub struct RnaTileBuilder {
     sample_idx: usize,
+    cur_key: Option<(usize, u32)>,
+    cur_tile: RnaTileAccum,
     tiles: BTreeMap<(usize, u32), RnaTileAccum>,
     bridges: BTreeMap<(usize, u32), CrossTileBridge>,
     cross_tile_phased: CrossTilePhasedMap,
     /// QNAME-hashed mate pairing table keyed by `(chrom_id, qname_hash)` for `qname_hash != 0`.
-    pending_mates_hashed: HashMap<(usize, u64), PendingHashedMate>,
+    pending_mates_hashed: FastHashMap<(usize, u64), PendingHashedMate>,
     /// Deterministic coordinate-ordered index `(chrom_id, start, qname_hash)` for bounded eviction & flushing.
     pending_mates_hashed_order: BTreeMap<(usize, u32, u64), ()>,
+    /// Conservative lower bound on `(chrom_id, start)` in `pending_mates_hashed_order`.
+    min_pending_hashed: Option<(usize, u32)>,
     /// Coordinate fallback mate pairing table for synthetic/legacy reads with `qname_hash == 0`.
     pending_mates_coord: BTreeMap<(usize, u32, u32), SmallVec<[PendingMate; 2]>>,
     flushed_before: Option<(usize, u32)>,
@@ -63,14 +141,46 @@ impl RnaTileBuilder {
     pub fn new(sample_idx: usize) -> Self {
         Self {
             sample_idx,
+            cur_key: None,
+            cur_tile: RnaTileAccum::default(),
             tiles: BTreeMap::new(),
             bridges: BTreeMap::new(),
             cross_tile_phased: BTreeMap::new(),
-            pending_mates_hashed: HashMap::new(),
+            pending_mates_hashed: FastHashMap::default(),
             pending_mates_hashed_order: BTreeMap::new(),
+            min_pending_hashed: None,
             pending_mates_coord: BTreeMap::new(),
             flushed_before: None,
             last_pos: None,
+        }
+    }
+
+    #[inline]
+    fn tile_mut(&mut self, chrom_id: usize, tile_idx: u32) -> &mut RnaTileAccum {
+        if self.cur_key == Some((chrom_id, tile_idx)) {
+            return &mut self.cur_tile;
+        }
+        self.tile_mut_slow(chrom_id, tile_idx)
+    }
+
+    #[cold]
+    fn tile_mut_slow(&mut self, chrom_id: usize, tile_idx: u32) -> &mut RnaTileAccum {
+        if let Some(old_k) = self.cur_key.take() {
+            let prev = std::mem::take(&mut self.cur_tile);
+            self.tiles.insert(old_k, prev);
+        }
+        if let Some(existing) = self.tiles.remove(&(chrom_id, tile_idx)) {
+            self.cur_tile = existing;
+        }
+        self.cur_key = Some((chrom_id, tile_idx));
+        &mut self.cur_tile
+    }
+
+    #[inline]
+    fn flush_cur_tile(&mut self) {
+        if let Some(old_k) = self.cur_key.take() {
+            let prev = std::mem::take(&mut self.cur_tile);
+            self.tiles.insert(old_k, prev);
         }
     }
 
@@ -107,32 +217,78 @@ impl RnaTileBuilder {
         let orient_idx = orient.as_index();
 
         if read.start < read.end {
-            // Split alignment blocks across TILE_SIZE boundaries.
-            if read.blocks.is_empty() {
-                self.push_cov_interval(chrom_id, read.start, read.end, orient_idx, w);
-            } else {
-                for &(bs, be) in &read.blocks {
-                    if bs < be {
-                        self.push_cov_interval(chrom_id, bs, be, orient_idx, w);
-                    }
-                }
-            }
-
-            // Record 5'-left and 3'-right read endpoints into their respective tiles.
             let t_left = read.start / TILE_SIZE;
-            self.tiles
-                .entry((chrom_id, t_left))
-                .or_default()
-                .starts_5p
-                .push((read.start, orient, w));
-
             let right_base = read.end - 1;
             let t_right = right_base / TILE_SIZE;
-            self.tiles
-                .entry((chrom_id, t_right))
-                .or_default()
-                .ends_3p
-                .push((right_base, orient, w));
+
+            if t_left == t_right {
+                let tile = self.tile_mut(chrom_id, t_left);
+                if read.blocks.is_empty() {
+                    let cov_vec = &mut tile.cov_intervals[orient_idx];
+                    if (w - 1.0).abs() == 0.0
+                        && cov_vec.last().is_some_and(|l| {
+                            l.0 == read.start && l.1 == read.end && l.2 < 16_000_000.0
+                        })
+                    {
+                        cov_vec.last_mut().unwrap().2 += 1.0;
+                    } else {
+                        cov_vec.push((read.start, read.end, w));
+                    }
+                } else {
+                    let cov_vec = &mut tile.cov_intervals[orient_idx];
+                    let unit_w = (w - 1.0).abs() == 0.0;
+                    for &(bs, be) in &read.blocks {
+                        if bs < be {
+                            if unit_w
+                                && cov_vec
+                                    .last()
+                                    .is_some_and(|l| l.0 == bs && l.1 == be && l.2 < 16_000_000.0)
+                            {
+                                cov_vec.last_mut().unwrap().2 += 1.0;
+                            } else {
+                                cov_vec.push((bs, be, w));
+                            }
+                        }
+                    }
+                }
+                if let Some(last) = tile.starts_5p.last_mut() {
+                    if last.0 == read.start && last.1 == orient {
+                        last.2 += w;
+                    } else {
+                        tile.starts_5p.push((read.start, orient, w));
+                    }
+                } else {
+                    tile.starts_5p.push((read.start, orient, w));
+                }
+                if let Some(last) = tile.ends_3p.last_mut() {
+                    if last.0 == right_base && last.1 == orient {
+                        last.2 += w;
+                    } else {
+                        tile.ends_3p.push((right_base, orient, w));
+                    }
+                } else {
+                    tile.ends_3p.push((right_base, orient, w));
+                }
+            } else {
+                // Split alignment blocks across TILE_SIZE boundaries.
+                if read.blocks.is_empty() {
+                    self.push_cov_interval(chrom_id, read.start, read.end, orient_idx, w);
+                } else {
+                    for &(bs, be) in &read.blocks {
+                        if bs < be {
+                            self.push_cov_interval(chrom_id, bs, be, orient_idx, w);
+                        }
+                    }
+                }
+
+                // Record 5'-left and 3'-right read endpoints into their respective tiles.
+                self.tile_mut(chrom_id, t_left)
+                    .starts_5p
+                    .push((read.start, orient, w));
+                self.tile_mut(chrom_id, t_right)
+                    .ends_3p
+                    .push((right_base, orient, w));
+            }
 
             // Record coverage bridges across tile boundaries and within BOUNDARY_BRIDGE_MARGIN.
             if t_left > 0 {
@@ -151,6 +307,20 @@ impl RnaTileBuilder {
         }
 
         // Record splice junctions into the donor's tile and track multi-junction chains.
+        if read.introns.is_empty() {
+            if !read.is_secondary
+                && read.is_paired
+                && read.mate_chrom_id == Some(read.chrom_id)
+                && read
+                    .mate_start
+                    .is_some_and(|ms| ms <= read.start && read.start - ms <= MAX_MATE_BRIDGE_SPAN)
+                && ((read.qname_hash != 0 && !self.pending_mates_hashed.is_empty())
+                    || (read.qname_hash == 0 && !self.pending_mates_coord.is_empty()))
+            {
+                self.process_phased_chain(read, SmallVec::new());
+            }
+            return;
+        }
         let mut chain: SmallVec<[RawJunctionKey; 4]> = SmallVec::new();
         for (i, &(donor, acceptor)) in read.introns.iter().enumerate() {
             if donor >= acceptor {
@@ -169,7 +339,7 @@ impl RnaTileBuilder {
             let min_ovh = lo.min(ro);
             let ovh_bin = overhang_bucket(min_ovh);
 
-            let tile_acc = self.tiles.entry((chrom_id, t_donor)).or_default();
+            let tile_acc = self.tile_mut(chrom_id, t_donor);
             let stats = tile_acc.junctions.entry(key).or_default();
             if read.nh <= 1 {
                 stats.unique_cnt += w;
@@ -212,19 +382,22 @@ impl RnaTileBuilder {
         if read.is_paired && read.mate_chrom_id == Some(read.chrom_id) {
             if let Some(mate_start) = read.mate_start {
                 let dist = read.start.abs_diff(mate_start);
-                let convergent_ok =
-                    read.is_proper_pair || is_convergent_mate_candidate(read.start, mate_start, is_rev);
+                let convergent_ok = read.is_proper_pair
+                    || is_convergent_mate_candidate(read.start, mate_start, is_rev);
 
                 if dist <= MAX_MATE_BRIDGE_SPAN && convergent_ok {
                     if read.qname_hash != 0 {
                         let hkey = (read.chrom_id, read.qname_hash);
-                        if let Some(existing) = self.pending_mates_hashed.get(&hkey) {
+                        if let std::collections::hash_map::Entry::Occupied(occ) =
+                            self.pending_mates_hashed.entry(hkey)
+                        {
+                            let existing = occ.get();
                             let orient_compat = existing.is_r1 != is_r1
                                 && (existing.is_proper
                                     || read.is_proper_pair
                                     || existing.is_rev != is_rev);
                             if orient_compat {
-                                let mate = self.pending_mates_hashed.remove(&hkey).unwrap();
+                                let mate = occ.remove();
                                 self.pending_mates_hashed_order.remove(&(
                                     read.chrom_id,
                                     mate.start,
@@ -241,8 +414,7 @@ impl RnaTileBuilder {
                                 if let Some((&(oc, ostart, ohash), _)) =
                                     self.pending_mates_hashed_order.iter().next()
                                 {
-                                    self.pending_mates_hashed_order
-                                        .remove(&(oc, ostart, ohash));
+                                    self.pending_mates_hashed_order.remove(&(oc, ostart, ohash));
                                     if let Some(evicted) =
                                         self.pending_mates_hashed.remove(&(oc, ohash))
                                     {
@@ -272,10 +444,12 @@ impl RnaTileBuilder {
                                     self.record_phased_chain(read.chrom_id, prev.chain);
                                 }
                             }
-                            self.pending_mates_hashed_order.insert(
-                                (read.chrom_id, read.start, read.qname_hash),
-                                (),
-                            );
+                            self.pending_mates_hashed_order
+                                .insert((read.chrom_id, read.start, read.qname_hash), ());
+                            let key_cs = (read.chrom_id, read.start);
+                            if self.min_pending_hashed.is_none_or(|m| key_cs < m) {
+                                self.min_pending_hashed = Some(key_cs);
+                            }
                             return;
                         }
                     } else {
@@ -314,14 +488,15 @@ impl RnaTileBuilder {
                                     }
                                 }
                             }
-                            self.pending_mates_coord.entry(key).or_default().push(
-                                PendingMate {
+                            self.pending_mates_coord
+                                .entry(key)
+                                .or_default()
+                                .push(PendingMate {
                                     is_r1,
                                     is_rev,
                                     is_proper: read.is_proper_pair,
                                     chain,
-                                },
-                            );
+                                });
                             return;
                         }
                     }
@@ -369,36 +544,55 @@ impl RnaTileBuilder {
     fn evict_stale_pending_mates(&mut self, chrom_id: usize, read_start: u32) {
         let cutoff = read_start.saturating_sub(MAX_MATE_BRIDGE_SPAN);
 
-        let mut stale_hashed = Vec::new();
-        for &ok @ (c, start, _hash) in self.pending_mates_hashed_order.keys() {
-            if c < chrom_id || (c == chrom_id && start < cutoff) {
-                stale_hashed.push(ok);
-            } else if c > chrom_id || start >= cutoff {
-                break;
-            }
-        }
-        for ok @ (c, _start, hash) in stale_hashed {
-            self.pending_mates_hashed_order.remove(&ok);
-            if let Some(evicted) = self.pending_mates_hashed.remove(&(c, hash)) {
-                if evicted.chain.len() >= 2 {
-                    self.record_phased_chain(c, evicted.chain);
+        if self
+            .min_pending_hashed
+            .is_some_and(|(mc, ms)| mc < chrom_id || (mc == chrom_id && ms < cutoff))
+        {
+            if let Some((&(c, start, _), _)) = self.pending_mates_hashed_order.first_key_value() {
+                if c < chrom_id || (c == chrom_id && start < cutoff) {
+                    let mut stale_hashed = Vec::new();
+                    for &ok @ (c, start, _hash) in self.pending_mates_hashed_order.keys() {
+                        if c < chrom_id || (c == chrom_id && start < cutoff) {
+                            stale_hashed.push(ok);
+                        } else if c > chrom_id || start >= cutoff {
+                            break;
+                        }
+                    }
+                    for ok @ (c, _start, hash) in stale_hashed {
+                        self.pending_mates_hashed_order.remove(&ok);
+                        if let Some(evicted) = self.pending_mates_hashed.remove(&(c, hash)) {
+                            if evicted.chain.len() >= 2 {
+                                self.record_phased_chain(c, evicted.chain);
+                            }
+                        }
+                    }
                 }
             }
+            self.min_pending_hashed = self
+                .pending_mates_hashed_order
+                .first_key_value()
+                .map(|(&(c, s, _), _)| (c, s));
         }
 
-        let mut stale_keys = Vec::new();
-        for &k @ (c, left, _right) in self.pending_mates_coord.keys() {
-            if c < chrom_id || (c == chrom_id && left < cutoff) {
-                stale_keys.push(k);
-            } else if c > chrom_id || left >= cutoff {
-                break;
-            }
-        }
-        for k in stale_keys {
-            if let Some(evicted) = self.pending_mates_coord.remove(&k) {
-                for pm in evicted {
-                    if pm.chain.len() >= 2 {
-                        self.record_phased_chain(k.0, pm.chain);
+        if !self.pending_mates_coord.is_empty() {
+            if let Some((&(c, left, _), _)) = self.pending_mates_coord.first_key_value() {
+                if c < chrom_id || (c == chrom_id && left < cutoff) {
+                    let mut stale_keys = Vec::new();
+                    for &k @ (c, left, _right) in self.pending_mates_coord.keys() {
+                        if c < chrom_id || (c == chrom_id && left < cutoff) {
+                            stale_keys.push(k);
+                        } else if c > chrom_id || left >= cutoff {
+                            break;
+                        }
+                    }
+                    for k in stale_keys {
+                        if let Some(evicted) = self.pending_mates_coord.remove(&k) {
+                            for pm in evicted {
+                                if pm.chain.len() >= 2 {
+                                    self.record_phased_chain(k.0, pm.chain);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -416,7 +610,7 @@ impl RnaTileBuilder {
             .map(|fb| (chrom_id, t0) < fb)
             .unwrap_or(false);
         if same_tile && !tile_already_flushed {
-            let acc = self.tiles.entry((chrom_id, t0)).or_default();
+            let acc = self.tile_mut(chrom_id, t0);
             *acc.raw_subpaths.entry(chain).or_insert(0) += 1;
         } else {
             let map = self.cross_tile_phased.entry((chrom_id, t0)).or_default();
@@ -441,8 +635,7 @@ impl RnaTileBuilder {
             let s = start.max(ts);
             let e = end.min(te);
             if s < e {
-                self.tiles.entry((chrom_id, t)).or_default().cov_intervals[orient_idx]
-                    .push((s, e, weight));
+                self.tile_mut(chrom_id, t).cov_intervals[orient_idx].push((s, e, weight));
             }
         }
     }
@@ -478,33 +671,58 @@ impl RnaTileBuilder {
         tile_idx: u32,
         store: &mut SketchStore,
     ) -> Result<()> {
-        // Flush stale pending mates before finalizing tiles so no phased chains are lost.
+        let prepared = self.take_flush_before(chrom_id, tile_idx);
+        prepared.insert_into(store)
+    }
+
+    /// Lock-free extraction and finalization of all tiles strictly preceding `(chrom_id, tile_idx)`.
+    pub fn take_flush_before(&mut self, chrom_id: usize, tile_idx: u32) -> PreparedRnaFlush {
+        let raw = self.take_raw_flush_before(chrom_id, tile_idx);
+        PreparedRnaFlush {
+            sample_idx: raw.sample_idx,
+            tiles: raw.tiles.into_iter().map(RawRnaTile::finalize).collect(),
+            cross_tile_phased: raw.cross_tile_phased,
+            bridges: raw.bridges,
+        }
+    }
+
+    /// Extract unfinalized tiles strictly preceding `(chrom_id, tile_idx)` for inline or parallel finalization.
+    pub fn take_raw_flush_before(&mut self, chrom_id: usize, tile_idx: u32) -> RawRnaFlush {
         let cutoff_pos = tile_idx.saturating_mul(TILE_SIZE);
 
-        let mut flush_hashed_keys = Vec::new();
-        for &ok @ (c, start, hash) in self.pending_mates_hashed_order.keys() {
-            if c > chrom_id || (c == chrom_id && start >= cutoff_pos) {
-                break;
-            }
-            let ready = if c < chrom_id {
-                true
-            } else {
-                self.pending_mates_hashed
-                    .get(&(c, hash))
-                    .map(|pm| pm.mate_start < cutoff_pos)
-                    .unwrap_or(true)
-            };
-            if ready {
-                flush_hashed_keys.push(ok);
-            }
-        }
-        for ok @ (c, _start, hash) in flush_hashed_keys {
-            self.pending_mates_hashed_order.remove(&ok);
-            if let Some(evicted) = self.pending_mates_hashed.remove(&(c, hash)) {
-                if evicted.chain.len() >= 2 {
-                    self.record_phased_chain(c, evicted.chain);
+        if self
+            .min_pending_hashed
+            .is_some_and(|(mc, ms)| mc < chrom_id || (mc == chrom_id && ms < cutoff_pos))
+        {
+            let mut flush_hashed_keys = Vec::new();
+            for &ok @ (c, start, hash) in self.pending_mates_hashed_order.keys() {
+                if c > chrom_id || (c == chrom_id && start >= cutoff_pos) {
+                    break;
+                }
+                let ready = if c < chrom_id {
+                    true
+                } else {
+                    self.pending_mates_hashed
+                        .get(&(c, hash))
+                        .map(|pm| pm.mate_start < cutoff_pos)
+                        .unwrap_or(true)
+                };
+                if ready {
+                    flush_hashed_keys.push(ok);
                 }
             }
+            for ok @ (c, _start, hash) in flush_hashed_keys {
+                self.pending_mates_hashed_order.remove(&ok);
+                if let Some(evicted) = self.pending_mates_hashed.remove(&(c, hash)) {
+                    if evicted.chain.len() >= 2 {
+                        self.record_phased_chain(c, evicted.chain);
+                    }
+                }
+            }
+            self.min_pending_hashed = self
+                .pending_mates_hashed_order
+                .first_key_value()
+                .map(|(&(c, s, _), _)| (c, s));
         }
 
         let mut flush_mate_keys = Vec::new();
@@ -525,6 +743,9 @@ impl RnaTileBuilder {
             }
         }
 
+        if self.cur_key.is_some_and(|k| k < (chrom_id, tile_idx)) {
+            self.flush_cur_tile();
+        }
         let keys_to_flush: Vec<(usize, u32)> = self
             .tiles
             .keys()
@@ -532,14 +753,19 @@ impl RnaTileBuilder {
             .take_while(|&k| k < (chrom_id, tile_idx))
             .collect();
 
+        let mut tiles = Vec::with_capacity(keys_to_flush.len());
+        let mut cross_tile_phased = Vec::new();
         for (c, t) in keys_to_flush {
             if let Some(accum) = self.tiles.remove(&(c, t)) {
-                let sketch = finalize_rna_tile(accum);
-                store.insert_rna_sample_tile(c, t, self.sample_idx, sketch)?;
+                tiles.push(RawRnaTile {
+                    chrom_id: c,
+                    tile_idx: t,
+                    accum,
+                });
             }
             if let Some(cross) = self.cross_tile_phased.remove(&(c, t)) {
                 for (chain, cnt) in cross {
-                    store.insert_cross_tile_phased(c, self.sample_idx, chain, cnt);
+                    cross_tile_phased.push((c, chain, cnt));
                 }
             }
         }
@@ -557,13 +783,61 @@ impl RnaTileBuilder {
             .copied()
             .take_while(|&k| k < bridge_cutoff)
             .collect();
+        let mut bridges = Vec::with_capacity(bridge_keys.len());
         for k in bridge_keys {
             if let Some(b) = self.bridges.remove(&k) {
-                store.insert_bridge(b);
+                bridges.push(b);
             }
         }
 
-        Ok(())
+        RawRnaFlush {
+            sample_idx: self.sample_idx,
+            tiles,
+            cross_tile_phased,
+            bridges,
+        }
+    }
+
+    /// Lock-free finalization of all remaining tiles, cross-tile phased subpaths, and bridges.
+    pub fn take_finish(self) -> PreparedRnaFlush {
+        let raw = self.take_raw_finish();
+        PreparedRnaFlush {
+            sample_idx: raw.sample_idx,
+            tiles: raw.tiles.into_iter().map(RawRnaTile::finalize).collect(),
+            cross_tile_phased: raw.cross_tile_phased,
+            bridges: raw.bridges,
+        }
+    }
+
+    /// Extract all remaining unfinalized tiles, cross-tile phased subpaths, and bridges.
+    pub fn take_raw_finish(mut self) -> RawRnaFlush {
+        self.drain_all_pending_mates();
+        self.flush_cur_tile();
+
+        let tiles = std::mem::take(&mut self.tiles)
+            .into_iter()
+            .map(|((c, t), accum)| RawRnaTile {
+                chrom_id: c,
+                tile_idx: t,
+                accum,
+            })
+            .collect();
+
+        let mut cross_tile_phased = Vec::new();
+        let cross = std::mem::take(&mut self.cross_tile_phased);
+        for ((c, _), map) in cross {
+            for (chain, cnt) in map {
+                cross_tile_phased.push((c, chain, cnt));
+            }
+        }
+
+        let bridges = std::mem::take(&mut self.bridges).into_values().collect();
+        RawRnaFlush {
+            sample_idx: self.sample_idx,
+            tiles,
+            cross_tile_phased,
+            bridges,
+        }
     }
 
     fn drain_all_pending_mates(&mut self) {
@@ -588,33 +862,15 @@ impl RnaTileBuilder {
     }
 
     /// Finalizes all remaining tiles, cross-tile phased subpaths, and bridges into `store`.
-    pub fn finish_into_store(mut self, store: &mut SketchStore) -> Result<()> {
-        self.drain_all_pending_mates();
-
-        let tiles = std::mem::take(&mut self.tiles);
-        for ((c, t), accum) in tiles {
-            let sketch = finalize_rna_tile(accum);
-            store.insert_rna_sample_tile(c, t, self.sample_idx, sketch)?;
-        }
-
-        let cross = std::mem::take(&mut self.cross_tile_phased);
-        for ((c, _), map) in cross {
-            for (chain, cnt) in map {
-                store.insert_cross_tile_phased(c, self.sample_idx, chain, cnt);
-            }
-        }
-
-        let bridges = std::mem::take(&mut self.bridges);
-        for (_, b) in bridges {
-            store.insert_bridge(b);
-        }
-
-        Ok(())
+    pub fn finish_into_store(self, store: &mut SketchStore) -> Result<()> {
+        let prepared = self.take_finish();
+        prepared.insert_into(store)
     }
 
     /// Standalone finalization returning `(chrom_id, tile_idx, SampleTileSketch)` and bridges.
     pub fn finish(mut self) -> (Vec<(usize, u32, SampleTileSketch)>, Vec<CrossTileBridge>) {
         self.drain_all_pending_mates();
+        self.flush_cur_tile();
 
         let tiles = std::mem::take(&mut self.tiles);
         let out_tiles = tiles
@@ -639,26 +895,32 @@ fn is_convergent_mate_candidate(read_start: u32, mate_start: u32, is_rev: bool) 
     }
 }
 
+fn shrink_if_oversized<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len().saturating_mul(2).saturating_add(64) {
+        v.shrink_to_fit();
+    }
+}
+
 fn finalize_rna_tile(accum: RnaTileAccum) -> SampleTileSketch {
     let mut cov_rle: [Vec<(u32, u32, f32)>; 4] = Default::default();
     for (idx, intervals) in accum.cov_intervals.into_iter().enumerate() {
-        cov_rle[idx] = compress_intervals_to_rle(&intervals);
-        cov_rle[idx].shrink_to_fit();
+        cov_rle[idx] = compress_intervals_to_rle_owned(intervals);
+        shrink_if_oversized(&mut cov_rle[idx]);
     }
 
     let mut starts_5p = aggregate_read_ends(accum.starts_5p);
-    starts_5p.shrink_to_fit();
+    shrink_if_oversized(&mut starts_5p);
 
     let mut ends_3p = aggregate_read_ends(accum.ends_3p);
-    ends_3p.shrink_to_fit();
+    shrink_if_oversized(&mut ends_3p);
 
     let mut junctions: Vec<(RawJunctionKey, JunctionStats)> = accum.junctions.into_iter().collect();
     junctions.sort_unstable_by_key(|a| a.0);
-    junctions.shrink_to_fit();
+    shrink_if_oversized(&mut junctions);
 
     let mut phased_subpaths: Vec<(SmallVec<[u32; 4]>, u32)> = Vec::new();
     if !accum.raw_subpaths.is_empty() && !junctions.is_empty() {
-        let mut agg: BTreeMap<SmallVec<[u32; 4]>, u32> = BTreeMap::new();
+        phased_subpaths.reserve(accum.raw_subpaths.len());
         for (raw_chain, cnt) in accum.raw_subpaths {
             let mut idx_chain: SmallVec<[u32; 4]> = SmallVec::with_capacity(raw_chain.len());
             let mut ok = true;
@@ -671,10 +933,24 @@ fn finalize_rna_tile(accum: RnaTileAccum) -> SampleTileSketch {
                 }
             }
             if ok && idx_chain.len() >= 2 {
-                *agg.entry(idx_chain).or_insert(0) += cnt;
+                phased_subpaths.push((idx_chain, cnt));
             }
         }
-        phased_subpaths = agg.into_iter().collect();
+        if phased_subpaths.len() > 1 {
+            phased_subpaths.sort_unstable_by(|a, b| a.0.as_slice().cmp(b.0.as_slice()));
+            let mut write = 0usize;
+            for read in 0..phased_subpaths.len() {
+                if write > 0 && phased_subpaths[write - 1].0 == phased_subpaths[read].0 {
+                    phased_subpaths[write - 1].1 += phased_subpaths[read].1;
+                } else {
+                    if write != read {
+                        phased_subpaths.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            phased_subpaths.truncate(write);
+        }
         phased_subpaths.shrink_to_fit();
     }
 
@@ -705,20 +981,194 @@ fn aggregate_read_ends(mut raw: Vec<(u32, RawOrient, f32)>) -> Vec<(u32, RawOrie
     if raw.is_empty() {
         return raw;
     }
-    raw.sort_unstable_by_key(|a| (a.0, a.1));
-    let mut out: Vec<(u32, RawOrient, f32)> = Vec::with_capacity(raw.len());
-    for (pos, orient, cnt) in raw {
+    if !raw.is_sorted_by_key(|a| (a.0, a.1)) {
+        raw.sort_unstable_by_key(|a| (a.0, a.1));
+    }
+    let mut write = 0usize;
+    for read in 0..raw.len() {
+        let (pos, orient, cnt) = raw[read];
         if cnt <= 0.0 {
             continue;
         }
-        if let Some(last) = out.last_mut() {
-            if last.0 == pos && last.1 == orient {
-                last.2 += cnt;
+        if write > 0 && raw[write - 1].0 == pos && raw[write - 1].1 == orient {
+            raw[write - 1].2 += cnt;
+        } else {
+            raw[write] = (pos, orient, cnt);
+            write += 1;
+        }
+    }
+    raw.truncate(write);
+    raw
+}
+
+/// Compresses owned overlapping weighted intervals `[start, end, weight)` into a sorted,
+/// non-overlapping RLE vector via linear two-pointer sorted start/end sweep (no `BinaryHeap`).
+pub fn compress_intervals_to_rle_owned(
+    mut intervals: Vec<(u32, u32, f32)>,
+) -> Vec<(u32, u32, f32)> {
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    let mut all_valid = true;
+    let mut is_sorted = true;
+    let mut all_exact_int = true;
+    let mut prev_s = 0u32;
+    for &(s, e, w) in &intervals {
+        if !(s < e && w > 0.0 && w.is_finite()) {
+            all_valid = false;
+        } else if all_exact_int {
+            let wi = w as u32;
+            if !((1.0..=16_777_215.0).contains(&w) && (wi as f32) == w) {
+                all_exact_int = false;
+            }
+        }
+        if s < prev_s {
+            is_sorted = false;
+        }
+        prev_s = s;
+    }
+    if !all_valid {
+        intervals.retain(|&(s, e, w)| s < e && w > 0.0 && w.is_finite());
+        if intervals.is_empty() {
+            return Vec::new();
+        }
+        is_sorted = intervals.is_sorted_by_key(|a| a.0);
+        all_exact_int = intervals
+            .iter()
+            .all(|&(_, _, w)| (1.0..=16_777_215.0).contains(&w) && ((w as u32) as f32) == w);
+    }
+    if !is_sorted {
+        intervals.sort_unstable_by_key(|a| a.0);
+    }
+
+    let n = intervals.len();
+    let mut out: Vec<(u32, u32, f32)> = Vec::with_capacity((n / 4).clamp(16, 8192));
+
+    if all_exact_int {
+        let mut ends: Vec<(u32, u32)> = intervals.iter().map(|&(_, e, w)| (e, w as u32)).collect();
+        if !ends.is_sorted_by_key(|a| a.0) {
+            ends.sort_unstable_by_key(|a| a.0);
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut depth: u64 = 0;
+
+        while i < n || j < n {
+            if i == j && i < n {
+                let (s, e, w) = intervals[i];
+                if i + 1 == n || intervals[i + 1].0 >= e {
+                    if let Some(last) = out.last_mut() {
+                        if last.1 == s && (last.2 - w).abs() <= 1e-6 {
+                            last.1 = e;
+                            i += 1;
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    out.push((s, e, w));
+                    i += 1;
+                    j += 1;
+                    continue;
+                }
+            }
+
+            let next_s = if i < n { intervals[i].0 } else { u32::MAX };
+            let next_e = if j < n { ends[j].0 } else { u32::MAX };
+            let pos = next_s.min(next_e);
+
+            while j < n && ends[j].0 == pos {
+                depth = depth.saturating_sub(ends[j].1 as u64);
+                j += 1;
+            }
+            while i < n && intervals[i].0 == pos {
+                depth += (intervals[i].2 as u32) as u64;
+                i += 1;
+            }
+            if i == j {
+                depth = 0;
+                continue;
+            }
+
+            let after_s = if i < n { intervals[i].0 } else { u32::MAX };
+            let after_e = if j < n { ends[j].0 } else { u32::MAX };
+            let next_pos = after_s.min(after_e);
+
+            if pos < next_pos && depth > 0 {
+                let d32 = depth as f32;
+                if let Some(last) = out.last_mut() {
+                    if last.1 == pos && (last.2 - d32).abs() <= 1e-6 {
+                        last.1 = next_pos;
+                        continue;
+                    }
+                }
+                out.push((pos, next_pos, d32));
+            }
+        }
+        return out;
+    }
+
+    let mut ends: Vec<(u32, f32)> = intervals.iter().map(|&(_, e, w)| (e, w)).collect();
+    if !ends.is_sorted_by_key(|a| a.0) {
+        ends.sort_unstable_by_key(|a| a.0);
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut depth: f64 = 0.0;
+
+    while i < n || j < n {
+        if i == j && i < n {
+            let (s, e, w) = intervals[i];
+            if i + 1 == n || intervals[i + 1].0 >= e {
+                if (w as f64) > 1e-7 {
+                    if let Some(last) = out.last_mut() {
+                        if last.1 == s && (last.2 - w).abs() <= 1e-6 {
+                            last.1 = e;
+                            i += 1;
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    out.push((s, e, w));
+                }
+                i += 1;
+                j += 1;
                 continue;
             }
         }
-        out.push((pos, orient, cnt));
+
+        let next_s = if i < n { intervals[i].0 } else { u32::MAX };
+        let next_e = if j < n { ends[j].0 } else { u32::MAX };
+        let pos = next_s.min(next_e);
+
+        while j < n && ends[j].0 == pos {
+            depth -= ends[j].1 as f64;
+            j += 1;
+        }
+        while i < n && intervals[i].0 == pos {
+            depth += intervals[i].2 as f64;
+            i += 1;
+        }
+        if i == j {
+            depth = 0.0;
+            continue;
+        }
+
+        let after_s = if i < n { intervals[i].0 } else { u32::MAX };
+        let after_e = if j < n { ends[j].0 } else { u32::MAX };
+        let next_pos = after_s.min(after_e);
+
+        if pos < next_pos && depth > 1e-7 {
+            let d32 = depth as f32;
+            if let Some(last) = out.last_mut() {
+                if last.1 == pos && (last.2 - d32).abs() <= 1e-6 {
+                    last.1 = next_pos;
+                    continue;
+                }
+            }
+            out.push((pos, next_pos, d32));
+        }
     }
+
     out
 }
 
@@ -728,21 +1178,57 @@ pub fn compress_intervals_to_rle(intervals: &[(u32, u32, f32)]) -> Vec<(u32, u32
     if intervals.is_empty() {
         return Vec::new();
     }
-    let mut events: Vec<(u32, i8, f64)> = Vec::with_capacity(intervals.len() * 2);
-    for &(s, e, w) in intervals {
-        if s < e && w > 0.0 && w.is_finite() {
-            events.push((s, 1, w as f64));
-            events.push((e, -1, -(w as f64)));
-        }
-    }
-    sweep_events_to_rle(events)
+    compress_intervals_to_rle_owned(intervals.to_vec())
 }
 
 /// Sums multiple sorted non-overlapping RLE slices into a single coalesced RLE vector.
 pub fn sum_rle_slices(slices: &[&[(u32, u32, f32)]]) -> Vec<(u32, u32, f32)> {
-    let total_len: usize = slices.iter().map(|s| s.len()).sum();
+    let mut non_empty_idx: Option<usize> = None;
+    let mut non_empty_count = 0usize;
+    let mut total_len = 0usize;
+    for (i, s) in slices.iter().enumerate() {
+        if !s.is_empty() {
+            non_empty_idx = Some(i);
+            non_empty_count += 1;
+            total_len += s.len();
+        }
+    }
     if total_len == 0 {
         return Vec::new();
+    }
+    if non_empty_count == 1 {
+        let slice = slices[non_empty_idx.unwrap()];
+        let mut clean = true;
+        let mut prev_end = 0u32;
+        let mut prev_d = 0.0f32;
+        for (idx, &(s, e, w)) in slice.iter().enumerate() {
+            if s >= e || w <= 1e-7 || !w.is_finite() {
+                clean = false;
+                break;
+            }
+            if idx > 0 && (s < prev_end || (s == prev_end && (prev_d - w).abs() <= 1e-6)) {
+                clean = false;
+                break;
+            }
+            prev_end = e;
+            prev_d = w;
+        }
+        if clean {
+            return slice.to_vec();
+        }
+    }
+    if non_empty_count == 2 {
+        let mut pair = [&[][..]; 2];
+        let mut p_idx = 0usize;
+        for s in slices {
+            if !s.is_empty() {
+                pair[p_idx] = s;
+                p_idx += 1;
+            }
+        }
+        if let Some(merged) = try_merge_two_disjoint_rle(pair[0], pair[1]) {
+            return merged;
+        }
     }
     let mut events: Vec<(u32, i8, f64)> = Vec::with_capacity(total_len * 2);
     for slice in slices {
@@ -754,6 +1240,88 @@ pub fn sum_rle_slices(slices: &[&[(u32, u32, f32)]]) -> Vec<(u32, u32, f32)> {
         }
     }
     sweep_events_to_rle(events)
+}
+
+fn is_clean_sorted_rle(s: &[(u32, u32, f32)]) -> bool {
+    let mut prev_e = 0u32;
+    for &(st, en, w) in s {
+        if st >= en || st < prev_e || w <= 0.0 || !w.is_finite() {
+            return false;
+        }
+        prev_e = en;
+    }
+    true
+}
+
+fn try_merge_two_disjoint_rle(
+    a: &[(u32, u32, f32)],
+    b: &[(u32, u32, f32)],
+) -> Option<Vec<(u32, u32, f32)>> {
+    if !is_clean_sorted_rle(a) || !is_clean_sorted_rle(b) {
+        return None;
+    }
+    let mut out: Vec<(u32, u32, f32)> = Vec::with_capacity((a.len() + b.len()).max(16));
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut pos = 0u32;
+
+    while ia < a.len() || ib < b.len() {
+        let cur_a = a.get(ia).copied();
+        let cur_b = b.get(ib).copied();
+        let next_start = match (cur_a, cur_b) {
+            (Some((sa, _, _)), Some((sb, _, _))) => {
+                let a_start = sa.max(pos);
+                let b_start = sb.max(pos);
+                a_start.min(b_start)
+            }
+            (Some((sa, _, _)), None) => sa.max(pos),
+            (None, Some((sb, _, _))) => sb.max(pos),
+            (None, None) => break,
+        };
+        pos = next_start;
+
+        let in_a = cur_a.filter(|&(sa, ea, _)| sa <= pos && pos < ea);
+        let in_b = cur_b.filter(|&(sb, eb, _)| sb <= pos && pos < eb);
+
+        let end_a = match (in_a, cur_a) {
+            (Some((_, ea, _)), _) => ea,
+            (None, Some((sa, _, _))) => sa,
+            (None, None) => u32::MAX,
+        };
+        let end_b = match (in_b, cur_b) {
+            (Some((_, eb, _)), _) => eb,
+            (None, Some((sb, _, _))) => sb,
+            (None, None) => u32::MAX,
+        };
+        let next_pos = end_a.min(end_b);
+        if next_pos > pos {
+            let depth = in_a.map_or(0.0, |x| x.2 as f64) + in_b.map_or(0.0, |x| x.2 as f64);
+            if depth > 1e-7 {
+                let d32 = depth as f32;
+                if let Some(last) = out.last_mut() {
+                    if last.1 == pos && (last.2 - d32).abs() <= 1e-6 {
+                        last.1 = next_pos;
+                    } else {
+                        out.push((pos, next_pos, d32));
+                    }
+                } else {
+                    out.push((pos, next_pos, d32));
+                }
+            }
+            pos = next_pos;
+        }
+        if let Some((_, ea, _)) = cur_a {
+            if ea <= pos {
+                ia += 1;
+            }
+        }
+        if let Some((_, eb, _)) = cur_b {
+            if eb <= pos {
+                ib += 1;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn sweep_events_to_rle(mut events: Vec<(u32, i8, f64)>) -> Vec<(u32, u32, f32)> {
@@ -908,7 +1476,7 @@ impl SampleTileSketch {
         if self.junctions.is_empty() {
             return Vec::new();
         }
-        let mut map: BTreeMap<JunctionKey, JunctionStats> = BTreeMap::new();
+        let mut out: Vec<(JunctionKey, JunctionStats)> = Vec::with_capacity(self.junctions.len());
         for (raw_key, stats) in &self.junctions {
             let strand = resolve_junction_strand(raw_key, stats, mode);
             let jk = JunctionKey {
@@ -916,11 +1484,25 @@ impl SampleTileSketch {
                 acceptor: raw_key.acceptor,
                 strand,
             };
-            map.entry(jk)
-                .and_modify(|existing| existing.merge(stats))
-                .or_insert_with(|| stats.clone());
+            out.push((jk, stats.clone()));
         }
-        map.into_iter().collect()
+        // `self.junctions` is already sorted by (donor, acceptor, xs_strand); stable TimSort runs in
+        // near-O(N) while preserving exact xs_strand merge order for equal JunctionKeys.
+        out.sort_by_key(|a| a.0);
+        let mut write = 0usize;
+        for read in 0..out.len() {
+            if write > 0 && out[write - 1].0 == out[read].0 {
+                let st = out[read].1.clone();
+                out[write - 1].1.merge(&st);
+            } else {
+                if write != read {
+                    out.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        out.truncate(write);
+        out
     }
 }
 

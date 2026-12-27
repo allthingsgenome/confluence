@@ -2,11 +2,11 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use confluence::boundary::{
     decode_nascent_tus, decode_nascent_tus_with_loci, partition_and_split_loci_mut,
-    predict_strand_boundaries,
+    predict_strand_boundaries_with_fine,
 };
 use confluence::calibrate::{
-    finalize_cohort_calibration, NascentCalibAccumulator, NascentCalibSummary, RnaCalibAccumulator,
-    RnaCalibSummary,
+    build_merged_rna_targets_arc, finalize_cohort_calibration, NascentCalibAccumulator,
+    NascentCalibSummary, RnaCalibAccumulator, RnaCalibSummary,
 };
 use confluence::flow::{
     normalize_cohort_half_lives, refit_post_cutoff_quantification, solve_locus_kinetics,
@@ -20,7 +20,10 @@ use confluence::io::{
     build_chrom_registry_with_long, load_guide_gtf, parse_long_specs, parse_nascent_specs,
     parse_rna_specs, AlignmentStream, FastaStore, NascentTrackReader,
 };
-use confluence::nn::{load_embedded_boundary_net, load_embedded_path_scorer_net};
+use confluence::nn::{
+    load_calibrated_boundary_net, load_calibrated_boundary_net_for_nascent,
+    load_calibrated_boundary_net_for_nascent_frag, load_calibrated_path_scorer_net,
+};
 use confluence::output::{
     infer_ep_regulatory_links, write_candidates_gtf, write_ep_links_tsv, write_kinetics_tsv,
     write_mature_gtf, write_nascent_gtf, write_nascent_quant_tsv, write_quant_tsv,
@@ -276,40 +279,10 @@ fn run() -> Result<()> {
     // Pass 1: Single-Pass Streaming Calibration + Orientation-Raw Fixed Tiles
     // -----------------------------------------------------------------------
     let t_p1_start = Instant::now();
-    let store_mtx = Arc::new(Mutex::new(
-        SketchStore::new(n_rna, n_nascent)?.with_long_reads(n_long),
-    ));
-    {
-        let mut guard = store_mtx
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
-        guard.register_chrom_lengths(&chrom_reg);
-    }
-
-    let t_p1_rna_start = Instant::now();
-    let mut rna_summaries: Vec<RnaCalibSummary> = if n_rna > 0 {
-        let fasta_ref = fasta.as_deref();
-        rna_specs
-            .par_iter()
-            .enumerate()
-            .map(|(s, spec)| stream_rna_sample(s, spec, &chrom_reg, fasta_ref, &store_mtx, &prof))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let long_calibs: Vec<LongReadCalibration> = if n_long > 0 {
-        let fasta_ref = fasta.as_deref();
-        long_specs
-            .par_iter()
-            .enumerate()
-            .map(|(l_idx, spec)| {
-                stream_long_read_sample(l_idx, spec, &chrom_reg, fasta_ref, &store_mtx)
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let p1_rna_wall_ns = t_p1_rna_start.elapsed().as_nanos() as u64;
+    let store = Arc::new(
+        SketchStore::with_spill_limit(n_rna, n_nascent, 256 * 1024 * 1024)?.with_long_reads(n_long),
+    );
+    store.register_chrom_lengths(&chrom_reg);
 
     // Partition nascent specs into bedGraph tracks (which may infer new contigs/lengths
     // when N == 0 and no -f) vs alignment/BigWig inputs (read-only ChromRegistry).
@@ -323,59 +296,246 @@ fn run() -> Result<()> {
         }
     }
 
+    let defer_nasc_targets = n_rna > 0;
     let mut nasc_accums: Vec<Option<NascentCalibAccumulator>> =
         (0..n_nascent).map(|_| None).collect();
 
-    let t_p1_nasc_start = Instant::now();
-    // Stream bedGraph tracks sequentially in deterministic order so ChromRegistry updates
+    // Stream bedGraph tracks sequentially first so ChromRegistry updates
     // (contig IDs and max(end) lengths) are 100% deterministic.
+    let empty_rna_summaries: Vec<RnaCalibSummary> = Vec::new();
+    let t_p1_nasc_bg_start = Instant::now();
     for m in bedgraph_indices {
         let accum = stream_nascent_sample_mut(
             m,
             &nascent_specs[m],
             &mut chrom_reg,
             fasta.as_deref(),
-            &store_mtx,
-            &rna_summaries,
+            &store,
+            &empty_rna_summaries,
+            defer_nasc_targets,
+            1,
             &prof,
         )?;
         nasc_accums[m] = Some(accum);
     }
+    let bedgraph_wall_ns = t_p1_nasc_bg_start.elapsed().as_nanos() as u64;
 
-    // Stream all nascent BAM/CRAM/BigWig inputs in parallel.
-    if !parallel_nasc_indices.is_empty() {
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    enum Pass1TaskKind {
+        Rna = 0,
+        LongRead = 1,
+        Nascent = 2,
+    }
+
+    struct Pass1Task {
+        kind: Pass1TaskKind,
+        idx: usize,
+        file_bytes: u64,
+    }
+
+    let mut par_tasks: Vec<Pass1Task> =
+        Vec::with_capacity(n_rna + n_long + parallel_nasc_indices.len());
+    for (s, spec) in rna_specs.iter().enumerate() {
+        let file_bytes = std::fs::metadata(&spec.path).map(|m| m.len()).unwrap_or(0);
+        par_tasks.push(Pass1Task {
+            kind: Pass1TaskKind::Rna,
+            idx: s,
+            file_bytes,
+        });
+    }
+    for (l_idx, spec) in long_specs.iter().enumerate() {
+        let file_bytes = std::fs::metadata(&spec.path).map(|m| m.len()).unwrap_or(0);
+        par_tasks.push(Pass1Task {
+            kind: Pass1TaskKind::LongRead,
+            idx: l_idx,
+            file_bytes,
+        });
+    }
+    for &m in &parallel_nasc_indices {
+        let file_bytes = match &nascent_specs[m].kind {
+            NascentInputKind::Bam(p) | NascentInputKind::Cram(p) => {
+                std::fs::metadata(p).map(|md| md.len()).unwrap_or(0)
+            }
+            NascentInputKind::PairedTracks { plus, minus } => {
+                std::fs::metadata(plus).map(|md| md.len()).unwrap_or(0)
+                    + std::fs::metadata(minus).map(|md| md.len()).unwrap_or(0)
+            }
+        };
+        par_tasks.push(Pass1Task {
+            kind: Pass1TaskKind::Nascent,
+            idx: m,
+            file_bytes,
+        });
+    }
+
+    // Largest-file-first ordering eliminates tail stragglers on heterogeneous multi-BAM cohorts.
+    par_tasks.sort_unstable_by(|a, b| {
+        b.file_bytes
+            .cmp(&a.file_bytes)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
+
+    let total_p1_bytes: u64 = par_tasks.iter().map(|t| t.file_bytes.max(1)).sum();
+    let n_par_tasks = par_tasks.len();
+    let rna_slots: Vec<Mutex<Option<RnaCalibSummary>>> =
+        (0..n_rna).map(|_| Mutex::new(None)).collect();
+    let long_slots: Vec<Mutex<Option<LongReadCalibration>>> =
+        (0..n_long).map(|_| Mutex::new(None)).collect();
+    let nasc_slots: Vec<Mutex<Option<NascentCalibAccumulator>>> =
+        (0..n_nascent).map(|_| Mutex::new(None)).collect();
+
+    let t_p1_par_start = Instant::now();
+    let next_task = std::sync::atomic::AtomicUsize::new(0);
+    // Bound simultaneous open BAM streams and total BGZF OS threads to <= effective_threads
+    // so multi-sample cohorts (e.g. N=12) avoid allocator/buffer bloat and core oversubscription.
+    let max_workers = n_par_tasks.min(6).min(effective_threads.max(1));
+    if max_workers > 0 {
         let fasta_ref = fasta.as_deref();
-        let par_res: Vec<(usize, NascentCalibAccumulator)> = parallel_nasc_indices
-            .par_iter()
-            .map(|&m| {
-                let accum = stream_nascent_sample_ro(
-                    m,
-                    &nascent_specs[m],
-                    &chrom_reg,
-                    fasta_ref,
-                    &store_mtx,
-                    &rna_summaries,
-                    &prof,
-                )?;
-                Ok((m, accum))
+        let spare_threads = effective_threads.saturating_sub(max_workers);
+        let par_worker_res: Vec<Result<()>> = (0..max_workers)
+            .into_par_iter()
+            .map(|_| {
+                loop {
+                    let tid = next_task.fetch_add(1, Ordering::Relaxed);
+                    if tid >= n_par_tasks {
+                        break;
+                    }
+                    let task = &par_tasks[tid];
+                    let bgzf_workers = if effective_threads <= 1 {
+                        1
+                    } else if n_par_tasks == 1 {
+                        (effective_threads - 1).clamp(1, 8)
+                    } else if n_par_tasks == 2 {
+                        let share = (task.file_bytes as f64) / (total_p1_bytes.max(1) as f64);
+                        ((effective_threads as f64 * share).round() as usize)
+                            .saturating_sub(1)
+                            .clamp(1, 8)
+                    } else if task.file_bytes >= 8 * 1024 * 1024 {
+                        let share = (task.file_bytes as f64) / (total_p1_bytes.max(1) as f64);
+                        let prop =
+                            ((effective_threads as f64 * share).round() as usize).saturating_sub(1);
+                        let base = spare_threads / max_workers.max(1);
+                        let rem = spare_threads % max_workers.max(1);
+                        let extra = if tid < rem { 1 } else { 0 };
+                        prop.max(base + extra).clamp(1, 8)
+                    } else {
+                        1
+                    };
+
+                    match task.kind {
+                        Pass1TaskKind::Rna => {
+                            let s = task.idx;
+                            let offload_tiles = false;
+                            let summary = stream_rna_sample(
+                                s,
+                                &rna_specs[s],
+                                &chrom_reg,
+                                fasta_ref,
+                                &store,
+                                bgzf_workers,
+                                offload_tiles,
+                                &prof,
+                            )?;
+                            *rna_slots[s].lock().unwrap() = Some(summary);
+                        }
+                        Pass1TaskKind::LongRead => {
+                            let l_idx = task.idx;
+                            let lc = stream_long_read_sample(
+                                l_idx,
+                                &long_specs[l_idx],
+                                &chrom_reg,
+                                fasta_ref,
+                                &store,
+                                bgzf_workers,
+                            )?;
+                            *long_slots[l_idx].lock().unwrap() = Some(lc);
+                        }
+                        Pass1TaskKind::Nascent => {
+                            let m = task.idx;
+                            let accum = stream_nascent_sample_ro(
+                                m,
+                                &nascent_specs[m],
+                                &chrom_reg,
+                                fasta_ref,
+                                &store,
+                                &empty_rna_summaries,
+                                defer_nasc_targets,
+                                bgzf_workers,
+                                &prof,
+                            )?;
+                            *nasc_slots[m].lock().unwrap() = Some(accum);
+                        }
+                    }
+                }
+                Ok(())
             })
-            .collect::<Result<Vec<_>>>()?;
-        for (m, accum) in par_res {
+            .collect();
+        for r in par_worker_res {
+            r?;
+        }
+    }
+    let par_wall_ns = t_p1_par_start.elapsed().as_nanos() as u64;
+    let p1_rna_wall_ns = if n_rna > 0 || n_long > 0 {
+        par_wall_ns
+    } else {
+        0
+    };
+    let p1_nasc_stream_wall_ns = if n_rna == 0 && n_long == 0 {
+        par_wall_ns + bedgraph_wall_ns
+    } else {
+        bedgraph_wall_ns
+    };
+
+    let mut rna_summaries: Vec<RnaCalibSummary> = rna_slots
+        .into_iter()
+        .enumerate()
+        .map(|(s, mtx)| {
+            mtx.into_inner()
+                .unwrap()
+                .with_context(|| format!("Missing RNA calibration summary for sample {s}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let long_calibs: Vec<LongReadCalibration> = long_slots
+        .into_iter()
+        .enumerate()
+        .map(|(l_idx, mtx)| {
+            mtx.into_inner()
+                .unwrap()
+                .with_context(|| format!("Missing long-read calibration for sample {l_idx}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (m, mtx) in nasc_slots.into_iter().enumerate() {
+        if let Some(accum) = mtx.into_inner().unwrap() {
             nasc_accums[m] = Some(accum);
         }
     }
-    let p1_nasc_stream_wall_ns = t_p1_nasc_start.elapsed().as_nanos() as u64;
 
     if let Some(ref fa) = fasta {
         fa.bind_registry(&chrom_reg);
     }
 
-    let mut store = Arc::try_unwrap(store_mtx)
-        .map_err(|_| anyhow::anyhow!("SketchStore still referenced after Pass 1"))?
-        .into_inner()
-        .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
-
     let t_p1_calib_start = Instant::now();
+    if defer_nasc_targets && n_nascent > 0 {
+        let rna_targets_arc = build_merged_rna_targets_arc(&rna_summaries);
+        let targets_slice = rna_targets_arc.as_deref().map(Vec::as_slice);
+        nasc_accums
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(m, opt)| -> Result<()> {
+                let Some(accum) = opt.as_mut() else {
+                    return Ok(());
+                };
+                accum.set_rna_targets(rna_targets_arc.clone());
+                store.for_each_nascent_tile_in_targets(m, targets_slice, |cid, sketch| {
+                    accum.observe_finalized_tile_targets_only(cid, sketch, targets_slice);
+                })?;
+                Ok(())
+            })?;
+    }
+
+    let mut store = Arc::try_unwrap(store)
+        .map_err(|_| anyhow::anyhow!("SketchStore still referenced after Pass 1"))?;
     let mut nasc_summaries: Vec<NascentCalibSummary> = if n_nascent > 0 {
         let accums: Vec<NascentCalibAccumulator> = nasc_accums
             .into_iter()
@@ -398,7 +558,8 @@ fn run() -> Result<()> {
         Vec::new()
     };
 
-    let mut calib = finalize_cohort_calibration(&mut rna_summaries, &mut nasc_summaries, &chrom_reg);
+    let mut calib =
+        finalize_cohort_calibration(&mut rna_summaries, &mut nasc_summaries, &chrom_reg);
     calib.long_reads = long_calibs;
     drop(rna_summaries);
     drop(nasc_summaries);
@@ -472,12 +633,19 @@ fn run() -> Result<()> {
     // -----------------------------------------------------------------------
     let t_p1_merge_start = Instant::now();
     store.register_chrom_lengths(&chrom_reg);
-    let boundary_net =
-        load_embedded_boundary_net().context("Failed to load embedded BoundaryNet weights")?;
+    let boundary_net = if has_transcript_inputs {
+        load_calibrated_boundary_net().context("Failed to load calibrated BoundaryNet weights")?
+    } else if calib.nascent.len() >= 2 {
+        load_calibrated_boundary_net_for_nascent()
+            .context("Failed to load calibrated nascent BoundaryNet weights")?
+    } else {
+        load_calibrated_boundary_net_for_nascent_frag()
+            .context("Failed to load calibrated N=1 nascent BoundaryNet weights")?
+    };
     let path_scorer_net = if has_transcript_inputs {
         Some(
-            load_embedded_path_scorer_net()
-                .context("Failed to load embedded PathScorerNet weights")?,
+            load_calibrated_path_scorer_net()
+                .context("Failed to load calibrated PathScorerNet weights")?,
         )
     } else {
         None
@@ -489,22 +657,24 @@ fn run() -> Result<()> {
     }
 
     let tile_groups = store.build_tile_groups(&chrom_reg);
-    store.flush_spill_to_budget(16 * 1024 * 1024 * 1024)?;
+    store.flush_spill_to_budget(256 * 1024 * 1024)?;
     let p1_merge_spill_wall_ns = t_p1_merge_start.elapsed().as_nanos() as u64;
     let p1_wall_ns = t_p1_start.elapsed().as_nanos() as u64;
 
     let n_tile_groups = tile_groups.len();
-    let mut scheduled_groups: Vec<(usize, usize, Vec<u32>, u32)> = tile_groups
+    let mut scheduled_groups: Vec<(usize, usize, Vec<u32>, u32, usize)> = tile_groups
         .into_iter()
         .enumerate()
         .map(|(orig_tg_idx, (chrom_id, tile_indices))| {
             let span = tile_group_span(&chrom_reg, chrom_id, &tile_indices);
-            (orig_tg_idx, chrom_id, tile_indices, span)
+            let work = store.tile_group_work_weight(chrom_id, &tile_indices);
+            (orig_tg_idx, chrom_id, tile_indices, span, work)
         })
         .collect();
-    // Longest-first scheduling prevents tail-latency stragglers on mega tile groups.
+    // Heaviest-first scheduling prevents tail-latency stragglers on dense mega tile groups.
     scheduled_groups.sort_by(|a, b| {
-        b.3.cmp(&a.3)
+        b.4.cmp(&a.4)
+            .then_with(|| b.3.cmp(&a.3))
             .then_with(|| b.2.len().cmp(&a.2.len()))
             .then_with(|| a.0.cmp(&b.0))
     });
@@ -515,309 +685,353 @@ fn run() -> Result<()> {
         .build()
         .context("Failed to initialize Pass-2 worker thread pool")?;
 
+    let n_sched = scheduled_groups.len();
+    let max_tg_conc = if pass2_threads <= 1 || n_sched == 0 {
+        n_sched
+    } else if n_rna >= 8 {
+        6.min(n_sched).min(pass2_threads)
+    } else {
+        8.min(n_sched).min(pass2_threads)
+    };
+
     let t_p2_start = Instant::now();
-    let mut group_outputs: Vec<GroupOutput> = pass2_pool.install(|| {
-        scheduled_groups
-            .par_iter()
-            .map(|(orig_tg_idx, chrom_id, tile_indices, _span)| {
-                let t_mat = Instant::now();
-                let tg = store.materialize_tile_group(*chrom_id, tile_indices, &calib)?;
-                let tg_sketch_ns = t_mat.elapsed().as_nanos() as u64;
-                prof.p2_load_sketch_ns
-                    .fetch_add(tg_sketch_ns, Ordering::Relaxed);
-
-                let tg_start = tg.start;
-                let tg_end = tg.end;
-                let n_tiles = tile_indices.len();
-
-                let ((plus, plus_ns), (minus, minus_ns)) = rayon::join(
-                    || {
-                        let t = Instant::now();
-                        let res = predict_strand_boundaries(
-                            &tg,
-                            Strand::Plus,
-                            &calib,
-                            &boundary_net,
-                            fasta.as_deref(),
-                        );
-                        (res, t.elapsed().as_nanos() as u64)
-                    },
-                    || {
-                        let t = Instant::now();
-                        let res = predict_strand_boundaries(
-                            &tg,
-                            Strand::Minus,
-                            &calib,
-                            &boundary_net,
-                            fasta.as_deref(),
-                        );
-                        (res, t.elapsed().as_nanos() as u64)
-                    },
-                );
-                let mut boundary_out = confluence::types::BoundaryOutput {
-                    plus,
-                    minus,
-                    nascent_tus: Vec::new(),
-                    split_points_plus: Vec::new(),
-                    split_points_minus: Vec::new(),
-                };
-                let tg_bnet_ns = plus_ns + minus_ns;
-                prof.p2_boundary_net_ns
-                    .fetch_add(tg_bnet_ns, Ordering::Relaxed);
-
-                if has_transcript_inputs {
-                    let (tg_split_ns, tg_hsmm_ns, graphs) = if n_rna > 0 {
-                        let t_split = Instant::now();
-                        let loci = partition_and_split_loci_mut(&tg, &calib, &mut boundary_out);
-                        let split_ns = t_split.elapsed().as_nanos() as u64;
-                        prof.p2_gene_split_ns.fetch_add(split_ns, Ordering::Relaxed);
-
-                        let hsmm_ns = if n_nascent > 0 {
-                            let t_h = Instant::now();
-                            boundary_out.nascent_tus =
-                                decode_nascent_tus_with_loci(&tg, &calib, &boundary_out, &loci);
-                            let ns = t_h.elapsed().as_nanos() as u64;
-                            prof.p2_hsmm_ns.fetch_add(ns, Ordering::Relaxed);
-                            ns
-                        } else {
-                            0
-                        };
-                        drop(loci);
-
-                        let local_guides = guides_by_chrom
-                            .get(chrom_id)
-                            .map(|v| v.as_slice())
-                            .unwrap_or(&[]);
-
-                        let t_gr = Instant::now();
-                        let mut g_list = build_tile_group_splice_graphs(
-                            &tg,
-                            &boundary_out,
-                            local_guides,
-                            &calib,
-                            fasta.as_deref(),
-                        );
-                        if n_long > 0 {
-                            fuse_long_reads_into_graphs(
-                                &mut g_list,
-                                &tg,
-                                &calib,
-                                fasta.as_deref(),
-                                *chrom_id,
-                            );
+    let next_tg = std::sync::atomic::AtomicUsize::new(0);
+    let mut group_outputs: Vec<GroupOutput> = if max_tg_conc == 0 {
+        Vec::new()
+    } else {
+        let nested_res: Vec<Vec<GroupOutput>> = pass2_pool.install(|| {
+            (0..max_tg_conc)
+                .into_par_iter()
+                .map(|_| -> Result<Vec<GroupOutput>> {
+                    let mut local_out = Vec::new();
+                    loop {
+                        let s_idx = next_tg.fetch_add(1, Ordering::Relaxed);
+                        if s_idx >= n_sched {
+                            break;
                         }
-                        let gr_ns = t_gr.elapsed().as_nanos() as u64;
-                        prof.p2_graph_build_ns.fetch_add(gr_ns, Ordering::Relaxed);
-                        (split_ns, hsmm_ns, (g_list, gr_ns))
-                    } else {
-                        let hsmm_ns = if n_nascent > 0 {
-                            let t_h = Instant::now();
-                            boundary_out.nascent_tus =
-                                decode_nascent_tus(&tg, &calib, &boundary_out);
-                            let ns = t_h.elapsed().as_nanos() as u64;
-                            prof.p2_hsmm_ns.fetch_add(ns, Ordering::Relaxed);
-                            ns
-                        } else {
-                            0
+                        let (orig_tg_idx, chrom_id, tile_indices, _span, _work) =
+                            &scheduled_groups[s_idx];
+                        let t_mat = Instant::now();
+                        let tg = store.take_and_materialize_tile_group(
+                            *chrom_id,
+                            tile_indices,
+                            &calib,
+                        )?;
+                        let tg_sketch_ns = t_mat.elapsed().as_nanos() as u64;
+                        prof.p2_load_sketch_ns
+                            .fetch_add(tg_sketch_ns, Ordering::Relaxed);
+
+                        let tg_start = tg.start;
+                        let tg_end = tg.end;
+                        let n_tiles = tile_indices.len();
+
+                        let ((plus, plus_ns), (minus, minus_ns)) = rayon::join(
+                            || {
+                                let t = Instant::now();
+                                let res = predict_strand_boundaries_with_fine(
+                                    &tg,
+                                    Strand::Plus,
+                                    &calib,
+                                    &boundary_net,
+                                    fasta.as_deref(),
+                                    has_transcript_inputs,
+                                );
+                                (res, t.elapsed().as_nanos() as u64)
+                            },
+                            || {
+                                let t = Instant::now();
+                                let res = predict_strand_boundaries_with_fine(
+                                    &tg,
+                                    Strand::Minus,
+                                    &calib,
+                                    &boundary_net,
+                                    fasta.as_deref(),
+                                    has_transcript_inputs,
+                                );
+                                (res, t.elapsed().as_nanos() as u64)
+                            },
+                        );
+                        let mut boundary_out = confluence::types::BoundaryOutput {
+                            plus,
+                            minus,
+                            nascent_tus: Vec::new(),
+                            split_points_plus: Vec::new(),
+                            split_points_minus: Vec::new(),
                         };
-                        let t_gr = Instant::now();
-                        let g_list =
-                            build_long_read_splice_graphs(&tg, &calib, fasta.as_deref());
-                        let gr_ns = t_gr.elapsed().as_nanos() as u64;
-                        prof.p2_graph_build_ns.fetch_add(gr_ns, Ordering::Relaxed);
-                        (0u64, hsmm_ns, (g_list, gr_ns))
-                    };
-                    let (graphs, tg_graph_ns) = graphs;
+                        let tg_bnet_ns = plus_ns + minus_ns;
+                        prof.p2_boundary_net_ns
+                            .fetch_add(tg_bnet_ns, Ordering::Relaxed);
 
-                    let nascent_tus = std::mem::take(&mut boundary_out.nascent_tus);
-                    drop(boundary_out);
-                    drop(tg);
+                        if has_transcript_inputs {
+                            let (tg_split_ns, tg_hsmm_ns, graphs) = if n_rna > 0 {
+                                let t_split = Instant::now();
+                                let loci =
+                                    partition_and_split_loci_mut(&tg, &calib, &mut boundary_out);
+                                let split_ns = t_split.elapsed().as_nanos() as u64;
+                                prof.p2_gene_split_ns.fetch_add(split_ns, Ordering::Relaxed);
 
-                    let n_loci = graphs.len();
-                    let sum_loci_bp: u64 = graphs
-                        .iter()
-                        .map(|g| g.end.saturating_sub(g.start).max(1) as u64)
-                        .sum::<u64>()
-                        .max(1);
+                                let hsmm_ns = if n_nascent > 0 {
+                                    let t_h = Instant::now();
+                                    boundary_out.nascent_tus = decode_nascent_tus_with_loci(
+                                        &tg,
+                                        &calib,
+                                        &boundary_out,
+                                        &loci,
+                                    );
+                                    let ns = t_h.elapsed().as_nanos() as u64;
+                                    prof.p2_hsmm_ns.fetch_add(ns, Ordering::Relaxed);
+                                    ns
+                                } else {
+                                    0
+                                };
+                                drop(loci);
 
-                    let mut cands = Vec::new();
-                    let mut tg_flow_ns: u64 = 0;
-                    let mut tg_scorer_ns: u64 = 0;
-                    let mut top_loci: Vec<LocusProfile> = Vec::with_capacity(11);
+                                let local_guides = guides_by_chrom
+                                    .get(chrom_id)
+                                    .map(|v| v.as_slice())
+                                    .unwrap_or(&[]);
 
-                    let solve_one = |orig_idx: usize,
-                                     graph: confluence::types::SpliceGraph|
-                     -> LocusResult {
-                        let g_start = graph.start;
-                        let g_end = graph.end;
-                        let g_strand = graph.strand;
-                        let g_nodes = graph.exons.len();
-                        let g_juncs = graph
-                            .edges
-                            .iter()
-                            .filter(|e| e.kind == EdgeKind::Splice)
-                            .count();
+                                let t_gr = Instant::now();
+                                let mut g_list = build_tile_group_splice_graphs(
+                                    &tg,
+                                    &boundary_out,
+                                    local_guides,
+                                    &calib,
+                                    fasta.as_deref(),
+                                );
+                                if n_long > 0 {
+                                    fuse_long_reads_into_graphs(
+                                        &mut g_list,
+                                        &tg,
+                                        &calib,
+                                        fasta.as_deref(),
+                                        *chrom_id,
+                                    );
+                                    g_list.retain(|g| !g.edges.is_empty());
+                                }
+                                let gr_ns = t_gr.elapsed().as_nanos() as u64;
+                                prof.p2_graph_build_ns.fetch_add(gr_ns, Ordering::Relaxed);
+                                (split_ns, hsmm_ns, (g_list, gr_ns))
+                            } else {
+                                let hsmm_ns = if n_nascent > 0 {
+                                    let t_h = Instant::now();
+                                    boundary_out.nascent_tus =
+                                        decode_nascent_tus(&tg, &calib, &boundary_out);
+                                    let ns = t_h.elapsed().as_nanos() as u64;
+                                    prof.p2_hsmm_ns.fetch_add(ns, Ordering::Relaxed);
+                                    ns
+                                } else {
+                                    0
+                                };
+                                let t_gr = Instant::now();
+                                let g_list =
+                                    build_long_read_splice_graphs(&tg, &calib, fasta.as_deref());
+                                let gr_ns = t_gr.elapsed().as_nanos() as u64;
+                                prof.p2_graph_build_ns.fetch_add(gr_ns, Ordering::Relaxed);
+                                (0u64, hsmm_ns, (g_list, gr_ns))
+                            };
+                            let (graphs, tg_graph_ns) = graphs;
 
-                        let t_fl = Instant::now();
-                        let mut locus_cands = solve_nmf_flow(&graph, &calib);
-                        if n_nascent > 0 && !locus_cands.is_empty() {
-                            solve_locus_kinetics(&graph, &calib, &mut locus_cands);
-                        }
-                        let fl_ns = t_fl.elapsed().as_nanos() as u64;
+                            let nascent_tus = std::mem::take(&mut boundary_out.nascent_tus);
+                            drop(boundary_out);
+                            drop(tg);
 
-                        let sc_ns = if !locus_cands.is_empty() {
-                            let t_sc = Instant::now();
-                            populate_locus_path_features(
-                                &graph,
-                                &mut locus_cands,
-                                &calib,
-                                fasta.as_deref(),
-                            );
-                            t_sc.elapsed().as_nanos() as u64
-                        } else {
-                            0
-                        };
-                        drop(graph);
+                            let n_loci = graphs.len();
+                            let sum_loci_bp: u64 = graphs
+                                .iter()
+                                .map(|g| g.end.saturating_sub(g.start).max(1) as u64)
+                                .sum::<u64>()
+                                .max(1);
 
-                        let loc_bp = g_end.saturating_sub(g_start).max(1) as u128;
-                        let denom = sum_loci_bp as u128;
-                        let sk_share = ((tg_sketch_ns as u128 * loc_bp) / denom) as u64;
-                        let bd_share = (((tg_bnet_ns + tg_split_ns + tg_hsmm_ns) as u128 * loc_bp)
-                            / denom) as u64;
-                        let gr_share = ((tg_graph_ns as u128 * loc_bp) / denom) as u64;
-                        let tot_loc_ns = sk_share + bd_share + gr_share + fl_ns + sc_ns;
-                        let loc_prof = LocusProfile {
-                            chrom_id: *chrom_id,
-                            start: g_start,
-                            end: g_end,
-                            strand: g_strand,
-                            total_ns: tot_loc_ns,
-                            sketch_ns: sk_share,
-                            boundary_ns: bd_share,
-                            graph_ns: gr_share,
-                            flow_ns: fl_ns,
-                            scorer_ns: sc_ns,
-                            n_nodes: g_nodes,
-                            n_juncs: g_juncs,
-                        };
-                        LocusResult {
-                            orig_idx,
-                            cands: locus_cands,
-                            prof: loc_prof,
-                            flow_ns: fl_ns,
-                            scorer_ns: sc_ns,
-                        }
-                    };
+                            let mut cands = Vec::new();
+                            let mut tg_flow_ns: u64 = 0;
+                            let mut tg_scorer_ns: u64 = 0;
+                            let mut top_loci: Vec<LocusProfile> = Vec::with_capacity(11);
 
-                    if n_loci > 1 {
-                        let mut indexed_graphs: Vec<(usize, confluence::types::SpliceGraph)> =
-                            graphs.into_iter().enumerate().collect();
-                        // Largest mega-loci first for nested work-stealing across pass2_pool.
-                        indexed_graphs.sort_by(|a, b| {
-                            let la = a.1.end.saturating_sub(a.1.start);
-                            let lb = b.1.end.saturating_sub(b.1.start);
-                            lb.cmp(&la).then_with(|| a.0.cmp(&b.0))
-                        });
+                            let solve_one = |orig_idx: usize,
+                                             graph: confluence::types::SpliceGraph|
+                             -> LocusResult {
+                                let g_start = graph.start;
+                                let g_end = graph.end;
+                                let g_strand = graph.strand;
+                                let g_nodes = graph.exons.len();
+                                let g_juncs = graph
+                                    .edges
+                                    .iter()
+                                    .filter(|e| e.kind == EdgeKind::Splice)
+                                    .count();
 
-                        let mut locus_results: Vec<LocusResult> = indexed_graphs
-                            .into_par_iter()
-                            .map(|(orig_idx, graph)| solve_one(orig_idx, graph))
-                            .collect();
+                                let t_fl = Instant::now();
+                                let mut locus_cands = solve_nmf_flow(&graph, &calib);
+                                if n_nascent > 0 && !locus_cands.is_empty() {
+                                    solve_locus_kinetics(&graph, &calib, &mut locus_cands);
+                                }
+                                let fl_ns = t_fl.elapsed().as_nanos() as u64;
 
-                        // Restore exact canonical locus order for bit-for-bit determinism.
-                        locus_results.sort_unstable_by_key(|r| r.orig_idx);
-                        for r in locus_results {
-                            tg_flow_ns += r.flow_ns;
-                            tg_scorer_ns += r.scorer_ns;
-                            if !r.cands.is_empty() {
-                                cands.extend(r.cands);
+                                let sc_ns = if !locus_cands.is_empty() {
+                                    let t_sc = Instant::now();
+                                    populate_locus_path_features(
+                                        &graph,
+                                        &mut locus_cands,
+                                        &calib,
+                                        fasta.as_deref(),
+                                    );
+                                    t_sc.elapsed().as_nanos() as u64
+                                } else {
+                                    0
+                                };
+                                drop(graph);
+
+                                let loc_bp = g_end.saturating_sub(g_start).max(1) as u128;
+                                let denom = sum_loci_bp as u128;
+                                let sk_share = ((tg_sketch_ns as u128 * loc_bp) / denom) as u64;
+                                let bd_share = (((tg_bnet_ns + tg_split_ns + tg_hsmm_ns) as u128
+                                    * loc_bp)
+                                    / denom) as u64;
+                                let gr_share = ((tg_graph_ns as u128 * loc_bp) / denom) as u64;
+                                let tot_loc_ns = sk_share + bd_share + gr_share + fl_ns + sc_ns;
+                                let loc_prof = LocusProfile {
+                                    chrom_id: *chrom_id,
+                                    start: g_start,
+                                    end: g_end,
+                                    strand: g_strand,
+                                    total_ns: tot_loc_ns,
+                                    sketch_ns: sk_share,
+                                    boundary_ns: bd_share,
+                                    graph_ns: gr_share,
+                                    flow_ns: fl_ns,
+                                    scorer_ns: sc_ns,
+                                    n_nodes: g_nodes,
+                                    n_juncs: g_juncs,
+                                };
+                                LocusResult {
+                                    orig_idx,
+                                    cands: locus_cands,
+                                    prof: loc_prof,
+                                    flow_ns: fl_ns,
+                                    scorer_ns: sc_ns,
+                                }
+                            };
+
+                            if n_loci > 1 {
+                                let mut indexed_graphs: Vec<(
+                                    usize,
+                                    confluence::types::SpliceGraph,
+                                )> = graphs.into_iter().enumerate().collect();
+                                // Complex multi-junction loci first for nested work-stealing across pass2_pool.
+                                indexed_graphs.sort_by(|a, b| {
+                                    let ca = a.1.exons.len() + 2 * a.1.edges.len();
+                                    let cb = b.1.exons.len() + 2 * b.1.edges.len();
+                                    let la = a.1.end.saturating_sub(a.1.start);
+                                    let lb = b.1.end.saturating_sub(b.1.start);
+                                    cb.cmp(&ca)
+                                        .then_with(|| lb.cmp(&la))
+                                        .then_with(|| a.0.cmp(&b.0))
+                                });
+
+                                let mut locus_results: Vec<LocusResult> = indexed_graphs
+                                    .into_par_iter()
+                                    .map(|(orig_idx, graph)| solve_one(orig_idx, graph))
+                                    .collect();
+
+                                // Restore exact canonical locus order for bit-for-bit determinism.
+                                locus_results.sort_unstable_by_key(|r| r.orig_idx);
+                                for r in locus_results {
+                                    tg_flow_ns += r.flow_ns;
+                                    tg_scorer_ns += r.scorer_ns;
+                                    if !r.cands.is_empty() {
+                                        cands.extend(r.cands);
+                                    }
+                                    push_top_k(&mut top_loci, r.prof, 10, |l| l.total_ns);
+                                }
+                            } else {
+                                for (orig_idx, graph) in graphs.into_iter().enumerate() {
+                                    let r = solve_one(orig_idx, graph);
+                                    tg_flow_ns += r.flow_ns;
+                                    tg_scorer_ns += r.scorer_ns;
+                                    if !r.cands.is_empty() {
+                                        cands.extend(r.cands);
+                                    }
+                                    push_top_k(&mut top_loci, r.prof, 10, |l| l.total_ns);
+                                }
                             }
-                            push_top_k(&mut top_loci, r.prof, 10, |l| l.total_ns);
-                        }
-                    } else {
-                        for (orig_idx, graph) in graphs.into_iter().enumerate() {
-                            let r = solve_one(orig_idx, graph);
-                            tg_flow_ns += r.flow_ns;
-                            tg_scorer_ns += r.scorer_ns;
-                            if !r.cands.is_empty() {
-                                cands.extend(r.cands);
-                            }
-                            push_top_k(&mut top_loci, r.prof, 10, |l| l.total_ns);
+
+                            prof.p2_flow_solve_ns
+                                .fetch_add(tg_flow_ns, Ordering::Relaxed);
+                            prof.p2_scorer_features_ns
+                                .fetch_add(tg_scorer_ns, Ordering::Relaxed);
+                            prof.p2_n_graphs.fetch_add(n_loci as u64, Ordering::Relaxed);
+                            prof.p2_n_cands
+                                .fetch_add(cands.len() as u64, Ordering::Relaxed);
+                            prof.p2_n_tus
+                                .fetch_add(nascent_tus.len() as u64, Ordering::Relaxed);
+
+                            let tg_boundary_ns = tg_bnet_ns + tg_split_ns + tg_hsmm_ns;
+                            let tg_prof = TileGroupProfile {
+                                chrom_id: *chrom_id,
+                                start: tg_start,
+                                end: tg_end,
+                                n_tiles,
+                                total_ns: tg_sketch_ns
+                                    + tg_boundary_ns
+                                    + tg_graph_ns
+                                    + tg_flow_ns
+                                    + tg_scorer_ns,
+                                sketch_ns: tg_sketch_ns,
+                                boundary_ns: tg_boundary_ns,
+                                graph_ns: tg_graph_ns,
+                                flow_ns: tg_flow_ns,
+                                scorer_ns: tg_scorer_ns,
+                                n_loci,
+                                n_cands: cands.len(),
+                            };
+
+                            local_out.push(GroupOutput {
+                                orig_tg_idx: *orig_tg_idx,
+                                cands,
+                                tus: nascent_tus,
+                                tg_prof,
+                                top_loci,
+                            });
+                        } else {
+                            let t_h = Instant::now();
+                            let tus = decode_nascent_tus(&tg, &calib, &boundary_out);
+                            let tg_hsmm_ns = t_h.elapsed().as_nanos() as u64;
+                            prof.p2_hsmm_ns.fetch_add(tg_hsmm_ns, Ordering::Relaxed);
+                            prof.p2_n_tus.fetch_add(tus.len() as u64, Ordering::Relaxed);
+                            drop(boundary_out);
+                            drop(tg);
+
+                            let tg_boundary_ns = tg_bnet_ns + tg_hsmm_ns;
+                            let tg_prof = TileGroupProfile {
+                                chrom_id: *chrom_id,
+                                start: tg_start,
+                                end: tg_end,
+                                n_tiles,
+                                total_ns: tg_sketch_ns + tg_boundary_ns,
+                                sketch_ns: tg_sketch_ns,
+                                boundary_ns: tg_boundary_ns,
+                                graph_ns: 0,
+                                flow_ns: 0,
+                                scorer_ns: 0,
+                                n_loci: 0,
+                                n_cands: 0,
+                            };
+                            local_out.push(GroupOutput {
+                                orig_tg_idx: *orig_tg_idx,
+                                cands: Vec::new(),
+                                tus,
+                                tg_prof,
+                                top_loci: Vec::new(),
+                            });
                         }
                     }
-
-                    prof.p2_flow_solve_ns
-                        .fetch_add(tg_flow_ns, Ordering::Relaxed);
-                    prof.p2_scorer_features_ns
-                        .fetch_add(tg_scorer_ns, Ordering::Relaxed);
-                    prof.p2_n_graphs.fetch_add(n_loci as u64, Ordering::Relaxed);
-                    prof.p2_n_cands
-                        .fetch_add(cands.len() as u64, Ordering::Relaxed);
-                    prof.p2_n_tus
-                        .fetch_add(nascent_tus.len() as u64, Ordering::Relaxed);
-
-                    let tg_boundary_ns = tg_bnet_ns + tg_split_ns + tg_hsmm_ns;
-                    let tg_prof = TileGroupProfile {
-                        chrom_id: *chrom_id,
-                        start: tg_start,
-                        end: tg_end,
-                        n_tiles,
-                        total_ns: tg_sketch_ns
-                            + tg_boundary_ns
-                            + tg_graph_ns
-                            + tg_flow_ns
-                            + tg_scorer_ns,
-                        sketch_ns: tg_sketch_ns,
-                        boundary_ns: tg_boundary_ns,
-                        graph_ns: tg_graph_ns,
-                        flow_ns: tg_flow_ns,
-                        scorer_ns: tg_scorer_ns,
-                        n_loci,
-                        n_cands: cands.len(),
-                    };
-
-                    Ok(GroupOutput {
-                        orig_tg_idx: *orig_tg_idx,
-                        cands,
-                        tus: nascent_tus,
-                        tg_prof,
-                        top_loci,
-                    })
-                } else {
-                    let t_h = Instant::now();
-                    let tus = decode_nascent_tus(&tg, &calib, &boundary_out);
-                    let tg_hsmm_ns = t_h.elapsed().as_nanos() as u64;
-                    prof.p2_hsmm_ns.fetch_add(tg_hsmm_ns, Ordering::Relaxed);
-                    prof.p2_n_tus.fetch_add(tus.len() as u64, Ordering::Relaxed);
-                    drop(boundary_out);
-                    drop(tg);
-
-                    let tg_boundary_ns = tg_bnet_ns + tg_hsmm_ns;
-                    let tg_prof = TileGroupProfile {
-                        chrom_id: *chrom_id,
-                        start: tg_start,
-                        end: tg_end,
-                        n_tiles,
-                        total_ns: tg_sketch_ns + tg_boundary_ns,
-                        sketch_ns: tg_sketch_ns,
-                        boundary_ns: tg_boundary_ns,
-                        graph_ns: 0,
-                        flow_ns: 0,
-                        scorer_ns: 0,
-                        n_loci: 0,
-                        n_cands: 0,
-                    };
-                    Ok(GroupOutput {
-                        orig_tg_idx: *orig_tg_idx,
-                        cands: Vec::new(),
-                        tus,
-                        tg_prof,
-                        top_loci: Vec::new(),
-                    })
-                }
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
+                    Ok(local_out)
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        nested_res.into_iter().flatten().collect()
+    };
     let p2_wall_ns = t_p2_start.elapsed().as_nanos() as u64;
 
     drop(pass2_pool);
@@ -860,11 +1074,14 @@ fn run() -> Result<()> {
 
     let (p3_scorer_wall_ns, p3_output_wall_ns) = if has_transcript_inputs {
         let t_sc = Instant::now();
+        let has_nascent = n_nascent > 0;
+        if has_nascent {
+            confluence::flow::normalize_candidate_half_lives(&mut all_candidates);
+        }
         let scorer_net = path_scorer_net.as_ref().unwrap();
         let mut scored = score_candidates(all_candidates, scorer_net, &calib);
         drop(path_scorer_net);
         refit_post_cutoff_quantification(&mut scored, &calib);
-        let has_nascent = n_nascent > 0;
         if has_nascent {
             normalize_cohort_half_lives(&mut scored);
         }
@@ -874,9 +1091,9 @@ fn run() -> Result<()> {
         } else {
             None
         };
-        let ep_links = scored_tus.as_ref().map(|stus| {
-            infer_ep_regulatory_links(stus, &scored, DEFAULT_EP_MAX_DIST_BP)
-        });
+        let ep_links = scored_tus
+            .as_ref()
+            .map(|stus| infer_ep_regulatory_links(stus, &scored, DEFAULT_EP_MAX_DIST_BP));
         let sc_ns = t_sc.elapsed().as_nanos() as u64;
 
         let t_wr = Instant::now();
@@ -887,30 +1104,71 @@ fn run() -> Result<()> {
         } else {
             vec!["long_reads_pooled".to_string()]
         };
-        write_mature_gtf(&out_gtf, &scored, &chrom_reg, has_nascent)?;
-        write_quant_tsv(&out_quant, &scored, &chrom_reg, &sample_names)?;
-
-        if let Some(ref cand_path) = cli.write_candidates {
-            write_candidates_gtf(cand_path, &scored, &chrom_reg, has_nascent)?;
-        }
-
-        if let Some(ref stus) = scored_tus {
-            let nascent_names: Vec<String> = nascent_specs
+        let cand_path_opt = cli.write_candidates.as_deref();
+        let nascent_names: Vec<String> = if scored_tus.is_some() {
+            nascent_specs
                 .iter()
                 .map(|s| s.sample_name.clone())
-                .collect();
-            write_nascent_gtf(&out_nascent_gtf, stus, &chrom_reg)?;
-            write_kinetics_tsv(
-                &out_kinetics_tsv,
-                &scored,
-                &chrom_reg,
-                &sample_names,
-                &nascent_names,
-            )?;
-            if let Some(ref links) = ep_links {
-                write_ep_links_tsv(&out_ep_links_tsv, links, &chrom_reg)?;
-            }
-        }
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ((r_gtf, r_quant, r_cand), (r_nascent, r_kin, r_ep)) = rayon::join(
+            || {
+                let (rg, (rq, rc)) = rayon::join(
+                    || write_mature_gtf(&out_gtf, &scored, &chrom_reg, has_nascent),
+                    || {
+                        rayon::join(
+                            || write_quant_tsv(&out_quant, &scored, &chrom_reg, &sample_names),
+                            || match cand_path_opt {
+                                Some(cand_path) => write_candidates_gtf(
+                                    cand_path,
+                                    &scored,
+                                    &chrom_reg,
+                                    has_nascent,
+                                ),
+                                None => Ok(()),
+                            },
+                        )
+                    },
+                );
+                (rg, rq, rc)
+            },
+            || match (&scored_tus, &ep_links) {
+                (Some(stus), links_opt) => {
+                    let (rn, (rk, re)) = rayon::join(
+                        || write_nascent_gtf(&out_nascent_gtf, stus, &chrom_reg),
+                        || {
+                            rayon::join(
+                                || {
+                                    write_kinetics_tsv(
+                                        &out_kinetics_tsv,
+                                        &scored,
+                                        &chrom_reg,
+                                        &sample_names,
+                                        &nascent_names,
+                                    )
+                                },
+                                || match links_opt {
+                                    Some(links) => {
+                                        write_ep_links_tsv(&out_ep_links_tsv, links, &chrom_reg)
+                                    }
+                                    None => Ok(()),
+                                },
+                            )
+                        },
+                    );
+                    (rn, rk, re)
+                }
+                (None, _) => (Ok(()), Ok(()), Ok(())),
+            },
+        );
+        r_gtf?;
+        r_quant?;
+        r_cand?;
+        r_nascent?;
+        r_kin?;
+        r_ep?;
         let wr_ns = t_wr.elapsed().as_nanos() as u64;
         (sc_ns, wr_ns)
     } else {
@@ -923,12 +1181,22 @@ fn run() -> Result<()> {
             .iter()
             .map(|s| s.sample_name.clone())
             .collect();
-        write_nascent_gtf(&out_gtf, &scored_tus, &chrom_reg)?;
-        write_nascent_quant_tsv(&out_quant, &scored_tus, &chrom_reg, &nascent_names)?;
-
-        if let Some(ref cand_path) = cli.write_candidates {
-            write_candidates_gtf(cand_path, &[], &chrom_reg, true)?;
-        }
+        let cand_path_opt = cli.write_candidates.as_deref();
+        let (r_gtf, (r_quant, r_cand)) = rayon::join(
+            || write_nascent_gtf(&out_gtf, &scored_tus, &chrom_reg),
+            || {
+                rayon::join(
+                    || write_nascent_quant_tsv(&out_quant, &scored_tus, &chrom_reg, &nascent_names),
+                    || match cand_path_opt {
+                        Some(cand_path) => write_candidates_gtf(cand_path, &[], &chrom_reg, true),
+                        None => Ok(()),
+                    },
+                )
+            },
+        );
+        r_gtf?;
+        r_quant?;
+        r_cand?;
         let wr_ns = t_wr.elapsed().as_nanos() as u64;
         (sc_ns, wr_ns)
     };
@@ -1066,6 +1334,49 @@ fn print_pipeline_profile(
         ns_to_ms(p3_output_wall_ns),
     );
 
+    eprintln!(
+        "[confluence::profile] boundary_sub_ms: extractor_new={:.1} active_reg={:.1} ext_coarse={:.1} fwd_coarse={:.1} prep_fine={:.1} ext_fine={:.1} fwd_fine={:.1} post_fine={:.1} (chunks={}, bins={}, clusters={}, fine_wins={})",
+        ns_to_ms(confluence::boundary::infer::BOUNDARY_INFER_PROFILE.extractor_new_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::boundary::infer::BOUNDARY_INFER_PROFILE.active_regions_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::boundary::infer::BOUNDARY_INFER_PROFILE.extract_coarse_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::boundary::infer::BOUNDARY_INFER_PROFILE.forward_coarse_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::boundary::infer::BOUNDARY_INFER_PROFILE.prep_fine_cache_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::boundary::infer::BOUNDARY_INFER_PROFILE.extract_fine_win_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::boundary::infer::BOUNDARY_INFER_PROFILE.forward_fine_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::boundary::infer::BOUNDARY_INFER_PROFILE.post_fine_ns.load(Ordering::Relaxed)),
+        confluence::boundary::infer::BOUNDARY_INFER_PROFILE.n_coarse_chunks.load(Ordering::Relaxed),
+        confluence::boundary::infer::BOUNDARY_INFER_PROFILE.n_coarse_bins.load(Ordering::Relaxed),
+        confluence::boundary::infer::BOUNDARY_INFER_PROFILE.n_fine_clusters.load(Ordering::Relaxed),
+        confluence::boundary::infer::BOUNDARY_INFER_PROFILE.n_fine_windows.load(Ordering::Relaxed),
+    );
+    eprintln!(
+        "[confluence::profile] flow_sub_ms: exact_fdsc={:.1} round0={:.1} price={:.1} insert={:.1} swap1={:.1} swap2={:.1} rescue={:.1} prune={:.1} (exact={}, colgen_loci={}, colgen_iters={}, irls_calls={})",
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.exact_fdsc_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.round0_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.colgen_price_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.colgen_insert_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.colgen_swap1_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.colgen_swap2_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.rescue_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.prune_ns.load(Ordering::Relaxed)),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_exact.load(Ordering::Relaxed),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_colgen_loci.load(Ordering::Relaxed),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_colgen_iters.load(Ordering::Relaxed),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_irls_calls.load(Ordering::Relaxed),
+    );
+    eprintln!(
+        "[confluence::profile] prune_sub_ms: loo_loop={:.1} (calls={}) prot_loo={:.1} (calls={}) chimeras={:.1} expand={:.1} certs={:.1} (cert_irls={}) collapse={:.1}",
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.prune_loo_ns.load(Ordering::Relaxed)),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_prune_loo_calls.load(Ordering::Relaxed),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.prune_prot_ns.load(Ordering::Relaxed)),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_prune_prot_calls.load(Ordering::Relaxed),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.prune_chimera_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.prune_expand_ns.load(Ordering::Relaxed)),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.prune_cert_ns.load(Ordering::Relaxed)),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_cert_irls_calls.load(Ordering::Relaxed),
+        ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.prune_collapse_ns.load(Ordering::Relaxed)),
+    );
+
     if !top_tile_groups.is_empty() {
         eprintln!("[confluence::profile] top10_slowest_tile_groups:");
         for (i, g) in top_tile_groups.iter().enumerate() {
@@ -1118,49 +1429,57 @@ fn stream_long_read_sample(
     spec: &LongReadInputSpec,
     chrom_reg: &ChromRegistry,
     fasta: Option<&FastaStore>,
-    store_mtx: &Arc<Mutex<SketchStore>>,
+    store: &Arc<SketchStore>,
+    bgzf_workers: usize,
 ) -> Result<LongReadCalibration> {
-    let mut stream = AlignmentStream::open_long_read_readonly(&spec.path, chrom_reg, fasta)?;
+    let mut stream = AlignmentStream::open_long_read_readonly_workers(
+        &spec.path,
+        chrom_reg,
+        fasta,
+        bgzf_workers,
+    )?;
     let mut cal = LongReadCalibAccumulator::new(&spec.sample_name);
     let mut builder = LongReadTileBuilder::new(sample_idx);
     let mut prev_tile: Option<(usize, u32)> = None;
 
-    while let Some(read) = stream.next_read()? {
+    let mut read = confluence::types::AlignedRead::default();
+    while stream.next_read_into(&mut read)? {
         cal.observe_read(&read);
         let tile_idx = read.start / TILE_SIZE;
         if let Some((pc, pt)) = prev_tile {
             if (read.chrom_id, tile_idx) > (pc, pt) {
-                let mut guard = store_mtx
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
-                builder.flush_before(read.chrom_id, tile_idx, &mut guard)?;
+                builder.flush_before_concurrent(read.chrom_id, tile_idx, store)?;
             }
         }
         prev_tile = Some((read.chrom_id, tile_idx));
         builder.ingest_read(&read);
     }
 
-    {
-        let mut guard = store_mtx
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
-        builder.finish_into_store(&mut guard)?;
-    }
+    builder.finish_into_store_concurrent(store)?;
 
     Ok(cal.finalize())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_rna_sample(
     sample_idx: usize,
     spec: &RnaInputSpec,
     chrom_reg: &ChromRegistry,
     fasta: Option<&FastaStore>,
-    store_mtx: &Arc<Mutex<SketchStore>>,
+    store: &Arc<SketchStore>,
+    bgzf_workers: usize,
+    offload_tiles: bool,
     prof: &PipelineProfile,
 ) -> Result<RnaCalibSummary> {
     let t_open = Instant::now();
-    let mut stream =
-        AlignmentStream::open_readonly_with_multimap(&spec.path, chrom_reg, fasta, true)?;
+    let mut stream = AlignmentStream::open_readonly_with_multimap_workers(
+        &spec.path,
+        chrom_reg,
+        fasta,
+        true,
+        bgzf_workers,
+    )?
+    .with_rna_fast_mode(true);
     let mut decomp_direct_ns = t_open.elapsed().as_nanos() as u64;
 
     let mut cal = RnaCalibAccumulator::new(&spec.sample_name);
@@ -1174,71 +1493,321 @@ fn stream_rna_sample(
     let mut sketch_sampled_ns: u64 = 0;
     let mut flush_ns: u64 = 0;
 
-    loop {
-        let sample_this = (read_idx & 255) == 0;
-        let t0 = if sample_this {
-            sampled_reads += 1;
-            Some(Instant::now())
-        } else {
-            None
-        };
-        let Some(read) = stream.next_read()? else {
-            if let Some(t) = t0 {
-                decomp_sampled_ns += t.elapsed().as_nanos() as u64;
-            }
-            break;
-        };
-        if let Some(t) = t0 {
-            decomp_sampled_ns += t.elapsed().as_nanos() as u64;
-        }
+    let inflight = std::sync::atomic::AtomicUsize::new(0);
+    let tile_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let store_ref = store.as_ref();
 
-        let t1 = if sample_this {
-            Some(Instant::now())
-        } else {
-            None
-        };
-        cal.observe_read(&read);
-        if let Some(t) = t1 {
-            calib_sampled_ns += t.elapsed().as_nanos() as u64;
+    let (read_res, summary_opt, fin_store_ns, cal_fin_ns) = if bgzf_workers >= 2 {
+        const BATCH_CAP: usize = 512;
+        const NUM_BATCHES: usize = 4;
+        struct RecycledBatch {
+            reads: Vec<confluence::types::AlignedRead>,
+            len: usize,
+            tx_rec: std::sync::mpsc::Sender<Vec<confluence::types::AlignedRead>>,
         }
-
-        let tile_idx = read.start / TILE_SIZE;
-        if let Some((pc, pt)) = prev_tile {
-            if (read.chrom_id, tile_idx) > (pc, pt) {
-                let tf = Instant::now();
-                let mut guard = store_mtx
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
-                builder.flush_before(read.chrom_id, tile_idx, &mut guard)?;
-                flush_ns += tf.elapsed().as_nanos() as u64;
+        impl Drop for RecycledBatch {
+            fn drop(&mut self) {
+                let v = std::mem::take(&mut self.reads);
+                let _ = self.tx_rec.send(v);
             }
         }
-        prev_tile = Some((read.chrom_id, tile_idx));
 
-        let t2 = if sample_this {
-            Some(Instant::now())
-        } else {
-            None
-        };
-        builder.ingest_read(&read);
-        if let Some(t) = t2 {
-            sketch_sampled_ns += t.elapsed().as_nanos() as u64;
+        let (tx_cal, rx_cal) = std::sync::mpsc::channel::<Arc<RecycledBatch>>();
+        let (tx_sk, rx_sk) = std::sync::mpsc::channel::<Arc<RecycledBatch>>();
+        let (tx_rec, rx_rec) = std::sync::mpsc::channel::<Vec<confluence::types::AlignedRead>>();
+        for _ in 0..NUM_BATCHES {
+            let mut v = Vec::with_capacity(BATCH_CAP);
+            v.resize_with(BATCH_CAP, confluence::types::AlignedRead::default);
+            let _ = tx_rec.send(v);
         }
-        read_idx += 1;
-    }
 
-    let t_fin_store = Instant::now();
-    {
-        let mut guard = store_mtx
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
-        builder.finish_into_store(&mut guard)?;
-    }
-    let fin_store_ns = t_fin_store.elapsed().as_nanos() as u64;
+        std::thread::scope(|p_scope| {
+            let cal_handle = p_scope.spawn(move || -> (Option<RnaCalibSummary>, u64, u64) {
+                let mut c_ns: u64 = 0;
+                let mut local_idx: u64 = 0;
+                while let Ok(batch) = rx_cal.recv() {
+                    for read in &batch.reads[..batch.len] {
+                        let sample_this = (local_idx & 255) == 0;
+                        let t1 = if sample_this {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        cal.observe_read(read);
+                        if let Some(t) = t1 {
+                            c_ns += t.elapsed().as_nanos() as u64;
+                        }
+                        local_idx += 1;
+                    }
+                }
+                let t_cal_fin = Instant::now();
+                let summary = cal.finalize_with_fasta(chrom_reg, fasta);
+                let cf_ns = t_cal_fin.elapsed().as_nanos() as u64;
+                (Some(summary), c_ns, cf_ns)
+            });
 
-    let t_cal_fin = Instant::now();
-    let summary = cal.finalize_with_fasta(chrom_reg, fasta);
-    let cal_fin_ns = t_cal_fin.elapsed().as_nanos() as u64;
+            let tile_err_ref = &tile_err;
+            let (tx_fin, rx_fin) =
+                std::sync::mpsc::channel::<confluence::sketch::rna::RawRnaTile>();
+            let fin_handle = p_scope.spawn(move || -> u64 {
+                let mut f_ns: u64 = 0;
+                while let Ok(raw_tile) = rx_fin.recv() {
+                    let tf = Instant::now();
+                    if let Err(e) = raw_tile.finalize_into_concurrent(sample_idx, store_ref) {
+                        let mut guard = tile_err_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                    }
+                    f_ns += tf.elapsed().as_nanos() as u64;
+                }
+                f_ns
+            });
+
+            let sk_handle = p_scope.spawn(move || -> (u64, u64, u64) {
+                let mut s_ns: u64 = 0;
+                let mut f_ns: u64 = 0;
+                let mut local_idx: u64 = 0;
+                while let Ok(batch) = rx_sk.recv() {
+                    for read in &batch.reads[..batch.len] {
+                        let tile_idx = read.start / TILE_SIZE;
+                        if let Some((pc, pt)) = prev_tile {
+                            if (read.chrom_id, tile_idx) > (pc, pt) {
+                                let tf = Instant::now();
+                                let mut raw =
+                                    builder.take_raw_flush_before(read.chrom_id, tile_idx);
+                                if !raw.is_empty() {
+                                    raw.insert_metadata_concurrent(store_ref);
+                                    for raw_tile in raw.tiles {
+                                        let _ = tx_fin.send(raw_tile);
+                                    }
+                                }
+                                f_ns += tf.elapsed().as_nanos() as u64;
+                            }
+                        }
+                        prev_tile = Some((read.chrom_id, tile_idx));
+
+                        let sample_this = (local_idx & 255) == 0;
+                        let t2 = if sample_this {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        builder.ingest_read(read);
+                        if let Some(t) = t2 {
+                            s_ns += t.elapsed().as_nanos() as u64;
+                        }
+                        local_idx += 1;
+                    }
+                }
+                let t_fin_store = Instant::now();
+                {
+                    let mut raw = builder.take_raw_finish();
+                    if !raw.is_empty() {
+                        raw.insert_metadata_concurrent(store_ref);
+                        for raw_tile in raw.tiles {
+                            let _ = tx_fin.send(raw_tile);
+                        }
+                    }
+                }
+                drop(tx_fin);
+                let fs_ns = t_fin_store.elapsed().as_nanos() as u64;
+                (s_ns, f_ns, fs_ns)
+            });
+
+            let mut loop_res: Result<()> = Ok(());
+            loop {
+                let mut cur_reads = rx_rec.recv().unwrap_or_else(|_| {
+                    let mut v = Vec::with_capacity(BATCH_CAP);
+                    v.resize_with(BATCH_CAP, confluence::types::AlignedRead::default);
+                    v
+                });
+                let mut cur_len = 0usize;
+                let mut eof = false;
+                while cur_len < BATCH_CAP {
+                    let sample_this = (read_idx & 255) == 0;
+                    let t0 = if sample_this {
+                        sampled_reads += 1;
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    match stream.next_read_into(&mut cur_reads[cur_len]) {
+                        Ok(true) => {
+                            if let Some(t) = t0 {
+                                decomp_sampled_ns += t.elapsed().as_nanos() as u64;
+                            }
+                            cur_len += 1;
+                            read_idx += 1;
+                        }
+                        Ok(false) => {
+                            if let Some(t) = t0 {
+                                decomp_sampled_ns += t.elapsed().as_nanos() as u64;
+                            }
+                            eof = true;
+                            break;
+                        }
+                        Err(e) => {
+                            loop_res = Err(e);
+                            eof = true;
+                            break;
+                        }
+                    }
+                }
+                if cur_len > 0 && loop_res.is_ok() {
+                    let b = Arc::new(RecycledBatch {
+                        reads: cur_reads,
+                        len: cur_len,
+                        tx_rec: tx_rec.clone(),
+                    });
+                    let _ = tx_cal.send(Arc::clone(&b));
+                    let _ = tx_sk.send(b);
+                }
+                if eof {
+                    break;
+                }
+            }
+            drop(tx_cal);
+            drop(tx_sk);
+            drop(tx_rec);
+
+            let (sum_opt, c_ns, cf_ns) = cal_handle.join().unwrap();
+            let (s_ns, f_ns, fs_ns) = sk_handle.join().unwrap();
+            let fin_async_ns = fin_handle.join().unwrap();
+            calib_sampled_ns = c_ns;
+            sketch_sampled_ns = s_ns;
+            flush_ns = f_ns;
+            let sum_opt = if loop_res.is_ok() { sum_opt } else { None };
+            (loop_res, sum_opt, fs_ns + fin_async_ns, cf_ns)
+        })
+    } else {
+        rayon::scope(|tile_scope| {
+            let spawn_or_inline = |raw_tile: confluence::sketch::rna::RawRnaTile| {
+                if offload_tiles && inflight.load(Ordering::Relaxed) < 4 {
+                    inflight.fetch_add(1, Ordering::Relaxed);
+                    let inf_ref = &inflight;
+                    let err_ref = &tile_err;
+                    let prof_ref = prof;
+                    tile_scope.spawn(move |_| {
+                        let tf = Instant::now();
+                        if let Err(e) = raw_tile.finalize_into_concurrent(sample_idx, store_ref) {
+                            let mut guard = err_ref.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                        }
+                        prof_ref
+                            .p1_rna_sketch_ns
+                            .fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        inf_ref.fetch_sub(1, Ordering::Relaxed);
+                    });
+                } else {
+                    let tf = Instant::now();
+                    if let Err(e) = raw_tile.finalize_into_concurrent(sample_idx, store_ref) {
+                        let mut guard = tile_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                    }
+                    prof.p1_rna_sketch_ns
+                        .fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            };
+
+            let mut read = confluence::types::AlignedRead::default();
+            let mut loop_res: Result<()> = Ok(());
+            loop {
+                let sample_this = (read_idx & 255) == 0;
+                let t0 = if sample_this {
+                    sampled_reads += 1;
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                match stream.next_read_into(&mut read) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Some(t) = t0 {
+                            decomp_sampled_ns += t.elapsed().as_nanos() as u64;
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        loop_res = Err(e);
+                        break;
+                    }
+                }
+                if let Some(t) = t0 {
+                    decomp_sampled_ns += t.elapsed().as_nanos() as u64;
+                }
+
+                let t1 = if sample_this {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                cal.observe_read(&read);
+                if let Some(t) = t1 {
+                    calib_sampled_ns += t.elapsed().as_nanos() as u64;
+                }
+
+                let tile_idx = read.start / TILE_SIZE;
+                if let Some((pc, pt)) = prev_tile {
+                    if (read.chrom_id, tile_idx) > (pc, pt) {
+                        let tf = Instant::now();
+                        let mut raw = builder.take_raw_flush_before(read.chrom_id, tile_idx);
+                        if !raw.is_empty() {
+                            raw.insert_metadata_concurrent(store_ref);
+                            for raw_tile in raw.tiles {
+                                spawn_or_inline(raw_tile);
+                            }
+                        }
+                        flush_ns += tf.elapsed().as_nanos() as u64;
+                    }
+                }
+                prev_tile = Some((read.chrom_id, tile_idx));
+
+                let t2 = if sample_this {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                builder.ingest_read(&read);
+                if let Some(t) = t2 {
+                    sketch_sampled_ns += t.elapsed().as_nanos() as u64;
+                }
+                read_idx += 1;
+            }
+
+            if loop_res.is_err() {
+                return (loop_res, None, 0, 0);
+            }
+
+            let t_fin_store = Instant::now();
+            {
+                let mut raw = builder.take_raw_finish();
+                if !raw.is_empty() {
+                    raw.insert_metadata_concurrent(store_ref);
+                    for raw_tile in raw.tiles {
+                        spawn_or_inline(raw_tile);
+                    }
+                }
+            }
+            let fin_store_ns = t_fin_store.elapsed().as_nanos() as u64;
+
+            // Overlap calibration finalization with any remaining spawned tile finalizations.
+            let t_cal_fin = Instant::now();
+            let summary = cal.finalize_with_fasta(chrom_reg, fasta);
+            let cal_fin_ns = t_cal_fin.elapsed().as_nanos() as u64;
+            (Ok(()), Some(summary), fin_store_ns, cal_fin_ns)
+        })
+    };
+
+    read_res?;
+    if let Some(err) = tile_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    let summary = summary_opt.expect("summary missing on Ok path");
 
     decomp_direct_ns += scale_sampled_ns(decomp_sampled_ns, read_idx, sampled_reads);
     let calib_total_ns = scale_sampled_ns(calib_sampled_ns, read_idx, sampled_reads) + cal_fin_ns;
@@ -1255,13 +1824,16 @@ fn stream_rna_sample(
     Ok(summary)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_nascent_sample_ro(
     sample_idx: usize,
     spec: &NascentInputSpec,
     chrom_reg: &ChromRegistry,
     fasta: Option<&FastaStore>,
-    store_mtx: &Arc<Mutex<SketchStore>>,
+    store: &Arc<SketchStore>,
     rna_summaries: &[RnaCalibSummary],
+    defer_targets: bool,
+    bgzf_workers: usize,
     prof: &PipelineProfile,
 ) -> Result<NascentCalibAccumulator> {
     let mut local_reg = chrom_reg.clone();
@@ -1270,27 +1842,34 @@ fn stream_nascent_sample_ro(
         spec,
         &mut local_reg,
         fasta,
-        store_mtx,
+        store,
         rna_summaries,
+        defer_targets,
+        bgzf_workers,
         prof,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_nascent_sample_mut(
     sample_idx: usize,
     spec: &NascentInputSpec,
     chrom_reg: &mut ChromRegistry,
     fasta: Option<&FastaStore>,
-    store_mtx: &Arc<Mutex<SketchStore>>,
+    store: &Arc<SketchStore>,
     rna_summaries: &[RnaCalibSummary],
+    defer_targets: bool,
+    bgzf_workers: usize,
     prof: &PipelineProfile,
 ) -> Result<NascentCalibAccumulator> {
     let t_open = Instant::now();
-    let reader = NascentTrackReader::open(&spec.kind, chrom_reg, fasta)?;
+    let reader = NascentTrackReader::open_with_workers(&spec.kind, chrom_reg, fasta, bgzf_workers)?;
     let open_ns = t_open.elapsed().as_nanos() as u64;
 
     let is_paired_tracks = reader.is_paired_tracks();
-    let mut cal = if rna_summaries.is_empty() {
+    let mut cal = if defer_targets {
+        NascentCalibAccumulator::new_deferred_rna_targets(&spec.sample_name, is_paired_tracks)
+    } else if rna_summaries.is_empty() {
         NascentCalibAccumulator::new(&spec.sample_name, is_paired_tracks)
     } else {
         NascentCalibAccumulator::new_with_rna_targets(
@@ -1315,6 +1894,7 @@ fn stream_nascent_sample_mut(
             let mut sketch_sampled_ns: u64 = 0;
             let mut flush_ns: u64 = 0;
 
+            let mut read = confluence::types::AlignedRead::default();
             loop {
                 let sample_this = (read_idx & 255) == 0;
                 let t0 = if sample_this {
@@ -1323,12 +1903,12 @@ fn stream_nascent_sample_mut(
                 } else {
                     None
                 };
-                let Some(read) = stream.next_read()? else {
+                if !stream.next_read_into(&mut read)? {
                     if let Some(t) = t0 {
                         decomp_sampled_ns += t.elapsed().as_nanos() as u64;
                     }
                     break;
-                };
+                }
                 if let Some(t) = t0 {
                     decomp_sampled_ns += t.elapsed().as_nanos() as u64;
                 }
@@ -1338,7 +1918,7 @@ fn stream_nascent_sample_mut(
                 } else {
                     None
                 };
-                cal.observe_read(&read);
+                cal.observe_read_stats_only(&read);
                 if let Some(t) = t1 {
                     calib_sampled_ns += t.elapsed().as_nanos() as u64;
                 }
@@ -1347,10 +1927,19 @@ fn stream_nascent_sample_mut(
                 if let Some((pc, pt)) = prev_tile {
                     if (read.chrom_id, tile_idx) > (pc, pt) {
                         let tf = Instant::now();
-                        let mut guard = store_mtx
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
-                        builder.flush_before(read.chrom_id, tile_idx, &mut guard)?;
+                        let prepared = builder.take_flush_before(read.chrom_id, tile_idx);
+                        if !prepared.is_empty() {
+                            let tc = Instant::now();
+                            for (cid, _tidx, sketch) in &prepared.tiles {
+                                if defer_targets {
+                                    cal.observe_finalized_tile_bg_only(*cid, sketch);
+                                } else {
+                                    cal.observe_finalized_tile(*cid, sketch);
+                                }
+                            }
+                            calib_ns += tc.elapsed().as_nanos() as u64;
+                            prepared.insert_into_concurrent(store)?;
+                        }
                         flush_ns += tf.elapsed().as_nanos() as u64;
                     }
                 }
@@ -1425,10 +2014,21 @@ fn stream_nascent_sample_mut(
 
     let t_fin_store = Instant::now();
     {
-        let mut guard = store_mtx
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SketchStore mutex poisoned"))?;
-        builder.finish_into_store(&mut guard)?;
+        let prepared = builder.take_finish();
+        if !prepared.is_empty() {
+            if !is_paired_tracks {
+                let tc = Instant::now();
+                for (cid, _tidx, sketch) in &prepared.tiles {
+                    if defer_targets {
+                        cal.observe_finalized_tile_bg_only(*cid, sketch);
+                    } else {
+                        cal.observe_finalized_tile(*cid, sketch);
+                    }
+                }
+                calib_ns += tc.elapsed().as_nanos() as u64;
+            }
+            prepared.insert_into_concurrent(store)?;
+        }
     }
     sketch_ns += t_fin_store.elapsed().as_nanos() as u64;
 

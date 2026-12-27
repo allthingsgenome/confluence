@@ -1,7 +1,55 @@
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::PathBuf;
+
+/// Fast deterministic non-cryptographic hasher (FxHash-style) for internal integer/tuple keys.
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 // ---------------------------------------------------------------------------
 // Global Architectural Constants
@@ -24,7 +72,9 @@ pub const MAX_LOCUS_PATHS_CAP: usize = 512;
 // Core Enumerations
 // ---------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub enum Strand {
     Plus,
     Minus,
@@ -595,6 +645,11 @@ pub struct NascentTileSketch {
     pub minus_3p_1bp: Vec<(u32, f32)>,
     pub plus_body_1bp: Vec<(u32, f32)>,
     pub minus_body_1bp: Vec<(u32, f32)>,
+    /// RLE-compressed active body islands `[start, end, depth)` used to avoid 1-bp tuple blowup.
+    #[serde(default)]
+    pub plus_body_rle: Vec<(u32, u32, f32)>,
+    #[serde(default)]
+    pub minus_body_rle: Vec<(u32, u32, f32)>,
     /// 10-bp background/summary bins `(bin_start, mean_or_sum_signal)`.
     pub plus_5p_10bp: Vec<(u32, f32)>,
     pub minus_5p_10bp: Vec<(u32, f32)>,

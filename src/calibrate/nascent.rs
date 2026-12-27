@@ -1,11 +1,10 @@
-use std::collections::HashMap;
-
 use crate::calibrate::rna::{pack_bin_key, unpack_bin_key, CalibGeneLocus, RnaCalibSummary};
 use crate::io::TrackInterval;
 use crate::types::{
-    AlignedRead, ChromRegistry, NascentCalibration, NascentPolarity, NascentResolution, RawOrient,
-    Strand,
+    AlignedRead, ChromRegistry, FastHashMap, NascentCalibration, NascentPolarity,
+    NascentResolution, NascentTileSketch, RawOrient, Strand, COARSE_BIN_SIZE,
 };
+use std::sync::Arc;
 
 const NASC_BIN_BP: u32 = 10;
 const ROLLING_WIN_LEN: usize = 2048;
@@ -13,6 +12,8 @@ const MAX_PEAK_SAMPLES: usize = 200;
 const MAX_BG_SAMPLE_BINS_PER_STRAND: usize = 250_000;
 const INITIAL_BG_STRIDE_SHIFT: u32 = 4; // 1-in-16 spatial stride
 const MAX_BG_STRIDE_SHIFT: u32 = 20;
+
+pub type RnaTargetIntervalsByChrom = Arc<Vec<Vec<(u32, u32)>>>;
 
 /// Bounded-memory, spatially uniform, 100% deterministic background 10-bp bin sampler.
 ///
@@ -22,8 +23,8 @@ const MAX_BG_STRIDE_SHIFT: u32 = 20;
 /// genome-wide representation across all chromosomes and exact effective stride accounting.
 #[derive(Clone, Debug)]
 struct StrideBgPair {
-    fwd: HashMap<u64, f32>,
-    rev: HashMap<u64, f32>,
+    fwd: FastHashMap<u64, f32>,
+    rev: FastHashMap<u64, f32>,
     stride_shift: u32,
     cap_per_strand: usize,
 }
@@ -31,8 +32,8 @@ struct StrideBgPair {
 impl StrideBgPair {
     fn new(cap_per_strand: usize) -> Self {
         Self {
-            fwd: HashMap::new(),
-            rev: HashMap::new(),
+            fwd: FastHashMap::default(),
+            rev: FastHashMap::default(),
             stride_shift: INITIAL_BG_STRIDE_SHIFT,
             cap_per_strand: cap_per_strand.max(1),
         }
@@ -300,19 +301,20 @@ pub struct NascentCalibAccumulator {
     total_signal: f64,
     point_total_signal: f64,
     // Optional merged RNA target intervals per chrom_id for bounded-memory Pass-1 calibration
-    rna_targets: Option<Vec<Vec<(u32, u32)>>>,
+    rna_targets: Option<RnaTargetIntervalsByChrom>,
+    defer_rna_targets: bool,
     // Body 10-bp bin means:
     // For BAM/CRAM: fwd = R1Fwd | R2Rev, rev = R1Rev | R2Fwd
     // For PairedTrack: fwd = Plus, rev = Minus
-    fwd_10bp: HashMap<u64, f32>,
-    rev_10bp: HashMap<u64, f32>,
+    fwd_10bp: FastHashMap<u64, f32>,
+    rev_10bp: FastHashMap<u64, f32>,
     // 1-nt endpoint 10-bp bin means (endpoint sum / 10, matching Pass-2 NascentTileSketch::resolved_signal_10bp):
     // fwd_5p = read.start on fwd; fwd_3p = read.end - 1 on fwd
     // rev_5p = read.end - 1 on rev; rev_3p = read.start on rev
-    fwd_5p_10bp: HashMap<u64, f32>,
-    rev_5p_10bp: HashMap<u64, f32>,
-    fwd_3p_10bp: HashMap<u64, f32>,
-    rev_3p_10bp: HashMap<u64, f32>,
+    fwd_5p_10bp: FastHashMap<u64, f32>,
+    rev_5p_10bp: FastHashMap<u64, f32>,
+    fwd_3p_10bp: FastHashMap<u64, f32>,
+    rev_3p_10bp: FastHashMap<u64, f32>,
     // Uniform adaptive-stride background bin samplers across all genomic tiles (independent of rna_targets)
     bg_body: StrideBgPair,
     bg_5p: StrideBgPair,
@@ -336,12 +338,13 @@ impl NascentCalibAccumulator {
             total_signal: 0.0,
             point_total_signal: 0.0,
             rna_targets: None,
-            fwd_10bp: HashMap::new(),
-            rev_10bp: HashMap::new(),
-            fwd_5p_10bp: HashMap::new(),
-            rev_5p_10bp: HashMap::new(),
-            fwd_3p_10bp: HashMap::new(),
-            rev_3p_10bp: HashMap::new(),
+            defer_rna_targets: false,
+            fwd_10bp: FastHashMap::default(),
+            rev_10bp: FastHashMap::default(),
+            fwd_5p_10bp: FastHashMap::default(),
+            rev_5p_10bp: FastHashMap::default(),
+            fwd_3p_10bp: FastHashMap::default(),
+            rev_3p_10bp: FastHashMap::default(),
             bg_body: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
             bg_5p: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
             bg_3p: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
@@ -353,6 +356,21 @@ impl NascentCalibAccumulator {
             stats_3p: Peak1bpStats::default(),
             stats_body: Peak1bpStats::default(),
         }
+    }
+
+    /// Construct a deferred-target nascent accumulator for concurrent Pass-1 streaming alongside
+    /// RNA inputs: retains only bounded-memory background samples during streaming, then ingests
+    /// RNA target intervals later from `SketchStore` once RNA calibration finishes.
+    pub fn new_deferred_rna_targets(sample_name: impl Into<String>, is_paired_track: bool) -> Self {
+        let mut acc = Self::new(sample_name, is_paired_track);
+        acc.defer_rna_targets = true;
+        acc
+    }
+
+    /// Attach finalized merged RNA target intervals after concurrent Pass-1 streaming completes.
+    pub fn set_rna_targets(&mut self, targets: Option<RnaTargetIntervalsByChrom>) {
+        self.rna_targets = targets;
+        self.defer_rna_targets = false;
     }
 
     /// Construct a bounded-memory nascent accumulator guided by RNA calibration loci.
@@ -370,13 +388,14 @@ impl NascentCalibAccumulator {
             is_paired_track,
             total_signal: 0.0,
             point_total_signal: 0.0,
-            rna_targets: build_merged_rna_targets(rna_summaries),
-            fwd_10bp: HashMap::new(),
-            rev_10bp: HashMap::new(),
-            fwd_5p_10bp: HashMap::new(),
-            rev_5p_10bp: HashMap::new(),
-            fwd_3p_10bp: HashMap::new(),
-            rev_3p_10bp: HashMap::new(),
+            rna_targets: build_merged_rna_targets(rna_summaries).map(Arc::new),
+            defer_rna_targets: false,
+            fwd_10bp: FastHashMap::default(),
+            rev_10bp: FastHashMap::default(),
+            fwd_5p_10bp: FastHashMap::default(),
+            rev_5p_10bp: FastHashMap::default(),
+            fwd_3p_10bp: FastHashMap::default(),
+            rev_3p_10bp: FastHashMap::default(),
             bg_body: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
             bg_5p: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
             bg_3p: StrideBgPair::new(MAX_BG_SAMPLE_BINS_PER_STRAND),
@@ -407,6 +426,11 @@ impl NascentCalibAccumulator {
         end: u32,
         weight: f32,
     ) {
+        if self.defer_rna_targets {
+            self.bg_body
+                .observe_span(is_fwd, chrom_id, start, end, weight);
+            return;
+        }
         let b0 = start / NASC_BIN_BP;
         let b1 = (end - 1) / NASC_BIN_BP;
 
@@ -501,6 +525,224 @@ impl NascentCalibAccumulator {
             };
             *map.entry(pack_bin_key(chrom_id, b)).or_insert(0.0) += add_val;
         }
+    }
+
+    /// Observe only global signal totals & rolling 1-bp kurtosis/autocorr stats from a BAM read;
+    /// 10-bp bin calibration maps are ingested per finalized tile via `observe_finalized_tile`.
+    pub fn observe_read_stats_only(&mut self, read: &AlignedRead) {
+        let w = read.weight();
+        if w <= 0.0 || !w.is_finite() || read.end <= read.start {
+            return;
+        }
+        let is_fwd = matches!(read.raw_orient, RawOrient::R1Fwd | RawOrient::R2Rev);
+
+        for &(bs, be) in &read.blocks {
+            if be <= bs {
+                continue;
+            }
+            self.total_signal += ((be - bs) as f64) * (w as f64);
+        }
+        self.point_total_signal += w as f64;
+
+        if self.stats_body.count < MAX_PEAK_SAMPLES {
+            let right_base = read.end - 1;
+            let (read_5p, read_3p) = match read.raw_orient {
+                RawOrient::R1Fwd | RawOrient::R2Fwd => (read.start, right_base),
+                RawOrient::R1Rev | RawOrient::R2Rev => (right_base, read.start),
+            };
+            let rolling = if is_fwd {
+                &mut self.rolling_fwd
+            } else {
+                &mut self.rolling_rev
+            };
+            rolling.ensure_pos(
+                read.chrom_id,
+                read.start,
+                &mut self.stats_5p,
+                &mut self.stats_3p,
+                &mut self.stats_body,
+            );
+            let ws = rolling.win_start;
+            let we = ws + ROLLING_WIN_LEN as u32;
+            if read_5p >= ws && read_5p < we {
+                rolling.buf_a[(read_5p - ws) as usize] += w;
+                rolling.has_signal = true;
+            }
+            if read_3p >= ws && read_3p < we {
+                rolling.buf_b[(read_3p - ws) as usize] += w;
+                rolling.has_signal = true;
+            }
+            for &(bs, be) in &read.blocks {
+                let s = bs.max(ws);
+                let e = be.min(we);
+                for p in s..e {
+                    rolling.buf_body[(p - ws) as usize] += w;
+                    rolling.has_signal = true;
+                }
+            }
+        }
+    }
+
+    /// Ingest only bounded-memory background samples from a finalized `NascentTileSketch`
+    /// while RNA calibration runs concurrently in Pass 1.
+    pub fn observe_finalized_tile_bg_only(&mut self, chrom_id: usize, sketch: &NascentTileSketch) {
+        let pt_scale = 1.0_f32 / (COARSE_BIN_SIZE as f32);
+        observe_tile_bins_bg_only(
+            &sketch.plus_body_10bp,
+            1.0,
+            true,
+            chrom_id,
+            &mut self.bg_body,
+        );
+        observe_tile_bins_bg_only(
+            &sketch.minus_body_10bp,
+            1.0,
+            false,
+            chrom_id,
+            &mut self.bg_body,
+        );
+        observe_tile_bins_bg_only(
+            &sketch.plus_5p_10bp,
+            pt_scale,
+            true,
+            chrom_id,
+            &mut self.bg_5p,
+        );
+        observe_tile_bins_bg_only(
+            &sketch.minus_5p_10bp,
+            pt_scale,
+            false,
+            chrom_id,
+            &mut self.bg_5p,
+        );
+        observe_tile_bins_bg_only(
+            &sketch.plus_3p_10bp,
+            pt_scale,
+            true,
+            chrom_id,
+            &mut self.bg_3p,
+        );
+        observe_tile_bins_bg_only(
+            &sketch.minus_3p_10bp,
+            pt_scale,
+            false,
+            chrom_id,
+            &mut self.bg_3p,
+        );
+    }
+
+    /// Ingest only the RNA-target-overlapping 10-bp bins (or all bins if `rna_targets` is `None`)
+    /// from a finalized `NascentTileSketch` after concurrent Pass-1 streaming completes.
+    pub fn observe_finalized_tile_targets_only(
+        &mut self,
+        chrom_id: usize,
+        sketch: &NascentTileSketch,
+        rna_targets: Option<&[Vec<(u32, u32)>]>,
+    ) {
+        let pt_scale = 1.0_f32 / (COARSE_BIN_SIZE as f32);
+        observe_tile_bins_targets_only(
+            &sketch.plus_body_10bp,
+            1.0,
+            chrom_id,
+            rna_targets,
+            &mut self.fwd_10bp,
+        );
+        observe_tile_bins_targets_only(
+            &sketch.minus_body_10bp,
+            1.0,
+            chrom_id,
+            rna_targets,
+            &mut self.rev_10bp,
+        );
+        observe_tile_bins_targets_only(
+            &sketch.plus_5p_10bp,
+            pt_scale,
+            chrom_id,
+            rna_targets,
+            &mut self.fwd_5p_10bp,
+        );
+        observe_tile_bins_targets_only(
+            &sketch.minus_5p_10bp,
+            pt_scale,
+            chrom_id,
+            rna_targets,
+            &mut self.rev_5p_10bp,
+        );
+        observe_tile_bins_targets_only(
+            &sketch.plus_3p_10bp,
+            pt_scale,
+            chrom_id,
+            rna_targets,
+            &mut self.fwd_3p_10bp,
+        );
+        observe_tile_bins_targets_only(
+            &sketch.minus_3p_10bp,
+            pt_scale,
+            chrom_id,
+            rna_targets,
+            &mut self.rev_3p_10bp,
+        );
+    }
+
+    /// Ingest pre-aggregated sorted 10-bp bins from a finalized `NascentTileSketch`
+    /// (avoiding duplicate per-read 10-bp HashMap hashing during Pass-1 BAM streaming).
+    pub fn observe_finalized_tile(&mut self, chrom_id: usize, sketch: &NascentTileSketch) {
+        let pt_scale = 1.0_f32 / (COARSE_BIN_SIZE as f32);
+        let targets = self.rna_targets.as_deref().map(Vec::as_slice);
+        observe_tile_bins_10bp(
+            &sketch.plus_body_10bp,
+            1.0,
+            true,
+            chrom_id,
+            targets,
+            &mut self.bg_body,
+            &mut self.fwd_10bp,
+        );
+        observe_tile_bins_10bp(
+            &sketch.minus_body_10bp,
+            1.0,
+            false,
+            chrom_id,
+            targets,
+            &mut self.bg_body,
+            &mut self.rev_10bp,
+        );
+        observe_tile_bins_10bp(
+            &sketch.plus_5p_10bp,
+            pt_scale,
+            true,
+            chrom_id,
+            targets,
+            &mut self.bg_5p,
+            &mut self.fwd_5p_10bp,
+        );
+        observe_tile_bins_10bp(
+            &sketch.minus_5p_10bp,
+            pt_scale,
+            false,
+            chrom_id,
+            targets,
+            &mut self.bg_5p,
+            &mut self.rev_5p_10bp,
+        );
+        observe_tile_bins_10bp(
+            &sketch.plus_3p_10bp,
+            pt_scale,
+            true,
+            chrom_id,
+            targets,
+            &mut self.bg_3p,
+            &mut self.fwd_3p_10bp,
+        );
+        observe_tile_bins_10bp(
+            &sketch.minus_3p_10bp,
+            pt_scale,
+            false,
+            chrom_id,
+            targets,
+            &mut self.bg_3p,
+            &mut self.rev_3p_10bp,
+        );
     }
 
     /// Observe one primary alignment from a nascent BAM/CRAM.
@@ -753,6 +995,115 @@ impl NascentCalibAccumulator {
             calibration,
             plus_10bp_sorted,
             minus_10bp_sorted,
+        }
+    }
+}
+
+fn observe_tile_bins_bg_only(
+    bins: &[(u32, f32)],
+    scale: f32,
+    is_fwd: bool,
+    chrom_id: usize,
+    bg: &mut StrideBgPair,
+) {
+    for &(pos, raw_v) in bins {
+        let val = raw_v * scale;
+        if val <= 0.0 || !val.is_finite() {
+            continue;
+        }
+        let b = pos / NASC_BIN_BP;
+        bg.observe_bin(is_fwd, chrom_id, b, val);
+    }
+}
+
+fn observe_tile_bins_targets_only(
+    bins: &[(u32, f32)],
+    scale: f32,
+    chrom_id: usize,
+    rna_targets: Option<&[Vec<(u32, u32)>]>,
+    dst: &mut FastHashMap<u64, f32>,
+) {
+    if bins.is_empty() {
+        return;
+    }
+    if let Some(targets_by_chrom) = rna_targets {
+        let intervals = targets_by_chrom
+            .get(chrom_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        if intervals.is_empty() {
+            return;
+        }
+        let mut t_idx = intervals.partition_point(|&(_, e)| e <= bins[0].0);
+        for &(pos, raw_v) in bins {
+            let val = raw_v * scale;
+            if val <= 0.0 || !val.is_finite() {
+                continue;
+            }
+            while t_idx < intervals.len() && intervals[t_idx].1 <= pos {
+                t_idx += 1;
+            }
+            if t_idx < intervals.len() && intervals[t_idx].0 < pos.saturating_add(NASC_BIN_BP) {
+                let b = pos / NASC_BIN_BP;
+                *dst.entry(pack_bin_key(chrom_id, b)).or_insert(0.0) += val;
+            }
+        }
+    } else {
+        for &(pos, raw_v) in bins {
+            let val = raw_v * scale;
+            if val <= 0.0 || !val.is_finite() {
+                continue;
+            }
+            let b = pos / NASC_BIN_BP;
+            *dst.entry(pack_bin_key(chrom_id, b)).or_insert(0.0) += val;
+        }
+    }
+}
+
+fn observe_tile_bins_10bp(
+    bins: &[(u32, f32)],
+    scale: f32,
+    is_fwd: bool,
+    chrom_id: usize,
+    rna_targets: Option<&[Vec<(u32, u32)>]>,
+    bg: &mut StrideBgPair,
+    dst: &mut FastHashMap<u64, f32>,
+) {
+    if bins.is_empty() {
+        return;
+    }
+    if let Some(targets_by_chrom) = rna_targets {
+        let intervals = targets_by_chrom
+            .get(chrom_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let mut t_idx = if !intervals.is_empty() {
+            intervals.partition_point(|&(_, e)| e <= bins[0].0)
+        } else {
+            0
+        };
+        for &(pos, raw_v) in bins {
+            let val = raw_v * scale;
+            if val <= 0.0 || !val.is_finite() {
+                continue;
+            }
+            let b = pos / NASC_BIN_BP;
+            bg.observe_bin(is_fwd, chrom_id, b, val);
+            while t_idx < intervals.len() && intervals[t_idx].1 <= pos {
+                t_idx += 1;
+            }
+            if t_idx < intervals.len() && intervals[t_idx].0 < pos.saturating_add(NASC_BIN_BP) {
+                *dst.entry(pack_bin_key(chrom_id, b)).or_insert(0.0) += val;
+            }
+        }
+    } else {
+        for &(pos, raw_v) in bins {
+            let val = raw_v * scale;
+            if val <= 0.0 || !val.is_finite() {
+                continue;
+            }
+            let b = pos / NASC_BIN_BP;
+            *dst.entry(pack_bin_key(chrom_id, b)).or_insert(0.0) += val;
         }
     }
 }
@@ -1075,6 +1426,12 @@ pub(crate) fn query_10bp_sum(bins: &[(u64, f32)], chrom_id: usize, start: u32, e
         sum += v;
     }
     sum
+}
+
+pub fn build_merged_rna_targets_arc(
+    rna_summaries: &[RnaCalibSummary],
+) -> Option<RnaTargetIntervalsByChrom> {
+    build_merged_rna_targets(rna_summaries).map(Arc::new)
 }
 
 fn build_merged_rna_targets(rna_summaries: &[RnaCalibSummary]) -> Option<Vec<Vec<(u32, u32)>>> {

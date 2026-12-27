@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::flow::collapse::path_pair_splits_weak_internal;
 use crate::flow::irls::{
-    evaluate_objective_parts_ws, solve_irls_nnls_ws, FlowPath, FlowProblem, IrlsWorkspace,
+    evaluate_objective_parts_indexed, evaluate_sub_nb_comp_ws, prepare_cert_base_ws,
+    solve_irls_nnls_ws, FlowPath, FlowProblem, IrlsWorkspace,
 };
 use crate::flow::pricing::CsrGraph;
 use crate::types::{EdgeKind, IdentifiabilityCert, SpliceGraph, Strand, MAX_LOCUS_PATHS_CAP};
@@ -92,8 +93,7 @@ pub fn solve_exact_fdsc(
 
     // Solve 1 full-universe IRLS-NNLS screen (`u_len <= 48` -> tiny Gram matrix!)
     let screen_w = solve_irls_nnls_ws(ws, problem, graph, &universe, None);
-    let (screen_j, screen_nb) =
-        evaluate_objective_parts_ws(ws, problem, graph, &universe, &screen_w);
+    let (screen_j, screen_nb) = evaluate_objective_parts_indexed(ws, problem, &universe, &screen_w);
     irls_used += 1;
 
     if u_len == 1 {
@@ -155,7 +155,7 @@ pub fn solve_exact_fdsc(
         }
         let trial_paths: Vec<FlowPath> = idxs.iter().map(|&i| universe[i].clone()).collect();
         let trial_w = solve_irls_nnls_ws(ws, problem, graph, &trial_paths, None);
-        let (tj, tnb) = evaluate_objective_parts_ws(ws, problem, graph, &trial_paths, &trial_w);
+        let (tj, tnb) = evaluate_objective_parts_indexed(ws, problem, &trial_paths, &trial_w);
         *irls_used += 1;
         if tj < *best_j - 1e-6
             || ((tj - *best_j).abs() <= 1e-6 && idxs.len() < best_idxs.len())
@@ -196,7 +196,7 @@ pub fn solve_exact_fdsc(
             let p: Vec<FlowPath> = active.iter().map(|&i| universe[i].clone()).collect();
             let w_init: Vec<Vec<f64>> = active.iter().map(|&i| screen_w[i].clone()).collect();
             let w = solve_irls_nnls_ws(ws, problem, graph, &p, Some(&w_init));
-            let (j, nb) = evaluate_objective_parts_ws(ws, problem, graph, &p, &w);
+            let (j, nb) = evaluate_objective_parts_indexed(ws, problem, &p, &w);
             irls_used += 1;
             (p, w, j, nb)
         };
@@ -238,7 +238,7 @@ pub fn solve_exact_fdsc(
                     continue;
                 }
                 let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&sub_wi));
-                let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                let (sj, snb) = evaluate_objective_parts_indexed(ws, problem, &sub_p, &sw);
                 irls_used += 1;
                 if sj < cur_j - 1e-6 && best_rm.as_ref().map(|b| sj < b.1).unwrap_or(true) {
                     best_rm = Some((pos, sj, snb, sw));
@@ -356,7 +356,7 @@ pub fn solve_exact_fdsc(
         active.truncate(max_k);
         let p: Vec<FlowPath> = active.iter().map(|&i| universe[i].clone()).collect();
         let w = solve_irls_nnls_ws(ws, problem, graph, &p, None);
-        let (j, nb) = evaluate_objective_parts_ws(ws, problem, graph, &p, &w);
+        let (j, nb) = evaluate_objective_parts_indexed(ws, problem, &p, &w);
         irls_used += 1;
         best_idxs = active;
         best_w = w;
@@ -451,7 +451,7 @@ pub fn solve_exact_fdsc(
                             }
                             let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, None);
                             let (sj, snb) =
-                                evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                                evaluate_objective_parts_indexed(ws, problem, &sub_p, &sw);
                             irls_used += 1;
                             if sj < best_j - 1e-6
                                 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true)
@@ -493,7 +493,7 @@ pub fn solve_exact_fdsc(
                     continue;
                 }
                 let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&sub_wi));
-                let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                let (sj, snb) = evaluate_objective_parts_indexed(ws, problem, &sub_p, &sw);
                 irls_used += 1;
                 if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
                     next_move = Some((sub_idx, sw, sj, snb));
@@ -531,7 +531,7 @@ pub fn solve_exact_fdsc(
                 let mut sub_p = cur_paths.clone();
                 sub_p.push(universe[cand_i].clone());
                 let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&best_w));
-                let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                let (sj, snb) = evaluate_objective_parts_indexed(ws, problem, &sub_p, &sw);
                 irls_used += 1;
                 if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
                     next_move = Some((sub_idx, sw, sj, snb));
@@ -576,7 +576,7 @@ pub fn solve_exact_fdsc(
                         continue;
                     }
                     let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_p, Some(&sub_wi));
-                    let (sj, snb) = evaluate_objective_parts_ws(ws, problem, graph, &sub_p, &sw);
+                    let (sj, snb) = evaluate_objective_parts_indexed(ws, problem, &sub_p, &sw);
                     irls_used += 1;
                     if sj < best_j - 1e-6 && next_move.as_ref().map(|m| sj < m.2).unwrap_or(true) {
                         next_move = Some((sub_idx, sw, sj, snb));
@@ -1161,7 +1161,7 @@ pub fn compute_identifiability_certs(
     // Fast path: if no path traverses >= 2 bubbles, zero IRLS swap checks are needed
     let any_multi_bubble = path_bubbles.iter().any(|b| b.len() >= 2);
     let nb_orig = if any_multi_bubble {
-        evaluate_objective_parts_ws(ws, problem, graph, paths, w).1
+        prepare_cert_base_ws(ws, problem, graph, paths, w)
     } else {
         0.0
     };
@@ -1182,6 +1182,7 @@ pub fn compute_identifiability_certs(
 
     let mut certs = Vec::with_capacity(k);
     let mut cert_irls_used = 0usize;
+    let mut sub_nb_cache: HashMap<(usize, Vec<usize>, Vec<usize>), f64> = HashMap::new();
 
     for i in 0..k {
         let p = &paths[i];
@@ -1361,16 +1362,66 @@ pub fn compute_identifiability_certs(
                 c2_edges.extend_from_slice(&pk.edges[..=idx_k]);
                 c2_edges.extend_from_slice(&p.edges[idx_i + 1..]);
 
-                let (Some(c1), Some(c2)) = (
-                    problem.build_flow_path(graph, c1_edges, false, None),
-                    problem.build_flow_path(graph, c2_edges, false, None),
-                ) else {
-                    continue;
+                let (a_edges, b_edges) = if c1_edges <= c2_edges {
+                    (c1_edges.clone(), c2_edges.clone())
+                } else {
+                    (c2_edges.clone(), c1_edges.clone())
                 };
-
-                let nb_drop_i = eval_flow_substitution_nb(problem, graph, ws, paths, i, &c1, &c2);
-                let nb_drop_k =
-                    eval_flow_substitution_nb(problem, graph, ws, paths, comp_k, &c1, &c2);
+                let mut built_pair: Option<(FlowPath, FlowPath)> = None;
+                let mut c1_opt = Some(c1_edges);
+                let mut c2_opt = Some(c2_edges);
+                let nb_drop_i = if let Some(&cached) =
+                    sub_nb_cache.get(&(i, a_edges.clone(), b_edges.clone()))
+                {
+                    cached
+                } else {
+                    let (Some(c1), Some(c2)) = (
+                        problem.build_flow_path(graph, c1_opt.take().unwrap(), false, None),
+                        problem.build_flow_path(graph, c2_opt.take().unwrap(), false, None),
+                    ) else {
+                        continue;
+                    };
+                    let v = eval_flow_substitution_nb(problem, graph, ws, paths, w, i, &c1, &c2);
+                    built_pair = Some((c1, c2));
+                    if crate::flow::flow_prof_enabled() {
+                        crate::flow::FLOW_SOLVE_PROFILE
+                            .n_cert_irls_calls
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    sub_nb_cache.insert((i, a_edges.clone(), b_edges.clone()), v);
+                    v
+                };
+                if (nb_drop_i - nb_orig) <= IDENTIFIABILITY_SWAP_DELTA {
+                    cert_irls_used += 2;
+                    all_identified = false;
+                    break;
+                }
+                let nb_drop_k = if let Some(&cached) =
+                    sub_nb_cache.get(&(comp_k, a_edges.clone(), b_edges.clone()))
+                {
+                    cached
+                } else {
+                    let (c1, c2) = if let Some((c1, c2)) = built_pair {
+                        (c1, c2)
+                    } else {
+                        let (Some(c1), Some(c2)) = (
+                            problem.build_flow_path(graph, c1_opt.take().unwrap(), false, None),
+                            problem.build_flow_path(graph, c2_opt.take().unwrap(), false, None),
+                        ) else {
+                            continue;
+                        };
+                        (c1, c2)
+                    };
+                    let v =
+                        eval_flow_substitution_nb(problem, graph, ws, paths, w, comp_k, &c1, &c2);
+                    if crate::flow::flow_prof_enabled() {
+                        crate::flow::FLOW_SOLVE_PROFILE
+                            .n_cert_irls_calls
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    sub_nb_cache.insert((comp_k, a_edges, b_edges), v);
+                    v
+                };
                 cert_irls_used += 2;
                 let delta_min = (nb_drop_i - nb_orig).min(nb_drop_k - nb_orig);
                 if delta_min <= IDENTIFIABILITY_SWAP_DELTA {
@@ -1456,30 +1507,18 @@ pub fn compute_identifiability_certs(
 }
 
 /// Evaluates NB deviance when replacing `paths[drop_idx]` with crossover pair `{c1, c2}`.
+#[allow(clippy::too_many_arguments)]
 fn eval_flow_substitution_nb(
     problem: &FlowProblem,
     graph: &SpliceGraph,
     ws: &mut IrlsWorkspace,
     paths: &[FlowPath],
+    w: &[Vec<f64>],
     drop_idx: usize,
     c1: &FlowPath,
     c2: &FlowPath,
 ) -> f64 {
-    let mut sub_paths: Vec<FlowPath> = Vec::with_capacity(paths.len() + 1);
-    let mut seen: HashSet<&[usize]> = HashSet::with_capacity(paths.len() + 2);
-    for (idx, p) in paths.iter().enumerate() {
-        if idx != drop_idx && seen.insert(p.edges.as_slice()) {
-            sub_paths.push(p.clone());
-        }
-    }
-    if seen.insert(c1.edges.as_slice()) {
-        sub_paths.push(c1.clone());
-    }
-    if seen.insert(c2.edges.as_slice()) {
-        sub_paths.push(c2.clone());
-    }
-    let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_paths, None);
-    evaluate_objective_parts_ws(ws, problem, graph, &sub_paths, &sw).1
+    evaluate_sub_nb_comp_ws(ws, problem, graph, paths, w, drop_idx, c1, c2)
 }
 
 /// Detects minimal disjoint alternative-splicing bubbles (including AFE and ALE bubbles)

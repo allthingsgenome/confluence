@@ -4,19 +4,46 @@ use noodles::fasta::{self, fai};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::types::ChromRegistry;
 
-/// Thread-safe indexed FASTA sequence store (`-f/--fasta`) with lock-free per-contig caching.
+const FASTA_BLOCK_SIZE: u64 = 1024 * 1024; // 1 MiB sequence block
+const FASTA_CACHE_SHARDS: usize = 16;
+const FASTA_CACHE_WAYS: usize = 4; // 16 * 4 * 1 MiB = 64 MiB max RSS
+
+#[derive(Clone, Copy)]
+struct FaiLayout {
+    len: u64,
+    offset: u64,
+    line_bases: u64,
+    line_width: u64,
+}
+
+type FastaCacheSlot = Option<((usize, u64), Arc<Vec<u8>>)>;
+
+#[derive(Default)]
+struct BlockShard {
+    entries: [FastaCacheSlot; FASTA_CACHE_WAYS],
+    next_evict: usize,
+}
+
+/// Thread-safe indexed FASTA sequence store (`-f/--fasta`) with lock-free per-contig registry
+/// and a bounded 64 MiB sharded 1-MiB block cache via `pread` (`O(1)` memory footprint).
 pub struct FastaStore {
     path: PathBuf,
     index: fai::Index,
     fai_records: Vec<(String, u32)>,
+    fai_layouts: Vec<FaiLayout>,
     name_to_fai: HashMap<String, usize>,
     slots: Vec<OnceLock<Option<Arc<Vec<u8>>>>>,
+    raw_file: Option<File>,
+    can_pread: bool,
+    block_shards: Vec<Mutex<BlockShard>>,
     indexed_reader: Mutex<fasta::io::IndexedReader<fasta::io::BufReader<File>>>,
     lazy_repository: Mutex<Option<fasta::Repository>>,
     bound_once: OnceLock<Vec<Option<usize>>>,
@@ -54,6 +81,17 @@ impl FastaStore {
             })
             .collect();
 
+        let fai_layouts: Vec<FaiLayout> = index
+            .as_ref()
+            .iter()
+            .map(|r| FaiLayout {
+                len: r.length(),
+                offset: r.position(),
+                line_bases: r.line_base_count().get(),
+                line_width: r.line_width().get(),
+            })
+            .collect();
+
         let mut name_to_fai = HashMap::with_capacity(fai_records.len());
         for (idx, (name, _)) in fai_records.iter().enumerate() {
             name_to_fai.insert(name.clone(), idx);
@@ -61,6 +99,18 @@ impl FastaStore {
 
         let slots = (0..fai_records.len()).map(|_| OnceLock::new()).collect();
         let default_map: Vec<Option<usize>> = (0..fai_records.len()).map(Some).collect();
+
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        let is_compressed = lower.ends_with(".gz") || lower.ends_with(".bgz");
+        let raw_file = if cfg!(unix) && !is_compressed {
+            File::open(&path).ok()
+        } else {
+            None
+        };
+        let can_pread = raw_file.is_some();
+        let block_shards = (0..FASTA_CACHE_SHARDS)
+            .map(|_| Mutex::new(BlockShard::default()))
+            .collect();
 
         let indexed_reader = fasta::io::indexed_reader::Builder::default()
             .set_index(index.clone())
@@ -71,8 +121,12 @@ impl FastaStore {
             path,
             index,
             fai_records,
+            fai_layouts,
             name_to_fai,
             slots,
+            raw_file,
+            can_pread,
+            block_shards,
             indexed_reader: Mutex::new(indexed_reader),
             lazy_repository: Mutex::new(None),
             bound_once: OnceLock::new(),
@@ -171,16 +225,194 @@ impl FastaStore {
             return None;
         }
         let fai_idx = self.fai_idx_for_chrom(chrom_id)?;
-        let seq = self.load_slot(fai_idx)?;
-        let s = start as usize;
-        if s >= seq.len() {
+        self.with_seq_fai(fai_idx, start, end, f)
+    }
+
+    #[inline]
+    fn with_seq_fai<R>(
+        &self,
+        fai_idx: usize,
+        start: u32,
+        end: u32,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        if start >= end {
             return None;
         }
-        let e = (end as usize).min(seq.len());
+        let layout = self.fai_layouts.get(fai_idx)?;
+        let s = start as u64;
+        if s >= layout.len {
+            return None;
+        }
+        let e = (end as u64).min(layout.len);
         if s >= e {
             return None;
         }
-        Some(f(&seq[s..e]))
+
+        if let Some(arc) = self
+            .slots
+            .get(fai_idx)
+            .and_then(|sl| sl.get())
+            .and_then(|o| o.as_ref())
+        {
+            let su = s as usize;
+            let eu = (e as usize).min(arc.len());
+            if su < eu {
+                return Some(f(&arc[su..eu]));
+            }
+            return None;
+        }
+
+        if self.can_pread && layout.line_bases > 0 && layout.line_width >= layout.line_bases {
+            let b0 = s / FASTA_BLOCK_SIZE;
+            let b1 = (e - 1) / FASTA_BLOCK_SIZE;
+            if b0 == b1 {
+                if let Some(blk) = self.load_block(fai_idx, b0, layout) {
+                    let bs = b0 * FASTA_BLOCK_SIZE;
+                    let ls = (s - bs) as usize;
+                    let le = (e - bs) as usize;
+                    if le <= blk.len() && ls < le {
+                        return Some(f(&blk[ls..le]));
+                    }
+                }
+            } else {
+                let mut combined = Vec::with_capacity((e - s) as usize);
+                let mut cur = s;
+                let mut ok = true;
+                while cur < e {
+                    let bi = cur / FASTA_BLOCK_SIZE;
+                    let bs = bi * FASTA_BLOCK_SIZE;
+                    let be = (bs + FASTA_BLOCK_SIZE).min(e);
+                    if let Some(blk) = self.load_block(fai_idx, bi, layout) {
+                        let ls = (cur - bs) as usize;
+                        let le = (be - bs) as usize;
+                        if le <= blk.len() && ls < le {
+                            combined.extend_from_slice(&blk[ls..le]);
+                            cur = be;
+                            continue;
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+                if ok && !combined.is_empty() {
+                    return Some(f(&combined));
+                }
+            }
+        }
+
+        let seq = self.load_slot(fai_idx)?;
+        let su = s as usize;
+        if su >= seq.len() {
+            return None;
+        }
+        let eu = (e as usize).min(seq.len());
+        if su >= eu {
+            return None;
+        }
+        Some(f(&seq[su..eu]))
+    }
+
+    fn load_block(
+        &self,
+        fai_idx: usize,
+        block_idx: u64,
+        layout: &FaiLayout,
+    ) -> Option<Arc<Vec<u8>>> {
+        let shard_idx =
+            (fai_idx.wrapping_mul(1315423911) ^ (block_idx as usize)) & (FASTA_CACHE_SHARDS - 1);
+        let key = (fai_idx, block_idx);
+        {
+            let guard = self.block_shards[shard_idx].lock().unwrap();
+            for slot in guard.entries.iter().flatten() {
+                if slot.0 == key {
+                    return Some(Arc::clone(&slot.1));
+                }
+            }
+        }
+
+        let file = self.raw_file.as_ref()?;
+        let blk_s = block_idx * FASTA_BLOCK_SIZE;
+        let blk_e = (blk_s + FASTA_BLOCK_SIZE).min(layout.len);
+        if blk_s >= blk_e {
+            return None;
+        }
+        let lb = layout.line_bases;
+        let lw = layout.line_width;
+        let byte_start = layout.offset + (blk_s / lb) * lw + (blk_s % lb);
+        let last_pos = blk_e - 1;
+        let byte_end_excl = layout.offset + (last_pos / lb) * lw + (last_pos % lb) + 1;
+        let raw_len = usize::try_from(byte_end_excl - byte_start).ok()?;
+
+        let mut raw = vec![0u8; raw_len];
+        #[cfg(unix)]
+        {
+            let mut read_total = 0usize;
+            while read_total < raw_len {
+                match file.read_at(&mut raw[read_total..], byte_start + read_total as u64) {
+                    Ok(0) => return None,
+                    Ok(n) => read_total += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return None;
+        }
+
+        let out_len = (blk_e - blk_s) as usize;
+        let mut seq = Vec::with_capacity(out_len);
+        if lw == lb {
+            seq.extend_from_slice(&raw);
+            seq.make_ascii_uppercase();
+        } else {
+            let mut raw_off = 0usize;
+            let mut rem = out_len;
+            let first_take = ((lb - (blk_s % lb)) as usize).min(rem);
+            if first_take > 0 {
+                if raw_off + first_take > raw.len() {
+                    return None;
+                }
+                seq.extend_from_slice(&raw[raw_off..raw_off + first_take]);
+                rem -= first_take;
+                if rem > 0 {
+                    raw_off += first_take + ((lw - lb) as usize);
+                }
+            }
+            let lb_us = lb as usize;
+            let lw_us = lw as usize;
+            while rem >= lb_us {
+                if raw_off + lb_us > raw.len() {
+                    return None;
+                }
+                seq.extend_from_slice(&raw[raw_off..raw_off + lb_us]);
+                rem -= lb_us;
+                if rem > 0 {
+                    raw_off += lw_us;
+                }
+            }
+            if rem > 0 {
+                if raw_off + rem > raw.len() {
+                    return None;
+                }
+                seq.extend_from_slice(&raw[raw_off..raw_off + rem]);
+            }
+            seq.make_ascii_uppercase();
+        }
+
+        let arc = Arc::new(seq);
+        let mut guard = self.block_shards[shard_idx].lock().unwrap();
+        for slot in guard.entries.iter().flatten() {
+            if slot.0 == key {
+                return Some(Arc::clone(&slot.1));
+            }
+        }
+        let idx = guard.next_evict % FASTA_CACHE_WAYS;
+        guard.next_evict = (idx + 1) % FASTA_CACHE_WAYS;
+        guard.entries[idx] = Some((key, Arc::clone(&arc)));
+        Some(arc)
     }
 
     /// Return a shared `Arc<Vec<u8>>` for the full uppercase contig sequence by canonical `chrom_id`.
@@ -219,16 +451,7 @@ impl FastaStore {
             return None;
         }
         let fai_idx = *self.name_to_fai.get(chrom_name)?;
-        let seq = self.load_slot(fai_idx)?;
-        let s = start as usize;
-        if s >= seq.len() {
-            return None;
-        }
-        let e = (end as usize).min(seq.len());
-        if s >= e {
-            return None;
-        }
-        Some(seq[s..e].to_vec())
+        self.with_seq_fai(fai_idx, start, end, |s| s.to_vec())
     }
 
     #[inline]

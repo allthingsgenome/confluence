@@ -470,11 +470,13 @@ pub fn populate_path_features(
                 }
             }
 
+            let has_any_iso_nascent =
+                n_rate > 0.0 || p_idx > 0.0 || ttz_ok || pause_dist_feat > 0.0;
             g[13] = n_rate.max(0.0).ln_1p();
             g[14] = p_idx.max(0.0).ln_1p();
             g[15] = if ttz_ok { 1.0 } else { 0.0 };
             g[16] = pause_dist_feat;
-            g[17] = 1.0;
+            g[17] = if has_any_iso_nascent { 1.0 } else { 0.0 };
         } else {
             let n_rate = if candidate.nascent_rate > 0.0 {
                 candidate.nascent_rate
@@ -528,7 +530,10 @@ pub fn populate_path_features(
 
     // 29..=35: Track C identifiability, long-read support, and coupled kinetic features (v9)
     g[29] = if candidate.identifiability.identifiability_score.is_finite() {
-        candidate.identifiability.identifiability_score.clamp(0.0, 1.0)
+        candidate
+            .identifiability
+            .identifiability_score
+            .clamp(0.0, 1.0)
     } else {
         1.0
     };
@@ -550,7 +555,7 @@ pub fn populate_path_features(
         0.0
     };
     g[33] = if calib.num_long_reads() > 0 { 1.0 } else { 0.0 };
-    if graph.has_nascent_locus && candidate.nascent_matched {
+    if graph.has_nascent_locus && candidate.nascent_matched && g[17] > 0.0 {
         if let Some(ref kin) = candidate.kinetics {
             g[34] = if kin.cotx_splicing_eff.is_finite() {
                 kin.cotx_splicing_eff.clamp(0.0, 1.0)

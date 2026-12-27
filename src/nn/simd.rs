@@ -17,6 +17,21 @@ pub fn has_avx2_fma() -> bool {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn has_avx512f_fma() -> bool {
+    static DETECTED512: OnceLock<bool> = OnceLock::new();
+    *DETECTED512.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma")
+    })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn has_avx512f_fma() -> bool {
+    false
+}
+
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
@@ -30,6 +45,12 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 
 #[inline]
 pub fn silu_inplace(xs: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && xs.len() >= 16 {
+        // SAFETY: AVX-512F+FMA verified at runtime.
+        unsafe { avx512::silu_inplace(xs) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() && xs.len() >= 8 {
         // SAFETY: AVX2+FMA verified at runtime.
@@ -55,12 +76,101 @@ pub fn sigmoid_into(xs: &[f32], out: &mut [f32]) {
 pub fn add_inplace(dst: &mut [f32], src: &[f32]) {
     assert_eq!(dst.len(), src.len());
     #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && dst.len() >= 16 {
+        // SAFETY: AVX-512F verified at runtime and `dst.len() == src.len()`.
+        unsafe { add_inplace_avx512(dst, src) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() && dst.len() >= 8 {
         // SAFETY: AVX2+FMA verified at runtime and `dst.len() == src.len()`.
         unsafe { avx2::add_inplace(dst, src) };
         return;
     }
     scalar::add_inplace(dst, src);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn add_inplace_avx512(dst: &mut [f32], src: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= n {
+        let a0 = _mm512_loadu_ps(dp.add(i));
+        let a1 = _mm512_loadu_ps(dp.add(i + 16));
+        let a2 = _mm512_loadu_ps(dp.add(i + 32));
+        let a3 = _mm512_loadu_ps(dp.add(i + 48));
+        let b0 = _mm512_loadu_ps(sp.add(i));
+        let b1 = _mm512_loadu_ps(sp.add(i + 16));
+        let b2 = _mm512_loadu_ps(sp.add(i + 32));
+        let b3 = _mm512_loadu_ps(sp.add(i + 48));
+        _mm512_storeu_ps(dp.add(i), _mm512_add_ps(a0, b0));
+        _mm512_storeu_ps(dp.add(i + 16), _mm512_add_ps(a1, b1));
+        _mm512_storeu_ps(dp.add(i + 32), _mm512_add_ps(a2, b2));
+        _mm512_storeu_ps(dp.add(i + 48), _mm512_add_ps(a3, b3));
+        i += 64;
+    }
+    while i + 16 <= n {
+        let a = _mm512_loadu_ps(dp.add(i));
+        let b = _mm512_loadu_ps(sp.add(i));
+        _mm512_storeu_ps(dp.add(i), _mm512_add_ps(a, b));
+        i += 16;
+    }
+    while i < n {
+        *dp.add(i) += *sp.add(i);
+        i += 1;
+    }
+}
+
+/// Weighted sum over row-major `[weights.len(), dim]` matrix into `out[..dim]`.
+#[inline]
+pub fn weighted_sum_rows_into(weights: &[f32], rows: &[f32], dim: usize, out: &mut [f32]) {
+    assert_eq!(out.len(), dim);
+    assert!(rows.len() >= weights.len() * dim);
+    if weights.is_empty() || dim == 0 {
+        out.fill(0.0);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && dim == 64 {
+        // SAFETY: AVX-512F verified at runtime and `rows.len() >= weights.len() * 64`, `out.len() == 64`.
+        unsafe { weighted_sum_rows_64_avx512(weights, rows, out) };
+        return;
+    }
+    out.fill(0.0);
+    for (pos, &w) in weights.iter().enumerate() {
+        let row = &rows[pos * dim..(pos + 1) * dim];
+        for (dst, &val) in out.iter_mut().zip(row.iter()) {
+            *dst += w * val;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn weighted_sum_rows_64_avx512(weights: &[f32], rows: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut acc2 = _mm512_setzero_ps();
+    let mut acc3 = _mm512_setzero_ps();
+    let rp = rows.as_ptr();
+    for (pos, &w) in weights.iter().enumerate() {
+        let vw = _mm512_set1_ps(w);
+        let row_ptr = rp.add(pos * 64);
+        acc0 = _mm512_add_ps(acc0, _mm512_mul_ps(vw, _mm512_loadu_ps(row_ptr)));
+        acc1 = _mm512_add_ps(acc1, _mm512_mul_ps(vw, _mm512_loadu_ps(row_ptr.add(16))));
+        acc2 = _mm512_add_ps(acc2, _mm512_mul_ps(vw, _mm512_loadu_ps(row_ptr.add(32))));
+        acc3 = _mm512_add_ps(acc3, _mm512_mul_ps(vw, _mm512_loadu_ps(row_ptr.add(48))));
+    }
+    let op = out.as_mut_ptr();
+    _mm512_storeu_ps(op, acc0);
+    _mm512_storeu_ps(op.add(16), acc1);
+    _mm512_storeu_ps(op.add(32), acc2);
+    _mm512_storeu_ps(op.add(48), acc3);
 }
 
 pub fn conv1d_pointwise_into(
@@ -180,6 +290,445 @@ pub fn conv1d_general_into(
         input,
         out,
     );
+}
+
+#[inline]
+pub fn layer_norm_into(
+    dim: usize,
+    eps: f32,
+    weight: &[f32],
+    bias: &[f32],
+    input: &[f32],
+    out: &mut [f32],
+) {
+    if dim == 0 {
+        return;
+    }
+    assert!(weight.len() >= dim && bias.len() >= dim);
+    assert!(input.len() >= dim && out.len() >= dim);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && dim >= 8 {
+        // SAFETY: AVX2+FMA verified at runtime and buffer lengths asserted above.
+        unsafe { avx2::layer_norm_into(dim, eps, weight, bias, input, out) };
+        return;
+    }
+    scalar::layer_norm_into(dim, eps, weight, bias, input, out);
+}
+
+#[inline]
+pub fn layer_norm_inplace(dim: usize, eps: f32, weight: &[f32], bias: &[f32], data: &mut [f32]) {
+    if dim == 0 {
+        return;
+    }
+    assert!(weight.len() >= dim && bias.len() >= dim);
+    assert!(data.len() >= dim);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && dim >= 8 {
+        // SAFETY: AVX2+FMA verified at runtime and buffer lengths asserted above.
+        unsafe { avx2::layer_norm_inplace(dim, eps, weight, bias, data) };
+        return;
+    }
+    scalar::layer_norm_inplace(dim, eps, weight, bias, data);
+}
+
+#[inline]
+pub fn linear_into(
+    in_dim: usize,
+    out_dim: usize,
+    weight: &[f32],
+    bias: &[f32],
+    input: &[f32],
+    out: &mut [f32],
+) {
+    assert!(weight.len() >= out_dim.checked_mul(in_dim).expect("size overflow"));
+    assert!(bias.len() >= out_dim);
+    assert!(input.len() >= in_dim);
+    assert!(out.len() >= out_dim);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && in_dim >= 8 {
+        // SAFETY: AVX2+FMA verified at runtime and buffer lengths asserted above.
+        unsafe { avx2::linear_into(in_dim, out_dim, weight, bias, input, out) };
+        return;
+    }
+    scalar::linear_into(in_dim, out_dim, weight, bias, input, out);
+}
+
+#[inline]
+pub fn linear_batch_into(
+    in_dim: usize,
+    out_dim: usize,
+    n_tokens: usize,
+    weight: &[f32],
+    bias: &[f32],
+    inputs: &[f32],
+    outs: &mut [f32],
+) {
+    if n_tokens == 0 || out_dim == 0 {
+        return;
+    }
+    assert!(weight.len() >= out_dim.checked_mul(in_dim).expect("size overflow"));
+    assert!(bias.len() >= out_dim);
+    assert!(inputs.len() >= n_tokens.checked_mul(in_dim).expect("size overflow"));
+    assert!(outs.len() >= n_tokens.checked_mul(out_dim).expect("size overflow"));
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && in_dim >= 8 {
+        // SAFETY: AVX2+FMA verified at runtime and buffer lengths asserted above.
+        unsafe { avx2::linear_batch_into(in_dim, out_dim, n_tokens, weight, bias, inputs, outs) };
+        return;
+    }
+    scalar::linear_batch_into(in_dim, out_dim, n_tokens, weight, bias, inputs, outs);
+}
+
+#[inline]
+pub fn linear_packed16_batch_into(
+    in_dim: usize,
+    out_dim: usize,
+    n_tokens: usize,
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[f32],
+    outs: &mut [f32],
+) {
+    if n_tokens == 0 || out_dim == 0 {
+        return;
+    }
+    assert!(out_dim.is_multiple_of(16));
+    assert!(packed_w.len() >= out_dim.checked_mul(in_dim).expect("size overflow"));
+    assert!(bias.len() >= out_dim);
+    assert!(inputs.len() >= n_tokens.checked_mul(in_dim).expect("size overflow"));
+    assert!(outs.len() >= n_tokens.checked_mul(out_dim).expect("size overflow"));
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() {
+        // SAFETY: AVX-512F+FMA verified at runtime and buffer bounds asserted above.
+        unsafe {
+            avx512::linear_packed16_batch_into::<0>(
+                in_dim, out_dim, n_tokens, packed_w, bias, inputs, outs,
+            )
+        };
+        return;
+    }
+    unreachable!("linear_packed16_batch_into called without AVX-512F");
+}
+
+#[inline]
+pub fn linear_packed16_batch_silu_into(
+    in_dim: usize,
+    out_dim: usize,
+    n_tokens: usize,
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[f32],
+    outs: &mut [f32],
+) {
+    if n_tokens == 0 || out_dim == 0 {
+        return;
+    }
+    assert!(out_dim.is_multiple_of(16));
+    assert!(packed_w.len() >= out_dim.checked_mul(in_dim).expect("size overflow"));
+    assert!(bias.len() >= out_dim);
+    assert!(inputs.len() >= n_tokens.checked_mul(in_dim).expect("size overflow"));
+    assert!(outs.len() >= n_tokens.checked_mul(out_dim).expect("size overflow"));
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() {
+        // SAFETY: AVX-512F+FMA verified at runtime and buffer bounds asserted above.
+        unsafe {
+            avx512::linear_packed16_batch_into::<1>(
+                in_dim, out_dim, n_tokens, packed_w, bias, inputs, outs,
+            )
+        };
+        return;
+    }
+    unreachable!("linear_packed16_batch_silu_into called without AVX-512F");
+}
+
+#[inline]
+pub fn linear_packed16_batch_add_into(
+    in_dim: usize,
+    out_dim: usize,
+    n_tokens: usize,
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[f32],
+    outs: &mut [f32],
+) {
+    if n_tokens == 0 || out_dim == 0 {
+        return;
+    }
+    assert!(out_dim.is_multiple_of(16));
+    assert!(packed_w.len() >= out_dim.checked_mul(in_dim).expect("size overflow"));
+    assert!(bias.len() >= out_dim);
+    assert!(inputs.len() >= n_tokens.checked_mul(in_dim).expect("size overflow"));
+    assert!(outs.len() >= n_tokens.checked_mul(out_dim).expect("size overflow"));
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() {
+        // SAFETY: AVX-512F+FMA verified at runtime and buffer bounds asserted above.
+        unsafe {
+            avx512::linear_packed16_batch_into::<2>(
+                in_dim, out_dim, n_tokens, packed_w, bias, inputs, outs,
+            )
+        };
+        return;
+    }
+    unreachable!("linear_packed16_batch_add_into called without AVX-512F");
+}
+
+#[inline]
+pub fn layer_norm_batch_into(
+    dim: usize,
+    eps: f32,
+    weight: &[f32],
+    bias: &[f32],
+    inputs: &[f32],
+    outs: &mut [f32],
+    n_tokens: usize,
+) {
+    if dim == 0 || n_tokens == 0 {
+        return;
+    }
+    assert!(weight.len() >= dim && bias.len() >= dim);
+    assert!(inputs.len() >= n_tokens * dim && outs.len() >= n_tokens * dim);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && (dim == 64 || dim == 128) {
+        // SAFETY: AVX-512F+FMA verified at runtime and buffer bounds asserted above.
+        unsafe {
+            avx512::layer_norm_batch(
+                dim,
+                eps,
+                weight,
+                bias,
+                inputs.as_ptr(),
+                outs.as_mut_ptr(),
+                n_tokens,
+                false,
+            )
+        };
+        return;
+    }
+    for t in 0..n_tokens {
+        layer_norm_into(
+            dim,
+            eps,
+            weight,
+            bias,
+            &inputs[t * dim..(t + 1) * dim],
+            &mut outs[t * dim..(t + 1) * dim],
+        );
+    }
+}
+
+#[inline]
+pub fn layer_norm_batch_silu_into(
+    dim: usize,
+    eps: f32,
+    weight: &[f32],
+    bias: &[f32],
+    inputs: &[f32],
+    outs: &mut [f32],
+    n_tokens: usize,
+) {
+    if dim == 0 || n_tokens == 0 {
+        return;
+    }
+    assert!(weight.len() >= dim && bias.len() >= dim);
+    assert!(inputs.len() >= n_tokens * dim && outs.len() >= n_tokens * dim);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && (dim == 64 || dim == 128) {
+        // SAFETY: AVX-512F+FMA verified at runtime and buffer bounds asserted above.
+        unsafe {
+            avx512::layer_norm_batch(
+                dim,
+                eps,
+                weight,
+                bias,
+                inputs.as_ptr(),
+                outs.as_mut_ptr(),
+                n_tokens,
+                true,
+            )
+        };
+        return;
+    }
+    for t in 0..n_tokens {
+        let out_t = &mut outs[t * dim..(t + 1) * dim];
+        layer_norm_into(
+            dim,
+            eps,
+            weight,
+            bias,
+            &inputs[t * dim..(t + 1) * dim],
+            out_t,
+        );
+        silu_inplace(out_t);
+    }
+}
+
+#[inline]
+pub fn layer_norm_batch_silu_inplace(
+    dim: usize,
+    eps: f32,
+    weight: &[f32],
+    bias: &[f32],
+    data: &mut [f32],
+    n_tokens: usize,
+) {
+    if dim == 0 || n_tokens == 0 {
+        return;
+    }
+    assert!(weight.len() >= dim && bias.len() >= dim);
+    assert!(data.len() >= n_tokens * dim);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && (dim == 64 || dim == 128) {
+        // SAFETY: AVX-512F+FMA verified at runtime and buffer bounds asserted above.
+        unsafe {
+            let p = data.as_mut_ptr();
+            avx512::layer_norm_batch(dim, eps, weight, bias, p, p, n_tokens, true);
+        };
+        return;
+    }
+    for t in 0..n_tokens {
+        let row = &mut data[t * dim..(t + 1) * dim];
+        layer_norm_inplace(dim, eps, weight, bias, row);
+        silu_inplace(row);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn mha_attend_head16_strided_into(
+    q_len: usize,
+    k_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    scale: f32,
+    q: &[f32],
+    q_stride: usize,
+    k: &[f32],
+    k_stride: usize,
+    v: &[f32],
+    v_stride: usize,
+    pb_weight: Option<&[f32]>,
+    pair_rel: Option<&[[f32; 4]]>,
+    attn_out: &mut [f32],
+    scores_scratch: &mut [f32],
+) {
+    if q_len == 0 || k_len == 0 {
+        return;
+    }
+    assert!(n_heads > 0 && d_model.is_multiple_of(n_heads));
+    let d_head = d_model / n_heads;
+    assert!(q.len() >= (q_len - 1) * q_stride + d_model);
+    assert!(k.len() >= (k_len - 1) * k_stride + d_model);
+    assert!(v.len() >= (k_len - 1) * v_stride + d_model);
+    assert!(attn_out.len() >= q_len * d_model);
+    assert!(scores_scratch.len() >= k_len);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && (d_head == 16 || d_head == 32) {
+        // SAFETY: AVX-512F+FMA verified at runtime, d_head is 16 or 32, and bounds asserted above.
+        unsafe {
+            if d_head == 16 {
+                avx512::mha_attend_head16_strided_into(
+                    q_len,
+                    k_len,
+                    d_model,
+                    n_heads,
+                    scale,
+                    q,
+                    q_stride,
+                    k,
+                    k_stride,
+                    v,
+                    v_stride,
+                    pb_weight,
+                    pair_rel,
+                    attn_out,
+                    scores_scratch,
+                );
+            } else {
+                avx512::mha_attend_head32_strided_into(
+                    q_len,
+                    k_len,
+                    d_model,
+                    n_heads,
+                    scale,
+                    q,
+                    q_stride,
+                    k,
+                    k_stride,
+                    v,
+                    v_stride,
+                    pb_weight,
+                    pair_rel,
+                    attn_out,
+                    scores_scratch,
+                );
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma()
+        && d_head == 16
+        && q_stride == d_model
+        && k_stride == d_model
+        && v_stride == d_model
+    {
+        // SAFETY: AVX2+FMA verified at runtime and contiguous strides match.
+        unsafe {
+            avx2::mha_attend_head16_into(
+                q_len,
+                k_len,
+                d_model,
+                n_heads,
+                scale,
+                q,
+                k,
+                v,
+                pb_weight,
+                pair_rel,
+                attn_out,
+                scores_scratch,
+            );
+        }
+        return;
+    }
+    for i in 0..q_len {
+        let qi = &q[i * q_stride..i * q_stride + d_model];
+        let oi = &mut attn_out[i * d_model..(i + 1) * d_model];
+        for h in 0..n_heads {
+            let h_off = h * d_head;
+            let qh = &qi[h_off..h_off + d_head];
+            let mut max_s = f32::NEG_INFINITY;
+            for j in 0..k_len {
+                let kh = &k[j * k_stride + h_off..j * k_stride + h_off + d_head];
+                let mut s = dot_f32(qh, kh) * scale;
+                if let (Some(pb), Some(pr)) = (pb_weight, pair_rel) {
+                    let wh = &pb[h * 4..(h + 1) * 4];
+                    let p = &pr[i * k_len + j];
+                    s += wh[0] * p[0] + wh[1] * p[1] + wh[2] * p[2] + wh[3] * p[3];
+                }
+                scores_scratch[j] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_exp = 0.0_f32;
+            for slot in scores_scratch.iter_mut().take(k_len) {
+                let e = (*slot - max_s).exp();
+                *slot = e;
+                sum_exp += e;
+            }
+            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+            let oh = &mut oi[h_off..h_off + d_head];
+            oh.fill(0.0);
+            for (jj, &s) in scores_scratch[..k_len].iter().enumerate() {
+                let w = s * inv_sum;
+                let vh = &v[jj * v_stride + h_off..jj * v_stride + h_off + d_head];
+                for c in 0..d_head {
+                    oh[c] += w * vh[c];
+                }
+            }
+        }
+    }
 }
 
 pub fn group_norm_inplace(
@@ -861,6 +1410,87 @@ pub mod scalar {
             }
         }
     }
+
+    pub fn linear_into(
+        in_dim: usize,
+        out_dim: usize,
+        weight: &[f32],
+        bias: &[f32],
+        input: &[f32],
+        out: &mut [f32],
+    ) {
+        for o in 0..out_dim {
+            let w_row = &weight[o * in_dim..(o + 1) * in_dim];
+            out[o] = dot_f32(w_row, &input[..in_dim]) + bias[o];
+        }
+    }
+
+    pub fn linear_batch_into(
+        in_dim: usize,
+        out_dim: usize,
+        n_tokens: usize,
+        weight: &[f32],
+        bias: &[f32],
+        inputs: &[f32],
+        outs: &mut [f32],
+    ) {
+        for t in 0..n_tokens {
+            let inp = &inputs[t * in_dim..(t + 1) * in_dim];
+            let out = &mut outs[t * out_dim..(t + 1) * out_dim];
+            linear_into(in_dim, out_dim, weight, bias, inp, out);
+        }
+    }
+
+    pub fn layer_norm_into(
+        dim: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        input: &[f32],
+        out: &mut [f32],
+    ) {
+        let dim_f = dim as f64;
+        let mut sum = 0.0_f64;
+        for &v in &input[..dim] {
+            sum += v as f64;
+        }
+        let mean = sum / dim_f;
+        let mut var_sum = 0.0_f64;
+        for &v in &input[..dim] {
+            let d = (v as f64) - mean;
+            var_sum += d * d;
+        }
+        let inv_std = (1.0 / (var_sum / dim_f + (eps as f64)).sqrt()) as f32;
+        let mean_f32 = mean as f32;
+        for i in 0..dim {
+            out[i] = (input[i] - mean_f32) * inv_std * weight[i] + bias[i];
+        }
+    }
+
+    pub fn layer_norm_inplace(
+        dim: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        data: &mut [f32],
+    ) {
+        let dim_f = dim as f64;
+        let mut sum = 0.0_f64;
+        for &v in &data[..dim] {
+            sum += v as f64;
+        }
+        let mean = sum / dim_f;
+        let mut var_sum = 0.0_f64;
+        for &v in &data[..dim] {
+            let d = (v as f64) - mean;
+            var_sum += d * d;
+        }
+        let inv_std = (1.0 / (var_sum / dim_f + (eps as f64)).sqrt()) as f32;
+        let mean_f32 = mean as f32;
+        for i in 0..dim {
+            data[i] = (data[i] - mean_f32) * inv_std * weight[i] + bias[i];
+        }
+    }
 }
 
 // ===========================================================================
@@ -874,7 +1504,7 @@ pub mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn hsum_ps(v: __m256) -> f32 {
+    pub(super) unsafe fn hsum_ps(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps::<1>(v);
         let lo = _mm256_castps256_ps128(v);
         let sum128 = _mm_add_ps(lo, hi);
@@ -1925,6 +2555,2280 @@ pub mod avx2 {
                     *p = scalar::silu(((*p - mean_f32) * scale + beta) + r);
                     i += 1;
                 }
+            }
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure `avx2`+`fma` and valid buffer lengths for `(in_dim, out_dim)`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn linear_into(
+        in_dim: usize,
+        out_dim: usize,
+        weight: &[f32],
+        bias: &[f32],
+        input: &[f32],
+        out: &mut [f32],
+    ) {
+        let w_ptr = weight.as_ptr();
+        let x_ptr = input.as_ptr();
+        let mut oc = 0;
+
+        while oc + 4 <= out_dim {
+            let wr0 = w_ptr.add(oc * in_dim);
+            let wr1 = w_ptr.add((oc + 1) * in_dim);
+            let wr2 = w_ptr.add((oc + 2) * in_dim);
+            let wr3 = w_ptr.add((oc + 3) * in_dim);
+
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            let mut b0 = _mm256_setzero_ps();
+            let mut b1 = _mm256_setzero_ps();
+            let mut b2 = _mm256_setzero_ps();
+            let mut b3 = _mm256_setzero_ps();
+
+            let mut ic = 0;
+            while ic + 16 <= in_dim {
+                let x0 = _mm256_loadu_ps(x_ptr.add(ic));
+                let x1 = _mm256_loadu_ps(x_ptr.add(ic + 8));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr0.add(ic)), x0, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr1.add(ic)), x0, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(wr2.add(ic)), x0, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(wr3.add(ic)), x0, a3);
+                b0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr0.add(ic + 8)), x1, b0);
+                b1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr1.add(ic + 8)), x1, b1);
+                b2 = _mm256_fmadd_ps(_mm256_loadu_ps(wr2.add(ic + 8)), x1, b2);
+                b3 = _mm256_fmadd_ps(_mm256_loadu_ps(wr3.add(ic + 8)), x1, b3);
+                ic += 16;
+            }
+            if ic + 8 <= in_dim {
+                let x0 = _mm256_loadu_ps(x_ptr.add(ic));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr0.add(ic)), x0, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr1.add(ic)), x0, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(wr2.add(ic)), x0, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(wr3.add(ic)), x0, a3);
+                ic += 8;
+            }
+
+            let mut s0 = hsum_ps(_mm256_add_ps(a0, b0)) + bias[oc];
+            let mut s1 = hsum_ps(_mm256_add_ps(a1, b1)) + bias[oc + 1];
+            let mut s2 = hsum_ps(_mm256_add_ps(a2, b2)) + bias[oc + 2];
+            let mut s3 = hsum_ps(_mm256_add_ps(a3, b3)) + bias[oc + 3];
+            while ic < in_dim {
+                let xv = *x_ptr.add(ic);
+                s0 += *wr0.add(ic) * xv;
+                s1 += *wr1.add(ic) * xv;
+                s2 += *wr2.add(ic) * xv;
+                s3 += *wr3.add(ic) * xv;
+                ic += 1;
+            }
+            *out.get_unchecked_mut(oc) = s0;
+            *out.get_unchecked_mut(oc + 1) = s1;
+            *out.get_unchecked_mut(oc + 2) = s2;
+            *out.get_unchecked_mut(oc + 3) = s3;
+            oc += 4;
+        }
+
+        while oc < out_dim {
+            let w_row = std::slice::from_raw_parts(w_ptr.add(oc * in_dim), in_dim);
+            *out.get_unchecked_mut(oc) = dot_f32(w_row, &input[..in_dim]) + bias[oc];
+            oc += 1;
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure `avx2`+`fma` and valid buffer lengths for `(in_dim, out_dim, n_tokens)`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn linear_batch_into(
+        in_dim: usize,
+        out_dim: usize,
+        n_tokens: usize,
+        weight: &[f32],
+        bias: &[f32],
+        inputs: &[f32],
+        outs: &mut [f32],
+    ) {
+        if n_tokens == 1 {
+            linear_into(in_dim, out_dim, weight, bias, inputs, outs);
+            return;
+        }
+        let w_ptr = weight.as_ptr();
+        let x_ptr = inputs.as_ptr();
+        let o_ptr = outs.as_mut_ptr();
+        let mut oc = 0;
+
+        while oc + 4 <= out_dim {
+            let wr0 = w_ptr.add(oc * in_dim);
+            let wr1 = w_ptr.add((oc + 1) * in_dim);
+            let wr2 = w_ptr.add((oc + 2) * in_dim);
+            let wr3 = w_ptr.add((oc + 3) * in_dim);
+            let b0 = bias[oc];
+            let b1 = bias[oc + 1];
+            let b2 = bias[oc + 2];
+            let b3 = bias[oc + 3];
+
+            let mut t = 0;
+            while t + 2 <= n_tokens {
+                let xt0 = x_ptr.add(t * in_dim);
+                let xt1 = x_ptr.add((t + 1) * in_dim);
+
+                let mut a00 = _mm256_setzero_ps();
+                let mut a01 = _mm256_setzero_ps();
+                let mut a02 = _mm256_setzero_ps();
+                let mut a03 = _mm256_setzero_ps();
+                let mut a10 = _mm256_setzero_ps();
+                let mut a11 = _mm256_setzero_ps();
+                let mut a12 = _mm256_setzero_ps();
+                let mut a13 = _mm256_setzero_ps();
+
+                let mut ic = 0;
+                while ic + 8 <= in_dim {
+                    let vx0 = _mm256_loadu_ps(xt0.add(ic));
+                    let vx1 = _mm256_loadu_ps(xt1.add(ic));
+                    let vw0 = _mm256_loadu_ps(wr0.add(ic));
+                    let vw1 = _mm256_loadu_ps(wr1.add(ic));
+                    let vw2 = _mm256_loadu_ps(wr2.add(ic));
+                    let vw3 = _mm256_loadu_ps(wr3.add(ic));
+
+                    a00 = _mm256_fmadd_ps(vw0, vx0, a00);
+                    a01 = _mm256_fmadd_ps(vw1, vx0, a01);
+                    a02 = _mm256_fmadd_ps(vw2, vx0, a02);
+                    a03 = _mm256_fmadd_ps(vw3, vx0, a03);
+
+                    a10 = _mm256_fmadd_ps(vw0, vx1, a10);
+                    a11 = _mm256_fmadd_ps(vw1, vx1, a11);
+                    a12 = _mm256_fmadd_ps(vw2, vx1, a12);
+                    a13 = _mm256_fmadd_ps(vw3, vx1, a13);
+                    ic += 8;
+                }
+
+                let mut s00 = hsum_ps(a00) + b0;
+                let mut s01 = hsum_ps(a01) + b1;
+                let mut s02 = hsum_ps(a02) + b2;
+                let mut s03 = hsum_ps(a03) + b3;
+                let mut s10 = hsum_ps(a10) + b0;
+                let mut s11 = hsum_ps(a11) + b1;
+                let mut s12 = hsum_ps(a12) + b2;
+                let mut s13 = hsum_ps(a13) + b3;
+
+                while ic < in_dim {
+                    let xv0 = *xt0.add(ic);
+                    let xv1 = *xt1.add(ic);
+                    let wv0 = *wr0.add(ic);
+                    let wv1 = *wr1.add(ic);
+                    let wv2 = *wr2.add(ic);
+                    let wv3 = *wr3.add(ic);
+                    s00 += wv0 * xv0;
+                    s01 += wv1 * xv0;
+                    s02 += wv2 * xv0;
+                    s03 += wv3 * xv0;
+                    s10 += wv0 * xv1;
+                    s11 += wv1 * xv1;
+                    s12 += wv2 * xv1;
+                    s13 += wv3 * xv1;
+                    ic += 1;
+                }
+
+                let ot0 = o_ptr.add(t * out_dim + oc);
+                let ot1 = o_ptr.add((t + 1) * out_dim + oc);
+                *ot0 = s00;
+                *ot0.add(1) = s01;
+                *ot0.add(2) = s02;
+                *ot0.add(3) = s03;
+                *ot1 = s10;
+                *ot1.add(1) = s11;
+                *ot1.add(2) = s12;
+                *ot1.add(3) = s13;
+                t += 2;
+            }
+
+            if t < n_tokens {
+                let xt0 = x_ptr.add(t * in_dim);
+                let mut a0 = _mm256_setzero_ps();
+                let mut a1 = _mm256_setzero_ps();
+                let mut a2 = _mm256_setzero_ps();
+                let mut a3 = _mm256_setzero_ps();
+                let mut ic = 0;
+                while ic + 8 <= in_dim {
+                    let vx = _mm256_loadu_ps(xt0.add(ic));
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr0.add(ic)), vx, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr1.add(ic)), vx, a1);
+                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(wr2.add(ic)), vx, a2);
+                    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(wr3.add(ic)), vx, a3);
+                    ic += 8;
+                }
+                let mut s0 = hsum_ps(a0) + b0;
+                let mut s1 = hsum_ps(a1) + b1;
+                let mut s2 = hsum_ps(a2) + b2;
+                let mut s3 = hsum_ps(a3) + b3;
+                while ic < in_dim {
+                    let xv = *xt0.add(ic);
+                    s0 += *wr0.add(ic) * xv;
+                    s1 += *wr1.add(ic) * xv;
+                    s2 += *wr2.add(ic) * xv;
+                    s3 += *wr3.add(ic) * xv;
+                    ic += 1;
+                }
+                let ot = o_ptr.add(t * out_dim + oc);
+                *ot = s0;
+                *ot.add(1) = s1;
+                *ot.add(2) = s2;
+                *ot.add(3) = s3;
+            }
+            oc += 4;
+        }
+
+        while oc < out_dim {
+            let w_row = std::slice::from_raw_parts(w_ptr.add(oc * in_dim), in_dim);
+            let bo = bias[oc];
+            for t in 0..n_tokens {
+                let xt = std::slice::from_raw_parts(x_ptr.add(t * in_dim), in_dim);
+                *o_ptr.add(t * out_dim + oc) = dot_f32(w_row, xt) + bo;
+            }
+            oc += 1;
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure `avx2`+`fma` and valid buffer lengths for `dim`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn layer_norm_into(
+        dim: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        input: &[f32],
+        out: &mut [f32],
+    ) {
+        let (mean_f32, inv_std) = group_mean_inv_std(&input[..dim], eps);
+        let vmean = _mm256_set1_ps(mean_f32);
+        let vinv = _mm256_set1_ps(inv_std);
+        let px = input.as_ptr();
+        let pw = weight.as_ptr();
+        let pb = bias.as_ptr();
+        let po = out.as_mut_ptr();
+        let mut i = 0;
+        while i + 8 <= dim {
+            let x = _mm256_loadu_ps(px.add(i));
+            let n = _mm256_mul_ps(_mm256_sub_ps(x, vmean), vinv);
+            let y = _mm256_fmadd_ps(n, _mm256_loadu_ps(pw.add(i)), _mm256_loadu_ps(pb.add(i)));
+            _mm256_storeu_ps(po.add(i), y);
+            i += 8;
+        }
+        while i < dim {
+            *po.add(i) = (*px.add(i) - mean_f32) * inv_std * *pw.add(i) + *pb.add(i);
+            i += 1;
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure `avx2`+`fma` and valid buffer lengths for `dim`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn layer_norm_inplace(
+        dim: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        data: &mut [f32],
+    ) {
+        let (mean_f32, inv_std) = group_mean_inv_std(&data[..dim], eps);
+        let vmean = _mm256_set1_ps(mean_f32);
+        let vinv = _mm256_set1_ps(inv_std);
+        let pd = data.as_mut_ptr();
+        let pw = weight.as_ptr();
+        let pb = bias.as_ptr();
+        let mut i = 0;
+        while i + 8 <= dim {
+            let x = _mm256_loadu_ps(pd.add(i));
+            let n = _mm256_mul_ps(_mm256_sub_ps(x, vmean), vinv);
+            let y = _mm256_fmadd_ps(n, _mm256_loadu_ps(pw.add(i)), _mm256_loadu_ps(pb.add(i)));
+            _mm256_storeu_ps(pd.add(i), y);
+            i += 8;
+        }
+        while i < dim {
+            *pd.add(i) = (*pd.add(i) - mean_f32) * inv_std * *pw.add(i) + *pb.add(i);
+            i += 1;
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure `avx2`+`fma`, `d_model == n_heads * 16`, and valid buffer bounds.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn mha_attend_head16_into(
+        q_len: usize,
+        k_len: usize,
+        d_model: usize,
+        n_heads: usize,
+        scale: f32,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        pb_weight: Option<&[f32]>,
+        pair_rel: Option<&[[f32; 4]]>,
+        attn_out: &mut [f32],
+        scores: &mut [f32],
+    ) {
+        let qp = q.as_ptr();
+        let kp = k.as_ptr();
+        let vp = v.as_ptr();
+        let op = attn_out.as_mut_ptr();
+        let sp = scores.as_mut_ptr();
+
+        for i in 0..q_len {
+            let qi = qp.add(i * d_model);
+            let oi = op.add(i * d_model);
+            for h in 0..n_heads {
+                let h_off = h * 16;
+                let vq0 = _mm256_loadu_ps(qi.add(h_off));
+                let vq1 = _mm256_loadu_ps(qi.add(h_off + 8));
+
+                let mut max_s = f32::NEG_INFINITY;
+                if let (Some(pb), Some(pr)) = (pb_weight, pair_rel) {
+                    let wh = &pb[h * 4..(h + 1) * 4];
+                    let (w0, w1, w2, w3) = (wh[0], wh[1], wh[2], wh[3]);
+                    let pr_base = i * k_len;
+                    for j in 0..k_len {
+                        let kj = kp.add(j * d_model + h_off);
+                        let acc = _mm256_fmadd_ps(
+                            vq1,
+                            _mm256_loadu_ps(kj.add(8)),
+                            _mm256_mul_ps(vq0, _mm256_loadu_ps(kj)),
+                        );
+                        let p = pr.get_unchecked(pr_base + j);
+                        let s =
+                            hsum_ps(acc) * scale + (w0 * p[0] + w1 * p[1] + w2 * p[2] + w3 * p[3]);
+                        *sp.add(j) = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                } else {
+                    for j in 0..k_len {
+                        let kj = kp.add(j * d_model + h_off);
+                        let acc = _mm256_fmadd_ps(
+                            vq1,
+                            _mm256_loadu_ps(kj.add(8)),
+                            _mm256_mul_ps(vq0, _mm256_loadu_ps(kj)),
+                        );
+                        let s = hsum_ps(acc) * scale;
+                        *sp.add(j) = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                }
+
+                let vmax = _mm256_set1_ps(max_s);
+                let mut vsum = _mm256_setzero_ps();
+                let mut j = 0;
+                while j + 8 <= k_len {
+                    let e = fast_exp_ps(_mm256_sub_ps(_mm256_loadu_ps(sp.add(j)), vmax));
+                    _mm256_storeu_ps(sp.add(j), e);
+                    vsum = _mm256_add_ps(vsum, e);
+                    j += 8;
+                }
+                let mut sum_exp = hsum_ps(vsum);
+                while j < k_len {
+                    let e = (*sp.add(j) - max_s).exp();
+                    *sp.add(j) = e;
+                    sum_exp += e;
+                    j += 1;
+                }
+                let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+
+                let mut vo0 = _mm256_setzero_ps();
+                let mut vo1 = _mm256_setzero_ps();
+                for jj in 0..k_len {
+                    let w = _mm256_set1_ps(*sp.add(jj) * inv_sum);
+                    let vj = vp.add(jj * d_model + h_off);
+                    vo0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vj), vo0);
+                    vo1 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vj.add(8)), vo1);
+                }
+                _mm256_storeu_ps(oi.add(h_off), vo0);
+                _mm256_storeu_ps(oi.add(h_off + 8), vo1);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use super::avx2::fast_exp_ps;
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn fast_exp_ps_512(x: __m512) -> __m512 {
+        let clamp_hi = _mm512_set1_ps(88.0);
+        let clamp_lo = _mm512_set1_ps(-88.0);
+        let xc = _mm512_max_ps(_mm512_min_ps(x, clamp_hi), clamp_lo);
+        let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
+        #[allow(clippy::excessive_precision)]
+        let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
+        #[allow(clippy::excessive_precision)]
+        let ln2_lo = _mm512_set1_ps(1.4286068203094172e-6_f32);
+        let k = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xc, log2e),
+        );
+        let r = _mm512_fnmadd_ps(k, ln2_lo, _mm512_fnmadd_ps(k, ln2_hi, xc));
+        let c6 = _mm512_set1_ps(1.0 / 720.0);
+        let c5 = _mm512_set1_ps(1.0 / 120.0);
+        let c4 = _mm512_set1_ps(1.0 / 24.0);
+        let c3 = _mm512_set1_ps(1.0 / 6.0);
+        let c2 = _mm512_set1_ps(0.5);
+        let one = _mm512_set1_ps(1.0);
+        let mut p = _mm512_fmadd_ps(c6, r, c5);
+        p = _mm512_fmadd_ps(p, r, c4);
+        p = _mm512_fmadd_ps(p, r, c3);
+        p = _mm512_fmadd_ps(p, r, c2);
+        p = _mm512_fmadd_ps(p, r, one);
+        p = _mm512_fmadd_ps(p, r, one);
+        _mm512_scalef_ps(p, k)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn silu_ps_512(x: __m512) -> __m512 {
+        let neg_x = _mm512_sub_ps(_mm512_setzero_ps(), x);
+        let e = fast_exp_ps_512(neg_x);
+        let denom = _mm512_add_ps(_mm512_set1_ps(1.0), e);
+        let two = _mm512_set1_ps(2.0);
+        let r = _mm512_rcp14_ps(denom);
+        let rcp = _mm512_mul_ps(r, _mm512_fnmadd_ps(denom, r, two));
+        _mm512_mul_ps(x, rcp)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn silu_4x_512(
+        a: __m512,
+        b: __m512,
+        c: __m512,
+        d: __m512,
+    ) -> (__m512, __m512, __m512, __m512) {
+        let clamp_hi = _mm512_set1_ps(88.0);
+        let clamp_lo = _mm512_set1_ps(-88.0);
+        let zero = _mm512_setzero_ps();
+        let xa = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, a), clamp_hi), clamp_lo);
+        let xb = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, b), clamp_hi), clamp_lo);
+        let xc = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, c), clamp_hi), clamp_lo);
+        let xd = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, d), clamp_hi), clamp_lo);
+
+        let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
+        #[allow(clippy::excessive_precision)]
+        let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
+        #[allow(clippy::excessive_precision)]
+        let ln2_lo = _mm512_set1_ps(1.4286068203094172e-6_f32);
+
+        let ka = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xa, log2e),
+        );
+        let kb = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xb, log2e),
+        );
+        let kc = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xc, log2e),
+        );
+        let kd = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xd, log2e),
+        );
+        let ra = _mm512_fnmadd_ps(ka, ln2_lo, _mm512_fnmadd_ps(ka, ln2_hi, xa));
+        let rb = _mm512_fnmadd_ps(kb, ln2_lo, _mm512_fnmadd_ps(kb, ln2_hi, xb));
+        let rc = _mm512_fnmadd_ps(kc, ln2_lo, _mm512_fnmadd_ps(kc, ln2_hi, xc));
+        let rd = _mm512_fnmadd_ps(kd, ln2_lo, _mm512_fnmadd_ps(kd, ln2_hi, xd));
+
+        let c6 = _mm512_set1_ps(1.0 / 720.0);
+        let c5 = _mm512_set1_ps(1.0 / 120.0);
+        let c4 = _mm512_set1_ps(1.0 / 24.0);
+        let c3 = _mm512_set1_ps(1.0 / 6.0);
+        let c2 = _mm512_set1_ps(0.5);
+        let one = _mm512_set1_ps(1.0);
+
+        let mut pa = _mm512_fmadd_ps(c6, ra, c5);
+        let mut pb = _mm512_fmadd_ps(c6, rb, c5);
+        let mut pc = _mm512_fmadd_ps(c6, rc, c5);
+        let mut pd = _mm512_fmadd_ps(c6, rd, c5);
+        pa = _mm512_fmadd_ps(pa, ra, c4);
+        pb = _mm512_fmadd_ps(pb, rb, c4);
+        pc = _mm512_fmadd_ps(pc, rc, c4);
+        pd = _mm512_fmadd_ps(pd, rd, c4);
+        pa = _mm512_fmadd_ps(pa, ra, c3);
+        pb = _mm512_fmadd_ps(pb, rb, c3);
+        pc = _mm512_fmadd_ps(pc, rc, c3);
+        pd = _mm512_fmadd_ps(pd, rd, c3);
+        pa = _mm512_fmadd_ps(pa, ra, c2);
+        pb = _mm512_fmadd_ps(pb, rb, c2);
+        pc = _mm512_fmadd_ps(pc, rc, c2);
+        pd = _mm512_fmadd_ps(pd, rd, c2);
+        pa = _mm512_fmadd_ps(pa, ra, one);
+        pb = _mm512_fmadd_ps(pb, rb, one);
+        pc = _mm512_fmadd_ps(pc, rc, one);
+        pd = _mm512_fmadd_ps(pd, rd, one);
+        pa = _mm512_fmadd_ps(pa, ra, one);
+        pb = _mm512_fmadd_ps(pb, rb, one);
+        pc = _mm512_fmadd_ps(pc, rc, one);
+        pd = _mm512_fmadd_ps(pd, rd, one);
+
+        let da = _mm512_add_ps(_mm512_scalef_ps(pa, ka), one);
+        let db = _mm512_add_ps(_mm512_scalef_ps(pb, kb), one);
+        let dc = _mm512_add_ps(_mm512_scalef_ps(pc, kc), one);
+        let dd = _mm512_add_ps(_mm512_scalef_ps(pd, kd), one);
+
+        let two = _mm512_set1_ps(2.0);
+        let r0 = _mm512_rcp14_ps(da);
+        let r1 = _mm512_rcp14_ps(db);
+        let r2 = _mm512_rcp14_ps(dc);
+        let r3 = _mm512_rcp14_ps(dd);
+        let ia = _mm512_mul_ps(r0, _mm512_fnmadd_ps(da, r0, two));
+        let ib = _mm512_mul_ps(r1, _mm512_fnmadd_ps(db, r1, two));
+        let ic = _mm512_mul_ps(r2, _mm512_fnmadd_ps(dc, r2, two));
+        let id = _mm512_mul_ps(r3, _mm512_fnmadd_ps(dd, r3, two));
+        (
+            _mm512_mul_ps(a, ia),
+            _mm512_mul_ps(b, ib),
+            _mm512_mul_ps(c, ic),
+            _mm512_mul_ps(d, id),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn hsum4_512_ps(v0: __m512, v1: __m512, v2: __m512, v3: __m512) -> __m128 {
+        let h0 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v0)));
+        let h1 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v1)));
+        let h2 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v2)));
+        let h3 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v3)));
+        let a0 = _mm256_add_ps(_mm512_castps512_ps256(v0), h0);
+        let a1 = _mm256_add_ps(_mm512_castps512_ps256(v1), h1);
+        let a2 = _mm256_add_ps(_mm512_castps512_ps256(v2), h2);
+        let a3 = _mm256_add_ps(_mm512_castps512_ps256(v3), h3);
+        let q0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps::<1>(a0));
+        let q1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps::<1>(a1));
+        let q2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps::<1>(a2));
+        let q3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps::<1>(a3));
+        let t0 = _mm_unpacklo_ps(q0, q1);
+        let t1 = _mm_unpackhi_ps(q0, q1);
+        let t2 = _mm_unpacklo_ps(q2, q3);
+        let t3 = _mm_unpackhi_ps(q2, q3);
+        let c0 = _mm_movelh_ps(t0, t2);
+        let c1 = _mm_movehl_ps(t2, t0);
+        let c2 = _mm_movelh_ps(t1, t3);
+        let c3 = _mm_movehl_ps(t3, t1);
+        _mm_add_ps(_mm_add_ps(c0, c1), _mm_add_ps(c2, c3))
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn silu_inplace(xs: &mut [f32]) {
+        let len = xs.len();
+        let ptr = xs.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let v = _mm512_loadu_ps(ptr.add(i));
+            _mm512_storeu_ps(ptr.add(i), silu_ps_512(v));
+            i += 16;
+        }
+        if i + 8 <= len {
+            let v = _mm256_loadu_ps(ptr.add(i));
+            let neg_v = _mm256_sub_ps(_mm256_setzero_ps(), v);
+            let denom = _mm256_add_ps(_mm256_set1_ps(1.0), fast_exp_ps(neg_v));
+            _mm256_storeu_ps(ptr.add(i), _mm256_div_ps(v, denom));
+            i += 8;
+        }
+        while i < len {
+            let x = *ptr.add(i);
+            *ptr.add(i) = x / (1.0 + (-x).exp());
+            i += 1;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn emit_linear16<const FUSE: u8>(ptr: *mut f32, v: __m512) {
+        if FUSE == 1 {
+            _mm512_storeu_ps(ptr, silu_ps_512(v));
+        } else if FUSE == 2 {
+            _mm512_storeu_ps(ptr, _mm512_add_ps(_mm512_loadu_ps(ptr), v));
+        } else {
+            _mm512_storeu_ps(ptr, v);
+        }
+    }
+
+    /// AVX-512F batched linear layer for `[out_dim / 16, in_dim, 16]` packed weights.
+    /// `FUSE`: 0 = overwrite, 1 = overwrite with SiLU, 2 = accumulate (`+=`) into `outs`.
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn linear_packed16_batch_into<const FUSE: u8>(
+        in_dim: usize,
+        out_dim: usize,
+        n_tokens: usize,
+        packed_w: &[f32],
+        bias: &[f32],
+        inputs: &[f32],
+        outs: &mut [f32],
+    ) {
+        let pw = packed_w.as_ptr();
+        let bp = bias.as_ptr();
+        let xp = inputs.as_ptr();
+        let op = outs.as_mut_ptr();
+        let n_blk = out_dim / 16;
+
+        let mut ob = 0usize;
+        while ob + 4 <= n_blk {
+            let w0_base = pw.add(ob * in_dim * 16);
+            let w1_base = w0_base.add(in_dim * 16);
+            let w2_base = w1_base.add(in_dim * 16);
+            let w3_base = w2_base.add(in_dim * 16);
+            let oc0 = ob * 16;
+            let b0 = _mm512_loadu_ps(bp.add(oc0));
+            let b1 = _mm512_loadu_ps(bp.add(oc0 + 16));
+            let b2 = _mm512_loadu_ps(bp.add(oc0 + 32));
+            let b3 = _mm512_loadu_ps(bp.add(oc0 + 48));
+
+            let mut t = 0usize;
+            while t + 6 <= n_tokens {
+                let mut a00 = b0;
+                let mut a01 = b1;
+                let mut a02 = b2;
+                let mut a03 = b3;
+                let mut a10 = b0;
+                let mut a11 = b1;
+                let mut a12 = b2;
+                let mut a13 = b3;
+                let mut a20 = b0;
+                let mut a21 = b1;
+                let mut a22 = b2;
+                let mut a23 = b3;
+                let mut a30 = b0;
+                let mut a31 = b1;
+                let mut a32 = b2;
+                let mut a33 = b3;
+                let mut a40 = b0;
+                let mut a41 = b1;
+                let mut a42 = b2;
+                let mut a43 = b3;
+                let mut a50 = b0;
+                let mut a51 = b1;
+                let mut a52 = b2;
+                let mut a53 = b3;
+                let xt0 = xp.add(t * in_dim);
+                let xt1 = xt0.add(in_dim);
+                let xt2 = xt1.add(in_dim);
+                let xt3 = xt2.add(in_dim);
+                let xt4 = xt3.add(in_dim);
+                let xt5 = xt4.add(in_dim);
+                for ic in 0..in_dim {
+                    let w_off = ic * 16;
+                    let w0 = _mm512_loadu_ps(w0_base.add(w_off));
+                    let w1 = _mm512_loadu_ps(w1_base.add(w_off));
+                    let w2 = _mm512_loadu_ps(w2_base.add(w_off));
+                    let w3 = _mm512_loadu_ps(w3_base.add(w_off));
+                    let x0 = _mm512_set1_ps(*xt0.add(ic));
+                    let x1 = _mm512_set1_ps(*xt1.add(ic));
+                    let x2 = _mm512_set1_ps(*xt2.add(ic));
+                    let x3 = _mm512_set1_ps(*xt3.add(ic));
+                    let x4 = _mm512_set1_ps(*xt4.add(ic));
+                    let x5 = _mm512_set1_ps(*xt5.add(ic));
+                    a00 = _mm512_fmadd_ps(w0, x0, a00);
+                    a01 = _mm512_fmadd_ps(w1, x0, a01);
+                    a02 = _mm512_fmadd_ps(w2, x0, a02);
+                    a03 = _mm512_fmadd_ps(w3, x0, a03);
+                    a10 = _mm512_fmadd_ps(w0, x1, a10);
+                    a11 = _mm512_fmadd_ps(w1, x1, a11);
+                    a12 = _mm512_fmadd_ps(w2, x1, a12);
+                    a13 = _mm512_fmadd_ps(w3, x1, a13);
+                    a20 = _mm512_fmadd_ps(w0, x2, a20);
+                    a21 = _mm512_fmadd_ps(w1, x2, a21);
+                    a22 = _mm512_fmadd_ps(w2, x2, a22);
+                    a23 = _mm512_fmadd_ps(w3, x2, a23);
+                    a30 = _mm512_fmadd_ps(w0, x3, a30);
+                    a31 = _mm512_fmadd_ps(w1, x3, a31);
+                    a32 = _mm512_fmadd_ps(w2, x3, a32);
+                    a33 = _mm512_fmadd_ps(w3, x3, a33);
+                    a40 = _mm512_fmadd_ps(w0, x4, a40);
+                    a41 = _mm512_fmadd_ps(w1, x4, a41);
+                    a42 = _mm512_fmadd_ps(w2, x4, a42);
+                    a43 = _mm512_fmadd_ps(w3, x4, a43);
+                    a50 = _mm512_fmadd_ps(w0, x5, a50);
+                    a51 = _mm512_fmadd_ps(w1, x5, a51);
+                    a52 = _mm512_fmadd_ps(w2, x5, a52);
+                    a53 = _mm512_fmadd_ps(w3, x5, a53);
+                }
+                let ot0 = op.add(t * out_dim + oc0);
+                let ot1 = ot0.add(out_dim);
+                let ot2 = ot1.add(out_dim);
+                let ot3 = ot2.add(out_dim);
+                let ot4 = ot3.add(out_dim);
+                let ot5 = ot4.add(out_dim);
+                if FUSE == 1 {
+                    let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
+                    _mm512_storeu_ps(ot0, y00);
+                    _mm512_storeu_ps(ot0.add(16), y01);
+                    _mm512_storeu_ps(ot0.add(32), y02);
+                    _mm512_storeu_ps(ot0.add(48), y03);
+                    let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
+                    _mm512_storeu_ps(ot1, y10);
+                    _mm512_storeu_ps(ot1.add(16), y11);
+                    _mm512_storeu_ps(ot1.add(32), y12);
+                    _mm512_storeu_ps(ot1.add(48), y13);
+                    let (y20, y21, y22, y23) = silu_4x_512(a20, a21, a22, a23);
+                    _mm512_storeu_ps(ot2, y20);
+                    _mm512_storeu_ps(ot2.add(16), y21);
+                    _mm512_storeu_ps(ot2.add(32), y22);
+                    _mm512_storeu_ps(ot2.add(48), y23);
+                    let (y30, y31, y32, y33) = silu_4x_512(a30, a31, a32, a33);
+                    _mm512_storeu_ps(ot3, y30);
+                    _mm512_storeu_ps(ot3.add(16), y31);
+                    _mm512_storeu_ps(ot3.add(32), y32);
+                    _mm512_storeu_ps(ot3.add(48), y33);
+                    let (y40, y41, y42, y43) = silu_4x_512(a40, a41, a42, a43);
+                    _mm512_storeu_ps(ot4, y40);
+                    _mm512_storeu_ps(ot4.add(16), y41);
+                    _mm512_storeu_ps(ot4.add(32), y42);
+                    _mm512_storeu_ps(ot4.add(48), y43);
+                    let (y50, y51, y52, y53) = silu_4x_512(a50, a51, a52, a53);
+                    _mm512_storeu_ps(ot5, y50);
+                    _mm512_storeu_ps(ot5.add(16), y51);
+                    _mm512_storeu_ps(ot5.add(32), y52);
+                    _mm512_storeu_ps(ot5.add(48), y53);
+                } else {
+                    emit_linear16::<FUSE>(ot0, a00);
+                    emit_linear16::<FUSE>(ot0.add(16), a01);
+                    emit_linear16::<FUSE>(ot0.add(32), a02);
+                    emit_linear16::<FUSE>(ot0.add(48), a03);
+                    emit_linear16::<FUSE>(ot1, a10);
+                    emit_linear16::<FUSE>(ot1.add(16), a11);
+                    emit_linear16::<FUSE>(ot1.add(32), a12);
+                    emit_linear16::<FUSE>(ot1.add(48), a13);
+                    emit_linear16::<FUSE>(ot2, a20);
+                    emit_linear16::<FUSE>(ot2.add(16), a21);
+                    emit_linear16::<FUSE>(ot2.add(32), a22);
+                    emit_linear16::<FUSE>(ot2.add(48), a23);
+                    emit_linear16::<FUSE>(ot3, a30);
+                    emit_linear16::<FUSE>(ot3.add(16), a31);
+                    emit_linear16::<FUSE>(ot3.add(32), a32);
+                    emit_linear16::<FUSE>(ot3.add(48), a33);
+                    emit_linear16::<FUSE>(ot4, a40);
+                    emit_linear16::<FUSE>(ot4.add(16), a41);
+                    emit_linear16::<FUSE>(ot4.add(32), a42);
+                    emit_linear16::<FUSE>(ot4.add(48), a43);
+                    emit_linear16::<FUSE>(ot5, a50);
+                    emit_linear16::<FUSE>(ot5.add(16), a51);
+                    emit_linear16::<FUSE>(ot5.add(32), a52);
+                    emit_linear16::<FUSE>(ot5.add(48), a53);
+                }
+                t += 6;
+            }
+            while t + 4 <= n_tokens {
+                let mut a00 = b0;
+                let mut a01 = b1;
+                let mut a02 = b2;
+                let mut a03 = b3;
+                let mut a10 = b0;
+                let mut a11 = b1;
+                let mut a12 = b2;
+                let mut a13 = b3;
+                let mut a20 = b0;
+                let mut a21 = b1;
+                let mut a22 = b2;
+                let mut a23 = b3;
+                let mut a30 = b0;
+                let mut a31 = b1;
+                let mut a32 = b2;
+                let mut a33 = b3;
+                let xt0 = xp.add(t * in_dim);
+                let xt1 = xt0.add(in_dim);
+                let xt2 = xt1.add(in_dim);
+                let xt3 = xt2.add(in_dim);
+                for ic in 0..in_dim {
+                    let w_off = ic * 16;
+                    let w0 = _mm512_loadu_ps(w0_base.add(w_off));
+                    let w1 = _mm512_loadu_ps(w1_base.add(w_off));
+                    let w2 = _mm512_loadu_ps(w2_base.add(w_off));
+                    let w3 = _mm512_loadu_ps(w3_base.add(w_off));
+                    let x0 = _mm512_set1_ps(*xt0.add(ic));
+                    let x1 = _mm512_set1_ps(*xt1.add(ic));
+                    let x2 = _mm512_set1_ps(*xt2.add(ic));
+                    let x3 = _mm512_set1_ps(*xt3.add(ic));
+                    a00 = _mm512_fmadd_ps(w0, x0, a00);
+                    a01 = _mm512_fmadd_ps(w1, x0, a01);
+                    a02 = _mm512_fmadd_ps(w2, x0, a02);
+                    a03 = _mm512_fmadd_ps(w3, x0, a03);
+                    a10 = _mm512_fmadd_ps(w0, x1, a10);
+                    a11 = _mm512_fmadd_ps(w1, x1, a11);
+                    a12 = _mm512_fmadd_ps(w2, x1, a12);
+                    a13 = _mm512_fmadd_ps(w3, x1, a13);
+                    a20 = _mm512_fmadd_ps(w0, x2, a20);
+                    a21 = _mm512_fmadd_ps(w1, x2, a21);
+                    a22 = _mm512_fmadd_ps(w2, x2, a22);
+                    a23 = _mm512_fmadd_ps(w3, x2, a23);
+                    a30 = _mm512_fmadd_ps(w0, x3, a30);
+                    a31 = _mm512_fmadd_ps(w1, x3, a31);
+                    a32 = _mm512_fmadd_ps(w2, x3, a32);
+                    a33 = _mm512_fmadd_ps(w3, x3, a33);
+                }
+                let ot0 = op.add(t * out_dim + oc0);
+                let ot1 = ot0.add(out_dim);
+                let ot2 = ot1.add(out_dim);
+                let ot3 = ot2.add(out_dim);
+                if FUSE == 1 {
+                    let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
+                    _mm512_storeu_ps(ot0, y00);
+                    _mm512_storeu_ps(ot0.add(16), y01);
+                    _mm512_storeu_ps(ot0.add(32), y02);
+                    _mm512_storeu_ps(ot0.add(48), y03);
+                    let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
+                    _mm512_storeu_ps(ot1, y10);
+                    _mm512_storeu_ps(ot1.add(16), y11);
+                    _mm512_storeu_ps(ot1.add(32), y12);
+                    _mm512_storeu_ps(ot1.add(48), y13);
+                    let (y20, y21, y22, y23) = silu_4x_512(a20, a21, a22, a23);
+                    _mm512_storeu_ps(ot2, y20);
+                    _mm512_storeu_ps(ot2.add(16), y21);
+                    _mm512_storeu_ps(ot2.add(32), y22);
+                    _mm512_storeu_ps(ot2.add(48), y23);
+                    let (y30, y31, y32, y33) = silu_4x_512(a30, a31, a32, a33);
+                    _mm512_storeu_ps(ot3, y30);
+                    _mm512_storeu_ps(ot3.add(16), y31);
+                    _mm512_storeu_ps(ot3.add(32), y32);
+                    _mm512_storeu_ps(ot3.add(48), y33);
+                } else {
+                    emit_linear16::<FUSE>(ot0, a00);
+                    emit_linear16::<FUSE>(ot0.add(16), a01);
+                    emit_linear16::<FUSE>(ot0.add(32), a02);
+                    emit_linear16::<FUSE>(ot0.add(48), a03);
+                    emit_linear16::<FUSE>(ot1, a10);
+                    emit_linear16::<FUSE>(ot1.add(16), a11);
+                    emit_linear16::<FUSE>(ot1.add(32), a12);
+                    emit_linear16::<FUSE>(ot1.add(48), a13);
+                    emit_linear16::<FUSE>(ot2, a20);
+                    emit_linear16::<FUSE>(ot2.add(16), a21);
+                    emit_linear16::<FUSE>(ot2.add(32), a22);
+                    emit_linear16::<FUSE>(ot2.add(48), a23);
+                    emit_linear16::<FUSE>(ot3, a30);
+                    emit_linear16::<FUSE>(ot3.add(16), a31);
+                    emit_linear16::<FUSE>(ot3.add(32), a32);
+                    emit_linear16::<FUSE>(ot3.add(48), a33);
+                }
+                t += 4;
+            }
+            while t + 2 <= n_tokens {
+                let mut a00 = b0;
+                let mut a01 = b1;
+                let mut a02 = b2;
+                let mut a03 = b3;
+                let mut a10 = b0;
+                let mut a11 = b1;
+                let mut a12 = b2;
+                let mut a13 = b3;
+                let xt0 = xp.add(t * in_dim);
+                let xt1 = xt0.add(in_dim);
+                for ic in 0..in_dim {
+                    let w_off = ic * 16;
+                    let w0 = _mm512_loadu_ps(w0_base.add(w_off));
+                    let w1 = _mm512_loadu_ps(w1_base.add(w_off));
+                    let w2 = _mm512_loadu_ps(w2_base.add(w_off));
+                    let w3 = _mm512_loadu_ps(w3_base.add(w_off));
+                    let x0 = _mm512_set1_ps(*xt0.add(ic));
+                    let x1 = _mm512_set1_ps(*xt1.add(ic));
+                    a00 = _mm512_fmadd_ps(w0, x0, a00);
+                    a01 = _mm512_fmadd_ps(w1, x0, a01);
+                    a02 = _mm512_fmadd_ps(w2, x0, a02);
+                    a03 = _mm512_fmadd_ps(w3, x0, a03);
+                    a10 = _mm512_fmadd_ps(w0, x1, a10);
+                    a11 = _mm512_fmadd_ps(w1, x1, a11);
+                    a12 = _mm512_fmadd_ps(w2, x1, a12);
+                    a13 = _mm512_fmadd_ps(w3, x1, a13);
+                }
+                let ot0 = op.add(t * out_dim + oc0);
+                let ot1 = ot0.add(out_dim);
+                if FUSE == 1 {
+                    let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
+                    _mm512_storeu_ps(ot0, y00);
+                    _mm512_storeu_ps(ot0.add(16), y01);
+                    _mm512_storeu_ps(ot0.add(32), y02);
+                    _mm512_storeu_ps(ot0.add(48), y03);
+                    let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
+                    _mm512_storeu_ps(ot1, y10);
+                    _mm512_storeu_ps(ot1.add(16), y11);
+                    _mm512_storeu_ps(ot1.add(32), y12);
+                    _mm512_storeu_ps(ot1.add(48), y13);
+                } else {
+                    emit_linear16::<FUSE>(ot0, a00);
+                    emit_linear16::<FUSE>(ot0.add(16), a01);
+                    emit_linear16::<FUSE>(ot0.add(32), a02);
+                    emit_linear16::<FUSE>(ot0.add(48), a03);
+                    emit_linear16::<FUSE>(ot1, a10);
+                    emit_linear16::<FUSE>(ot1.add(16), a11);
+                    emit_linear16::<FUSE>(ot1.add(32), a12);
+                    emit_linear16::<FUSE>(ot1.add(48), a13);
+                }
+                t += 2;
+            }
+            if t < n_tokens {
+                let mut a0 = b0;
+                let mut a1 = b1;
+                let mut a2 = b2;
+                let mut a3 = b3;
+                let xt = xp.add(t * in_dim);
+                for ic in 0..in_dim {
+                    let w_off = ic * 16;
+                    let x = _mm512_set1_ps(*xt.add(ic));
+                    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w0_base.add(w_off)), x, a0);
+                    a1 = _mm512_fmadd_ps(_mm512_loadu_ps(w1_base.add(w_off)), x, a1);
+                    a2 = _mm512_fmadd_ps(_mm512_loadu_ps(w2_base.add(w_off)), x, a2);
+                    a3 = _mm512_fmadd_ps(_mm512_loadu_ps(w3_base.add(w_off)), x, a3);
+                }
+                let ot = op.add(t * out_dim + oc0);
+                if FUSE == 1 {
+                    let (y0, y1, y2, y3) = silu_4x_512(a0, a1, a2, a3);
+                    _mm512_storeu_ps(ot, y0);
+                    _mm512_storeu_ps(ot.add(16), y1);
+                    _mm512_storeu_ps(ot.add(32), y2);
+                    _mm512_storeu_ps(ot.add(48), y3);
+                } else {
+                    emit_linear16::<FUSE>(ot, a0);
+                    emit_linear16::<FUSE>(ot.add(16), a1);
+                    emit_linear16::<FUSE>(ot.add(32), a2);
+                    emit_linear16::<FUSE>(ot.add(48), a3);
+                }
+            }
+            ob += 4;
+        }
+        while ob < n_blk {
+            let w_base = pw.add(ob * in_dim * 16);
+            let oc0 = ob * 16;
+            let b0 = _mm512_loadu_ps(bp.add(oc0));
+            for t in 0..n_tokens {
+                let mut a0 = b0;
+                let xt = xp.add(t * in_dim);
+                for ic in 0..in_dim {
+                    a0 = _mm512_fmadd_ps(
+                        _mm512_loadu_ps(w_base.add(ic * 16)),
+                        _mm512_set1_ps(*xt.add(ic)),
+                        a0,
+                    );
+                }
+                emit_linear16::<FUSE>(op.add(t * out_dim + oc0), a0);
+            }
+            ob += 1;
+        }
+    }
+
+    /// Batched AVX-512F LayerNorm (+ optional fused SiLU) for dim = 64 or 128.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn layer_norm_batch(
+        dim: usize,
+        eps: f32,
+        weight: &[f32],
+        bias: &[f32],
+        in_ptr: *const f32,
+        out_ptr: *mut f32,
+        n_tokens: usize,
+        apply_silu: bool,
+    ) {
+        let wp = weight.as_ptr();
+        let bp = bias.as_ptr();
+        if dim == 64 {
+            let lw0 = _mm512_loadu_ps(wp);
+            let lw1 = _mm512_loadu_ps(wp.add(16));
+            let lw2 = _mm512_loadu_ps(wp.add(32));
+            let lw3 = _mm512_loadu_ps(wp.add(48));
+            let lb0 = _mm512_loadu_ps(bp);
+            let lb1 = _mm512_loadu_ps(bp.add(16));
+            let lb2 = _mm512_loadu_ps(bp.add(32));
+            let lb3 = _mm512_loadu_ps(bp.add(48));
+            let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
+            let eps4 = _mm_set1_ps(eps);
+            let one4 = _mm_set1_ps(1.0_f32);
+
+            let mut t = 0usize;
+            while t + 4 <= n_tokens {
+                let p0 = in_ptr.add(t * 64);
+                let p1 = p0.add(64);
+                let p2 = p0.add(128);
+                let p3 = p0.add(192);
+                let a00 = _mm512_loadu_ps(p0);
+                let a01 = _mm512_loadu_ps(p0.add(16));
+                let a02 = _mm512_loadu_ps(p0.add(32));
+                let a03 = _mm512_loadu_ps(p0.add(48));
+                let a10 = _mm512_loadu_ps(p1);
+                let a11 = _mm512_loadu_ps(p1.add(16));
+                let a12 = _mm512_loadu_ps(p1.add(32));
+                let a13 = _mm512_loadu_ps(p1.add(48));
+                let a20 = _mm512_loadu_ps(p2);
+                let a21 = _mm512_loadu_ps(p2.add(16));
+                let a22 = _mm512_loadu_ps(p2.add(32));
+                let a23 = _mm512_loadu_ps(p2.add(48));
+                let a30 = _mm512_loadu_ps(p3);
+                let a31 = _mm512_loadu_ps(p3.add(16));
+                let a32 = _mm512_loadu_ps(p3.add(32));
+                let a33 = _mm512_loadu_ps(p3.add(48));
+
+                let sum4 = hsum4_512_ps(
+                    _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
+                    _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
+                    _mm512_add_ps(_mm512_add_ps(a20, a21), _mm512_add_ps(a22, a23)),
+                    _mm512_add_ps(_mm512_add_ps(a30, a31), _mm512_add_ps(a32, a33)),
+                );
+                let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
+                let m0 = _mm512_permute_ps::<0x00>(bm);
+                let m1 = _mm512_permute_ps::<0x55>(bm);
+                let m2 = _mm512_permute_ps::<0xAA>(bm);
+                let m3 = _mm512_permute_ps::<0xFF>(bm);
+
+                let vsum_p = |x0, x1, x2, x3, m| {
+                    let d0 = _mm512_sub_ps(x0, m);
+                    let d1 = _mm512_sub_ps(x1, m);
+                    let d2 = _mm512_sub_ps(x2, m);
+                    let d3 = _mm512_sub_ps(x3, m);
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
+                        _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
+                    )
+                };
+                let vsum4 = hsum4_512_ps(
+                    vsum_p(a00, a01, a02, a03, m0),
+                    vsum_p(a10, a11, a12, a13, m1),
+                    vsum_p(a20, a21, a22, a23, m2),
+                    vsum_p(a30, a31, a32, a33, m3),
+                );
+                let var4 = _mm_fmadd_ps(vsum4, inv64, eps4);
+                let bi = _mm512_broadcast_f32x4(_mm_div_ps(one4, _mm_sqrt_ps(var4)));
+
+                let emit = |pos: usize, x0, x1, x2, x3, m, vi| {
+                    let mut y0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0);
+                    let mut y1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1);
+                    let mut y2 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2);
+                    let mut y3 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3);
+                    if apply_silu {
+                        let (s0, s1, s2, s3) = silu_4x_512(y0, y1, y2, y3);
+                        y0 = s0;
+                        y1 = s1;
+                        y2 = s2;
+                        y3 = s3;
+                    }
+                    let op = out_ptr.add((t + pos) * 64);
+                    _mm512_storeu_ps(op, y0);
+                    _mm512_storeu_ps(op.add(16), y1);
+                    _mm512_storeu_ps(op.add(32), y2);
+                    _mm512_storeu_ps(op.add(48), y3);
+                };
+                emit(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
+                emit(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
+                emit(2, a20, a21, a22, a23, m2, _mm512_permute_ps::<0xAA>(bi));
+                emit(3, a30, a31, a32, a33, m3, _mm512_permute_ps::<0xFF>(bi));
+                t += 4;
+            }
+            while t < n_tokens {
+                let p = in_ptr.add(t * 64);
+                let x0 = _mm512_loadu_ps(p);
+                let x1 = _mm512_loadu_ps(p.add(16));
+                let x2 = _mm512_loadu_ps(p.add(32));
+                let x3 = _mm512_loadu_ps(p.add(48));
+                let mean = _mm512_reduce_add_ps(_mm512_add_ps(
+                    _mm512_add_ps(x0, x1),
+                    _mm512_add_ps(x2, x3),
+                )) * (1.0_f32 / 64.0_f32);
+                let vm = _mm512_set1_ps(mean);
+                let d0 = _mm512_sub_ps(x0, vm);
+                let d1 = _mm512_sub_ps(x1, vm);
+                let d2 = _mm512_sub_ps(x2, vm);
+                let d3 = _mm512_sub_ps(x3, vm);
+                let vsum = _mm512_reduce_add_ps(_mm512_add_ps(
+                    _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
+                    _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
+                ));
+                let vi = _mm512_set1_ps(1.0_f32 / (vsum * (1.0_f32 / 64.0_f32) + eps).sqrt());
+                let mut y0 = _mm512_fmadd_ps(_mm512_mul_ps(d0, vi), lw0, lb0);
+                let mut y1 = _mm512_fmadd_ps(_mm512_mul_ps(d1, vi), lw1, lb1);
+                let mut y2 = _mm512_fmadd_ps(_mm512_mul_ps(d2, vi), lw2, lb2);
+                let mut y3 = _mm512_fmadd_ps(_mm512_mul_ps(d3, vi), lw3, lb3);
+                if apply_silu {
+                    let (s0, s1, s2, s3) = silu_4x_512(y0, y1, y2, y3);
+                    y0 = s0;
+                    y1 = s1;
+                    y2 = s2;
+                    y3 = s3;
+                }
+                let op = out_ptr.add(t * 64);
+                _mm512_storeu_ps(op, y0);
+                _mm512_storeu_ps(op.add(16), y1);
+                _mm512_storeu_ps(op.add(32), y2);
+                _mm512_storeu_ps(op.add(48), y3);
+                t += 1;
+            }
+            return;
+        }
+
+        // dim == 128 (8 ZMMs kept in registers across mean/var/scale/silu)
+        let lw0 = _mm512_loadu_ps(wp);
+        let lw1 = _mm512_loadu_ps(wp.add(16));
+        let lw2 = _mm512_loadu_ps(wp.add(32));
+        let lw3 = _mm512_loadu_ps(wp.add(48));
+        let lw4 = _mm512_loadu_ps(wp.add(64));
+        let lw5 = _mm512_loadu_ps(wp.add(80));
+        let lw6 = _mm512_loadu_ps(wp.add(96));
+        let lw7 = _mm512_loadu_ps(wp.add(112));
+        let lb0 = _mm512_loadu_ps(bp);
+        let lb1 = _mm512_loadu_ps(bp.add(16));
+        let lb2 = _mm512_loadu_ps(bp.add(32));
+        let lb3 = _mm512_loadu_ps(bp.add(48));
+        let lb4 = _mm512_loadu_ps(bp.add(64));
+        let lb5 = _mm512_loadu_ps(bp.add(80));
+        let lb6 = _mm512_loadu_ps(bp.add(96));
+        let lb7 = _mm512_loadu_ps(bp.add(112));
+
+        let mut t128 = 0usize;
+        let inv128 = _mm_set1_ps(1.0_f32 / 128.0_f32);
+        let eps4 = _mm_set1_ps(eps);
+        let one4 = _mm_set1_ps(1.0_f32);
+        let z512 = _mm512_setzero_ps();
+        while t128 + 2 <= n_tokens {
+            let pa = in_ptr.add(t128 * 128);
+            let pb = pa.add(128);
+            let ax0 = _mm512_loadu_ps(pa);
+            let ax1 = _mm512_loadu_ps(pa.add(16));
+            let ax2 = _mm512_loadu_ps(pa.add(32));
+            let ax3 = _mm512_loadu_ps(pa.add(48));
+            let ax4 = _mm512_loadu_ps(pa.add(64));
+            let ax5 = _mm512_loadu_ps(pa.add(80));
+            let ax6 = _mm512_loadu_ps(pa.add(96));
+            let ax7 = _mm512_loadu_ps(pa.add(112));
+            let bx0 = _mm512_loadu_ps(pb);
+            let bx1 = _mm512_loadu_ps(pb.add(16));
+            let bx2 = _mm512_loadu_ps(pb.add(32));
+            let bx3 = _mm512_loadu_ps(pb.add(48));
+            let bx4 = _mm512_loadu_ps(pb.add(64));
+            let bx5 = _mm512_loadu_ps(pb.add(80));
+            let bx6 = _mm512_loadu_ps(pb.add(96));
+            let bx7 = _mm512_loadu_ps(pb.add(112));
+            let sa = _mm512_add_ps(
+                _mm512_add_ps(_mm512_add_ps(ax0, ax1), _mm512_add_ps(ax2, ax3)),
+                _mm512_add_ps(_mm512_add_ps(ax4, ax5), _mm512_add_ps(ax6, ax7)),
+            );
+            let sb = _mm512_add_ps(
+                _mm512_add_ps(_mm512_add_ps(bx0, bx1), _mm512_add_ps(bx2, bx3)),
+                _mm512_add_ps(_mm512_add_ps(bx4, bx5), _mm512_add_ps(bx6, bx7)),
+            );
+            let sum2 = hsum4_512_ps(sa, sb, z512, z512);
+            let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum2, inv128));
+            let ma = _mm512_permute_ps::<0x00>(bm);
+            let mb = _mm512_permute_ps::<0x55>(bm);
+
+            let da0 = _mm512_sub_ps(ax0, ma);
+            let da1 = _mm512_sub_ps(ax1, ma);
+            let da2 = _mm512_sub_ps(ax2, ma);
+            let da3 = _mm512_sub_ps(ax3, ma);
+            let da4 = _mm512_sub_ps(ax4, ma);
+            let da5 = _mm512_sub_ps(ax5, ma);
+            let da6 = _mm512_sub_ps(ax6, ma);
+            let da7 = _mm512_sub_ps(ax7, ma);
+            let db0 = _mm512_sub_ps(bx0, mb);
+            let db1 = _mm512_sub_ps(bx1, mb);
+            let db2 = _mm512_sub_ps(bx2, mb);
+            let db3 = _mm512_sub_ps(bx3, mb);
+            let db4 = _mm512_sub_ps(bx4, mb);
+            let db5 = _mm512_sub_ps(bx5, mb);
+            let db6 = _mm512_sub_ps(bx6, mb);
+            let db7 = _mm512_sub_ps(bx7, mb);
+
+            let va = _mm512_add_ps(
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(da0, da0, _mm512_mul_ps(da1, da1)),
+                    _mm512_fmadd_ps(da2, da2, _mm512_mul_ps(da3, da3)),
+                ),
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(da4, da4, _mm512_mul_ps(da5, da5)),
+                    _mm512_fmadd_ps(da6, da6, _mm512_mul_ps(da7, da7)),
+                ),
+            );
+            let vb = _mm512_add_ps(
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(db0, db0, _mm512_mul_ps(db1, db1)),
+                    _mm512_fmadd_ps(db2, db2, _mm512_mul_ps(db3, db3)),
+                ),
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(db4, db4, _mm512_mul_ps(db5, db5)),
+                    _mm512_fmadd_ps(db6, db6, _mm512_mul_ps(db7, db7)),
+                ),
+            );
+            let vsum2 = hsum4_512_ps(va, vb, z512, z512);
+            let var2 = _mm_fmadd_ps(vsum2, inv128, eps4);
+            let bi = _mm512_broadcast_f32x4(_mm_div_ps(one4, _mm_sqrt_ps(var2)));
+            let via = _mm512_permute_ps::<0x00>(bi);
+            let vib = _mm512_permute_ps::<0x55>(bi);
+
+            let mut ya0 = _mm512_fmadd_ps(_mm512_mul_ps(da0, via), lw0, lb0);
+            let mut ya1 = _mm512_fmadd_ps(_mm512_mul_ps(da1, via), lw1, lb1);
+            let mut ya2 = _mm512_fmadd_ps(_mm512_mul_ps(da2, via), lw2, lb2);
+            let mut ya3 = _mm512_fmadd_ps(_mm512_mul_ps(da3, via), lw3, lb3);
+            let mut ya4 = _mm512_fmadd_ps(_mm512_mul_ps(da4, via), lw4, lb4);
+            let mut ya5 = _mm512_fmadd_ps(_mm512_mul_ps(da5, via), lw5, lb5);
+            let mut ya6 = _mm512_fmadd_ps(_mm512_mul_ps(da6, via), lw6, lb6);
+            let mut ya7 = _mm512_fmadd_ps(_mm512_mul_ps(da7, via), lw7, lb7);
+            let mut yb0 = _mm512_fmadd_ps(_mm512_mul_ps(db0, vib), lw0, lb0);
+            let mut yb1 = _mm512_fmadd_ps(_mm512_mul_ps(db1, vib), lw1, lb1);
+            let mut yb2 = _mm512_fmadd_ps(_mm512_mul_ps(db2, vib), lw2, lb2);
+            let mut yb3 = _mm512_fmadd_ps(_mm512_mul_ps(db3, vib), lw3, lb3);
+            let mut yb4 = _mm512_fmadd_ps(_mm512_mul_ps(db4, vib), lw4, lb4);
+            let mut yb5 = _mm512_fmadd_ps(_mm512_mul_ps(db5, vib), lw5, lb5);
+            let mut yb6 = _mm512_fmadd_ps(_mm512_mul_ps(db6, vib), lw6, lb6);
+            let mut yb7 = _mm512_fmadd_ps(_mm512_mul_ps(db7, vib), lw7, lb7);
+            if apply_silu {
+                let (s0, s1, s2, s3) = silu_4x_512(ya0, ya1, ya2, ya3);
+                let (s4, s5, s6, s7) = silu_4x_512(ya4, ya5, ya6, ya7);
+                let (u0, u1, u2, u3) = silu_4x_512(yb0, yb1, yb2, yb3);
+                let (u4, u5, u6, u7) = silu_4x_512(yb4, yb5, yb6, yb7);
+                ya0 = s0;
+                ya1 = s1;
+                ya2 = s2;
+                ya3 = s3;
+                ya4 = s4;
+                ya5 = s5;
+                ya6 = s6;
+                ya7 = s7;
+                yb0 = u0;
+                yb1 = u1;
+                yb2 = u2;
+                yb3 = u3;
+                yb4 = u4;
+                yb5 = u5;
+                yb6 = u6;
+                yb7 = u7;
+            }
+            let opa = out_ptr.add(t128 * 128);
+            let opb = opa.add(128);
+            _mm512_storeu_ps(opa, ya0);
+            _mm512_storeu_ps(opa.add(16), ya1);
+            _mm512_storeu_ps(opa.add(32), ya2);
+            _mm512_storeu_ps(opa.add(48), ya3);
+            _mm512_storeu_ps(opa.add(64), ya4);
+            _mm512_storeu_ps(opa.add(80), ya5);
+            _mm512_storeu_ps(opa.add(96), ya6);
+            _mm512_storeu_ps(opa.add(112), ya7);
+            _mm512_storeu_ps(opb, yb0);
+            _mm512_storeu_ps(opb.add(16), yb1);
+            _mm512_storeu_ps(opb.add(32), yb2);
+            _mm512_storeu_ps(opb.add(48), yb3);
+            _mm512_storeu_ps(opb.add(64), yb4);
+            _mm512_storeu_ps(opb.add(80), yb5);
+            _mm512_storeu_ps(opb.add(96), yb6);
+            _mm512_storeu_ps(opb.add(112), yb7);
+            t128 += 2;
+        }
+        for t in t128..n_tokens {
+            let p = in_ptr.add(t * 128);
+            let x0 = _mm512_loadu_ps(p);
+            let x1 = _mm512_loadu_ps(p.add(16));
+            let x2 = _mm512_loadu_ps(p.add(32));
+            let x3 = _mm512_loadu_ps(p.add(48));
+            let x4 = _mm512_loadu_ps(p.add(64));
+            let x5 = _mm512_loadu_ps(p.add(80));
+            let x6 = _mm512_loadu_ps(p.add(96));
+            let x7 = _mm512_loadu_ps(p.add(112));
+            let s01 = _mm512_add_ps(_mm512_add_ps(x0, x1), _mm512_add_ps(x2, x3));
+            let s23 = _mm512_add_ps(_mm512_add_ps(x4, x5), _mm512_add_ps(x6, x7));
+            let mean = _mm512_reduce_add_ps(_mm512_add_ps(s01, s23)) * (1.0_f32 / 128.0_f32);
+            let vm = _mm512_set1_ps(mean);
+            let d0 = _mm512_sub_ps(x0, vm);
+            let d1 = _mm512_sub_ps(x1, vm);
+            let d2 = _mm512_sub_ps(x2, vm);
+            let d3 = _mm512_sub_ps(x3, vm);
+            let d4 = _mm512_sub_ps(x4, vm);
+            let d5 = _mm512_sub_ps(x5, vm);
+            let d6 = _mm512_sub_ps(x6, vm);
+            let d7 = _mm512_sub_ps(x7, vm);
+            let v0 = _mm512_add_ps(
+                _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
+                _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
+            );
+            let v1 = _mm512_add_ps(
+                _mm512_fmadd_ps(d4, d4, _mm512_mul_ps(d5, d5)),
+                _mm512_fmadd_ps(d6, d6, _mm512_mul_ps(d7, d7)),
+            );
+            let vsum = _mm512_reduce_add_ps(_mm512_add_ps(v0, v1));
+            let vi = _mm512_set1_ps(1.0_f32 / (vsum * (1.0_f32 / 128.0_f32) + eps).sqrt());
+            let mut y0 = _mm512_fmadd_ps(_mm512_mul_ps(d0, vi), lw0, lb0);
+            let mut y1 = _mm512_fmadd_ps(_mm512_mul_ps(d1, vi), lw1, lb1);
+            let mut y2 = _mm512_fmadd_ps(_mm512_mul_ps(d2, vi), lw2, lb2);
+            let mut y3 = _mm512_fmadd_ps(_mm512_mul_ps(d3, vi), lw3, lb3);
+            let mut y4 = _mm512_fmadd_ps(_mm512_mul_ps(d4, vi), lw4, lb4);
+            let mut y5 = _mm512_fmadd_ps(_mm512_mul_ps(d5, vi), lw5, lb5);
+            let mut y6 = _mm512_fmadd_ps(_mm512_mul_ps(d6, vi), lw6, lb6);
+            let mut y7 = _mm512_fmadd_ps(_mm512_mul_ps(d7, vi), lw7, lb7);
+            if apply_silu {
+                let (s0, s1, s2, s3) = silu_4x_512(y0, y1, y2, y3);
+                let (s4, s5, s6, s7) = silu_4x_512(y4, y5, y6, y7);
+                y0 = s0;
+                y1 = s1;
+                y2 = s2;
+                y3 = s3;
+                y4 = s4;
+                y5 = s5;
+                y6 = s6;
+                y7 = s7;
+            }
+            let op = out_ptr.add(t * 128);
+            _mm512_storeu_ps(op, y0);
+            _mm512_storeu_ps(op.add(16), y1);
+            _mm512_storeu_ps(op.add(32), y2);
+            _mm512_storeu_ps(op.add(48), y3);
+            _mm512_storeu_ps(op.add(64), y4);
+            _mm512_storeu_ps(op.add(80), y5);
+            _mm512_storeu_ps(op.add(96), y6);
+            _mm512_storeu_ps(op.add(112), y7);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn fast_exp_4x_512(
+        a: __m512,
+        b: __m512,
+        c: __m512,
+        d: __m512,
+    ) -> (__m512, __m512, __m512, __m512) {
+        let clamp_hi = _mm512_set1_ps(88.0);
+        let clamp_lo = _mm512_set1_ps(-88.0);
+        let xa = _mm512_max_ps(_mm512_min_ps(a, clamp_hi), clamp_lo);
+        let xb = _mm512_max_ps(_mm512_min_ps(b, clamp_hi), clamp_lo);
+        let xc = _mm512_max_ps(_mm512_min_ps(c, clamp_hi), clamp_lo);
+        let xd = _mm512_max_ps(_mm512_min_ps(d, clamp_hi), clamp_lo);
+
+        let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
+        #[allow(clippy::excessive_precision)]
+        let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
+        #[allow(clippy::excessive_precision)]
+        let ln2_lo = _mm512_set1_ps(1.4286068203094172e-6_f32);
+        let ka = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xa, log2e),
+        );
+        let kb = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xb, log2e),
+        );
+        let kc = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xc, log2e),
+        );
+        let kd = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(xd, log2e),
+        );
+        let ra = _mm512_fnmadd_ps(ka, ln2_lo, _mm512_fnmadd_ps(ka, ln2_hi, xa));
+        let rb = _mm512_fnmadd_ps(kb, ln2_lo, _mm512_fnmadd_ps(kb, ln2_hi, xb));
+        let rc = _mm512_fnmadd_ps(kc, ln2_lo, _mm512_fnmadd_ps(kc, ln2_hi, xc));
+        let rd = _mm512_fnmadd_ps(kd, ln2_lo, _mm512_fnmadd_ps(kd, ln2_hi, xd));
+
+        let c6 = _mm512_set1_ps(1.0 / 720.0);
+        let c5 = _mm512_set1_ps(1.0 / 120.0);
+        let c4 = _mm512_set1_ps(1.0 / 24.0);
+        let c3 = _mm512_set1_ps(1.0 / 6.0);
+        let c2 = _mm512_set1_ps(0.5);
+        let one = _mm512_set1_ps(1.0);
+        let mut pa = _mm512_fmadd_ps(c6, ra, c5);
+        let mut pb = _mm512_fmadd_ps(c6, rb, c5);
+        let mut pc = _mm512_fmadd_ps(c6, rc, c5);
+        let mut pd = _mm512_fmadd_ps(c6, rd, c5);
+        pa = _mm512_fmadd_ps(pa, ra, c4);
+        pb = _mm512_fmadd_ps(pb, rb, c4);
+        pc = _mm512_fmadd_ps(pc, rc, c4);
+        pd = _mm512_fmadd_ps(pd, rd, c4);
+        pa = _mm512_fmadd_ps(pa, ra, c3);
+        pb = _mm512_fmadd_ps(pb, rb, c3);
+        pc = _mm512_fmadd_ps(pc, rc, c3);
+        pd = _mm512_fmadd_ps(pd, rd, c3);
+        pa = _mm512_fmadd_ps(pa, ra, c2);
+        pb = _mm512_fmadd_ps(pb, rb, c2);
+        pc = _mm512_fmadd_ps(pc, rc, c2);
+        pd = _mm512_fmadd_ps(pd, rd, c2);
+        pa = _mm512_fmadd_ps(pa, ra, one);
+        pb = _mm512_fmadd_ps(pb, rb, one);
+        pc = _mm512_fmadd_ps(pc, rc, one);
+        pd = _mm512_fmadd_ps(pd, rd, one);
+        pa = _mm512_fmadd_ps(pa, ra, one);
+        pb = _mm512_fmadd_ps(pb, rb, one);
+        pc = _mm512_fmadd_ps(pc, rc, one);
+        pd = _mm512_fmadd_ps(pd, rd, one);
+        (
+            _mm512_scalef_ps(pa, ka),
+            _mm512_scalef_ps(pb, kb),
+            _mm512_scalef_ps(pc, kc),
+            _mm512_scalef_ps(pd, kd),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn transpose4x4_ps(
+        r0: __m128,
+        r1: __m128,
+        r2: __m128,
+        r3: __m128,
+    ) -> (__m128, __m128, __m128, __m128) {
+        let t0 = _mm_unpacklo_ps(r0, r1);
+        let t1 = _mm_unpackhi_ps(r0, r1);
+        let t2 = _mm_unpacklo_ps(r2, r3);
+        let t3 = _mm_unpackhi_ps(r2, r3);
+        (
+            _mm_movelh_ps(t0, t2),
+            _mm_movehl_ps(t2, t0),
+            _mm_movelh_ps(t1, t3),
+            _mm_movehl_ps(t3, t1),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn pack4_m128_512(a: __m128, b: __m128, c: __m128, d: __m128) -> __m512 {
+        let mut z = _mm512_castps128_ps512(a);
+        z = _mm512_insertf32x4::<1>(z, b);
+        z = _mm512_insertf32x4::<2>(z, c);
+        _mm512_insertf32x4::<3>(z, d)
+    }
+
+    /// AVX-512F strided Multi-Head Attention for `d_head == 16` (1 ZMM per head).
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn mha_attend_head16_strided_into(
+        q_len: usize,
+        k_len: usize,
+        d_model: usize,
+        n_heads: usize,
+        scale: f32,
+        q: &[f32],
+        q_stride: usize,
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        pb_weight: Option<&[f32]>,
+        pair_rel: Option<&[[f32; 4]]>,
+        attn_out: &mut [f32],
+        scores: &mut [f32],
+    ) {
+        let qp = q.as_ptr();
+        let kp = k.as_ptr();
+        let vp = v.as_ptr();
+        let op = attn_out.as_mut_ptr();
+        let sp = scores.as_mut_ptr();
+        let vscale = _mm_set1_ps(scale);
+
+        for h in 0..n_heads {
+            let h_off = h * 16;
+            let mut i = 0usize;
+            if k_len <= 16 {
+                let mask = ((1u32 << k_len) - 1) as __mmask16;
+                let zero512 = _mm512_setzero_ps();
+                let one4 = _mm_set1_ps(1.0_f32);
+                let zero4 = _mm_setzero_ps();
+                while i + 4 <= q_len {
+                    let vq0 = _mm512_loadu_ps(qp.add(i * q_stride + h_off));
+                    let vq1 = _mm512_loadu_ps(qp.add((i + 1) * q_stride + h_off));
+                    let vq2 = _mm512_loadu_ps(qp.add((i + 2) * q_stride + h_off));
+                    let vq3 = _mm512_loadu_ps(qp.add((i + 3) * q_stride + h_off));
+                    let mut col = [_mm_setzero_ps(); 16];
+                    let mut vmax4 = _mm_set1_ps(f32::NEG_INFINITY);
+                    if let (Some(pb), Some(pr)) = (pb_weight, pair_rel) {
+                        let wh = &pb[h * 4..(h + 1) * 4];
+                        let (w0, w1, w2, w3) = (wh[0], wh[1], wh[2], wh[3]);
+                        let pr0 = i * k_len;
+                        let pr1 = (i + 1) * k_len;
+                        let pr2 = (i + 2) * k_len;
+                        let pr3 = (i + 3) * k_len;
+                        for (j, col_slot) in col.iter_mut().enumerate().take(k_len) {
+                            let vk = _mm512_loadu_ps(kp.add(j * k_stride + h_off));
+                            let d4 = hsum4_512_ps(
+                                _mm512_mul_ps(vq0, vk),
+                                _mm512_mul_ps(vq1, vk),
+                                _mm512_mul_ps(vq2, vk),
+                                _mm512_mul_ps(vq3, vk),
+                            );
+                            let p0 = pr.get_unchecked(pr0 + j);
+                            let p1 = pr.get_unchecked(pr1 + j);
+                            let p2 = pr.get_unchecked(pr2 + j);
+                            let p3 = pr.get_unchecked(pr3 + j);
+                            let pb4 = _mm_set_ps(
+                                w0 * p3[0] + w1 * p3[1] + w2 * p3[2] + w3 * p3[3],
+                                w0 * p2[0] + w1 * p2[1] + w2 * p2[2] + w3 * p2[3],
+                                w0 * p1[0] + w1 * p1[1] + w2 * p1[2] + w3 * p1[3],
+                                w0 * p0[0] + w1 * p0[1] + w2 * p0[2] + w3 * p0[3],
+                            );
+                            let s4 = _mm_fmadd_ps(d4, vscale, pb4);
+                            *col_slot = s4;
+                            vmax4 = _mm_max_ps(vmax4, s4);
+                        }
+                    } else {
+                        for (j, col_slot) in col.iter_mut().enumerate().take(k_len) {
+                            let vk = _mm512_loadu_ps(kp.add(j * k_stride + h_off));
+                            let d4 = hsum4_512_ps(
+                                _mm512_mul_ps(vq0, vk),
+                                _mm512_mul_ps(vq1, vk),
+                                _mm512_mul_ps(vq2, vk),
+                                _mm512_mul_ps(vq3, vk),
+                            );
+                            let s4 = _mm_mul_ps(d4, vscale);
+                            *col_slot = s4;
+                            vmax4 = _mm_max_ps(vmax4, s4);
+                        }
+                    }
+                    let (a0, a1, a2, a3) = transpose4x4_ps(col[0], col[1], col[2], col[3]);
+                    let (b0, b1, b2, b3) = transpose4x4_ps(col[4], col[5], col[6], col[7]);
+                    let (c0, c1, c2, c3) = transpose4x4_ps(col[8], col[9], col[10], col[11]);
+                    let (d0, d1, d2, d3) = transpose4x4_ps(col[12], col[13], col[14], col[15]);
+                    let s0 = pack4_m128_512(a0, b0, c0, d0);
+                    let s1 = pack4_m128_512(a1, b1, c1, d1);
+                    let s2 = pack4_m128_512(a2, b2, c2, d2);
+                    let s3 = pack4_m128_512(a3, b3, c3, d3);
+
+                    let bm = _mm512_broadcast_f32x4(vmax4);
+                    let (e0r, e1r, e2r, e3r) = fast_exp_4x_512(
+                        _mm512_sub_ps(s0, _mm512_permute_ps::<0x00>(bm)),
+                        _mm512_sub_ps(s1, _mm512_permute_ps::<0x55>(bm)),
+                        _mm512_sub_ps(s2, _mm512_permute_ps::<0xAA>(bm)),
+                        _mm512_sub_ps(s3, _mm512_permute_ps::<0xFF>(bm)),
+                    );
+                    let e0 = _mm512_mask_mov_ps(zero512, mask, e0r);
+                    let e1 = _mm512_mask_mov_ps(zero512, mask, e1r);
+                    let e2 = _mm512_mask_mov_ps(zero512, mask, e2r);
+                    let e3 = _mm512_mask_mov_ps(zero512, mask, e3r);
+                    let sum4 = hsum4_512_ps(e0, e1, e2, e3);
+                    let inv4 = _mm_and_ps(_mm_cmpgt_ps(sum4, zero4), _mm_div_ps(one4, sum4));
+                    let bi = _mm512_broadcast_f32x4(inv4);
+                    let p0 = _mm512_mul_ps(e0, _mm512_permute_ps::<0x00>(bi));
+                    let p1 = _mm512_mul_ps(e1, _mm512_permute_ps::<0x55>(bi));
+                    let p2 = _mm512_mul_ps(e2, _mm512_permute_ps::<0xAA>(bi));
+                    let p3 = _mm512_mul_ps(e3, _mm512_permute_ps::<0xFF>(bi));
+
+                    let mut vo0 = zero512;
+                    let mut vo1 = zero512;
+                    let mut vo2 = zero512;
+                    let mut vo3 = zero512;
+                    let mut accum_block =
+                        |base_j: usize, r0: __m128, r1: __m128, r2: __m128, r3: __m128| {
+                            let (w0, w1, w2, w3) = transpose4x4_ps(r0, r1, r2, r3);
+                            let ws = [w0, w1, w2, w3];
+                            let n = (k_len - base_j).min(4);
+                            for (sub, &w_sub) in ws.iter().take(n).enumerate() {
+                                let w4 = _mm512_broadcast_f32x4(w_sub);
+                                let vv = _mm512_loadu_ps(vp.add((base_j + sub) * v_stride + h_off));
+                                vo0 = _mm512_fmadd_ps(_mm512_permute_ps::<0x00>(w4), vv, vo0);
+                                vo1 = _mm512_fmadd_ps(_mm512_permute_ps::<0x55>(w4), vv, vo1);
+                                vo2 = _mm512_fmadd_ps(_mm512_permute_ps::<0xAA>(w4), vv, vo2);
+                                vo3 = _mm512_fmadd_ps(_mm512_permute_ps::<0xFF>(w4), vv, vo3);
+                            }
+                        };
+                    accum_block(
+                        0,
+                        _mm512_castps512_ps128(p0),
+                        _mm512_castps512_ps128(p1),
+                        _mm512_castps512_ps128(p2),
+                        _mm512_castps512_ps128(p3),
+                    );
+                    if k_len > 4 {
+                        accum_block(
+                            4,
+                            _mm512_extractf32x4_ps::<1>(p0),
+                            _mm512_extractf32x4_ps::<1>(p1),
+                            _mm512_extractf32x4_ps::<1>(p2),
+                            _mm512_extractf32x4_ps::<1>(p3),
+                        );
+                    }
+                    if k_len > 8 {
+                        accum_block(
+                            8,
+                            _mm512_extractf32x4_ps::<2>(p0),
+                            _mm512_extractf32x4_ps::<2>(p1),
+                            _mm512_extractf32x4_ps::<2>(p2),
+                            _mm512_extractf32x4_ps::<2>(p3),
+                        );
+                    }
+                    if k_len > 12 {
+                        accum_block(
+                            12,
+                            _mm512_extractf32x4_ps::<3>(p0),
+                            _mm512_extractf32x4_ps::<3>(p1),
+                            _mm512_extractf32x4_ps::<3>(p2),
+                            _mm512_extractf32x4_ps::<3>(p3),
+                        );
+                    }
+                    _mm512_storeu_ps(op.add(i * d_model + h_off), vo0);
+                    _mm512_storeu_ps(op.add((i + 1) * d_model + h_off), vo1);
+                    _mm512_storeu_ps(op.add((i + 2) * d_model + h_off), vo2);
+                    _mm512_storeu_ps(op.add((i + 3) * d_model + h_off), vo3);
+                    i += 4;
+                }
+            }
+            while i < q_len {
+                let qi = qp.add(i * q_stride + h_off);
+                let oi = op.add(i * d_model + h_off);
+                let vq = _mm512_loadu_ps(qi);
+                let mut vmax4 = _mm_set1_ps(f32::NEG_INFINITY);
+                let mut j = 0usize;
+                let mut max_s: f32;
+
+                if let (Some(pb), Some(pr)) = (pb_weight, pair_rel) {
+                    let wh = &pb[h * 4..(h + 1) * 4];
+                    let (w0, w1, w2, w3) = (wh[0], wh[1], wh[2], wh[3]);
+                    let pr_base = i * k_len;
+                    while j + 4 <= k_len {
+                        let d4 = hsum4_512_ps(
+                            _mm512_mul_ps(vq, _mm512_loadu_ps(kp.add(j * k_stride + h_off))),
+                            _mm512_mul_ps(vq, _mm512_loadu_ps(kp.add((j + 1) * k_stride + h_off))),
+                            _mm512_mul_ps(vq, _mm512_loadu_ps(kp.add((j + 2) * k_stride + h_off))),
+                            _mm512_mul_ps(vq, _mm512_loadu_ps(kp.add((j + 3) * k_stride + h_off))),
+                        );
+                        let p0 = pr.get_unchecked(pr_base + j);
+                        let p1 = pr.get_unchecked(pr_base + j + 1);
+                        let p2 = pr.get_unchecked(pr_base + j + 2);
+                        let p3 = pr.get_unchecked(pr_base + j + 3);
+                        let pb4 = _mm_set_ps(
+                            w0 * p3[0] + w1 * p3[1] + w2 * p3[2] + w3 * p3[3],
+                            w0 * p2[0] + w1 * p2[1] + w2 * p2[2] + w3 * p2[3],
+                            w0 * p1[0] + w1 * p1[1] + w2 * p1[2] + w3 * p1[3],
+                            w0 * p0[0] + w1 * p0[1] + w2 * p0[2] + w3 * p0[3],
+                        );
+                        let s4 = _mm_fmadd_ps(d4, vscale, pb4);
+                        _mm_storeu_ps(sp.add(j), s4);
+                        vmax4 = _mm_max_ps(vmax4, s4);
+                        j += 4;
+                    }
+                    let m2 = _mm_max_ps(vmax4, _mm_shuffle_ps::<0x4E>(vmax4, vmax4));
+                    max_s = _mm_cvtss_f32(_mm_max_ps(m2, _mm_shuffle_ps::<0xB1>(m2, m2)));
+                    while j < k_len {
+                        let d = _mm512_reduce_add_ps(_mm512_mul_ps(
+                            vq,
+                            _mm512_loadu_ps(kp.add(j * k_stride + h_off)),
+                        ));
+                        let p = pr.get_unchecked(pr_base + j);
+                        let s = d * scale + (w0 * p[0] + w1 * p[1] + w2 * p[2] + w3 * p[3]);
+                        *sp.add(j) = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        j += 1;
+                    }
+                } else {
+                    while j + 4 <= k_len {
+                        let d4 = hsum4_512_ps(
+                            _mm512_mul_ps(vq, _mm512_loadu_ps(kp.add(j * k_stride + h_off))),
+                            _mm512_mul_ps(vq, _mm512_loadu_ps(kp.add((j + 1) * k_stride + h_off))),
+                            _mm512_mul_ps(vq, _mm512_loadu_ps(kp.add((j + 2) * k_stride + h_off))),
+                            _mm512_mul_ps(vq, _mm512_loadu_ps(kp.add((j + 3) * k_stride + h_off))),
+                        );
+                        let s4 = _mm_mul_ps(d4, vscale);
+                        _mm_storeu_ps(sp.add(j), s4);
+                        vmax4 = _mm_max_ps(vmax4, s4);
+                        j += 4;
+                    }
+                    let m2 = _mm_max_ps(vmax4, _mm_shuffle_ps::<0x4E>(vmax4, vmax4));
+                    max_s = _mm_cvtss_f32(_mm_max_ps(m2, _mm_shuffle_ps::<0xB1>(m2, m2)));
+                    while j < k_len {
+                        let d = _mm512_reduce_add_ps(_mm512_mul_ps(
+                            vq,
+                            _mm512_loadu_ps(kp.add(j * k_stride + h_off)),
+                        ));
+                        let s = d * scale;
+                        *sp.add(j) = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        j += 1;
+                    }
+                }
+
+                let vmax = _mm512_set1_ps(max_s);
+                let mut vsum = _mm512_setzero_ps();
+                let mut jj = 0usize;
+                while jj + 16 <= k_len {
+                    let e = fast_exp_ps_512(_mm512_sub_ps(_mm512_loadu_ps(sp.add(jj)), vmax));
+                    _mm512_storeu_ps(sp.add(jj), e);
+                    vsum = _mm512_add_ps(vsum, e);
+                    jj += 16;
+                }
+                if jj < k_len {
+                    let mask = (1u32 << (k_len - jj)).wrapping_sub(1) as __mmask16;
+                    let e = fast_exp_ps_512(_mm512_sub_ps(
+                        _mm512_maskz_loadu_ps(mask, sp.add(jj)),
+                        vmax,
+                    ));
+                    _mm512_mask_storeu_ps(sp.add(jj), mask, e);
+                    vsum = _mm512_mask_add_ps(vsum, mask, vsum, e);
+                }
+                let sum_exp = _mm512_reduce_add_ps(vsum);
+                let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+
+                let mut vo = _mm512_setzero_ps();
+                let mut vo2 = _mm512_setzero_ps();
+                let vinv = _mm_set1_ps(inv_sum);
+                let mut k_idx = 0usize;
+                while k_idx + 4 <= k_len {
+                    let w4 = _mm512_broadcast_f32x4(_mm_mul_ps(_mm_loadu_ps(sp.add(k_idx)), vinv));
+                    vo = _mm512_fmadd_ps(
+                        _mm512_permute_ps::<0x00>(w4),
+                        _mm512_loadu_ps(vp.add(k_idx * v_stride + h_off)),
+                        vo,
+                    );
+                    vo2 = _mm512_fmadd_ps(
+                        _mm512_permute_ps::<0x55>(w4),
+                        _mm512_loadu_ps(vp.add((k_idx + 1) * v_stride + h_off)),
+                        vo2,
+                    );
+                    vo = _mm512_fmadd_ps(
+                        _mm512_permute_ps::<0xAA>(w4),
+                        _mm512_loadu_ps(vp.add((k_idx + 2) * v_stride + h_off)),
+                        vo,
+                    );
+                    vo2 = _mm512_fmadd_ps(
+                        _mm512_permute_ps::<0xFF>(w4),
+                        _mm512_loadu_ps(vp.add((k_idx + 3) * v_stride + h_off)),
+                        vo2,
+                    );
+                    k_idx += 4;
+                }
+                vo = _mm512_add_ps(vo, vo2);
+                while k_idx < k_len {
+                    let w = _mm512_set1_ps(*sp.add(k_idx) * inv_sum);
+                    vo = _mm512_fmadd_ps(w, _mm512_loadu_ps(vp.add(k_idx * v_stride + h_off)), vo);
+                    k_idx += 1;
+                }
+                _mm512_storeu_ps(oi, vo);
+                i += 1;
+            }
+        }
+    }
+
+    /// AVX-512F strided Multi-Head Attention for `d_head == 32` (2 ZMMs per head, `locus_enc`).
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn mha_attend_head32_strided_into(
+        q_len: usize,
+        k_len: usize,
+        d_model: usize,
+        n_heads: usize,
+        scale: f32,
+        q: &[f32],
+        q_stride: usize,
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        pb_weight: Option<&[f32]>,
+        pair_rel: Option<&[[f32; 4]]>,
+        attn_out: &mut [f32],
+        scores: &mut [f32],
+    ) {
+        let qp = q.as_ptr();
+        let kp = k.as_ptr();
+        let vp = v.as_ptr();
+        let op = attn_out.as_mut_ptr();
+        let sp = scores.as_mut_ptr();
+        let vscale = _mm_set1_ps(scale);
+
+        for h in 0..n_heads {
+            let h_off = h * 32;
+            let mut i = 0usize;
+            if k_len <= 16 {
+                let mask = ((1u32 << k_len) - 1) as __mmask16;
+                let zero512 = _mm512_setzero_ps();
+                let one4 = _mm_set1_ps(1.0_f32);
+                let zero4 = _mm_setzero_ps();
+                while i + 4 <= q_len {
+                    let vq0a = _mm512_loadu_ps(qp.add(i * q_stride + h_off));
+                    let vq0b = _mm512_loadu_ps(qp.add(i * q_stride + h_off + 16));
+                    let vq1a = _mm512_loadu_ps(qp.add((i + 1) * q_stride + h_off));
+                    let vq1b = _mm512_loadu_ps(qp.add((i + 1) * q_stride + h_off + 16));
+                    let vq2a = _mm512_loadu_ps(qp.add((i + 2) * q_stride + h_off));
+                    let vq2b = _mm512_loadu_ps(qp.add((i + 2) * q_stride + h_off + 16));
+                    let vq3a = _mm512_loadu_ps(qp.add((i + 3) * q_stride + h_off));
+                    let vq3b = _mm512_loadu_ps(qp.add((i + 3) * q_stride + h_off + 16));
+                    let mut col = [_mm_setzero_ps(); 16];
+                    let mut vmax4 = _mm_set1_ps(f32::NEG_INFINITY);
+                    if let (Some(pb), Some(pr)) = (pb_weight, pair_rel) {
+                        let wh = &pb[h * 4..(h + 1) * 4];
+                        let (w0, w1, w2, w3) = (wh[0], wh[1], wh[2], wh[3]);
+                        let pr0 = i * k_len;
+                        let pr1 = (i + 1) * k_len;
+                        let pr2 = (i + 2) * k_len;
+                        let pr3 = (i + 3) * k_len;
+                        for (j, col_slot) in col.iter_mut().enumerate().take(k_len) {
+                            let k_row = kp.add(j * k_stride + h_off);
+                            let vka = _mm512_loadu_ps(k_row);
+                            let vkb = _mm512_loadu_ps(k_row.add(16));
+                            let d4 = hsum4_512_ps(
+                                _mm512_fmadd_ps(vq0b, vkb, _mm512_mul_ps(vq0a, vka)),
+                                _mm512_fmadd_ps(vq1b, vkb, _mm512_mul_ps(vq1a, vka)),
+                                _mm512_fmadd_ps(vq2b, vkb, _mm512_mul_ps(vq2a, vka)),
+                                _mm512_fmadd_ps(vq3b, vkb, _mm512_mul_ps(vq3a, vka)),
+                            );
+                            let p0 = pr.get_unchecked(pr0 + j);
+                            let p1 = pr.get_unchecked(pr1 + j);
+                            let p2 = pr.get_unchecked(pr2 + j);
+                            let p3 = pr.get_unchecked(pr3 + j);
+                            let pb4 = _mm_set_ps(
+                                w0 * p3[0] + w1 * p3[1] + w2 * p3[2] + w3 * p3[3],
+                                w0 * p2[0] + w1 * p2[1] + w2 * p2[2] + w3 * p2[3],
+                                w0 * p1[0] + w1 * p1[1] + w2 * p1[2] + w3 * p1[3],
+                                w0 * p0[0] + w1 * p0[1] + w2 * p0[2] + w3 * p0[3],
+                            );
+                            let s4 = _mm_fmadd_ps(d4, vscale, pb4);
+                            *col_slot = s4;
+                            vmax4 = _mm_max_ps(vmax4, s4);
+                        }
+                    } else {
+                        for (j, col_slot) in col.iter_mut().enumerate().take(k_len) {
+                            let k_row = kp.add(j * k_stride + h_off);
+                            let vka = _mm512_loadu_ps(k_row);
+                            let vkb = _mm512_loadu_ps(k_row.add(16));
+                            let d4 = hsum4_512_ps(
+                                _mm512_fmadd_ps(vq0b, vkb, _mm512_mul_ps(vq0a, vka)),
+                                _mm512_fmadd_ps(vq1b, vkb, _mm512_mul_ps(vq1a, vka)),
+                                _mm512_fmadd_ps(vq2b, vkb, _mm512_mul_ps(vq2a, vka)),
+                                _mm512_fmadd_ps(vq3b, vkb, _mm512_mul_ps(vq3a, vka)),
+                            );
+                            let s4 = _mm_mul_ps(d4, vscale);
+                            *col_slot = s4;
+                            vmax4 = _mm_max_ps(vmax4, s4);
+                        }
+                    }
+                    let (a0, a1, a2, a3) = transpose4x4_ps(col[0], col[1], col[2], col[3]);
+                    let (b0, b1, b2, b3) = transpose4x4_ps(col[4], col[5], col[6], col[7]);
+                    let (c0, c1, c2, c3) = transpose4x4_ps(col[8], col[9], col[10], col[11]);
+                    let (d0, d1, d2, d3) = transpose4x4_ps(col[12], col[13], col[14], col[15]);
+                    let s0 = pack4_m128_512(a0, b0, c0, d0);
+                    let s1 = pack4_m128_512(a1, b1, c1, d1);
+                    let s2 = pack4_m128_512(a2, b2, c2, d2);
+                    let s3 = pack4_m128_512(a3, b3, c3, d3);
+
+                    let bm = _mm512_broadcast_f32x4(vmax4);
+                    let (e0r, e1r, e2r, e3r) = fast_exp_4x_512(
+                        _mm512_sub_ps(s0, _mm512_permute_ps::<0x00>(bm)),
+                        _mm512_sub_ps(s1, _mm512_permute_ps::<0x55>(bm)),
+                        _mm512_sub_ps(s2, _mm512_permute_ps::<0xAA>(bm)),
+                        _mm512_sub_ps(s3, _mm512_permute_ps::<0xFF>(bm)),
+                    );
+                    let e0 = _mm512_mask_mov_ps(zero512, mask, e0r);
+                    let e1 = _mm512_mask_mov_ps(zero512, mask, e1r);
+                    let e2 = _mm512_mask_mov_ps(zero512, mask, e2r);
+                    let e3 = _mm512_mask_mov_ps(zero512, mask, e3r);
+                    let sum4 = hsum4_512_ps(e0, e1, e2, e3);
+                    let inv4 = _mm_and_ps(_mm_cmpgt_ps(sum4, zero4), _mm_div_ps(one4, sum4));
+                    let bi = _mm512_broadcast_f32x4(inv4);
+                    let p0 = _mm512_mul_ps(e0, _mm512_permute_ps::<0x00>(bi));
+                    let p1 = _mm512_mul_ps(e1, _mm512_permute_ps::<0x55>(bi));
+                    let p2 = _mm512_mul_ps(e2, _mm512_permute_ps::<0xAA>(bi));
+                    let p3 = _mm512_mul_ps(e3, _mm512_permute_ps::<0xFF>(bi));
+
+                    let mut vo0a = zero512;
+                    let mut vo0b = zero512;
+                    let mut vo1a = zero512;
+                    let mut vo1b = zero512;
+                    let mut vo2a = zero512;
+                    let mut vo2b = zero512;
+                    let mut vo3a = zero512;
+                    let mut vo3b = zero512;
+                    let mut accum_block =
+                        |base_j: usize, r0: __m128, r1: __m128, r2: __m128, r3: __m128| {
+                            let (w0, w1, w2, w3) = transpose4x4_ps(r0, r1, r2, r3);
+                            let ws = [w0, w1, w2, w3];
+                            let n = (k_len - base_j).min(4);
+                            for (sub, &w_sub) in ws.iter().take(n).enumerate() {
+                                let w4 = _mm512_broadcast_f32x4(w_sub);
+                                let v_row = vp.add((base_j + sub) * v_stride + h_off);
+                                let vva = _mm512_loadu_ps(v_row);
+                                let vvb = _mm512_loadu_ps(v_row.add(16));
+                                let pw0 = _mm512_permute_ps::<0x00>(w4);
+                                let pw1 = _mm512_permute_ps::<0x55>(w4);
+                                let pw2 = _mm512_permute_ps::<0xAA>(w4);
+                                let pw3 = _mm512_permute_ps::<0xFF>(w4);
+                                vo0a = _mm512_fmadd_ps(pw0, vva, vo0a);
+                                vo0b = _mm512_fmadd_ps(pw0, vvb, vo0b);
+                                vo1a = _mm512_fmadd_ps(pw1, vva, vo1a);
+                                vo1b = _mm512_fmadd_ps(pw1, vvb, vo1b);
+                                vo2a = _mm512_fmadd_ps(pw2, vva, vo2a);
+                                vo2b = _mm512_fmadd_ps(pw2, vvb, vo2b);
+                                vo3a = _mm512_fmadd_ps(pw3, vva, vo3a);
+                                vo3b = _mm512_fmadd_ps(pw3, vvb, vo3b);
+                            }
+                        };
+                    accum_block(
+                        0,
+                        _mm512_castps512_ps128(p0),
+                        _mm512_castps512_ps128(p1),
+                        _mm512_castps512_ps128(p2),
+                        _mm512_castps512_ps128(p3),
+                    );
+                    if k_len > 4 {
+                        accum_block(
+                            4,
+                            _mm512_extractf32x4_ps::<1>(p0),
+                            _mm512_extractf32x4_ps::<1>(p1),
+                            _mm512_extractf32x4_ps::<1>(p2),
+                            _mm512_extractf32x4_ps::<1>(p3),
+                        );
+                    }
+                    if k_len > 8 {
+                        accum_block(
+                            8,
+                            _mm512_extractf32x4_ps::<2>(p0),
+                            _mm512_extractf32x4_ps::<2>(p1),
+                            _mm512_extractf32x4_ps::<2>(p2),
+                            _mm512_extractf32x4_ps::<2>(p3),
+                        );
+                    }
+                    if k_len > 12 {
+                        accum_block(
+                            12,
+                            _mm512_extractf32x4_ps::<3>(p0),
+                            _mm512_extractf32x4_ps::<3>(p1),
+                            _mm512_extractf32x4_ps::<3>(p2),
+                            _mm512_extractf32x4_ps::<3>(p3),
+                        );
+                    }
+                    let op0 = op.add(i * d_model + h_off);
+                    _mm512_storeu_ps(op0, vo0a);
+                    _mm512_storeu_ps(op0.add(16), vo0b);
+                    let op1 = op.add((i + 1) * d_model + h_off);
+                    _mm512_storeu_ps(op1, vo1a);
+                    _mm512_storeu_ps(op1.add(16), vo1b);
+                    let op2 = op.add((i + 2) * d_model + h_off);
+                    _mm512_storeu_ps(op2, vo2a);
+                    _mm512_storeu_ps(op2.add(16), vo2b);
+                    let op3 = op.add((i + 3) * d_model + h_off);
+                    _mm512_storeu_ps(op3, vo3a);
+                    _mm512_storeu_ps(op3.add(16), vo3b);
+                    i += 4;
+                }
+            } else if k_len <= 64 {
+                let zero512 = _mm512_setzero_ps();
+                let one4 = _mm_set1_ps(1.0_f32);
+                let zero4 = _mm_setzero_ps();
+                while i + 4 <= q_len {
+                    let vq0a = _mm512_loadu_ps(qp.add(i * q_stride + h_off));
+                    let vq0b = _mm512_loadu_ps(qp.add(i * q_stride + h_off + 16));
+                    let vq1a = _mm512_loadu_ps(qp.add((i + 1) * q_stride + h_off));
+                    let vq1b = _mm512_loadu_ps(qp.add((i + 1) * q_stride + h_off + 16));
+                    let vq2a = _mm512_loadu_ps(qp.add((i + 2) * q_stride + h_off));
+                    let vq2b = _mm512_loadu_ps(qp.add((i + 2) * q_stride + h_off + 16));
+                    let vq3a = _mm512_loadu_ps(qp.add((i + 3) * q_stride + h_off));
+                    let vq3b = _mm512_loadu_ps(qp.add((i + 3) * q_stride + h_off + 16));
+                    let mut col = [_mm_setzero_ps(); 64];
+                    let mut vmax4 = _mm_set1_ps(f32::NEG_INFINITY);
+                    if let (Some(pb), Some(pr)) = (pb_weight, pair_rel) {
+                        let wh = &pb[h * 4..(h + 1) * 4];
+                        let (w0, w1, w2, w3) = (wh[0], wh[1], wh[2], wh[3]);
+                        let pr0 = i * k_len;
+                        let pr1 = (i + 1) * k_len;
+                        let pr2 = (i + 2) * k_len;
+                        let pr3 = (i + 3) * k_len;
+                        for (j, col_slot) in col.iter_mut().enumerate().take(k_len) {
+                            let k_row = kp.add(j * k_stride + h_off);
+                            let vka = _mm512_loadu_ps(k_row);
+                            let vkb = _mm512_loadu_ps(k_row.add(16));
+                            let d4 = hsum4_512_ps(
+                                _mm512_fmadd_ps(vq0b, vkb, _mm512_mul_ps(vq0a, vka)),
+                                _mm512_fmadd_ps(vq1b, vkb, _mm512_mul_ps(vq1a, vka)),
+                                _mm512_fmadd_ps(vq2b, vkb, _mm512_mul_ps(vq2a, vka)),
+                                _mm512_fmadd_ps(vq3b, vkb, _mm512_mul_ps(vq3a, vka)),
+                            );
+                            let p0 = pr.get_unchecked(pr0 + j);
+                            let p1 = pr.get_unchecked(pr1 + j);
+                            let p2 = pr.get_unchecked(pr2 + j);
+                            let p3 = pr.get_unchecked(pr3 + j);
+                            let pb4 = _mm_set_ps(
+                                w0 * p3[0] + w1 * p3[1] + w2 * p3[2] + w3 * p3[3],
+                                w0 * p2[0] + w1 * p2[1] + w2 * p2[2] + w3 * p2[3],
+                                w0 * p1[0] + w1 * p1[1] + w2 * p1[2] + w3 * p1[3],
+                                w0 * p0[0] + w1 * p0[1] + w2 * p0[2] + w3 * p0[3],
+                            );
+                            let s4 = _mm_fmadd_ps(d4, vscale, pb4);
+                            *col_slot = s4;
+                            vmax4 = _mm_max_ps(vmax4, s4);
+                        }
+                    } else {
+                        for (j, col_slot) in col.iter_mut().enumerate().take(k_len) {
+                            let k_row = kp.add(j * k_stride + h_off);
+                            let vka = _mm512_loadu_ps(k_row);
+                            let vkb = _mm512_loadu_ps(k_row.add(16));
+                            let d4 = hsum4_512_ps(
+                                _mm512_fmadd_ps(vq0b, vkb, _mm512_mul_ps(vq0a, vka)),
+                                _mm512_fmadd_ps(vq1b, vkb, _mm512_mul_ps(vq1a, vka)),
+                                _mm512_fmadd_ps(vq2b, vkb, _mm512_mul_ps(vq2a, vka)),
+                                _mm512_fmadd_ps(vq3b, vkb, _mm512_mul_ps(vq3a, vka)),
+                            );
+                            let s4 = _mm_mul_ps(d4, vscale);
+                            *col_slot = s4;
+                            vmax4 = _mm_max_ps(vmax4, s4);
+                        }
+                    }
+                    let bm = _mm512_broadcast_f32x4(vmax4);
+                    let m0 = _mm512_permute_ps::<0x00>(bm);
+                    let m1 = _mm512_permute_ps::<0x55>(bm);
+                    let m2 = _mm512_permute_ps::<0xAA>(bm);
+                    let m3 = _mm512_permute_ps::<0xFF>(bm);
+                    let mut vsum0 = zero512;
+                    let mut vsum1 = zero512;
+                    let mut vsum2 = zero512;
+                    let mut vsum3 = zero512;
+                    let mut b = 0usize;
+                    while b < k_len {
+                        let (a0, a1, a2, a3) =
+                            transpose4x4_ps(col[b], col[b + 1], col[b + 2], col[b + 3]);
+                        let (b0, b1, b2, b3) =
+                            transpose4x4_ps(col[b + 4], col[b + 5], col[b + 6], col[b + 7]);
+                        let (c0, c1, c2, c3) =
+                            transpose4x4_ps(col[b + 8], col[b + 9], col[b + 10], col[b + 11]);
+                        let (d0, d1, d2, d3) =
+                            transpose4x4_ps(col[b + 12], col[b + 13], col[b + 14], col[b + 15]);
+                        let s0 = pack4_m128_512(a0, b0, c0, d0);
+                        let s1 = pack4_m128_512(a1, b1, c1, d1);
+                        let s2 = pack4_m128_512(a2, b2, c2, d2);
+                        let s3 = pack4_m128_512(a3, b3, c3, d3);
+                        let (e0r, e1r, e2r, e3r) = fast_exp_4x_512(
+                            _mm512_sub_ps(s0, m0),
+                            _mm512_sub_ps(s1, m1),
+                            _mm512_sub_ps(s2, m2),
+                            _mm512_sub_ps(s3, m3),
+                        );
+                        let n_rem = k_len - b;
+                        let cmask = if n_rem >= 16 {
+                            0xFFFFu16
+                        } else {
+                            ((1u32 << n_rem) - 1) as __mmask16
+                        };
+                        let e0 = _mm512_mask_mov_ps(zero512, cmask, e0r);
+                        let e1 = _mm512_mask_mov_ps(zero512, cmask, e1r);
+                        let e2 = _mm512_mask_mov_ps(zero512, cmask, e2r);
+                        let e3 = _mm512_mask_mov_ps(zero512, cmask, e3r);
+                        vsum0 = _mm512_add_ps(vsum0, e0);
+                        vsum1 = _mm512_add_ps(vsum1, e1);
+                        vsum2 = _mm512_add_ps(vsum2, e2);
+                        vsum3 = _mm512_add_ps(vsum3, e3);
+                        let (ea0, ea1, ea2, ea3) = transpose4x4_ps(
+                            _mm512_castps512_ps128(e0),
+                            _mm512_castps512_ps128(e1),
+                            _mm512_castps512_ps128(e2),
+                            _mm512_castps512_ps128(e3),
+                        );
+                        col[b] = ea0;
+                        col[b + 1] = ea1;
+                        col[b + 2] = ea2;
+                        col[b + 3] = ea3;
+                        if n_rem > 4 {
+                            let (eb0, eb1, eb2, eb3) = transpose4x4_ps(
+                                _mm512_extractf32x4_ps::<1>(e0),
+                                _mm512_extractf32x4_ps::<1>(e1),
+                                _mm512_extractf32x4_ps::<1>(e2),
+                                _mm512_extractf32x4_ps::<1>(e3),
+                            );
+                            col[b + 4] = eb0;
+                            col[b + 5] = eb1;
+                            col[b + 6] = eb2;
+                            col[b + 7] = eb3;
+                        }
+                        if n_rem > 8 {
+                            let (ec0, ec1, ec2, ec3) = transpose4x4_ps(
+                                _mm512_extractf32x4_ps::<2>(e0),
+                                _mm512_extractf32x4_ps::<2>(e1),
+                                _mm512_extractf32x4_ps::<2>(e2),
+                                _mm512_extractf32x4_ps::<2>(e3),
+                            );
+                            col[b + 8] = ec0;
+                            col[b + 9] = ec1;
+                            col[b + 10] = ec2;
+                            col[b + 11] = ec3;
+                        }
+                        if n_rem > 12 {
+                            let (ed0, ed1, ed2, ed3) = transpose4x4_ps(
+                                _mm512_extractf32x4_ps::<3>(e0),
+                                _mm512_extractf32x4_ps::<3>(e1),
+                                _mm512_extractf32x4_ps::<3>(e2),
+                                _mm512_extractf32x4_ps::<3>(e3),
+                            );
+                            col[b + 12] = ed0;
+                            col[b + 13] = ed1;
+                            col[b + 14] = ed2;
+                            col[b + 15] = ed3;
+                        }
+                        b += 16;
+                    }
+                    let sum4 = hsum4_512_ps(vsum0, vsum1, vsum2, vsum3);
+                    let inv4 = _mm_and_ps(_mm_cmpgt_ps(sum4, zero4), _mm_div_ps(one4, sum4));
+                    let mut vo0a = zero512;
+                    let mut vo0b = zero512;
+                    let mut vo1a = zero512;
+                    let mut vo1b = zero512;
+                    let mut vo2a = zero512;
+                    let mut vo2b = zero512;
+                    let mut vo3a = zero512;
+                    let mut vo3b = zero512;
+                    for (j, &c_val) in col.iter().enumerate().take(k_len) {
+                        let w4 = _mm512_broadcast_f32x4(_mm_mul_ps(c_val, inv4));
+                        let v_row = vp.add(j * v_stride + h_off);
+                        let vva = _mm512_loadu_ps(v_row);
+                        let vvb = _mm512_loadu_ps(v_row.add(16));
+                        let pw0 = _mm512_permute_ps::<0x00>(w4);
+                        let pw1 = _mm512_permute_ps::<0x55>(w4);
+                        let pw2 = _mm512_permute_ps::<0xAA>(w4);
+                        let pw3 = _mm512_permute_ps::<0xFF>(w4);
+                        vo0a = _mm512_fmadd_ps(pw0, vva, vo0a);
+                        vo0b = _mm512_fmadd_ps(pw0, vvb, vo0b);
+                        vo1a = _mm512_fmadd_ps(pw1, vva, vo1a);
+                        vo1b = _mm512_fmadd_ps(pw1, vvb, vo1b);
+                        vo2a = _mm512_fmadd_ps(pw2, vva, vo2a);
+                        vo2b = _mm512_fmadd_ps(pw2, vvb, vo2b);
+                        vo3a = _mm512_fmadd_ps(pw3, vva, vo3a);
+                        vo3b = _mm512_fmadd_ps(pw3, vvb, vo3b);
+                    }
+                    let op0 = op.add(i * d_model + h_off);
+                    _mm512_storeu_ps(op0, vo0a);
+                    _mm512_storeu_ps(op0.add(16), vo0b);
+                    let op1 = op.add((i + 1) * d_model + h_off);
+                    _mm512_storeu_ps(op1, vo1a);
+                    _mm512_storeu_ps(op1.add(16), vo1b);
+                    let op2 = op.add((i + 2) * d_model + h_off);
+                    _mm512_storeu_ps(op2, vo2a);
+                    _mm512_storeu_ps(op2.add(16), vo2b);
+                    let op3 = op.add((i + 3) * d_model + h_off);
+                    _mm512_storeu_ps(op3, vo3a);
+                    _mm512_storeu_ps(op3.add(16), vo3b);
+                    i += 4;
+                }
+            }
+            while i < q_len {
+                let qi = qp.add(i * q_stride + h_off);
+                let oi = op.add(i * d_model + h_off);
+                let vq0 = _mm512_loadu_ps(qi);
+                let vq1 = _mm512_loadu_ps(qi.add(16));
+                let mut vmax4 = _mm_set1_ps(f32::NEG_INFINITY);
+                let mut j = 0usize;
+                let mut max_s: f32;
+
+                let dot1 = |kp_row: *const f32| -> __m512 {
+                    _mm512_fmadd_ps(
+                        vq1,
+                        _mm512_loadu_ps(kp_row.add(16)),
+                        _mm512_mul_ps(vq0, _mm512_loadu_ps(kp_row)),
+                    )
+                };
+
+                if let (Some(pb), Some(pr)) = (pb_weight, pair_rel) {
+                    let wh = &pb[h * 4..(h + 1) * 4];
+                    let (w0, w1, w2, w3) = (wh[0], wh[1], wh[2], wh[3]);
+                    let pr_base = i * k_len;
+                    while j + 4 <= k_len {
+                        let d4 = hsum4_512_ps(
+                            dot1(kp.add(j * k_stride + h_off)),
+                            dot1(kp.add((j + 1) * k_stride + h_off)),
+                            dot1(kp.add((j + 2) * k_stride + h_off)),
+                            dot1(kp.add((j + 3) * k_stride + h_off)),
+                        );
+                        let p0 = pr.get_unchecked(pr_base + j);
+                        let p1 = pr.get_unchecked(pr_base + j + 1);
+                        let p2 = pr.get_unchecked(pr_base + j + 2);
+                        let p3 = pr.get_unchecked(pr_base + j + 3);
+                        let pb4 = _mm_set_ps(
+                            w0 * p3[0] + w1 * p3[1] + w2 * p3[2] + w3 * p3[3],
+                            w0 * p2[0] + w1 * p2[1] + w2 * p2[2] + w3 * p2[3],
+                            w0 * p1[0] + w1 * p1[1] + w2 * p1[2] + w3 * p1[3],
+                            w0 * p0[0] + w1 * p0[1] + w2 * p0[2] + w3 * p0[3],
+                        );
+                        let s4 = _mm_fmadd_ps(d4, vscale, pb4);
+                        _mm_storeu_ps(sp.add(j), s4);
+                        vmax4 = _mm_max_ps(vmax4, s4);
+                        j += 4;
+                    }
+                    let m2 = _mm_max_ps(vmax4, _mm_shuffle_ps::<0x4E>(vmax4, vmax4));
+                    max_s = _mm_cvtss_f32(_mm_max_ps(m2, _mm_shuffle_ps::<0xB1>(m2, m2)));
+                    while j < k_len {
+                        let d = _mm512_reduce_add_ps(dot1(kp.add(j * k_stride + h_off)));
+                        let p = pr.get_unchecked(pr_base + j);
+                        let s = d * scale + (w0 * p[0] + w1 * p[1] + w2 * p[2] + w3 * p[3]);
+                        *sp.add(j) = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        j += 1;
+                    }
+                } else {
+                    while j + 4 <= k_len {
+                        let d4 = hsum4_512_ps(
+                            dot1(kp.add(j * k_stride + h_off)),
+                            dot1(kp.add((j + 1) * k_stride + h_off)),
+                            dot1(kp.add((j + 2) * k_stride + h_off)),
+                            dot1(kp.add((j + 3) * k_stride + h_off)),
+                        );
+                        let s4 = _mm_mul_ps(d4, vscale);
+                        _mm_storeu_ps(sp.add(j), s4);
+                        vmax4 = _mm_max_ps(vmax4, s4);
+                        j += 4;
+                    }
+                    let m2 = _mm_max_ps(vmax4, _mm_shuffle_ps::<0x4E>(vmax4, vmax4));
+                    max_s = _mm_cvtss_f32(_mm_max_ps(m2, _mm_shuffle_ps::<0xB1>(m2, m2)));
+                    while j < k_len {
+                        let d = _mm512_reduce_add_ps(dot1(kp.add(j * k_stride + h_off)));
+                        let s = d * scale;
+                        *sp.add(j) = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        j += 1;
+                    }
+                }
+
+                let vmax = _mm512_set1_ps(max_s);
+                let mut vsum = _mm512_setzero_ps();
+                let mut jj = 0usize;
+                while jj + 16 <= k_len {
+                    let e = fast_exp_ps_512(_mm512_sub_ps(_mm512_loadu_ps(sp.add(jj)), vmax));
+                    _mm512_storeu_ps(sp.add(jj), e);
+                    vsum = _mm512_add_ps(vsum, e);
+                    jj += 16;
+                }
+                if jj < k_len {
+                    let mask = (1u32 << (k_len - jj)).wrapping_sub(1) as __mmask16;
+                    let e = fast_exp_ps_512(_mm512_sub_ps(
+                        _mm512_maskz_loadu_ps(mask, sp.add(jj)),
+                        vmax,
+                    ));
+                    _mm512_mask_storeu_ps(sp.add(jj), mask, e);
+                    vsum = _mm512_mask_add_ps(vsum, mask, vsum, e);
+                }
+                let sum_exp = _mm512_reduce_add_ps(vsum);
+                let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+
+                let mut vo0a = _mm512_setzero_ps();
+                let mut vo1a = _mm512_setzero_ps();
+                let mut vo0b = _mm512_setzero_ps();
+                let mut vo1b = _mm512_setzero_ps();
+                let vinv = _mm_set1_ps(inv_sum);
+                let mut k_idx = 0usize;
+                while k_idx + 2 <= k_len {
+                    let w2 = _mm512_broadcast_f32x4(_mm_mul_ps(
+                        _mm_castpd_ps(_mm_load_sd(sp.add(k_idx) as *const f64)),
+                        vinv,
+                    ));
+                    let wa = _mm512_permute_ps::<0x00>(w2);
+                    let wb = _mm512_permute_ps::<0x55>(w2);
+                    let vja = vp.add(k_idx * v_stride + h_off);
+                    let vjb = vp.add((k_idx + 1) * v_stride + h_off);
+                    vo0a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(vja), vo0a);
+                    vo1a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(vja.add(16)), vo1a);
+                    vo0b = _mm512_fmadd_ps(wb, _mm512_loadu_ps(vjb), vo0b);
+                    vo1b = _mm512_fmadd_ps(wb, _mm512_loadu_ps(vjb.add(16)), vo1b);
+                    k_idx += 2;
+                }
+                let mut vo0 = _mm512_add_ps(vo0a, vo0b);
+                let mut vo1 = _mm512_add_ps(vo1a, vo1b);
+                if k_idx < k_len {
+                    let w = _mm512_set1_ps(*sp.add(k_idx) * inv_sum);
+                    let vj = vp.add(k_idx * v_stride + h_off);
+                    vo0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vj), vo0);
+                    vo1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vj.add(16)), vo1);
+                }
+                _mm512_storeu_ps(oi, vo0);
+                _mm512_storeu_ps(oi.add(16), vo1);
+                i += 1;
             }
         }
     }

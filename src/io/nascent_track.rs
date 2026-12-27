@@ -37,9 +37,26 @@ impl NascentTrackReader {
         chrom_registry: &mut ChromRegistry,
         fasta: Option<&FastaStore>,
     ) -> Result<Self> {
+        Self::open_with_workers(kind, chrom_registry, fasta, 1)
+    }
+
+    /// Open a nascent input with configurable BGZF worker threads for BAM decompression.
+    pub fn open_with_workers(
+        kind: &NascentInputKind,
+        chrom_registry: &mut ChromRegistry,
+        fasta: Option<&FastaStore>,
+        bgzf_workers: usize,
+    ) -> Result<Self> {
         match kind {
             NascentInputKind::Bam(p) | NascentInputKind::Cram(p) => {
-                let stream = AlignmentStream::open(p, chrom_registry, fasta)?;
+                let stream = AlignmentStream::open_with_multimap_workers(
+                    p,
+                    chrom_registry,
+                    fasta,
+                    false,
+                    bgzf_workers,
+                )?
+                .with_nascent_mode(true);
                 Ok(Self::Align(stream))
             }
             NascentInputKind::PairedTracks { plus, minus } => {

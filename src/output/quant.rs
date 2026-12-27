@@ -21,7 +21,7 @@ pub fn write_quant_tsv(
     ensure_parent_dir(path)?;
     let file = File::create(path)
         .with_context(|| format!("Failed to create quant TSV '{}'", path.display()))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
     write!(
         writer,
@@ -103,7 +103,7 @@ pub fn write_nascent_quant_tsv(
     ensure_parent_dir(path)?;
     let file = File::create(path)
         .with_context(|| format!("Failed to create nascent quant TSV '{}'", path.display()))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
     write!(
         writer,

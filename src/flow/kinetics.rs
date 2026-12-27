@@ -249,6 +249,85 @@ pub fn solve_locus_kinetics(
     }
 }
 
+/// Pre-normalizes cohort-wide median `relative_half_life` (and per-sample half-lives) to `1.0`
+/// across expressed nascent-matched `CandidateTranscript`s (`synthesis_rate > 0.0`) before
+/// `PathScorerNet` scoring, refreshing `global_features[35]` (`log1p(relative_half_life)`).
+pub fn normalize_candidate_half_lives(candidates: &mut [CandidateTranscript]) {
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut global_vals = Vec::new();
+    let mut max_samples = 0usize;
+    for c in candidates.iter() {
+        if !c.nascent_matched {
+            continue;
+        }
+        let expressed = c.cov_mean > 0.0
+            || c.samples_active > 0
+            || c.weights_per_sample.iter().any(|&w| w > 0.0);
+        if !expressed {
+            continue;
+        }
+        if let Some(ref kin) = c.kinetics {
+            max_samples = max_samples.max(kin.per_sample_half_life.len());
+            if kin.synthesis_rate > 0.0
+                && kin.relative_half_life.is_finite()
+                && kin.relative_half_life > 0.0
+            {
+                global_vals.push(kin.relative_half_life);
+            }
+        }
+    }
+
+    if global_vals.is_empty() {
+        return;
+    }
+
+    let global_med = median_f32(&mut global_vals);
+    let mut per_sample_meds = vec![0.0_f32; max_samples];
+    for (s, med_slot) in per_sample_meds.iter_mut().enumerate().take(max_samples) {
+        let mut s_vals = Vec::new();
+        for c in candidates.iter() {
+            if !c.nascent_matched {
+                continue;
+            }
+            if let Some(ref kin) = c.kinetics {
+                if kin.synthesis_rate > 0.0 {
+                    if let Some(&h) = kin.per_sample_half_life.get(s) {
+                        if h.is_finite() && h > 0.0 {
+                            s_vals.push(h);
+                        }
+                    }
+                }
+            }
+        }
+        if !s_vals.is_empty() {
+            *med_slot = median_f32(&mut s_vals);
+        }
+    }
+
+    for c in candidates.iter_mut() {
+        let has_g35 =
+            c.global_features.len() > 35 && c.nascent_matched && c.global_features[17] > 0.0;
+        let Some(ref mut kin) = c.kinetics else {
+            continue;
+        };
+        if global_med > 0.0 && kin.relative_half_life.is_finite() && kin.relative_half_life > 0.0 {
+            kin.relative_half_life /= global_med;
+            if has_g35 {
+                c.global_features[35] = kin.relative_half_life.max(0.0).ln_1p();
+            }
+        }
+        for (s, h) in kin.per_sample_half_life.iter_mut().enumerate() {
+            let ms = per_sample_meds.get(s).copied().unwrap_or(0.0);
+            if ms > 0.0 && h.is_finite() && *h > 0.0 {
+                *h /= ms;
+            }
+        }
+    }
+}
+
 /// Normalizes cohort-wide median `relative_half_life` (and each per-sample column in
 /// `per_sample_half_life`) to `1.0` across expressed nascent-matched `passed_cutoff == true`
 /// isoforms, preserving exact within-sample and across-isoform stability ratios.

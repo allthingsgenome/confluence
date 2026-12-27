@@ -154,10 +154,8 @@ pub fn fuse_long_reads_into_graphs(
         return;
     }
 
-    let sr_juncs_per_graph: Vec<Vec<(u32, u32, f32)>> = graphs
-        .iter()
-        .map(collect_graph_splice_junctions)
-        .collect();
+    let sr_juncs_per_graph: Vec<Vec<(u32, u32, f32)>> =
+        graphs.iter().map(collect_graph_splice_junctions).collect();
 
     // Build start-sorted interval index with prefix max_end for fast O(log G + overlap) lookup.
     let mut order: Vec<usize> = (0..graphs.len()).collect();
@@ -338,15 +336,15 @@ fn fuse_chains_into_single_graph(
     let sibling_nested = compute_5p_sibling_nesting(&snapped_chains, target_strand);
     let mut is_5p_truncated_flags = vec![false; snapped_chains.len()];
 
-    for (idx, chain) in snapped_chains.iter_mut().enumerate() {
-        let eff_strand = if chain.strand != Strand::Unstranded {
-            chain.strand
+    for idx in 0..snapped_chains.len() {
+        let eff_strand = if snapped_chains[idx].strand != Strand::Unstranded {
+            snapped_chains[idx].strand
         } else {
             target_strand
         };
         let (has_sib, max_sib_supp) = sibling_nested[idx];
         let (fp_score, is_nested) = score_five_prime_completeness(
-            chain,
+            &snapped_chains[idx],
             eff_strand,
             has_sib,
             max_sib_supp,
@@ -354,11 +352,36 @@ fn fuse_chains_into_single_graph(
             tile_group,
             calib,
         );
-        chain.five_prime_complete = fp_score;
+        snapped_chains[idx].five_prime_complete = fp_score;
         is_5p_truncated_flags[idx] = is_nested && fp_score < FIVE_PRIME_TRUNCATED_THRESH;
 
-        chain.is_internal_priming_suspect = detect_internal_priming(
-            chain,
+        let tes_pos_i = match eff_strand {
+            Strand::Minus => snapped_chains[idx].start,
+            Strand::Plus | Strand::Unstranded => snapped_chains[idx].end,
+        };
+        let tes_group_supp: f32 = snapped_chains
+            .iter()
+            .filter(|c2| {
+                let s2 = if c2.strand != Strand::Unstranded {
+                    c2.strand
+                } else {
+                    target_strand
+                };
+                if s2 != eff_strand {
+                    return false;
+                }
+                let t2 = match s2 {
+                    Strand::Minus => c2.start,
+                    Strand::Plus | Strand::Unstranded => c2.end,
+                };
+                t2.abs_diff(tes_pos_i) <= LONG_READ_END_CLUSTER_TOL_BP
+            })
+            .map(|c2| c2.support)
+            .sum();
+
+        snapped_chains[idx].is_internal_priming_suspect = detect_internal_priming(
+            &snapped_chains[idx],
+            tes_group_supp,
             eff_strand,
             graph,
             tile_group,
@@ -564,10 +587,12 @@ pub fn snap_intron_coords(
         let linf = dd.max(da);
         let better = match best_sr {
             None => true,
-            Some((bl1, blinf, bd, ba, bsupp)) => (l1, linf) < (bl1, blinf)
-                || ((l1, linf) == (bl1, blinf)
-                    && (supp > bsupp + 1e-6
-                        || ((supp - bsupp).abs() <= 1e-6 && (sd, sa) < (bd, ba)))),
+            Some((bl1, blinf, bd, ba, bsupp)) => {
+                (l1, linf) < (bl1, blinf)
+                    || ((l1, linf) == (bl1, blinf)
+                        && (supp > bsupp + 1e-6
+                            || ((supp - bsupp).abs() <= 1e-6 && (sd, sa) < (bd, ba))))
+            }
         };
         if better {
             best_sr = Some((l1, linf, sd, sa, supp));
@@ -632,7 +657,8 @@ pub fn snap_intron_coords(
 
         for da in -tol_i..=tol_i {
             let cand_a_i = (acceptor as i64) + da;
-            if cand_a_i < (a_win_start as i64) + 2 || cand_a_i < cand_d_i + MIN_SNAP_INTRON_LEN as i64
+            if cand_a_i < (a_win_start as i64) + 2
+                || cand_a_i < cand_d_i + MIN_SNAP_INTRON_LEN as i64
             {
                 continue;
             }
@@ -649,8 +675,10 @@ pub fn snap_intron_coords(
             let score = match strand {
                 Strand::Plus => canonical_snap_score(l_di, r_di),
                 Strand::Minus => canonical_snap_score(revcomp_dinuc(r_di), revcomp_dinuc(l_di)),
-                Strand::Unstranded => canonical_snap_score(l_di, r_di)
-                    .max(canonical_snap_score(revcomp_dinuc(r_di), revcomp_dinuc(l_di))),
+                Strand::Unstranded => canonical_snap_score(l_di, r_di).max(canonical_snap_score(
+                    revcomp_dinuc(r_di),
+                    revcomp_dinuc(l_di),
+                )),
             };
 
             if score < 1.0 || score <= raw_score {
@@ -697,16 +725,15 @@ fn snap_and_collapse_chains(
     let mut grouped: BTreeMap<IntronKey, Vec<RawObs>> = BTreeMap::new();
 
     for c in raw_chains {
-        let mut snapped_introns: SmallVec<[(u32, u32); 6]> = SmallVec::with_capacity(c.introns.len());
+        let mut snapped_introns: SmallVec<[(u32, u32); 6]> =
+            SmallVec::with_capacity(c.introns.len());
         for &(d, a) in &c.introns {
             let (sd, sa) = snap_intron_coords(d, a, c.strand, sr_junctions, fasta, chrom_id);
             snapped_introns.push((sd, sa));
         }
 
         // Guard against snapping ever inverting or collapsing an adjacent micro-exon.
-        let valid_monotonic = snapped_introns
-            .iter()
-            .all(|&(d, a)| d < a)
+        let valid_monotonic = snapped_introns.iter().all(|&(d, a)| d < a)
             && snapped_introns.windows(2).all(|w| w[0].1 < w[1].0);
         let final_introns = if valid_monotonic {
             snapped_introns
@@ -982,8 +1009,18 @@ fn score_five_prime_completeness(
                 blended.clamp(0.0, 1.0)
             }
         } else if is_nested {
-            // Strictly nested inside a longer transcript/graph with NO nascent Pol II pause!
-            (0.45 * nascent_tss_score + 0.20 * local_p_tss).clamp(0.0, 0.35)
+            if local_p_tss >= 0.55 {
+                let supp_ratio = if max_sibling_support > 0.0 {
+                    chain.support / (chain.support + max_sibling_support)
+                } else {
+                    0.3
+                };
+                (0.50 * local_p_tss + 0.25 * nascent_tss_score + 0.20 * supp_ratio + 0.10)
+                    .clamp(0.0, 1.0)
+            } else {
+                // Strictly nested inside a longer transcript/graph with NO nascent Pol II pause!
+                (0.45 * nascent_tss_score + 0.20 * local_p_tss).clamp(0.0, 0.35)
+            }
         } else {
             (0.45 + 0.35 * nascent_tss_score + 0.20 * local_p_tss).clamp(0.0, 1.0)
         }
@@ -995,7 +1032,7 @@ fn score_five_prime_completeness(
         } else {
             0.3
         };
-        if local_p_tss >= 0.65 {
+        if local_p_tss >= 0.55 {
             (0.55 * local_p_tss + 0.25 * supp_ratio + 0.10).clamp(0.0, 1.0)
         } else {
             (0.35 * local_p_tss + 0.25 * supp_ratio).clamp(0.0, 0.40)
@@ -1111,7 +1148,10 @@ fn eval_local_nascent_tss_score(
     }
 
     // Fallback: compute local nascent TSS pause directly from `tile_group.nascent_samples`.
-    if tile_group.nascent_samples.is_empty() || calib.nascent.is_empty() || strand == Strand::Unstranded {
+    if tile_group.nascent_samples.is_empty()
+        || calib.nascent.is_empty()
+        || strand == Strand::Unstranded
+    {
         return (false, 0.0);
     }
 
@@ -1256,8 +1296,10 @@ pub fn has_upstream_pas_hexamer(
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_internal_priming(
     chain: &LongReadChain,
+    tes_group_support: f32,
     strand: Strand,
     graph: &SpliceGraph,
     tile_group: &TileGroup,
@@ -1292,26 +1334,41 @@ fn detect_internal_priming(
         return false;
     }
 
-    // Check nearby BoundaryNet ExonNode.p_tes (only within ±60 bp of an exon's biological TES).
+    // Check nearby BoundaryNet ExonNode.p_tes (within ±100 bp of an exon's biological TES).
     let mut local_p_tes = 0.0f32;
+    let mut has_sr_tes_cand = false;
     for ex in &graph.exons {
         let ex_tes = match strand {
             Strand::Minus => ex.start,
             Strand::Plus => ex.end,
             Strand::Unstranded => ex.end,
         };
-        if ex_tes.abs_diff(tes_pos) <= 60 {
+        if ex_tes.abs_diff(tes_pos) <= 100 {
             local_p_tes = local_p_tes.max(ex.p_tes.clamp(0.0, 1.0));
+            if ex.is_tes_candidate && ex.p_tes >= 0.55 {
+                has_sr_tes_cand = true;
+            }
         }
+    }
+
+    let eff_supp = chain.support.max(tes_group_support);
+    if has_sr_tes_cand && eff_supp >= 3.0 {
+        return false;
     }
 
     if has_nascent_ttz_data || graph.has_nascent_locus {
         // When nascent transcription tracks are present, nascent TTZ drop is authoritative:
-        // rescue only if both BoundaryNet TES is extreme AND nascent shows partial termination.
-        if local_p_tes >= 0.90 && local_ttz_drop >= 0.25 {
+        // rescue if BoundaryNet TES + partial termination OR strong multi-read PacBio support + BoundaryNet TES.
+        if (local_p_tes >= 0.90 && local_ttz_drop >= 0.25)
+            || (local_p_tes >= 0.60 && eff_supp >= 5.0)
+            || (local_p_tes >= 0.70 && eff_supp >= 3.0)
+        {
             return false;
         }
-    } else if local_p_tes >= 0.80 {
+    } else if local_p_tes >= 0.80
+        || (local_p_tes >= 0.60 && eff_supp >= 5.0)
+        || (local_p_tes >= 0.70 && eff_supp >= 3.0)
+    {
         return false;
     }
 
@@ -1347,7 +1404,10 @@ fn eval_local_nascent_ttz_drop(
     }
 
     // Fallback: measure nascent termination drop directly from `tile_group.nascent_samples`.
-    if tile_group.nascent_samples.is_empty() || calib.nascent.is_empty() || strand == Strand::Unstranded {
+    if tile_group.nascent_samples.is_empty()
+        || calib.nascent.is_empty()
+        || strand == Strand::Unstranded
+    {
         return (false, 0.0);
     }
 
@@ -1595,12 +1655,16 @@ fn build_pure_long_read_graph_topology(
         let is_tss = valid_tss_coords.contains(&tss_pos)
             || match strand {
                 Strand::Minus => is_right_terminal && valid_tss_coords.is_empty(),
-                Strand::Plus | Strand::Unstranded => is_left_terminal && valid_tss_coords.is_empty(),
+                Strand::Plus | Strand::Unstranded => {
+                    is_left_terminal && valid_tss_coords.is_empty()
+                }
             };
         let is_tes = valid_tes_coords.contains(&tes_pos)
             || match strand {
                 Strand::Minus => is_left_terminal && valid_tes_coords.is_empty(),
-                Strand::Plus | Strand::Unstranded => is_right_terminal && valid_tes_coords.is_empty(),
+                Strand::Plus | Strand::Unstranded => {
+                    is_right_terminal && valid_tes_coords.is_empty()
+                }
             };
 
         exons[i].is_tss_candidate = is_tss;
@@ -1679,7 +1743,9 @@ fn augment_hybrid_graph_topology(
     let existing_juncs: BTreeSet<(u32, u32)> = graph
         .edges
         .iter()
-        .filter(|e| e.kind == EdgeKind::Splice && e.from < graph.exons.len() && e.to < graph.exons.len())
+        .filter(|e| {
+            e.kind == EdgeKind::Splice && e.from < graph.exons.len() && e.to < graph.exons.len()
+        })
         .map(|e| (graph.exons[e.from].end, graph.exons[e.to].start))
         .collect();
 
@@ -1756,8 +1822,7 @@ fn augment_hybrid_graph_topology(
 
         let start_to_node: HashMap<u32, usize> =
             graph.exons.iter().map(|e| (e.start, e.id)).collect();
-        let end_to_node: HashMap<u32, usize> =
-            graph.exons.iter().map(|e| (e.end, e.id)).collect();
+        let end_to_node: HashMap<u32, usize> = graph.exons.iter().map(|e| (e.end, e.id)).collect();
 
         for (d, a, supp, canon) in novel_juncs {
             let (Some(&u), Some(&v)) = (end_to_node.get(&d), start_to_node.get(&a)) else {
@@ -1804,23 +1869,34 @@ fn augment_hybrid_graph_topology(
         };
 
         // 5' TSS nomination (strictly blocked for 5'-truncated cDNA fragments!).
-        if !trunc_5p && c.five_prime_complete >= 0.55 {
+        if !trunc_5p && c.five_prime_complete >= FIVE_PRIME_TRUNCATED_THRESH {
             if let Some(tss_nid) = find_node_for_tss(graph, tss_pos, strand) {
                 let is_terminal_tss = !graph.edges.iter().any(|e| {
-                    matches!(e.kind, EdgeKind::Splice | EdgeKind::Contiguous | EdgeKind::RetainedIntron)
-                        && match strand {
-                            Strand::Minus => e.from == tss_nid,
-                            Strand::Plus | Strand::Unstranded => e.to == tss_nid,
-                        }
+                    matches!(
+                        e.kind,
+                        EdgeKind::Splice | EdgeKind::Contiguous | EdgeKind::RetainedIntron
+                    ) && match strand {
+                        Strand::Minus => e.from == tss_nid,
+                        Strand::Plus | Strand::Unstranded => e.to == tss_nid,
+                    }
                 });
                 let ex_tss = match strand {
                     Strand::Minus => graph.exons[tss_nid].end,
                     Strand::Plus | Strand::Unstranded => graph.exons[tss_nid].start,
                 };
-                if ex_tss.abs_diff(tss_pos) <= 100 && (c.support >= 2.0 || (is_terminal_tss && c.support >= 1.0)) {
+                if ex_tss.abs_diff(tss_pos) <= 100
+                    && (c.support >= 2.0 || (is_terminal_tss && c.support >= 1.0))
+                    && (is_terminal_tss || c.five_prime_complete >= 0.50)
+                {
                     graph.exons[tss_nid].is_tss_candidate = true;
-                    graph.exons[tss_nid].p_tss =
-                        graph.exons[tss_nid].p_tss.max((0.65 * c.five_prime_complete).clamp(0.0, 1.0));
+                    let boosted_p_tss = if c.five_prime_complete >= 0.55 {
+                        c.five_prime_complete.max(0.60)
+                    } else {
+                        0.75 * c.five_prime_complete
+                    };
+                    graph.exons[tss_nid].p_tss = graph.exons[tss_nid]
+                        .p_tss
+                        .max(boosted_p_tss.clamp(0.0, 1.0));
                     match strand {
                         Strand::Minus => ensure_exit_to_sink_edge(graph, tss_nid),
                         Strand::Plus | Strand::Unstranded => {
@@ -1837,33 +1913,48 @@ fn augment_hybrid_graph_topology(
         if !prime_3p {
             if let Some(tes_nid) = find_node_for_tes(graph, tes_pos, strand) {
                 let is_terminal_tes = !graph.edges.iter().any(|e| {
-                    matches!(e.kind, EdgeKind::Splice | EdgeKind::Contiguous | EdgeKind::RetainedIntron)
-                        && match strand {
-                            Strand::Minus => e.to == tes_nid,
-                            Strand::Plus | Strand::Unstranded => e.from == tes_nid,
-                        }
+                    matches!(
+                        e.kind,
+                        EdgeKind::Splice | EdgeKind::Contiguous | EdgeKind::RetainedIntron
+                    ) && match strand {
+                        Strand::Minus => e.to == tes_nid,
+                        Strand::Plus | Strand::Unstranded => e.from == tes_nid,
+                    }
                 });
                 let ex_tes = match strand {
                     Strand::Minus => graph.exons[tes_nid].start,
                     Strand::Plus | Strand::Unstranded => graph.exons[tes_nid].end,
                 };
                 if ex_tes.abs_diff(tes_pos) <= 100 {
-                    let allow_tes = if is_terminal_tes {
-                        c.polya_support >= 1.0 || c.support >= 1.0
+                    let (allow_tes, boost_p_tes) = if is_terminal_tes {
+                        (c.polya_support >= 1.0 || c.support >= 1.0, 0.0f32)
                     } else {
                         let (_, local_ttz_drop) =
                             eval_local_nascent_ttz_drop(tes_pos, strand, graph, tile_group, calib);
                         let has_pas = fasta.is_some_and(|fa| {
                             has_upstream_pas_hexamer(fa, chrom_id, tes_pos, strand)
                         });
-                        c.polya_support >= 1.0
+                        let ok = c.polya_support >= 1.0
                             || local_ttz_drop >= 0.40
                             || has_pas
                             || graph.exons[tes_nid].p_tes >= 0.50
+                            || (c.support >= 5.0
+                                && (!graph.has_nascent_locus || local_ttz_drop >= 0.20));
+                        let boost = if c.polya_support >= 1.0 {
+                            0.70
+                        } else if local_ttz_drop >= 0.40 || (has_pas && c.support >= 2.0) {
+                            0.60
+                        } else {
+                            0.0
+                        };
+                        (ok, boost)
                     };
                     if allow_tes {
                         graph.exons[tes_nid].is_tes_candidate = true;
-                        if c.polya_support >= 1.0 {
+                        if boost_p_tes > 0.0 {
+                            graph.exons[tes_nid].p_tes =
+                                graph.exons[tes_nid].p_tes.max(boost_p_tes);
+                        } else if c.polya_support >= 1.0 {
                             graph.exons[tes_nid].p_tes = graph.exons[tes_nid].p_tes.max(0.70);
                         }
                         match strand {
@@ -2044,7 +2135,10 @@ fn ensure_exon_nodes_and_remap(
             }
             let new_id = new_exons.len();
             // Check if this segment came from an existing old ExonNode.
-            if let Some(old_idx) = old_exons.iter().position(|oe| oe.start <= es && ee <= oe.end) {
+            if let Some(old_idx) = old_exons
+                .iter()
+                .position(|oe| oe.start <= es && ee <= oe.end)
+            {
                 let oe = &old_exons[old_idx];
                 let mut node = oe.clone();
                 node.id = new_id;
@@ -2276,7 +2370,9 @@ fn emit_long_read_phased_subpaths(
             .map(|w| w[1].0.saturating_sub(w[0].1))
             .fold(0u32, |acc, x| acc.saturating_add(x));
 
-        let entry = aggregated.entry(edge_seq).or_insert((0.0, expected_span_bp));
+        let entry = aggregated
+            .entry(edge_seq)
+            .or_insert((0.0, expected_span_bp));
         entry.0 += c.support;
         entry.1 = entry.1.max(expected_span_bp);
     }
@@ -2371,7 +2467,14 @@ mod tests {
         }
         {
             let mut f = std::fs::File::create(&fai_path).unwrap();
-            writeln!(f, "chr1\t{}\t6\t{}\t{}", seq.len(), seq.len(), seq.len() + 1).unwrap();
+            writeln!(
+                f,
+                "chr1\t{}\t6\t{}\t{}",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            )
+            .unwrap();
         }
         let mut reg = ChromRegistry::new();
         reg.get_or_insert("chr1", seq.len() as u32);
@@ -2379,7 +2482,14 @@ mod tests {
         (dir, store)
     }
 
-    fn make_exon(id: usize, start: u32, end: u32, covs: Vec<f32>, p_tss: f32, p_tes: f32) -> ExonNode {
+    fn make_exon(
+        id: usize,
+        start: u32,
+        end: u32,
+        covs: Vec<f32>,
+        p_tss: f32,
+        p_tes: f32,
+    ) -> ExonNode {
         let n = covs.len();
         ExonNode {
             id,
@@ -2816,8 +2926,8 @@ mod tests {
     }
 
     #[test]
-    fn partial_long_read_cohort_phases_2_bubble_gene_through_nmf_flow_without_polluting_silent_sample()
-    {
+    fn partial_long_read_cohort_phases_2_bubble_gene_through_nmf_flow_without_polluting_silent_sample(
+    ) {
         // Classic 2-bubble gene separated by a 1.2 kb constitutive exon E3 (unphaseable by short reads!):
         //   E0 (0: 100..200) -> Bubble 1: E1A (1: 400..500) | E1B (2: 600..700)
         //                    -> E3 (3: 1000..2200)
@@ -2994,7 +3104,11 @@ mod tests {
 
         assert_eq!(graph.exons.len(), 3);
         assert_eq!(
-            graph.exons.iter().map(|e| (e.start, e.end)).collect::<Vec<_>>(),
+            graph
+                .exons
+                .iter()
+                .map(|e| (e.start, e.end))
+                .collect::<Vec<_>>(),
             vec![(100, 200), (400, 500), (800, 900)]
         );
         assert_eq!(graph.source_node, 3);
@@ -3238,13 +3352,25 @@ mod tests {
 
         // 1-read and 2-read canonical novel introns must NOT fragment or inject into short-read graph!
         let g1 = run_with_chain(smallvec![(200, 400), (500, 800)], 1.0);
-        assert_eq!(g1.exons.len(), 2, "1-read novel intron must NOT be injected");
+        assert_eq!(
+            g1.exons.len(),
+            2,
+            "1-read novel intron must NOT be injected"
+        );
         let g2 = run_with_chain(smallvec![(200, 400), (500, 800)], 2.0);
-        assert_eq!(g2.exons.len(), 2, "2-read novel intron must NOT be injected");
+        assert_eq!(
+            g2.exons.len(),
+            2,
+            "2-read novel intron must NOT be injected"
+        );
 
         // >= 3-read canonical GT-AG novel intron IS admitted!
         let g3 = run_with_chain(smallvec![(200, 400), (500, 800)], 3.0);
-        assert_eq!(g3.exons.len(), 3, "3-read canonical novel intron must be admitted");
+        assert_eq!(
+            g3.exons.len(),
+            3,
+            "3-read canonical novel intron must be admitted"
+        );
         assert!(g3
             .phased_subpaths
             .iter()
@@ -3262,6 +3388,74 @@ mod tests {
             g_nc8.exons.len(),
             3,
             "8-read non-canonical novel intron must be admitted (>= 8.0)"
+        );
+    }
+
+    #[test]
+    fn non_pas_five_read_internal_tes_rescued_when_not_primed() {
+        // Internal exon 1 (400..700) has outgoing splice to exon 2 (900..1100), weak p_tes = 0.30,
+        // no polyA tail, and no nascent locus: 5-read non-primed long read terminating at 700
+        // must nominate exon 1 as an APA TES candidate.
+        let exons = vec![
+            make_exon(0, 100, 200, vec![20.0], 0.9, 0.1),
+            make_exon(1, 400, 700, vec![20.0], 0.1, 0.30),
+            make_exon(2, 900, 1100, vec![12.0], 0.1, 0.9),
+        ];
+        let edges = vec![
+            make_edge(0, 3, 0, EdgeKind::SourceToExon, vec![20.0]),
+            make_edge(1, 0, 1, EdgeKind::Splice, vec![20.0]),
+            make_edge(2, 1, 2, EdgeKind::Splice, vec![12.0]),
+            make_edge(3, 2, 4, EdgeKind::ExonToSink, vec![12.0]),
+        ];
+        let mut g = SpliceGraph {
+            chrom_id: 0,
+            start: 100,
+            end: 1100,
+            strand: Strand::Plus,
+            source_node: 3,
+            sink_node: 4,
+            exons,
+            edges,
+            has_nascent_locus: false,
+            locus_bg_per_sample: vec![0.05],
+            ..Default::default()
+        };
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration::default());
+        calib.long_reads.push(LongReadCalibration::default());
+
+        let tg = TileGroup {
+            chrom_id: 0,
+            start: 0,
+            end: 1500,
+            tile_indices: vec![0],
+            long_read_samples: vec![LongReadTileSketch {
+                chains: vec![LongReadChain {
+                    start: 100,
+                    end: 700,
+                    strand: Strand::Plus,
+                    introns: smallvec![(200, 400)],
+                    support: 5.0,
+                    polya_support: 0.0,
+                    five_prime_complete: 1.0,
+                    is_internal_priming_suspect: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        fuse_long_reads_into_graph(&mut g, &tg, &calib, None, 0);
+        assert!(
+            g.exons[1].is_tes_candidate,
+            "5-read non-primed long read ending at internal exon without PAS must nominate TES"
+        );
+        assert!(
+            g.edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::ExonToSink && e.from == 1 && e.to == g.sink_node),
+            "ExonToSink must be added for rescued 5-read internal TES"
         );
     }
 }

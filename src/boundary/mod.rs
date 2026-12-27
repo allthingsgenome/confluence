@@ -15,7 +15,9 @@ pub use hsmm::{
     decode_nascent_tus, decode_nascent_tus_with_loci, decode_nascent_tus_with_mature, MatureGeneRef,
 };
 pub use hsmm_joint::{decode_joint_two_strand_hsmm, JointNascentState};
-pub use infer::{predict_strand_boundaries, predict_tile_boundaries};
+pub use infer::{
+    predict_strand_boundaries, predict_strand_boundaries_with_fine, predict_tile_boundaries,
+};
 pub use priors::FastaPriors;
 pub use split::{
     partition_and_split_loci, partition_and_split_loci_mut,

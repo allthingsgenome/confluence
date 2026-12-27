@@ -1,8 +1,8 @@
 use crate::nn::cflw::{CflwWeights, NnError};
-use crate::nn::layers::{sigmoid_slice, softmax_inplace, Linear, NORM_EPS};
+use crate::nn::layers::{sigmoid_into, sigmoid_slice, softmax_inplace, Linear, NORM_EPS};
 use crate::nn::lc_kernels::{
-    add_lc_inplace, conv1d_dw_k5_lc, conv1d_pw_lc, conv1d_stem_lc, heads_32_to_3_lc,
-    heads_64_to_8_lc, layer_norm_lc_add_silu, layer_norm_lc_silu, silu_lc_inplace,
+    add_lc_inplace, conv1d_dw_k5_ln_silu_lc, conv1d_pw_lc, conv1d_pw_ln_add_silu_lc,
+    conv1d_stem_lc, heads_32_to_3_lc, heads_64_to_8_lc, layer_norm_lc_silu, silu_lc_inplace,
     transpose_cxl_to_lxc,
 };
 use crate::types::{FINE_WINDOW_LEN, NUM_BOUNDARY_CHANNELS};
@@ -102,19 +102,99 @@ pub struct FineBoundaryOut {
     pub split_probs: Vec<f32>,
 }
 
+/// Reusable output buffers for allocation-free coarse BoundaryNet inference.
+#[derive(Clone, Debug, Default)]
+pub struct CoarseInferBuf {
+    pub len: usize,
+    pub tss_probs: Vec<f32>,
+    pub tes_probs: Vec<f32>,
+    pub ttz_probs: Vec<f32>,
+    pub split_probs: Vec<f32>,
+    pub state_probs: Vec<[f32; 4]>,
+    pub fused_lc: Vec<f32>,
+}
+
+impl CoarseInferBuf {
+    fn resize_for_channels(&mut self, len: usize, coarse_channels: usize) {
+        self.len = len;
+        if self.tss_probs.len() != len {
+            self.tss_probs.resize(len, 0.0);
+        }
+        if self.tes_probs.len() != len {
+            self.tes_probs.resize(len, 0.0);
+        }
+        if self.ttz_probs.len() != len {
+            self.ttz_probs.resize(len, 0.0);
+        }
+        if self.split_probs.len() != len {
+            self.split_probs.resize(len, 0.0);
+        }
+        if self.state_probs.len() != len {
+            self.state_probs.resize(len, [1.0_f32, 0.0, 0.0, 0.0]);
+        }
+        let fused_len = len * coarse_channels;
+        if self.fused_lc.len() != fused_len {
+            self.fused_lc.resize(fused_len, 0.0);
+        }
+    }
+}
+
+/// Reusable output buffers for allocation-free fine BoundaryNet inference.
+#[derive(Clone, Debug, Default)]
+pub struct FineInferBuf {
+    pub len: usize,
+    pub tss_probs: Vec<f32>,
+    pub tes_probs: Vec<f32>,
+    pub split_probs: Vec<f32>,
+}
+
+impl FineInferBuf {
+    fn resize_for(&mut self, len: usize) {
+        self.len = len;
+        if self.tss_probs.len() != len {
+            self.tss_probs.resize(len, 0.0);
+        }
+        if self.tes_probs.len() != len {
+            self.tes_probs.resize(len, 0.0);
+        }
+        if self.split_probs.len() != len {
+            self.split_probs.resize(len, 0.0);
+        }
+    }
+}
+
+#[inline]
+fn softmax4_f32(xs: &mut [f32; 4]) {
+    let m = xs[0].max(xs[1]).max(xs[2]).max(xs[3]);
+    if !m.is_finite() {
+        *xs = [0.25_f32; 4];
+        return;
+    }
+    let e0 = (xs[0] - m).exp();
+    let e1 = (xs[1] - m).exp();
+    let e2 = (xs[2] - m).exp();
+    let e3 = (xs[3] - m).exp();
+    let sum = e0 + e1 + e2 + e3;
+    let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
+    xs[0] = e0 * inv;
+    xs[1] = e1 * inv;
+    xs[2] = e2 * inv;
+    xs[3] = e3 * inv;
+}
+
 #[derive(Clone, Debug)]
-struct PackedDWResBlockLN {
-    channels: usize,
-    dilation: usize,
+pub(crate) struct PackedDWResBlockLN {
+    pub(crate) channels: usize,
+    pub(crate) dilation: usize,
     /// Packed `[5, C]`
-    dw_weight: Vec<f32>,
-    ln1_weight: Vec<f32>,
-    ln1_bias: Vec<f32>,
+    pub(crate) dw_weight: Vec<f32>,
+    pub(crate) ln1_weight: Vec<f32>,
+    pub(crate) ln1_bias: Vec<f32>,
     /// Packed `[C, C]` (`[ic, oc]`)
-    pw_weight: Vec<f32>,
-    pw_bias: Vec<f32>,
-    ln2_weight: Vec<f32>,
-    ln2_bias: Vec<f32>,
+    pub(crate) pw_weight: Vec<f32>,
+    pub(crate) pw_bias: Vec<f32>,
+    pub(crate) ln2_weight: Vec<f32>,
+    pub(crate) ln2_bias: Vec<f32>,
 }
 
 impl PackedDWResBlockLN {
@@ -152,18 +232,30 @@ impl PackedDWResBlockLN {
     #[inline]
     fn forward_lc_into(&self, x: &[f32], len: usize, dw_buf: &mut [f32], out: &mut [f32]) {
         let c = self.channels;
-        conv1d_dw_k5_lc(
+        conv1d_dw_k5_ln_silu_lc(
             c,
             len,
             2 * self.dilation,
             self.dilation,
             &self.dw_weight,
+            NORM_EPS,
+            &self.ln1_weight,
+            &self.ln1_bias,
             x,
             dw_buf,
         );
-        layer_norm_lc_silu(c, NORM_EPS, &self.ln1_weight, &self.ln1_bias, dw_buf, len);
-        conv1d_pw_lc(c, c, len, &self.pw_weight, &self.pw_bias, dw_buf, out);
-        layer_norm_lc_add_silu(c, NORM_EPS, &self.ln2_weight, &self.ln2_bias, out, x, len);
+        conv1d_pw_ln_add_silu_lc(
+            c,
+            len,
+            &self.pw_weight,
+            &self.pw_bias,
+            NORM_EPS,
+            &self.ln2_weight,
+            &self.ln2_bias,
+            dw_buf,
+            x,
+            out,
+        );
     }
 }
 
@@ -199,6 +291,41 @@ fn pack_pw(w: &[f32], out_c: usize, in_c: usize) -> Vec<f32> {
     dst
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn heads_c_to_8_lc(
+    c: usize,
+    len: usize,
+    w_ic_oc8: &[f32],
+    b8: &[f32; 8],
+    in_lc: &[f32],
+    tss: &mut [f32],
+    tes: &mut [f32],
+    ttz: &mut [f32],
+    split: &mut [f32],
+    state: &mut [f32],
+) {
+    for t in 0..len {
+        let row = &in_lc[t * c..(t + 1) * c];
+        let mut acc = *b8;
+        for ic in 0..c {
+            let x = row[ic];
+            let w = &w_ic_oc8[ic * 8..(ic + 1) * 8];
+            for oc in 0..8 {
+                acc[oc] += x * w[oc];
+            }
+        }
+        tss[t] = acc[0];
+        tes[t] = acc[1];
+        ttz[t] = acc[2];
+        split[t] = acc[3];
+        state[t] = acc[4];
+        state[len + t] = acc[5];
+        state[2 * len + t] = acc[6];
+        state[3 * len + t] = acc[7];
+    }
+}
+
 /// Pure-Rust BoundaryNet v5: 1D multi-scale dilated depthwise-separable ResNet with pointwise
 /// LayerNorm and coarse-to-fine FiLM conditioning.
 ///
@@ -218,22 +345,23 @@ fn pack_pw(w: &[f32], out_c: usize, in_c: usize) -> Vec<f32> {
 /// Weights are pre-packed at load time for channels-last `[L, C]` AVX-512F / AVX2+FMA execution.
 #[derive(Clone, Debug)]
 pub struct BoundaryNet {
-    coarse_stem_weight: Vec<f32>,
-    coarse_stem_ln_weight: Vec<f32>,
-    coarse_stem_ln_bias: Vec<f32>,
-    coarse_blocks: Vec<PackedDWResBlockLN>,
-    coarse_fuse_weight: Vec<f32>,
-    coarse_fuse_bias: Vec<f32>,
-    coarse_heads_weight: Vec<f32>,
-    coarse_heads_bias: [f32; 8],
+    pub(crate) coarse_channels: usize,
+    pub(crate) coarse_stem_weight: Vec<f32>,
+    pub(crate) coarse_stem_ln_weight: Vec<f32>,
+    pub(crate) coarse_stem_ln_bias: Vec<f32>,
+    pub(crate) coarse_blocks: Vec<PackedDWResBlockLN>,
+    pub(crate) coarse_fuse_weight: Vec<f32>,
+    pub(crate) coarse_fuse_bias: Vec<f32>,
+    pub(crate) coarse_heads_weight: Vec<f32>,
+    pub(crate) coarse_heads_bias: [f32; 8],
 
-    fine_stem_weight: Vec<f32>,
-    fine_stem_ln_weight: Vec<f32>,
-    fine_stem_ln_bias: Vec<f32>,
-    fine_ctx_proj: Linear,
-    fine_blocks: Vec<PackedDWResBlockLN>,
-    fine_head_weight: Vec<f32>,
-    fine_head_bias: [f32; 4],
+    pub(crate) fine_stem_weight: Vec<f32>,
+    pub(crate) fine_stem_ln_weight: Vec<f32>,
+    pub(crate) fine_stem_ln_bias: Vec<f32>,
+    pub(crate) fine_ctx_proj: Linear,
+    pub(crate) fine_blocks: Vec<PackedDWResBlockLN>,
+    pub(crate) fine_head_weight: Vec<f32>,
+    pub(crate) fine_head_bias: [f32; 4],
 }
 
 impl BoundaryNet {
@@ -243,7 +371,12 @@ impl BoundaryNet {
     }
 
     pub fn from_cflw(w: &CflwWeights) -> Result<Self, NnError> {
-        let c_coarse = BOUNDARY_COARSE_CHANNELS;
+        let c_coarse = w
+            .tensors
+            .get("coarse.stem.ln.weight")
+            .map(|t| t.data.len())
+            .filter(|&c| c == 64 || c == 48)
+            .unwrap_or(BOUNDARY_COARSE_CHANNELS);
 
         let coarse_stem_raw = w.get_tensor(
             "coarse.stem.conv.weight",
@@ -332,6 +465,7 @@ impl BoundaryNet {
         let fine_head_bias = [hb_fine[0], hb_fine[1], hb_fine[2], 0.0];
 
         Ok(Self {
+            coarse_channels: c_coarse,
             coarse_stem_weight,
             coarse_stem_ln_weight,
             coarse_stem_ln_bias,
@@ -364,17 +498,24 @@ impl BoundaryNet {
             return CoarseBoundaryOut::default();
         }
 
+        let c_coarse = self.coarse_channels;
         let mut tss_logits = vec![0.0_f32; len];
         let mut tes_logits = vec![0.0_f32; len];
         let mut ttz_logits = vec![0.0_f32; len];
         let mut split_logits = vec![0.0_f32; len];
         let mut state_logits = vec![0.0_f32; 4 * len];
-        let mut fused_lc = vec![0.0_f32; len * BOUNDARY_COARSE_CHANNELS];
+        let mut fused_lc = vec![0.0_f32; len * c_coarse];
+        let mut tss_probs = vec![0.0_f32; len];
+        let mut tes_probs = vec![0.0_f32; len];
+        let mut ttz_probs = vec![0.0_f32; len];
+        let mut split_probs = vec![0.0_f32; len];
+        let mut state_probs = vec![[0.25_f32; 4]; len];
+        let mut used_avx512_heads = false;
 
         WORKSPACE.with(|cell| {
             let mut ws = cell.borrow_mut();
             let in_total = NUM_BOUNDARY_CHANNELS * len;
-            let total = BOUNDARY_COARSE_CHANNELS * len;
+            let total = c_coarse * len;
             ws.prepare_coarse(total.max(in_total), total);
             let BoundaryWorkspace {
                 ref mut in_lc,
@@ -387,91 +528,141 @@ impl BoundaryNet {
             let y_slice = &mut y[..total];
             let skip_slice = &mut skip_sum[..total];
 
-            transpose_cxl_to_lxc(NUM_BOUNDARY_CHANNELS, features_24xl, len, &mut in_lc[..in_total]);
-
-            // Stem: conv -> ln -> silu (into x_slice)
-            conv1d_stem_lc(
-                NUM_BOUNDARY_CHANNELS,
-                BOUNDARY_COARSE_CHANNELS,
-                7,
-                3,
+            if !crate::nn::boundary_simd::try_coarse_forward_avx512(
+                self,
+                features_24xl,
                 len,
-                &self.coarse_stem_weight,
-                &in_lc[..in_total],
+                in_lc,
                 x_slice,
-            );
-            layer_norm_lc_silu(
-                BOUNDARY_COARSE_CHANNELS,
-                NORM_EPS,
-                &self.coarse_stem_ln_weight,
-                &self.coarse_stem_ln_bias,
-                x_slice,
-                len,
-            );
+                y_slice,
+                skip_slice,
+                &mut fused_lc,
+            ) {
+                transpose_cxl_to_lxc(
+                    NUM_BOUNDARY_CHANNELS,
+                    features_24xl,
+                    len,
+                    &mut in_lc[..in_total],
+                );
 
-            // Reuse in_lc as dw_buf across blocks 0..8
-            let dw_buf = &mut in_lc[..total];
-            let mut x_is_primary = true;
-            for (idx, block) in self.coarse_blocks.iter().enumerate() {
-                if x_is_primary {
-                    block.forward_lc_into(x_slice, len, dw_buf, y_slice);
-                    if idx == 1 || idx == 3 || idx == 5 || idx == 7 {
-                        add_lc_inplace(skip_slice, y_slice);
+                // Stem: conv -> ln -> silu (into x_slice)
+                conv1d_stem_lc(
+                    NUM_BOUNDARY_CHANNELS,
+                    c_coarse,
+                    7,
+                    3,
+                    len,
+                    &self.coarse_stem_weight,
+                    &in_lc[..in_total],
+                    x_slice,
+                );
+                layer_norm_lc_silu(
+                    c_coarse,
+                    NORM_EPS,
+                    &self.coarse_stem_ln_weight,
+                    &self.coarse_stem_ln_bias,
+                    x_slice,
+                    len,
+                );
+
+                // Reuse in_lc as dw_buf across blocks 0..8
+                let dw_buf = &mut in_lc[..total];
+                let mut x_is_primary = true;
+                for (idx, block) in self.coarse_blocks.iter().enumerate() {
+                    if x_is_primary {
+                        block.forward_lc_into(x_slice, len, dw_buf, y_slice);
+                        if idx == 1 || idx == 3 || idx == 5 || idx == 7 {
+                            add_lc_inplace(skip_slice, y_slice);
+                        }
+                    } else {
+                        block.forward_lc_into(y_slice, len, dw_buf, x_slice);
+                        if idx == 1 || idx == 3 || idx == 5 || idx == 7 {
+                            add_lc_inplace(skip_slice, x_slice);
+                        }
                     }
-                } else {
-                    block.forward_lc_into(y_slice, len, dw_buf, x_slice);
-                    if idx == 1 || idx == 3 || idx == 5 || idx == 7 {
-                        add_lc_inplace(skip_slice, x_slice);
-                    }
+                    x_is_primary = !x_is_primary;
                 }
-                x_is_primary = !x_is_primary;
+
+                // Fuse: 1x1 conv + SiLU (into x_slice)
+                conv1d_pw_lc(
+                    c_coarse,
+                    c_coarse,
+                    len,
+                    &self.coarse_fuse_weight,
+                    &self.coarse_fuse_bias,
+                    skip_slice,
+                    x_slice,
+                );
+                silu_lc_inplace(x_slice);
+
+                fused_lc.copy_from_slice(x_slice);
             }
 
-            // Fuse: 1x1 conv + SiLU (into x_slice)
-            conv1d_pw_lc(
-                BOUNDARY_COARSE_CHANNELS,
-                BOUNDARY_COARSE_CHANNELS,
-                len,
-                &self.coarse_fuse_weight,
-                &self.coarse_fuse_bias,
-                skip_slice,
-                x_slice,
-            );
-            silu_lc_inplace(x_slice);
-
-            fused_lc.copy_from_slice(x_slice);
-
             // All 5 heads fused in one streaming pass
-            heads_64_to_8_lc(
+            used_avx512_heads = crate::nn::boundary_simd::try_coarse_heads_all_avx512(
                 len,
                 &self.coarse_heads_weight,
                 &self.coarse_heads_bias,
-                x_slice,
+                &fused_lc,
                 &mut tss_logits,
                 &mut tes_logits,
                 &mut ttz_logits,
                 &mut split_logits,
                 &mut state_logits,
+                &mut tss_probs,
+                &mut tes_probs,
+                &mut ttz_probs,
+                &mut split_probs,
+                &mut state_probs,
             );
+            if !used_avx512_heads {
+                if c_coarse == 64 {
+                    heads_64_to_8_lc(
+                        len,
+                        &self.coarse_heads_weight,
+                        &self.coarse_heads_bias,
+                        &fused_lc,
+                        &mut tss_logits,
+                        &mut tes_logits,
+                        &mut ttz_logits,
+                        &mut split_logits,
+                        &mut state_logits,
+                    );
+                } else {
+                    heads_c_to_8_lc(
+                        c_coarse,
+                        len,
+                        &self.coarse_heads_weight,
+                        &self.coarse_heads_bias,
+                        &fused_lc,
+                        &mut tss_logits,
+                        &mut tes_logits,
+                        &mut ttz_logits,
+                        &mut split_logits,
+                        &mut state_logits,
+                    );
+                }
+            }
 
             ws.trim_if_oversized();
         });
 
-        let tss_probs = sigmoid_slice(&tss_logits);
-        let tes_probs = sigmoid_slice(&tes_logits);
-        let ttz_probs = sigmoid_slice(&ttz_logits);
-        let split_probs = sigmoid_slice(&split_logits);
+        if !used_avx512_heads {
+            tss_probs = sigmoid_slice(&tss_logits);
+            tes_probs = sigmoid_slice(&tes_logits);
+            ttz_probs = sigmoid_slice(&ttz_logits);
+            split_probs = sigmoid_slice(&split_logits);
 
-        let mut state_probs = Vec::with_capacity(len);
-        for t in 0..len {
-            let mut p = [
-                state_logits[t],
-                state_logits[len + t],
-                state_logits[2 * len + t],
-                state_logits[3 * len + t],
-            ];
-            softmax_inplace(&mut p);
-            state_probs.push(p);
+            for t in 0..len {
+                let mut p = [
+                    state_logits[t],
+                    state_logits[len + t],
+                    state_logits[2 * len + t],
+                    state_logits[3 * len + t],
+                ];
+                softmax_inplace(&mut p);
+                state_probs[t] = p;
+            }
         }
 
         CoarseBoundaryOut {
@@ -528,12 +719,12 @@ impl BoundaryNet {
         }
 
         let zeros_ctx = [0.0_f32; BOUNDARY_COARSE_CHANNELS];
-        let ctx = coarse_ctx.unwrap_or(&zeros_ctx);
+        let ctx = coarse_ctx.unwrap_or(&zeros_ctx[..self.coarse_channels]);
         assert_eq!(
             ctx.len(),
-            BOUNDARY_COARSE_CHANNELS,
+            self.coarse_channels,
             "expected coarse_ctx len={}, got {}",
-            BOUNDARY_COARSE_CHANNELS,
+            self.coarse_channels,
             ctx.len()
         );
         let mut gb = [0.0_f32; 2 * BOUNDARY_FINE_CHANNELS];
@@ -548,6 +739,9 @@ impl BoundaryNet {
         let mut tss_logits = vec![0.0_f32; len];
         let mut tes_logits = vec![0.0_f32; len];
         let mut split_logits = vec![0.0_f32; len];
+        let mut tss_probs = vec![0.0_f32; len];
+        let mut tes_probs = vec![0.0_f32; len];
+        let mut split_probs = vec![0.0_f32; len];
 
         WORKSPACE.with(|cell| {
             let mut ws = cell.borrow_mut();
@@ -561,58 +755,73 @@ impl BoundaryNet {
                 ..
             } = *ws;
 
-            transpose_cxl_to_lxc(
-                NUM_BOUNDARY_CHANNELS,
-                features_24xl,
-                len,
-                &mut in_lc[..in_total],
-            );
-
             let x_slice = &mut x[..total];
             let y_slice = &mut y[..total];
 
-            // Stem: conv -> ln -> silu (into x_slice)
-            conv1d_stem_lc(
-                NUM_BOUNDARY_CHANNELS,
-                BOUNDARY_FINE_CHANNELS,
-                5,
-                2,
+            let x_is_primary = if let Some(xp) = crate::nn::boundary_simd::try_fine_forward_avx512(
+                self,
+                features_24xl,
                 len,
-                &self.fine_stem_weight,
-                &in_lc[..in_total],
+                &film_scale,
+                &film_shift,
+                in_lc,
                 x_slice,
-            );
-            layer_norm_lc_silu(
-                BOUNDARY_FINE_CHANNELS,
-                NORM_EPS,
-                &self.fine_stem_ln_weight,
-                &self.fine_stem_ln_bias,
-                x_slice,
-                len,
-            );
+                y_slice,
+            ) {
+                xp
+            } else {
+                transpose_cxl_to_lxc(
+                    NUM_BOUNDARY_CHANNELS,
+                    features_24xl,
+                    len,
+                    &mut in_lc[..in_total],
+                );
 
-            // Coarse-to-fine FiLM modulation immediately after fine stem
-            for t in 0..len {
-                let row = &mut x_slice[t * BOUNDARY_FINE_CHANNELS..(t + 1) * BOUNDARY_FINE_CHANNELS];
-                for c in 0..BOUNDARY_FINE_CHANNELS {
-                    row[c] = row[c] * film_scale[c] + film_shift[c];
-                }
-            }
+                // Stem: conv -> ln -> silu (into x_slice)
+                conv1d_stem_lc(
+                    NUM_BOUNDARY_CHANNELS,
+                    BOUNDARY_FINE_CHANNELS,
+                    5,
+                    2,
+                    len,
+                    &self.fine_stem_weight,
+                    &in_lc[..in_total],
+                    x_slice,
+                );
+                layer_norm_lc_silu(
+                    BOUNDARY_FINE_CHANNELS,
+                    NORM_EPS,
+                    &self.fine_stem_ln_weight,
+                    &self.fine_stem_ln_bias,
+                    x_slice,
+                    len,
+                );
 
-            // Reuse in_lc as dw_buf across blocks 0..6
-            let dw_buf = &mut in_lc[..total];
-            let mut x_is_primary = true;
-            for block in &self.fine_blocks {
-                if x_is_primary {
-                    block.forward_lc_into(x_slice, len, dw_buf, y_slice);
-                } else {
-                    block.forward_lc_into(y_slice, len, dw_buf, x_slice);
+                // Coarse-to-fine FiLM modulation immediately after fine stem
+                for t in 0..len {
+                    let row =
+                        &mut x_slice[t * BOUNDARY_FINE_CHANNELS..(t + 1) * BOUNDARY_FINE_CHANNELS];
+                    for c in 0..BOUNDARY_FINE_CHANNELS {
+                        row[c] = row[c] * film_scale[c] + film_shift[c];
+                    }
                 }
-                x_is_primary = !x_is_primary;
-            }
+
+                // Reuse in_lc as dw_buf across blocks 0..6
+                let dw_buf = &mut in_lc[..total];
+                let mut x_is_primary = true;
+                for block in &self.fine_blocks {
+                    if x_is_primary {
+                        block.forward_lc_into(x_slice, len, dw_buf, y_slice);
+                    } else {
+                        block.forward_lc_into(y_slice, len, dw_buf, x_slice);
+                    }
+                    x_is_primary = !x_is_primary;
+                }
+                x_is_primary
+            };
 
             let final_feats = if x_is_primary { x_slice } else { y_slice };
-            heads_32_to_3_lc(
+            if !crate::nn::boundary_simd::try_fine_heads_all_avx512(
                 len,
                 &self.fine_head_weight,
                 &self.fine_head_bias,
@@ -620,14 +829,26 @@ impl BoundaryNet {
                 &mut tss_logits,
                 &mut tes_logits,
                 &mut split_logits,
-            );
+                &mut tss_probs,
+                &mut tes_probs,
+                &mut split_probs,
+            ) {
+                heads_32_to_3_lc(
+                    len,
+                    &self.fine_head_weight,
+                    &self.fine_head_bias,
+                    final_feats,
+                    &mut tss_logits,
+                    &mut tes_logits,
+                    &mut split_logits,
+                );
+                tss_probs = sigmoid_slice(&tss_logits);
+                tes_probs = sigmoid_slice(&tes_logits);
+                split_probs = sigmoid_slice(&split_logits);
+            }
 
             ws.trim_if_oversized();
         });
-
-        let tss_probs = sigmoid_slice(&tss_logits);
-        let tes_probs = sigmoid_slice(&tes_logits);
-        let split_probs = sigmoid_slice(&split_logits);
 
         FineBoundaryOut {
             len,
@@ -638,6 +859,315 @@ impl BoundaryNet {
             tes_probs,
             split_probs,
         }
+    }
+
+    /// Allocation-reusing coarse 10-bp inference for `infer.rs` (skips unused logit allocations).
+    pub fn forward_coarse_infer_into(
+        &self,
+        features_24xl: &[f32],
+        len: usize,
+        out: &mut CoarseInferBuf,
+    ) {
+        assert_eq!(
+            features_24xl.len(),
+            NUM_BOUNDARY_CHANNELS * len,
+            "expected {} features for len={len}, got {}",
+            NUM_BOUNDARY_CHANNELS * len,
+            features_24xl.len()
+        );
+        out.resize_for_channels(len, self.coarse_channels);
+        if len == 0 {
+            return;
+        }
+
+        let c_coarse = self.coarse_channels;
+        WORKSPACE.with(|cell| {
+            let mut ws = cell.borrow_mut();
+            let in_total = NUM_BOUNDARY_CHANNELS * len;
+            let total = c_coarse * len;
+            ws.prepare_coarse(total.max(in_total), total);
+            let BoundaryWorkspace {
+                ref mut in_lc,
+                ref mut x,
+                ref mut y,
+                ref mut skip_sum,
+            } = *ws;
+
+            let x_slice = &mut x[..total];
+            let y_slice = &mut y[..total];
+            let skip_slice = &mut skip_sum[..total];
+
+            if !crate::nn::boundary_simd::try_coarse_forward_avx512(
+                self,
+                features_24xl,
+                len,
+                in_lc,
+                x_slice,
+                y_slice,
+                skip_slice,
+                &mut out.fused_lc[..total],
+            ) {
+                transpose_cxl_to_lxc(
+                    NUM_BOUNDARY_CHANNELS,
+                    features_24xl,
+                    len,
+                    &mut in_lc[..in_total],
+                );
+
+                conv1d_stem_lc(
+                    NUM_BOUNDARY_CHANNELS,
+                    c_coarse,
+                    7,
+                    3,
+                    len,
+                    &self.coarse_stem_weight,
+                    &in_lc[..in_total],
+                    x_slice,
+                );
+                layer_norm_lc_silu(
+                    c_coarse,
+                    NORM_EPS,
+                    &self.coarse_stem_ln_weight,
+                    &self.coarse_stem_ln_bias,
+                    x_slice,
+                    len,
+                );
+
+                let dw_buf = &mut in_lc[..total];
+                let mut x_is_primary = true;
+                for (idx, block) in self.coarse_blocks.iter().enumerate() {
+                    if x_is_primary {
+                        block.forward_lc_into(x_slice, len, dw_buf, y_slice);
+                        if idx == 1 || idx == 3 || idx == 5 || idx == 7 {
+                            add_lc_inplace(skip_slice, y_slice);
+                        }
+                    } else {
+                        block.forward_lc_into(y_slice, len, dw_buf, x_slice);
+                        if idx == 1 || idx == 3 || idx == 5 || idx == 7 {
+                            add_lc_inplace(skip_slice, x_slice);
+                        }
+                    }
+                    x_is_primary = !x_is_primary;
+                }
+
+                conv1d_pw_lc(
+                    c_coarse,
+                    c_coarse,
+                    len,
+                    &self.coarse_fuse_weight,
+                    &self.coarse_fuse_bias,
+                    skip_slice,
+                    x_slice,
+                );
+                silu_lc_inplace(x_slice);
+                out.fused_lc[..total].copy_from_slice(x_slice);
+            }
+
+            if !crate::nn::boundary_simd::try_coarse_heads_probs_avx512(
+                len,
+                &self.coarse_heads_weight,
+                &self.coarse_heads_bias,
+                &out.fused_lc[..total],
+                &mut out.tss_probs[..len],
+                &mut out.tes_probs[..len],
+                &mut out.ttz_probs[..len],
+                &mut out.split_probs[..len],
+                &mut out.state_probs[..len],
+            ) {
+                // Reuse dead `skip_slice` (len c_coarse*len >= 8*len) for all 5 head logit slices.
+                let (tss_l, rem) = skip_slice.split_at_mut(len);
+                let (tes_l, rem) = rem.split_at_mut(len);
+                let (ttz_l, rem) = rem.split_at_mut(len);
+                let (split_l, rem) = rem.split_at_mut(len);
+                let state_l = &mut rem[..4 * len];
+
+                if c_coarse == 64 {
+                    heads_64_to_8_lc(
+                        len,
+                        &self.coarse_heads_weight,
+                        &self.coarse_heads_bias,
+                        &out.fused_lc[..total],
+                        tss_l,
+                        tes_l,
+                        ttz_l,
+                        split_l,
+                        state_l,
+                    );
+                } else {
+                    heads_c_to_8_lc(
+                        c_coarse,
+                        len,
+                        &self.coarse_heads_weight,
+                        &self.coarse_heads_bias,
+                        &out.fused_lc[..total],
+                        tss_l,
+                        tes_l,
+                        ttz_l,
+                        split_l,
+                        state_l,
+                    );
+                }
+
+                sigmoid_into(tss_l, &mut out.tss_probs[..len]);
+                sigmoid_into(tes_l, &mut out.tes_probs[..len]);
+                sigmoid_into(ttz_l, &mut out.ttz_probs[..len]);
+                sigmoid_into(split_l, &mut out.split_probs[..len]);
+
+                let (s0, s123) = state_l.split_at(len);
+                let (s1, s23) = s123.split_at(len);
+                let (s2, s3) = s23.split_at(len);
+                for t in 0..len {
+                    let mut p = [s0[t], s1[t], s2[t], s3[t]];
+                    softmax4_f32(&mut p);
+                    out.state_probs[t] = p;
+                }
+            }
+
+            ws.trim_if_oversized();
+        });
+    }
+
+    /// Allocation-reusing 1-bp fine refiner for `infer.rs` (zero heap allocations per 513-bp window).
+    pub fn forward_fine_infer_into(
+        &self,
+        features_24x513: &[f32],
+        coarse_ctx: Option<&[f32]>,
+        out: &mut FineInferBuf,
+    ) {
+        let len = FINE_WINDOW_LEN;
+        assert_eq!(
+            features_24x513.len(),
+            NUM_BOUNDARY_CHANNELS * len,
+            "expected {} features for FINE_WINDOW_LEN={len}, got {}",
+            NUM_BOUNDARY_CHANNELS * len,
+            features_24x513.len()
+        );
+        out.resize_for(len);
+
+        let zeros_ctx = [0.0_f32; BOUNDARY_COARSE_CHANNELS];
+        let ctx = coarse_ctx.unwrap_or(&zeros_ctx[..self.coarse_channels]);
+        assert_eq!(
+            ctx.len(),
+            self.coarse_channels,
+            "expected coarse_ctx len={}, got {}",
+            self.coarse_channels,
+            ctx.len()
+        );
+        let mut gb = [0.0_f32; 2 * BOUNDARY_FINE_CHANNELS];
+        self.fine_ctx_proj.forward_into(ctx, &mut gb);
+        let mut film_scale = [0.0_f32; BOUNDARY_FINE_CHANNELS];
+        let mut film_shift = [0.0_f32; BOUNDARY_FINE_CHANNELS];
+        for c in 0..BOUNDARY_FINE_CHANNELS {
+            film_scale[c] = 1.0 + gb[c].tanh();
+            film_shift[c] = gb[BOUNDARY_FINE_CHANNELS + c];
+        }
+
+        WORKSPACE.with(|cell| {
+            let mut ws = cell.borrow_mut();
+            let in_total = NUM_BOUNDARY_CHANNELS * len;
+            let total = BOUNDARY_FINE_CHANNELS * len;
+            ws.prepare_fine(total.max(in_total), total);
+            let BoundaryWorkspace {
+                ref mut in_lc,
+                ref mut x,
+                ref mut y,
+                ..
+            } = *ws;
+
+            let x_slice = &mut x[..total];
+            let y_slice = &mut y[..total];
+
+            let x_is_primary = if let Some(xp) = crate::nn::boundary_simd::try_fine_forward_avx512(
+                self,
+                features_24x513,
+                len,
+                &film_scale,
+                &film_shift,
+                in_lc,
+                x_slice,
+                y_slice,
+            ) {
+                xp
+            } else {
+                transpose_cxl_to_lxc(
+                    NUM_BOUNDARY_CHANNELS,
+                    features_24x513,
+                    len,
+                    &mut in_lc[..in_total],
+                );
+
+                conv1d_stem_lc(
+                    NUM_BOUNDARY_CHANNELS,
+                    BOUNDARY_FINE_CHANNELS,
+                    5,
+                    2,
+                    len,
+                    &self.fine_stem_weight,
+                    &in_lc[..in_total],
+                    x_slice,
+                );
+                layer_norm_lc_silu(
+                    BOUNDARY_FINE_CHANNELS,
+                    NORM_EPS,
+                    &self.fine_stem_ln_weight,
+                    &self.fine_stem_ln_bias,
+                    x_slice,
+                    len,
+                );
+
+                for t in 0..len {
+                    let row =
+                        &mut x_slice[t * BOUNDARY_FINE_CHANNELS..(t + 1) * BOUNDARY_FINE_CHANNELS];
+                    for c in 0..BOUNDARY_FINE_CHANNELS {
+                        row[c] = row[c] * film_scale[c] + film_shift[c];
+                    }
+                }
+
+                let dw_buf = &mut in_lc[..total];
+                let mut x_is_primary = true;
+                for block in &self.fine_blocks {
+                    if x_is_primary {
+                        block.forward_lc_into(x_slice, len, dw_buf, y_slice);
+                    } else {
+                        block.forward_lc_into(y_slice, len, dw_buf, x_slice);
+                    }
+                    x_is_primary = !x_is_primary;
+                }
+                x_is_primary
+            };
+
+            let final_feats = if x_is_primary { x_slice } else { y_slice };
+            if !crate::nn::boundary_simd::try_fine_heads_sigmoid_avx512(
+                len,
+                &self.fine_head_weight,
+                &self.fine_head_bias,
+                final_feats,
+                &mut out.tss_probs[..len],
+                &mut out.tes_probs[..len],
+                &mut out.split_probs[..len],
+            ) {
+                let dw_buf = &mut in_lc[..total];
+                let (tss_l, rem) = dw_buf.split_at_mut(len);
+                let (tes_l, rem) = rem.split_at_mut(len);
+                let split_l = &mut rem[..len];
+
+                heads_32_to_3_lc(
+                    len,
+                    &self.fine_head_weight,
+                    &self.fine_head_bias,
+                    final_feats,
+                    tss_l,
+                    tes_l,
+                    split_l,
+                );
+
+                sigmoid_into(tss_l, &mut out.tss_probs[..len]);
+                sigmoid_into(tes_l, &mut out.tes_probs[..len]);
+                sigmoid_into(split_l, &mut out.split_probs[..len]);
+            }
+
+            ws.trim_if_oversized();
+        });
     }
 }
 
@@ -670,17 +1200,41 @@ pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
     push(
         "coarse.stem.conv.weight".into(),
         vec![c_c, in_c, 7],
-        gen_vals(c_c * in_c * 7, { tag += 1; tag }, 0.08, 0.0),
+        gen_vals(
+            c_c * in_c * 7,
+            {
+                tag += 1;
+                tag
+            },
+            0.08,
+            0.0,
+        ),
     );
     push(
         "coarse.stem.ln.weight".into(),
         vec![c_c],
-        gen_vals(c_c, { tag += 1; tag }, 0.15, 1.0),
+        gen_vals(
+            c_c,
+            {
+                tag += 1;
+                tag
+            },
+            0.15,
+            1.0,
+        ),
     );
     push(
         "coarse.stem.ln.bias".into(),
         vec![c_c],
-        gen_vals(c_c, { tag += 1; tag }, 0.1, 0.0),
+        gen_vals(
+            c_c,
+            {
+                tag += 1;
+                tag
+            },
+            0.1,
+            0.0,
+        ),
     );
 
     // Coarse blocks 0..8
@@ -689,37 +1243,93 @@ pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
         push(
             format!("{p}.dw.weight"),
             vec![c_c, 1, 5],
-            gen_vals(c_c * 5, { tag += 1; tag }, 0.12, 0.0),
+            gen_vals(
+                c_c * 5,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.12,
+                0.0,
+            ),
         );
         push(
             format!("{p}.ln1.weight"),
             vec![c_c],
-            gen_vals(c_c, { tag += 1; tag }, 0.15, 1.0),
+            gen_vals(
+                c_c,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.15,
+                1.0,
+            ),
         );
         push(
             format!("{p}.ln1.bias"),
             vec![c_c],
-            gen_vals(c_c, { tag += 1; tag }, 0.1, 0.0),
+            gen_vals(
+                c_c,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.1,
+                0.0,
+            ),
         );
         push(
             format!("{p}.pw.weight"),
             vec![c_c, c_c, 1],
-            gen_vals(c_c * c_c, { tag += 1; tag }, 0.06, 0.0),
+            gen_vals(
+                c_c * c_c,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.06,
+                0.0,
+            ),
         );
         push(
             format!("{p}.pw.bias"),
             vec![c_c],
-            gen_vals(c_c, { tag += 1; tag }, 0.05, 0.0),
+            gen_vals(
+                c_c,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.05,
+                0.0,
+            ),
         );
         push(
             format!("{p}.ln2.weight"),
             vec![c_c],
-            gen_vals(c_c, { tag += 1; tag }, 0.15, 1.0),
+            gen_vals(
+                c_c,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.15,
+                1.0,
+            ),
         );
         push(
             format!("{p}.ln2.bias"),
             vec![c_c],
-            gen_vals(c_c, { tag += 1; tag }, 0.1, 0.0),
+            gen_vals(
+                c_c,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.1,
+                0.0,
+            ),
         );
     }
 
@@ -727,12 +1337,28 @@ pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
     push(
         "coarse.fuse.weight".into(),
         vec![c_c, c_c, 1],
-        gen_vals(c_c * c_c, { tag += 1; tag }, 0.06, 0.0),
+        gen_vals(
+            c_c * c_c,
+            {
+                tag += 1;
+                tag
+            },
+            0.06,
+            0.0,
+        ),
     );
     push(
         "coarse.fuse.bias".into(),
         vec![c_c],
-        gen_vals(c_c, { tag += 1; tag }, 0.05, 0.0),
+        gen_vals(
+            c_c,
+            {
+                tag += 1;
+                tag
+            },
+            0.05,
+            0.0,
+        ),
     );
     for (hname, b_val) in [
         ("head_tss", -0.5_f32),
@@ -743,14 +1369,30 @@ pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
         push(
             format!("coarse.{hname}.weight"),
             vec![1, c_c, 1],
-            gen_vals(c_c, { tag += 1; tag }, 0.08, 0.0),
+            gen_vals(
+                c_c,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.08,
+                0.0,
+            ),
         );
         push(format!("coarse.{hname}.bias"), vec![1], vec![b_val]);
     }
     push(
         "coarse.head_state.weight".into(),
         vec![4, c_c, 1],
-        gen_vals(4 * c_c, { tag += 1; tag }, 0.08, 0.0),
+        gen_vals(
+            4 * c_c,
+            {
+                tag += 1;
+                tag
+            },
+            0.08,
+            0.0,
+        ),
     );
     push(
         "coarse.head_state.bias".into(),
@@ -762,27 +1404,67 @@ pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
     push(
         "fine.stem.conv.weight".into(),
         vec![c_f, in_c, 5],
-        gen_vals(c_f * in_c * 5, { tag += 1; tag }, 0.08, 0.0),
+        gen_vals(
+            c_f * in_c * 5,
+            {
+                tag += 1;
+                tag
+            },
+            0.08,
+            0.0,
+        ),
     );
     push(
         "fine.stem.ln.weight".into(),
         vec![c_f],
-        gen_vals(c_f, { tag += 1; tag }, 0.15, 1.0),
+        gen_vals(
+            c_f,
+            {
+                tag += 1;
+                tag
+            },
+            0.15,
+            1.0,
+        ),
     );
     push(
         "fine.stem.ln.bias".into(),
         vec![c_f],
-        gen_vals(c_f, { tag += 1; tag }, 0.1, 0.0),
+        gen_vals(
+            c_f,
+            {
+                tag += 1;
+                tag
+            },
+            0.1,
+            0.0,
+        ),
     );
     push(
         "fine.ctx_proj.weight".into(),
         vec![2 * c_f, c_c],
-        gen_vals(2 * c_f * c_c, { tag += 1; tag }, 0.08, 0.0),
+        gen_vals(
+            2 * c_f * c_c,
+            {
+                tag += 1;
+                tag
+            },
+            0.08,
+            0.0,
+        ),
     );
     push(
         "fine.ctx_proj.bias".into(),
         vec![2 * c_f],
-        gen_vals(2 * c_f, { tag += 1; tag }, 0.12, 0.0),
+        gen_vals(
+            2 * c_f,
+            {
+                tag += 1;
+                tag
+            },
+            0.12,
+            0.0,
+        ),
     );
 
     // Fine blocks 0..6
@@ -791,37 +1473,93 @@ pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
         push(
             format!("{p}.dw.weight"),
             vec![c_f, 1, 5],
-            gen_vals(c_f * 5, { tag += 1; tag }, 0.12, 0.0),
+            gen_vals(
+                c_f * 5,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.12,
+                0.0,
+            ),
         );
         push(
             format!("{p}.ln1.weight"),
             vec![c_f],
-            gen_vals(c_f, { tag += 1; tag }, 0.15, 1.0),
+            gen_vals(
+                c_f,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.15,
+                1.0,
+            ),
         );
         push(
             format!("{p}.ln1.bias"),
             vec![c_f],
-            gen_vals(c_f, { tag += 1; tag }, 0.1, 0.0),
+            gen_vals(
+                c_f,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.1,
+                0.0,
+            ),
         );
         push(
             format!("{p}.pw.weight"),
             vec![c_f, c_f, 1],
-            gen_vals(c_f * c_f, { tag += 1; tag }, 0.06, 0.0),
+            gen_vals(
+                c_f * c_f,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.06,
+                0.0,
+            ),
         );
         push(
             format!("{p}.pw.bias"),
             vec![c_f],
-            gen_vals(c_f, { tag += 1; tag }, 0.05, 0.0),
+            gen_vals(
+                c_f,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.05,
+                0.0,
+            ),
         );
         push(
             format!("{p}.ln2.weight"),
             vec![c_f],
-            gen_vals(c_f, { tag += 1; tag }, 0.15, 1.0),
+            gen_vals(
+                c_f,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.15,
+                1.0,
+            ),
         );
         push(
             format!("{p}.ln2.bias"),
             vec![c_f],
-            gen_vals(c_f, { tag += 1; tag }, 0.1, 0.0),
+            gen_vals(
+                c_f,
+                {
+                    tag += 1;
+                    tag
+                },
+                0.1,
+                0.0,
+            ),
         );
     }
 
@@ -829,7 +1567,15 @@ pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
     push(
         "fine.head.weight".into(),
         vec![3, c_f, 1],
-        gen_vals(3 * c_f, { tag += 1; tag }, 0.08, 0.0),
+        gen_vals(
+            3 * c_f,
+            {
+                tag += 1;
+                tag
+            },
+            0.08,
+            0.0,
+        ),
     );
     push("fine.head.bias".into(), vec![3], vec![-0.5, 0.0, -4.0]);
 

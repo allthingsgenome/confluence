@@ -27,18 +27,23 @@ pub struct FeatureScratch {
     sum_sense_cov: Vec<f64>,
     max_sense_cov: Vec<f64>,
     sum_anti_cov: Vec<f64>,
-    sum_5p: Vec<f64>,
-    max_5p: Vec<f64>,
-    sum_3p: Vec<f64>,
-    max_3p: Vec<f64>,
-    sum_don: Vec<f64>,
-    max_don: Vec<f64>,
-    sum_acc: Vec<f64>,
-    max_acc: Vec<f64>,
     active_cnt: Vec<u32>,
     tmp_cov: Vec<f64>,
     tmp_anti: Vec<f64>,
     tmp_ev: Vec<f64>,
+    dirty_ev: Vec<usize>,
+    dirty_5p: Vec<usize>,
+    dirty_3p: Vec<usize>,
+    dirty_don: Vec<usize>,
+    dirty_acc: Vec<usize>,
+    sparse_sum_5p: Vec<f64>,
+    sparse_max_5p: Vec<f64>,
+    sparse_sum_3p: Vec<f64>,
+    sparse_max_3p: Vec<f64>,
+    sparse_sum_don: Vec<f64>,
+    sparse_max_don: Vec<f64>,
+    sparse_sum_acc: Vec<f64>,
+    sparse_max_acc: Vec<f64>,
     norm_sense_all: Vec<f64>,
     dissim_pref: Vec<f64>,
     step_c: Vec<f32>,
@@ -63,6 +68,8 @@ pub struct FeatureScratch {
 /// Pre-extracted cluster-level 1-bp RNA channels (`0..8` + `16..20`), per-sample normalized
 /// sense coverage (for `Ch 20` & `Ch 21` window-local parity), and pre-sliced nascent slices
 /// for overlapping fine windows in `[cluster_s_i, cluster_e_i)`.
+type NascSliceOrRle<'a> = (Cow<'a, [(u32, f32)]>, &'a [(u32, u32, f32)]);
+
 #[derive(Default)]
 pub struct ClusterFineCache<'a> {
     rna_start_i: i64,
@@ -79,6 +86,8 @@ pub struct ClusterFineCache<'a> {
     nasc_anti_10bp_slices: Vec<&'a [(u32, f32)]>,
     nasc_sense_1bp_slices: Vec<Cow<'a, [(u32, f32)]>>,
     nasc_anti_1bp_slices: Vec<Cow<'a, [(u32, f32)]>>,
+    nasc_sense_rle_slices: Vec<&'a [(u32, u32, f32)]>,
+    nasc_anti_rle_slices: Vec<&'a [(u32, u32, f32)]>,
 }
 
 /// Pre-projected per-strand signals for a `TileGroup` so repeated coarse and fine
@@ -125,7 +134,11 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             rna_ends_3p.push(tg.rna_resolved_ends_3p(s, strand, calib));
 
             let juncs = tg.rna_resolved_junctions(s, calib);
-            let (don, acc) = project_junction_endpoints(&juncs, strand, mode);
+            let (don, acc) = if juncs.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                project_junction_endpoints(&juncs, strand, mode)
+            };
             rna_donors.push(don);
             rna_acceptors.push(acc);
         }
@@ -561,47 +574,43 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             scratch.max_sense_cov[..n_bins].fill(0.0);
             scratch.sum_anti_cov.resize(n_bins, 0.0);
             scratch.sum_anti_cov[..n_bins].fill(0.0);
-            scratch.sum_5p.resize(n_bins, 0.0);
-            scratch.sum_5p[..n_bins].fill(0.0);
-            scratch.max_5p.resize(n_bins, 0.0);
-            scratch.max_5p[..n_bins].fill(0.0);
-            scratch.sum_3p.resize(n_bins, 0.0);
-            scratch.sum_3p[..n_bins].fill(0.0);
-            scratch.max_3p.resize(n_bins, 0.0);
-            scratch.max_3p[..n_bins].fill(0.0);
-            scratch.sum_don.resize(n_bins, 0.0);
-            scratch.sum_don[..n_bins].fill(0.0);
-            scratch.max_don.resize(n_bins, 0.0);
-            scratch.max_don[..n_bins].fill(0.0);
-            scratch.sum_acc.resize(n_bins, 0.0);
-            scratch.sum_acc[..n_bins].fill(0.0);
-            scratch.max_acc.resize(n_bins, 0.0);
-            scratch.max_acc[..n_bins].fill(0.0);
             scratch.active_cnt.resize(n_bins, 0);
             scratch.active_cnt[..n_bins].fill(0);
 
+            if scratch.sparse_sum_5p.len() < n_bins {
+                scratch.sparse_sum_5p.resize(n_bins, 0.0);
+                scratch.sparse_max_5p.resize(n_bins, 0.0);
+                scratch.sparse_sum_3p.resize(n_bins, 0.0);
+                scratch.sparse_max_3p.resize(n_bins, 0.0);
+                scratch.sparse_sum_don.resize(n_bins, 0.0);
+                scratch.sparse_max_don.resize(n_bins, 0.0);
+                scratch.sparse_sum_acc.resize(n_bins, 0.0);
+                scratch.sparse_max_acc.resize(n_bins, 0.0);
+            }
+            scratch.dirty_5p.clear();
+            scratch.dirty_3p.clear();
+            scratch.dirty_don.clear();
+            scratch.dirty_acc.clear();
+
             scratch.tmp_cov.resize(n_bins, 0.0);
+            scratch.tmp_cov[..n_bins].fill(0.0);
             scratch.tmp_anti.resize(n_bins, 0.0);
+            scratch.tmp_anti[..n_bins].fill(0.0);
             scratch.tmp_ev.resize(n_bins, 0.0);
+            scratch.tmp_ev[..n_bins].fill(0.0);
             if self.n_rna > 1 {
                 scratch.norm_sense_all.resize(self.n_rna * n_bins, 0.0);
+                scratch.norm_sense_all[..self.n_rna * n_bins].fill(0.0);
             }
 
             let sum_sense_cov = &mut scratch.sum_sense_cov[..n_bins];
             let max_sense_cov = &mut scratch.max_sense_cov[..n_bins];
             let sum_anti_cov = &mut scratch.sum_anti_cov[..n_bins];
-            let sum_5p = &mut scratch.sum_5p[..n_bins];
-            let max_5p = &mut scratch.max_5p[..n_bins];
-            let sum_3p = &mut scratch.sum_3p[..n_bins];
-            let max_3p = &mut scratch.max_3p[..n_bins];
-            let sum_don = &mut scratch.sum_don[..n_bins];
-            let max_don = &mut scratch.max_don[..n_bins];
-            let sum_acc = &mut scratch.sum_acc[..n_bins];
-            let max_acc = &mut scratch.max_acc[..n_bins];
             let active_cnt = &mut scratch.active_cnt[..n_bins];
             let tmp_cov = &mut scratch.tmp_cov[..n_bins];
             let tmp_anti = &mut scratch.tmp_anti[..n_bins];
             let tmp_ev = &mut scratch.tmp_ev[..n_bins];
+            let dirty_ev = &mut scratch.dirty_ev;
 
             let n_rna_f = self.n_rna as f64;
             for s in 0..self.n_rna {
@@ -609,81 +618,147 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 let norm_s = rc.norm_factor.max(1.0) as f64;
                 let active_thresh = (2.0 * (rc.mu_bg as f64)).max(0.5);
 
-                tmp_cov.fill(0.0);
-                accumulate_rle_bin_means(&self.rna_sense_cov[s], reg_start, reg_end, tmp_cov);
+                let (cov_lo, cov_hi) = accumulate_rle_bin_means_range(
+                    &self.rna_sense_cov[s],
+                    reg_start,
+                    reg_end,
+                    tmp_cov,
+                );
 
-                tmp_anti.fill(0.0);
-                accumulate_rle_bin_means(&self.rna_anti_cov[s], reg_start, reg_end, tmp_anti);
-
-                if self.n_rna > 1 {
-                    let ns_row = &mut scratch.norm_sense_all[s * n_bins..(s + 1) * n_bins];
-                    for b in 0..n_bins {
-                        let c = tmp_cov[b];
-                        if c > active_thresh {
-                            active_cnt[b] += 1;
+                let anti_slice = slice_rle(&self.rna_anti_cov[s], reg_start, reg_end);
+                if anti_slice.is_empty() {
+                    if cov_lo < cov_hi {
+                        if self.n_rna > 1 {
+                            let ns_row = &mut scratch.norm_sense_all[s * n_bins..(s + 1) * n_bins];
+                            for b in cov_lo..cov_hi {
+                                let c = tmp_cov[b];
+                                if c > active_thresh {
+                                    active_cnt[b] += 1;
+                                }
+                                let cn = c / norm_s;
+                                ns_row[b] = cn;
+                                sum_sense_cov[b] += cn;
+                                if cn > max_sense_cov[b] {
+                                    max_sense_cov[b] = cn;
+                                }
+                            }
+                        } else {
+                            for b in cov_lo..cov_hi {
+                                let c = tmp_cov[b];
+                                if c > active_thresh {
+                                    active_cnt[b] += 1;
+                                }
+                                let cn = c / norm_s;
+                                sum_sense_cov[b] += cn;
+                                if cn > max_sense_cov[b] {
+                                    max_sense_cov[b] = cn;
+                                }
+                            }
                         }
-                        let cn = c / norm_s;
-                        ns_row[b] = cn;
-                        sum_sense_cov[b] += cn;
-                        if cn > max_sense_cov[b] {
-                            max_sense_cov[b] = cn;
-                        }
-                        sum_anti_cov[b] += tmp_anti[b] / norm_s;
+                        tmp_cov[cov_lo..cov_hi].fill(0.0);
                     }
                 } else {
-                    for b in 0..n_bins {
-                        let c = tmp_cov[b];
-                        if c > active_thresh {
-                            active_cnt[b] += 1;
+                    let (a_lo, a_hi) =
+                        accumulate_rle_bin_means_range(anti_slice, reg_start, reg_end, tmp_anti);
+                    let scan_lo = cov_lo.min(a_lo);
+                    let scan_hi = cov_hi.max(a_hi);
+                    if scan_lo < scan_hi {
+                        if self.n_rna > 1 {
+                            let ns_row = &mut scratch.norm_sense_all[s * n_bins..(s + 1) * n_bins];
+                            for b in scan_lo..scan_hi {
+                                let c = tmp_cov[b];
+                                if c > active_thresh {
+                                    active_cnt[b] += 1;
+                                }
+                                let cn = c / norm_s;
+                                ns_row[b] = cn;
+                                sum_sense_cov[b] += cn;
+                                if cn > max_sense_cov[b] {
+                                    max_sense_cov[b] = cn;
+                                }
+                                sum_anti_cov[b] += tmp_anti[b] / norm_s;
+                            }
+                        } else {
+                            for b in scan_lo..scan_hi {
+                                let c = tmp_cov[b];
+                                if c > active_thresh {
+                                    active_cnt[b] += 1;
+                                }
+                                let cn = c / norm_s;
+                                sum_sense_cov[b] += cn;
+                                if cn > max_sense_cov[b] {
+                                    max_sense_cov[b] = cn;
+                                }
+                                sum_anti_cov[b] += tmp_anti[b] / norm_s;
+                            }
                         }
-                        let cn = c / norm_s;
-                        sum_sense_cov[b] += cn;
-                        if cn > max_sense_cov[b] {
-                            max_sense_cov[b] = cn;
+                    }
+                    if cov_lo < cov_hi {
+                        tmp_cov[cov_lo..cov_hi].fill(0.0);
+                    }
+                    if a_lo < a_hi {
+                        tmp_anti[a_lo..a_hi].fill(0.0);
+                    }
+                }
+
+                let mut accum_sparse_bins =
+                    |pts: &[(u32, f32)],
+                     sum_out: &mut [f64],
+                     max_out: &mut [f64],
+                     dirty_union: &mut Vec<usize>| {
+                        if pts.is_empty() {
+                            return;
                         }
-                        sum_anti_cov[b] += tmp_anti[b] / norm_s;
-                    }
-                }
-
-                tmp_ev.fill(0.0);
-                accumulate_point_bin_sums(&self.rna_starts_5p[s], reg_start, reg_end, tmp_ev);
-                for b in 0..n_bins {
-                    let vn = tmp_ev[b] / norm_s;
-                    sum_5p[b] += vn;
-                    if vn > max_5p[b] {
-                        max_5p[b] = vn;
-                    }
-                }
-
-                tmp_ev.fill(0.0);
-                accumulate_point_bin_sums(&self.rna_ends_3p[s], reg_start, reg_end, tmp_ev);
-                for b in 0..n_bins {
-                    let vn = tmp_ev[b] / norm_s;
-                    sum_3p[b] += vn;
-                    if vn > max_3p[b] {
-                        max_3p[b] = vn;
-                    }
-                }
-
-                tmp_ev.fill(0.0);
-                accumulate_point_bin_sums(&self.rna_donors[s], reg_start, reg_end, tmp_ev);
-                for b in 0..n_bins {
-                    let vn = tmp_ev[b] / norm_s;
-                    sum_don[b] += vn;
-                    if vn > max_don[b] {
-                        max_don[b] = vn;
-                    }
-                }
-
-                tmp_ev.fill(0.0);
-                accumulate_point_bin_sums(&self.rna_acceptors[s], reg_start, reg_end, tmp_ev);
-                for b in 0..n_bins {
-                    let vn = tmp_ev[b] / norm_s;
-                    sum_acc[b] += vn;
-                    if vn > max_acc[b] {
-                        max_acc[b] = vn;
-                    }
-                }
+                        let idx = pts.partition_point(|&(p, _)| p < reg_start);
+                        dirty_ev.clear();
+                        for &(p, w) in &pts[idx..] {
+                            if p >= reg_end {
+                                break;
+                            }
+                            let b = ((p - reg_start) / COARSE_BIN_SIZE) as usize;
+                            if b < n_bins {
+                                if tmp_ev[b] == 0.0 && w != 0.0 {
+                                    dirty_ev.push(b);
+                                }
+                                tmp_ev[b] += w as f64;
+                            }
+                        }
+                        for &b in dirty_ev.iter() {
+                            let vn = tmp_ev[b] / norm_s;
+                            tmp_ev[b] = 0.0;
+                            if sum_out[b] == 0.0 && max_out[b] == 0.0 {
+                                dirty_union.push(b);
+                            }
+                            sum_out[b] += vn;
+                            if vn > max_out[b] {
+                                max_out[b] = vn;
+                            }
+                        }
+                    };
+                accum_sparse_bins(
+                    &self.rna_starts_5p[s],
+                    &mut scratch.sparse_sum_5p[..n_bins],
+                    &mut scratch.sparse_max_5p[..n_bins],
+                    &mut scratch.dirty_5p,
+                );
+                accum_sparse_bins(
+                    &self.rna_ends_3p[s],
+                    &mut scratch.sparse_sum_3p[..n_bins],
+                    &mut scratch.sparse_max_3p[..n_bins],
+                    &mut scratch.dirty_3p,
+                );
+                accum_sparse_bins(
+                    &self.rna_donors[s],
+                    &mut scratch.sparse_sum_don[..n_bins],
+                    &mut scratch.sparse_max_don[..n_bins],
+                    &mut scratch.dirty_don,
+                );
+                accum_sparse_bins(
+                    &self.rna_acceptors[s],
+                    &mut scratch.sparse_sum_acc[..n_bins],
+                    &mut scratch.sparse_max_acc[..n_bins],
+                    &mut scratch.dirty_acc,
+                );
             }
 
             compute_rna_cov_step_contrast_into(
@@ -710,24 +785,76 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             let n_rna_scale = self.n_rna_log_scale();
 
             for b in 0..n_bins {
-                feats[b] = (scratch.sum_sense_cov[b] / n_rna_f).ln_1p() as f32;
-                feats[n_bins + b] = scratch.max_sense_cov[b].ln_1p() as f32;
-                feats[2 * n_bins + b] = (scratch.sum_anti_cov[b] / n_rna_f).ln_1p() as f32;
-                feats[3 * n_bins + b] = (scratch.sum_5p[b] / n_rna_f).ln_1p() as f32;
-                feats[4 * n_bins + b] = (scratch.sum_3p[b] / n_rna_f).ln_1p() as f32;
-                feats[5 * n_bins + b] = (scratch.sum_don[b] / n_rna_f).ln_1p() as f32;
-                feats[6 * n_bins + b] = (scratch.sum_acc[b] / n_rna_f).ln_1p() as f32;
-                feats[7 * n_bins + b] = (scratch.active_cnt[b] as f32) / (self.n_rna as f32);
-                feats[13 * n_bins + b] = 1.0;
-                feats[16 * n_bins + b] = scratch.max_5p[b].ln_1p() as f32;
-                feats[17 * n_bins + b] = scratch.max_3p[b].ln_1p() as f32;
-                feats[18 * n_bins + b] = scratch.max_don[b].ln_1p() as f32;
-                feats[19 * n_bins + b] = scratch.max_acc[b].ln_1p() as f32;
-                feats[20 * n_bins + b] = scratch.step_c[b];
-                feats[21 * n_bins + b] = scratch.dissim_c[b];
-                feats[22 * n_bins + b] = mean_pre_mrna;
-                feats[23 * n_bins + b] = n_rna_scale;
+                let sc = scratch.sum_sense_cov[b];
+                if sc != 0.0 {
+                    feats[b] = (sc / n_rna_f).ln_1p() as f32;
+                }
+                let mc = scratch.max_sense_cov[b];
+                if mc != 0.0 {
+                    feats[n_bins + b] = mc.ln_1p() as f32;
+                }
+                let ac = scratch.sum_anti_cov[b];
+                if ac != 0.0 {
+                    feats[2 * n_bins + b] = (ac / n_rna_f).ln_1p() as f32;
+                }
+                let act = scratch.active_cnt[b];
+                if act != 0 {
+                    feats[7 * n_bins + b] = (act as f32) / (self.n_rna as f32);
+                }
             }
+            for &b in &scratch.dirty_5p {
+                let s5 = scratch.sparse_sum_5p[b];
+                let m5 = scratch.sparse_max_5p[b];
+                scratch.sparse_sum_5p[b] = 0.0;
+                scratch.sparse_max_5p[b] = 0.0;
+                if s5 != 0.0 {
+                    feats[3 * n_bins + b] = (s5 / n_rna_f).ln_1p() as f32;
+                }
+                if m5 != 0.0 {
+                    feats[16 * n_bins + b] = m5.ln_1p() as f32;
+                }
+            }
+            for &b in &scratch.dirty_3p {
+                let s3 = scratch.sparse_sum_3p[b];
+                let m3 = scratch.sparse_max_3p[b];
+                scratch.sparse_sum_3p[b] = 0.0;
+                scratch.sparse_max_3p[b] = 0.0;
+                if s3 != 0.0 {
+                    feats[4 * n_bins + b] = (s3 / n_rna_f).ln_1p() as f32;
+                }
+                if m3 != 0.0 {
+                    feats[17 * n_bins + b] = m3.ln_1p() as f32;
+                }
+            }
+            for &b in &scratch.dirty_don {
+                let sd = scratch.sparse_sum_don[b];
+                let md = scratch.sparse_max_don[b];
+                scratch.sparse_sum_don[b] = 0.0;
+                scratch.sparse_max_don[b] = 0.0;
+                if sd != 0.0 {
+                    feats[5 * n_bins + b] = (sd / n_rna_f).ln_1p() as f32;
+                }
+                if md != 0.0 {
+                    feats[18 * n_bins + b] = md.ln_1p() as f32;
+                }
+            }
+            for &b in &scratch.dirty_acc {
+                let sa = scratch.sparse_sum_acc[b];
+                let ma = scratch.sparse_max_acc[b];
+                scratch.sparse_sum_acc[b] = 0.0;
+                scratch.sparse_max_acc[b] = 0.0;
+                if sa != 0.0 {
+                    feats[6 * n_bins + b] = (sa / n_rna_f).ln_1p() as f32;
+                }
+                if ma != 0.0 {
+                    feats[19 * n_bins + b] = ma.ln_1p() as f32;
+                }
+            }
+            feats[13 * n_bins..14 * n_bins].fill(1.0);
+            feats[20 * n_bins..21 * n_bins].copy_from_slice(&scratch.step_c[..n_bins]);
+            feats[21 * n_bins..22 * n_bins].copy_from_slice(&scratch.dissim_c[..n_bins]);
+            feats[22 * n_bins..23 * n_bins].fill(mean_pre_mrna);
+            feats[23 * n_bins..24 * n_bins].fill(n_rna_scale);
         }
 
         // Nascent channels 9..=13, 15, 16
@@ -848,6 +975,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
         cache.nasc_anti_10bp_slices.clear();
         cache.nasc_sense_1bp_slices.clear();
         cache.nasc_anti_1bp_slices.clear();
+        cache.nasc_sense_rle_slices.clear();
+        cache.nasc_anti_rle_slices.clear();
         cache.any_nasc_in_rna_span = false;
 
         if cs_i >= ce_i {
@@ -862,9 +991,11 @@ impl<'a> BoundaryFeatureExtractor<'a> {
 
         if self.n_rna > 0 {
             cache.rna_ch.resize(12 * len, 0.0);
+            cache.rna_ch[..12 * len].fill(0.0);
             cache.max_sense_cov.resize(len, 0.0);
             if self.n_rna > 1 {
                 cache.norm_sense_per_sample.resize(self.n_rna * len, 0.0);
+                cache.norm_sense_per_sample[..self.n_rna * len].fill(0.0);
             } else {
                 cache.norm_sense_per_sample.clear();
             }
@@ -875,44 +1006,36 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             scratch.max_sense_cov[..len].fill(0.0);
             scratch.sum_anti_cov.resize(len, 0.0);
             scratch.sum_anti_cov[..len].fill(0.0);
-            scratch.sum_5p.resize(len, 0.0);
-            scratch.sum_5p[..len].fill(0.0);
-            scratch.max_5p.resize(len, 0.0);
-            scratch.max_5p[..len].fill(0.0);
-            scratch.sum_3p.resize(len, 0.0);
-            scratch.sum_3p[..len].fill(0.0);
-            scratch.max_3p.resize(len, 0.0);
-            scratch.max_3p[..len].fill(0.0);
-            scratch.sum_don.resize(len, 0.0);
-            scratch.sum_don[..len].fill(0.0);
-            scratch.max_don.resize(len, 0.0);
-            scratch.max_don[..len].fill(0.0);
-            scratch.sum_acc.resize(len, 0.0);
-            scratch.sum_acc[..len].fill(0.0);
-            scratch.max_acc.resize(len, 0.0);
-            scratch.max_acc[..len].fill(0.0);
             scratch.active_cnt.resize(len, 0);
             scratch.active_cnt[..len].fill(0);
 
-            scratch.tmp_cov.resize(len, 0.0);
-            scratch.tmp_anti.resize(len, 0.0);
-            scratch.tmp_ev.resize(len, 0.0);
+            if scratch.sparse_sum_5p.len() < len {
+                scratch.sparse_sum_5p.resize(len, 0.0);
+                scratch.sparse_max_5p.resize(len, 0.0);
+                scratch.sparse_sum_3p.resize(len, 0.0);
+                scratch.sparse_max_3p.resize(len, 0.0);
+                scratch.sparse_sum_don.resize(len, 0.0);
+                scratch.sparse_max_don.resize(len, 0.0);
+                scratch.sparse_sum_acc.resize(len, 0.0);
+                scratch.sparse_max_acc.resize(len, 0.0);
+            }
+            if scratch.tmp_ev.len() < len {
+                scratch.tmp_ev.resize(len, 0.0);
+            }
+            scratch.dirty_5p.clear();
+            scratch.dirty_3p.clear();
+            scratch.dirty_don.clear();
+            scratch.dirty_acc.clear();
+            // Zero tmp_ev defensively across len only if any leftover non-zero from coarse; actually
+            // coarse only uses sum_*/max_*, never tmp_ev, and sparse accum always cleans dirty_ev.
+            scratch.tmp_ev[..len].fill(0.0);
 
             let sum_sense_cov = &mut scratch.sum_sense_cov[..len];
             let max_sense_cov = &mut scratch.max_sense_cov[..len];
             let sum_anti_cov = &mut scratch.sum_anti_cov[..len];
-            let sum_5p = &mut scratch.sum_5p[..len];
-            let max_5p = &mut scratch.max_5p[..len];
-            let sum_3p = &mut scratch.sum_3p[..len];
-            let max_3p = &mut scratch.max_3p[..len];
-            let sum_don = &mut scratch.sum_don[..len];
-            let max_don = &mut scratch.max_don[..len];
-            let sum_acc = &mut scratch.sum_acc[..len];
-            let max_acc = &mut scratch.max_acc[..len];
             let active_cnt = &mut scratch.active_cnt[..len];
-            let tmp_cov = &mut scratch.tmp_cov[..len];
-            let tmp_anti = &mut scratch.tmp_anti[..len];
             let tmp_ev = &mut scratch.tmp_ev[..len];
+            let dirty_ev = &mut scratch.dirty_ev;
 
             let n_rna_f = self.n_rna as f64;
             for s in 0..self.n_rna {
@@ -922,97 +1045,255 @@ impl<'a> BoundaryFeatureExtractor<'a> {
 
                 let rle_s = slice_rle(&self.rna_sense_cov[s], cs, ce);
                 cache.rna_cov_slices.push(rle_s);
+                let sense_disjoint = rle_s.windows(2).all(|w| w[0].1 <= w[1].0);
 
-                tmp_cov.fill(0.0);
-                fill_rle_1bp(rle_s, cs_i, cs, ce, tmp_cov);
-                tmp_anti.fill(0.0);
-                fill_rle_1bp(&self.rna_anti_cov[s], cs_i, cs, ce, tmp_anti);
-
-                if self.n_rna > 1 {
-                    let ns_row = &mut cache.norm_sense_per_sample[s * len..(s + 1) * len];
-                    for i in 0..len {
-                        let c = tmp_cov[i];
-                        if c > active_thresh {
-                            active_cnt[i] += 1;
+                if sense_disjoint {
+                    if self.n_rna > 1 {
+                        let ns_row = &mut cache.norm_sense_per_sample[s * len..(s + 1) * len];
+                        for &(rs, re, d) in rle_s {
+                            if d == 0.0 {
+                                continue;
+                            }
+                            let cs_r = rs.max(cs);
+                            let ce_r = re.min(ce);
+                            if cs_r >= ce_r {
+                                continue;
+                            }
+                            let off0 = ((cs_r as i64) - cs_i) as usize;
+                            let off1 = (((ce_r as i64) - cs_i) as usize).min(len);
+                            let c = d as f64;
+                            let cn = c / norm_s;
+                            let is_act = c > active_thresh;
+                            ns_row[off0..off1].fill(cn);
+                            if is_act {
+                                for a in &mut active_cnt[off0..off1] {
+                                    *a += 1;
+                                }
+                            }
+                            for i in off0..off1 {
+                                sum_sense_cov[i] += cn;
+                                if cn > max_sense_cov[i] {
+                                    max_sense_cov[i] = cn;
+                                }
+                            }
                         }
-                        let cn = c / norm_s;
-                        ns_row[i] = cn;
-                        sum_sense_cov[i] += cn;
-                        if cn > max_sense_cov[i] {
-                            max_sense_cov[i] = cn;
+                    } else {
+                        for &(rs, re, d) in rle_s {
+                            if d == 0.0 {
+                                continue;
+                            }
+                            let cs_r = rs.max(cs);
+                            let ce_r = re.min(ce);
+                            if cs_r >= ce_r {
+                                continue;
+                            }
+                            let off0 = ((cs_r as i64) - cs_i) as usize;
+                            let off1 = (((ce_r as i64) - cs_i) as usize).min(len);
+                            let c = d as f64;
+                            let cn = c / norm_s;
+                            if c > active_thresh {
+                                for a in &mut active_cnt[off0..off1] {
+                                    *a += 1;
+                                }
+                            }
+                            for i in off0..off1 {
+                                sum_sense_cov[i] += cn;
+                                if cn > max_sense_cov[i] {
+                                    max_sense_cov[i] = cn;
+                                }
+                            }
                         }
-                        sum_anti_cov[i] += tmp_anti[i] / norm_s;
                     }
                 } else {
-                    for i in 0..len {
-                        let c = tmp_cov[i];
-                        if c > active_thresh {
-                            active_cnt[i] += 1;
+                    scratch.tmp_cov.resize(len, 0.0);
+                    let tmp_cov = &mut scratch.tmp_cov[..len];
+                    tmp_cov.fill(0.0);
+                    fill_rle_1bp(rle_s, cs_i, cs, ce, tmp_cov);
+                    if self.n_rna > 1 {
+                        let ns_row = &mut cache.norm_sense_per_sample[s * len..(s + 1) * len];
+                        for i in 0..len {
+                            let c = tmp_cov[i];
+                            if c > active_thresh {
+                                active_cnt[i] += 1;
+                            }
+                            let cn = c / norm_s;
+                            ns_row[i] = cn;
+                            sum_sense_cov[i] += cn;
+                            if cn > max_sense_cov[i] {
+                                max_sense_cov[i] = cn;
+                            }
                         }
-                        let cn = c / norm_s;
-                        sum_sense_cov[i] += cn;
-                        if cn > max_sense_cov[i] {
-                            max_sense_cov[i] = cn;
+                    } else {
+                        for i in 0..len {
+                            let c = tmp_cov[i];
+                            if c > active_thresh {
+                                active_cnt[i] += 1;
+                            }
+                            let cn = c / norm_s;
+                            sum_sense_cov[i] += cn;
+                            if cn > max_sense_cov[i] {
+                                max_sense_cov[i] = cn;
+                            }
                         }
-                        sum_anti_cov[i] += tmp_anti[i] / norm_s;
                     }
                 }
 
-                tmp_ev.fill(0.0);
-                fill_points_1bp(&self.rna_starts_5p[s], cs_i, cs, ce, tmp_ev);
-                for i in 0..len {
-                    let vn = tmp_ev[i] / norm_s;
-                    sum_5p[i] += vn;
-                    if vn > max_5p[i] {
-                        max_5p[i] = vn;
+                let anti_slice = slice_rle(&self.rna_anti_cov[s], cs, ce);
+                if !anti_slice.is_empty() {
+                    if anti_slice.windows(2).all(|w| w[0].1 <= w[1].0) {
+                        for &(rs, re, d) in anti_slice {
+                            if d == 0.0 {
+                                continue;
+                            }
+                            let cs_r = rs.max(cs);
+                            let ce_r = re.min(ce);
+                            if cs_r >= ce_r {
+                                continue;
+                            }
+                            let off0 = ((cs_r as i64) - cs_i) as usize;
+                            let off1 = (((ce_r as i64) - cs_i) as usize).min(len);
+                            let an = (d as f64) / norm_s;
+                            for slot in &mut sum_anti_cov[off0..off1] {
+                                *slot += an;
+                            }
+                        }
+                    } else {
+                        scratch.tmp_anti.resize(len, 0.0);
+                        let tmp_anti = &mut scratch.tmp_anti[..len];
+                        tmp_anti.fill(0.0);
+                        fill_rle_1bp(anti_slice, cs_i, cs, ce, tmp_anti);
+                        for i in 0..len {
+                            sum_anti_cov[i] += tmp_anti[i] / norm_s;
+                        }
                     }
                 }
 
-                tmp_ev.fill(0.0);
-                fill_points_1bp(&self.rna_ends_3p[s], cs_i, cs, ce, tmp_ev);
-                for i in 0..len {
-                    let vn = tmp_ev[i] / norm_s;
-                    sum_3p[i] += vn;
-                    if vn > max_3p[i] {
-                        max_3p[i] = vn;
-                    }
-                }
-
-                tmp_ev.fill(0.0);
-                fill_points_1bp(&self.rna_donors[s], cs_i, cs, ce, tmp_ev);
-                for i in 0..len {
-                    let vn = tmp_ev[i] / norm_s;
-                    sum_don[i] += vn;
-                    if vn > max_don[i] {
-                        max_don[i] = vn;
-                    }
-                }
-
-                tmp_ev.fill(0.0);
-                fill_points_1bp(&self.rna_acceptors[s], cs_i, cs, ce, tmp_ev);
-                for i in 0..len {
-                    let vn = tmp_ev[i] / norm_s;
-                    sum_acc[i] += vn;
-                    if vn > max_acc[i] {
-                        max_acc[i] = vn;
-                    }
-                }
+                let mut accum_sparse_1bp =
+                    |pts: &[(u32, f32)],
+                     sum_out: &mut [f64],
+                     max_out: &mut [f64],
+                     dirty_union: &mut Vec<usize>| {
+                        if pts.is_empty() {
+                            return;
+                        }
+                        let idx = pts.partition_point(|&(p, _)| p < cs);
+                        dirty_ev.clear();
+                        for &(p, w) in &pts[idx..] {
+                            if p >= ce {
+                                break;
+                            }
+                            let off = ((p as i64) - cs_i) as usize;
+                            if off < len {
+                                if tmp_ev[off] == 0.0 && w != 0.0 {
+                                    dirty_ev.push(off);
+                                }
+                                tmp_ev[off] += w as f64;
+                            }
+                        }
+                        for &off in dirty_ev.iter() {
+                            let vn = tmp_ev[off] / norm_s;
+                            tmp_ev[off] = 0.0;
+                            if sum_out[off] == 0.0 && max_out[off] == 0.0 {
+                                dirty_union.push(off);
+                            }
+                            sum_out[off] += vn;
+                            if vn > max_out[off] {
+                                max_out[off] = vn;
+                            }
+                        }
+                    };
+                accum_sparse_1bp(
+                    &self.rna_starts_5p[s],
+                    &mut scratch.sparse_sum_5p[..len],
+                    &mut scratch.sparse_max_5p[..len],
+                    &mut scratch.dirty_5p,
+                );
+                accum_sparse_1bp(
+                    &self.rna_ends_3p[s],
+                    &mut scratch.sparse_sum_3p[..len],
+                    &mut scratch.sparse_max_3p[..len],
+                    &mut scratch.dirty_3p,
+                );
+                accum_sparse_1bp(
+                    &self.rna_donors[s],
+                    &mut scratch.sparse_sum_don[..len],
+                    &mut scratch.sparse_max_don[..len],
+                    &mut scratch.dirty_don,
+                );
+                accum_sparse_1bp(
+                    &self.rna_acceptors[s],
+                    &mut scratch.sparse_sum_acc[..len],
+                    &mut scratch.sparse_max_acc[..len],
+                    &mut scratch.dirty_acc,
+                );
             }
 
             cache.max_sense_cov[..len].copy_from_slice(max_sense_cov);
             for i in 0..len {
-                cache.rna_ch[i] = (sum_sense_cov[i] / n_rna_f).ln_1p() as f32;
-                cache.rna_ch[len + i] = max_sense_cov[i].ln_1p() as f32;
-                cache.rna_ch[2 * len + i] = (sum_anti_cov[i] / n_rna_f).ln_1p() as f32;
-                cache.rna_ch[3 * len + i] = (sum_5p[i] / n_rna_f).ln_1p() as f32;
-                cache.rna_ch[4 * len + i] = (sum_3p[i] / n_rna_f).ln_1p() as f32;
-                cache.rna_ch[5 * len + i] = (sum_don[i] / n_rna_f).ln_1p() as f32;
-                cache.rna_ch[6 * len + i] = (sum_acc[i] / n_rna_f).ln_1p() as f32;
-                cache.rna_ch[7 * len + i] = (active_cnt[i] as f32) / (self.n_rna as f32);
-                cache.rna_ch[8 * len + i] = max_5p[i].ln_1p() as f32;
-                cache.rna_ch[9 * len + i] = max_3p[i].ln_1p() as f32;
-                cache.rna_ch[10 * len + i] = max_don[i].ln_1p() as f32;
-                cache.rna_ch[11 * len + i] = max_acc[i].ln_1p() as f32;
+                let sc = sum_sense_cov[i];
+                if sc != 0.0 {
+                    cache.rna_ch[i] = (sc / n_rna_f).ln_1p() as f32;
+                }
+                let mc = max_sense_cov[i];
+                if mc != 0.0 {
+                    cache.rna_ch[len + i] = mc.ln_1p() as f32;
+                }
+                let ac = sum_anti_cov[i];
+                if ac != 0.0 {
+                    cache.rna_ch[2 * len + i] = (ac / n_rna_f).ln_1p() as f32;
+                }
+                let act = active_cnt[i];
+                if act != 0 {
+                    cache.rna_ch[7 * len + i] = (act as f32) / (self.n_rna as f32);
+                }
+            }
+            for &off in &scratch.dirty_5p {
+                let s5 = scratch.sparse_sum_5p[off];
+                let m5 = scratch.sparse_max_5p[off];
+                scratch.sparse_sum_5p[off] = 0.0;
+                scratch.sparse_max_5p[off] = 0.0;
+                if s5 != 0.0 {
+                    cache.rna_ch[3 * len + off] = (s5 / n_rna_f).ln_1p() as f32;
+                }
+                if m5 != 0.0 {
+                    cache.rna_ch[8 * len + off] = m5.ln_1p() as f32;
+                }
+            }
+            for &off in &scratch.dirty_3p {
+                let s3 = scratch.sparse_sum_3p[off];
+                let m3 = scratch.sparse_max_3p[off];
+                scratch.sparse_sum_3p[off] = 0.0;
+                scratch.sparse_max_3p[off] = 0.0;
+                if s3 != 0.0 {
+                    cache.rna_ch[4 * len + off] = (s3 / n_rna_f).ln_1p() as f32;
+                }
+                if m3 != 0.0 {
+                    cache.rna_ch[9 * len + off] = m3.ln_1p() as f32;
+                }
+            }
+            for &off in &scratch.dirty_don {
+                let sd = scratch.sparse_sum_don[off];
+                let md = scratch.sparse_max_don[off];
+                scratch.sparse_sum_don[off] = 0.0;
+                scratch.sparse_max_don[off] = 0.0;
+                if sd != 0.0 {
+                    cache.rna_ch[5 * len + off] = (sd / n_rna_f).ln_1p() as f32;
+                }
+                if md != 0.0 {
+                    cache.rna_ch[10 * len + off] = md.ln_1p() as f32;
+                }
+            }
+            for &off in &scratch.dirty_acc {
+                let sa = scratch.sparse_sum_acc[off];
+                let ma = scratch.sparse_max_acc[off];
+                scratch.sparse_sum_acc[off] = 0.0;
+                scratch.sparse_max_acc[off] = 0.0;
+                if sa != 0.0 {
+                    cache.rna_ch[6 * len + off] = (sa / n_rna_f).ln_1p() as f32;
+                }
+                if ma != 0.0 {
+                    cache.rna_ch[11 * len + off] = ma.ln_1p() as f32;
+                }
             }
         } else {
             cache.rna_ch.clear();
@@ -1033,18 +1314,36 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 cache.nasc_sense_10bp_slices.push(s10);
                 cache.nasc_anti_10bp_slices.push(a10);
 
-                let s1: Cow<'a, [(u32, f32)]> =
+                let (s1, sr): NascSliceOrRle<'a> =
                     match self.tg.nascent_active_1bp_slice(m, self.strand, self.calib) {
-                        Some(sl) => Cow::Borrowed(slice_points(sl, ext_cs, ext_ce)),
-                        None => Cow::Owned(self.tg.nascent_active_1bp(m, self.strand, self.calib)),
+                        Some(sl) if !sl.is_empty() => {
+                            (Cow::Borrowed(slice_points(sl, ext_cs, ext_ce)), &[])
+                        }
+                        _ => match self.tg.nascent_active_rle_slice(m, self.strand, self.calib) {
+                            Some(rle) => (Cow::Borrowed(&[]), slice_rle(rle, ext_cs, ext_ce)),
+                            None => (
+                                Cow::Owned(self.tg.nascent_active_1bp(m, self.strand, self.calib)),
+                                &[],
+                            ),
+                        },
                     };
-                let a1: Cow<'a, [(u32, f32)]> =
-                    match self.tg.nascent_active_1bp_slice(m, opp_strand, self.calib) {
-                        Some(sl) => Cow::Borrowed(slice_points(sl, cs, ce)),
-                        None => Cow::Owned(self.tg.nascent_active_1bp(m, opp_strand, self.calib)),
-                    };
+                let (a1, ar): NascSliceOrRle<'a> = match self
+                    .tg
+                    .nascent_active_1bp_slice(m, opp_strand, self.calib)
+                {
+                    Some(sl) if !sl.is_empty() => (Cow::Borrowed(slice_points(sl, cs, ce)), &[]),
+                    _ => match self.tg.nascent_active_rle_slice(m, opp_strand, self.calib) {
+                        Some(rle) => (Cow::Borrowed(&[]), slice_rle(rle, cs, ce)),
+                        None => (
+                            Cow::Owned(self.tg.nascent_active_1bp(m, opp_strand, self.calib)),
+                            &[],
+                        ),
+                    },
+                };
                 cache.nasc_sense_1bp_slices.push(s1);
                 cache.nasc_anti_1bp_slices.push(a1);
+                cache.nasc_sense_rle_slices.push(sr);
+                cache.nasc_anti_rle_slices.push(ar);
             }
         }
     }
@@ -1172,6 +1471,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 let mut any_single_nt = false;
                 let m_f = scratch.matched_nasc.len() as f64;
 
+                tmp_ext[..ext_len].fill(0.0);
+                tmp_anti[..len].fill(0.0);
                 for &m in &scratch.matched_nasc {
                     let nc = &self.calib.nascent[m];
                     if nc.resolution == NascentResolution::SingleNt3Prime {
@@ -1179,9 +1480,9 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                     }
                     let norm_m = nc.active_uq_norm.max(1e-3) as f64;
 
-                    tmp_ext.fill(0.0);
                     if ext_act_s < ext_act_e {
-                        fill_nascent_1bp_with_10bp_fallback(
+                        let (lo, hi) = fill_nascent_rle_or_1bp_with_10bp_fallback(
+                            cache.nasc_sense_rle_slices[m],
                             &cache.nasc_sense_1bp_slices[m],
                             cache.nasc_sense_10bp_slices[m],
                             ext_start_i,
@@ -1189,19 +1490,29 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                             ext_act_e,
                             tmp_ext,
                         );
-                    }
-                    for i in 0..ext_len {
-                        sum_sense_ext[i] += tmp_ext[i] / norm_m;
-                    }
-                    for i in 0..len {
-                        let vn = tmp_ext[left_pad + i] / norm_m;
-                        if vn > max_sense[i] {
-                            max_sense[i] = vn;
+                        if lo < hi {
+                            for i in lo..hi {
+                                sum_sense_ext[i] += tmp_ext[i] / norm_m;
+                            }
+                            let m_lo = lo.max(left_pad);
+                            let m_hi = hi.min(left_pad + len);
+                            if m_lo < m_hi {
+                                for (&val, slot) in tmp_ext[m_lo..m_hi]
+                                    .iter()
+                                    .zip(max_sense[(m_lo - left_pad)..(m_hi - left_pad)].iter_mut())
+                                {
+                                    let vn = val / norm_m;
+                                    if vn > *slot {
+                                        *slot = vn;
+                                    }
+                                }
+                            }
+                            tmp_ext[lo..hi].fill(0.0);
                         }
                     }
 
-                    tmp_anti.fill(0.0);
-                    fill_nascent_1bp_with_10bp_fallback(
+                    let (alo, ahi) = fill_nascent_rle_or_1bp_with_10bp_fallback(
+                        cache.nasc_anti_rle_slices[m],
                         &cache.nasc_anti_1bp_slices[m],
                         cache.nasc_anti_10bp_slices[m],
                         win_start_i,
@@ -1209,8 +1520,11 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                         act_e,
                         tmp_anti,
                     );
-                    for i in 0..len {
-                        sum_anti[i] += tmp_anti[i] / norm_m;
+                    if alo < ahi {
+                        for i in alo..ahi {
+                            sum_anti[i] += tmp_anti[i] / norm_m;
+                        }
+                        tmp_anti[alo..ahi].fill(0.0);
                     }
                 }
 
@@ -1523,14 +1837,21 @@ impl<'a> BoundaryFeatureExtractor<'a> {
 
                 tmp_ext.fill(0.0);
                 if ext_act_s < ext_act_e {
-                    let sense_1bp: Cow<'_, [(u32, f32)]> =
-                        match self.tg.nascent_active_1bp_slice(m, self.strand, self.calib) {
-                            Some(sl) => Cow::Borrowed(sl),
-                            None => {
-                                Cow::Owned(self.tg.nascent_active_1bp(m, self.strand, self.calib))
-                            }
-                        };
-                    fill_nascent_1bp_with_10bp_fallback(
+                    let (sense_1bp, sense_rle): NascSliceOrRle<'_> = match self
+                        .tg
+                        .nascent_active_1bp_slice(m, self.strand, self.calib)
+                    {
+                        Some(sl) if !sl.is_empty() => (Cow::Borrowed(sl), &[]),
+                        _ => match self.tg.nascent_active_rle_slice(m, self.strand, self.calib) {
+                            Some(rle) => (Cow::Borrowed(&[]), rle),
+                            None => (
+                                Cow::Owned(self.tg.nascent_active_1bp(m, self.strand, self.calib)),
+                                &[],
+                            ),
+                        },
+                    };
+                    fill_nascent_rle_or_1bp_with_10bp_fallback(
+                        sense_rle,
                         &sense_1bp,
                         &self.nasc_sense_10bp[m],
                         ext_start_i,
@@ -1551,12 +1872,19 @@ impl<'a> BoundaryFeatureExtractor<'a> {
 
                 tmp_anti.fill(0.0);
                 let opp_strand = self.strand.flip();
-                let anti_1bp: Cow<'_, [(u32, f32)]> =
+                let (anti_1bp, anti_rle): NascSliceOrRle<'_> =
                     match self.tg.nascent_active_1bp_slice(m, opp_strand, self.calib) {
-                        Some(sl) => Cow::Borrowed(sl),
-                        None => Cow::Owned(self.tg.nascent_active_1bp(m, opp_strand, self.calib)),
+                        Some(sl) if !sl.is_empty() => (Cow::Borrowed(sl), &[]),
+                        _ => match self.tg.nascent_active_rle_slice(m, opp_strand, self.calib) {
+                            Some(rle) => (Cow::Borrowed(&[]), rle),
+                            None => (
+                                Cow::Owned(self.tg.nascent_active_1bp(m, opp_strand, self.calib)),
+                                &[],
+                            ),
+                        },
                     };
-                fill_nascent_1bp_with_10bp_fallback(
+                fill_nascent_rle_or_1bp_with_10bp_fallback(
+                    anti_rle,
                     &anti_1bp,
                     &self.nasc_anti_10bp[m],
                     win_start_i,
@@ -1782,10 +2110,14 @@ fn compute_rna_cov_step_contrast_into(
         };
         let up_mean = mean_win(x - wi, x);
         let dn_mean = mean_win(x, x + wi);
-        let val = ((dn_mean + CONTRAST_EPS) / (up_mean + CONTRAST_EPS))
-            .ln()
-            .clamp(-RNA_STEP_CLAMP, RNA_STEP_CLAMP);
-        *slot = val as f32;
+        if up_mean == dn_mean {
+            *slot = 0.0;
+        } else {
+            let val = ((dn_mean + CONTRAST_EPS) / (up_mean + CONTRAST_EPS))
+                .ln()
+                .clamp(-RNA_STEP_CLAMP, RNA_STEP_CLAMP);
+            *slot = val as f32;
+        }
     }
 }
 
@@ -1969,16 +2301,18 @@ pub(crate) fn sum_10bp_bins_in_range(bins: &[(u32, f32)], start: u32, end: u32) 
     sum
 }
 
-fn accumulate_rle_bin_means(
+fn accumulate_rle_bin_means_range(
     rle: &[(u32, u32, f32)],
     reg_start: u32,
     reg_end: u32,
     out_bins: &mut [f64],
-) {
-    if rle.is_empty() || reg_start >= reg_end || out_bins.is_empty() {
-        return;
-    }
+) -> (usize, usize) {
     let n_bins = out_bins.len();
+    if rle.is_empty() || reg_start >= reg_end || n_bins == 0 {
+        return (n_bins, 0);
+    }
+    let mut min_b = n_bins;
+    let mut max_b_excl = 0usize;
     let idx = rle.partition_point(|&(_, e, _)| e <= reg_start);
     for &(s, e, d) in &rle[idx..] {
         if s >= reg_end {
@@ -1992,36 +2326,40 @@ fn accumulate_rle_bin_means(
         let b0 = ((cs - reg_start) / COARSE_BIN_SIZE) as usize;
         let b1 = (((ce - 1) - reg_start) / COARSE_BIN_SIZE) as usize;
         let b_end = b1.min(n_bins - 1);
-        for (b_off, slot) in out_bins[b0..=b_end].iter_mut().enumerate() {
-            let b = b0 + b_off;
-            let bs = reg_start + (b as u32) * COARSE_BIN_SIZE;
-            let be = (bs + COARSE_BIN_SIZE).min(reg_end);
-            let ov = ce.min(be) - cs.max(bs);
-            let width = (be - bs) as f64;
-            *slot += (d as f64) * (ov as f64) / width;
+        if b0 > b_end {
+            continue;
+        }
+        if b0 < min_b {
+            min_b = b0;
+        }
+        if b_end + 1 > max_b_excl {
+            max_b_excl = b_end + 1;
+        }
+        let df = d as f64;
+        if b0 + 1 < b_end {
+            // Handle edge bins b0 and b_end separately, interior bins have full width
+            for b in [b0, b_end] {
+                let bs = reg_start + (b as u32) * COARSE_BIN_SIZE;
+                let be = (bs + COARSE_BIN_SIZE).min(reg_end);
+                let ov = ce.min(be) - cs.max(bs);
+                let width = (be - bs) as f64;
+                out_bins[b] += df * (ov as f64) / width;
+            }
+            for slot in &mut out_bins[(b0 + 1)..b_end] {
+                *slot += df;
+            }
+        } else {
+            for (b_off, slot) in out_bins[b0..=b_end].iter_mut().enumerate() {
+                let b = b0 + b_off;
+                let bs = reg_start + (b as u32) * COARSE_BIN_SIZE;
+                let be = (bs + COARSE_BIN_SIZE).min(reg_end);
+                let ov = ce.min(be) - cs.max(bs);
+                let width = (be - bs) as f64;
+                *slot += df * (ov as f64) / width;
+            }
         }
     }
-}
-
-fn accumulate_point_bin_sums(
-    pts: &[(u32, f32)],
-    reg_start: u32,
-    reg_end: u32,
-    out_bins: &mut [f64],
-) {
-    if pts.is_empty() || reg_start >= reg_end || out_bins.is_empty() {
-        return;
-    }
-    let idx = pts.partition_point(|&(p, _)| p < reg_start);
-    for &(p, w) in &pts[idx..] {
-        if p >= reg_end {
-            break;
-        }
-        let b = ((p - reg_start) / COARSE_BIN_SIZE) as usize;
-        if b < out_bins.len() {
-            out_bins[b] += w as f64;
-        }
-    }
+    (min_b, max_b_excl)
 }
 
 fn accumulate_10bp_bins(bins: &[(u32, f32)], reg_start: u32, reg_end: u32, out_bins: &mut [f64]) {
@@ -2132,10 +2470,14 @@ fn fill_rle_1bp(
         }
         let cs = s.max(act_s);
         let ce = e.min(act_e);
-        for p in cs..ce {
-            let off = ((p as i64) - win_start_i) as usize;
-            if off < out.len() {
-                out[off] += d as f64;
+        if cs < ce {
+            let off0 = ((cs as i64) - win_start_i) as usize;
+            let off1 = (((ce as i64) - win_start_i) as usize).min(out.len());
+            if off0 < off1 {
+                let df = d as f64;
+                for slot in &mut out[off0..off1] {
+                    *slot += df;
+                }
             }
         }
     }
@@ -2157,17 +2499,21 @@ fn fill_points_1bp(pts: &[(u32, f32)], win_start_i: i64, act_s: u32, act_e: u32,
     }
 }
 
-fn fill_nascent_1bp_with_10bp_fallback(
+fn fill_nascent_rle_or_1bp_with_10bp_fallback(
+    rle_1bp: &[(u32, u32, f32)],
     pts_1bp: &[(u32, f32)],
     bins_10bp: &[(u32, f32)],
     win_start_i: i64,
     act_s: u32,
     act_e: u32,
     out: &mut [f64],
-) {
-    if act_s >= act_e {
-        return;
+) -> (usize, usize) {
+    let n = out.len();
+    if act_s >= act_e || n == 0 {
+        return (n, 0);
     }
+    let mut lo = n;
+    let mut hi = 0usize;
     let mut any_1bp = false;
     if !pts_1bp.is_empty() {
         let idx = pts_1bp.partition_point(|&(p, _)| p < act_s);
@@ -2177,8 +2523,38 @@ fn fill_nascent_1bp_with_10bp_fallback(
             }
             any_1bp = true;
             let off = ((p as i64) - win_start_i) as usize;
-            if off < out.len() {
+            if off < n {
                 out[off] += v as f64;
+                if off < lo {
+                    lo = off;
+                }
+                if off + 1 > hi {
+                    hi = off + 1;
+                }
+            }
+        }
+    } else if !rle_1bp.is_empty() {
+        let idx = rle_1bp.partition_point(|&(_, e, _)| e <= act_s);
+        for &(s, e, v) in &rle_1bp[idx..] {
+            if s >= act_e {
+                break;
+            }
+            any_1bp = true;
+            let cs = s.max(act_s);
+            let ce = e.min(act_e);
+            let off0 = ((cs as i64) - win_start_i) as usize;
+            let off1 = (((ce as i64) - win_start_i) as usize).min(n);
+            if off0 < off1 {
+                let vf = v as f64;
+                for slot in &mut out[off0..off1] {
+                    *slot += vf;
+                }
+                if off0 < lo {
+                    lo = off0;
+                }
+                if off1 > hi {
+                    hi = off1;
+                }
             }
         }
     }
@@ -2198,22 +2574,27 @@ fn fill_nascent_1bp_with_10bp_fallback(
             if cs >= ce {
                 continue;
             }
-            if any_1bp {
-                // Only fall back on 10-bp bins that had zero 1-bp points (e.g. if capped outside islands)
-                let off0 = ((cs as i64) - win_start_i) as usize;
-                let off1 = (((ce as i64) - win_start_i) as usize).min(out.len());
-                if off0 < off1 && out[off0..off1].iter().any(|&v| v > 0.0) {
-                    continue;
-                }
+            let off0 = ((cs as i64) - win_start_i) as usize;
+            let off1 = (((ce as i64) - win_start_i) as usize).min(n);
+            if off0 >= off1 {
+                continue;
             }
-            for p in cs..ce {
-                let off = ((p as i64) - win_start_i) as usize;
-                if off < out.len() {
-                    out[off] = v as f64;
-                }
+            if any_1bp && out[off0..off1].iter().any(|&v| v > 0.0) {
+                continue;
+            }
+            let vf = v as f64;
+            for slot in &mut out[off0..off1] {
+                *slot = vf;
+            }
+            if off0 < lo {
+                lo = off0;
+            }
+            if off1 > hi {
+                hi = off1;
             }
         }
     }
+    (lo, hi)
 }
 
 #[cfg(test)]
@@ -2442,8 +2823,16 @@ mod tests {
 
         // Ch 20 (rna_cov_step_contrast): strongly positive at TSS 10_000, strongly negative at TES 12_200
         let b_12200 = ((12_200 - reg_s) / COARSE_BIN_SIZE) as usize;
-        assert!(feats[20 * n_bins + b_10000] > 3.0, "got {}", feats[20 * n_bins + b_10000]);
-        assert!(feats[20 * n_bins + b_12200] < -2.5, "got {}", feats[20 * n_bins + b_12200]);
+        assert!(
+            feats[20 * n_bins + b_10000] > 3.0,
+            "got {}",
+            feats[20 * n_bins + b_10000]
+        );
+        assert!(
+            feats[20 * n_bins + b_12200] < -2.5,
+            "got {}",
+            feats[20 * n_bins + b_12200]
+        );
 
         // Ch 21 (sample_profile_dissim): orthogonal sample profiles across boundary 10_600 -> ~1.0!
         let b_10600 = ((10_600 - reg_s) / COARSE_BIN_SIZE) as usize;

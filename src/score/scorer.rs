@@ -288,6 +288,10 @@ pub fn score_candidates(
         pre.push((c, raw_logit, adj_logit, p_present, is_expressed_guide));
     }
 
+    if net.global_dim() >= PATH_GLOBAL_DIM_V9 && net.has_se_head() && net.has_pair_bias() {
+        crate::score::residual_cal::apply_residual_calibration_pre(&mut pre);
+    }
+
     let mut non_guide_probs: Vec<f32> = Vec::new();
     let mut probs_1ex: Vec<f32> = Vec::new();
     let mut probs_2ex: Vec<f32> = Vec::new();
@@ -328,8 +332,20 @@ pub fn score_candidates(
     } else {
         tau_global
     };
-    let tau_multi = tau_global;
-    let two_ex_min_tau = if net.has_se_head() {
+    let use_residual_cal = net.global_dim() >= PATH_GLOBAL_DIM_V9
+        && net.has_se_head()
+        && net.has_pair_bias()
+        && pre
+            .iter()
+            .any(|(c, _, _, _, _)| !c.token_features.is_empty());
+    let tau_multi = if use_residual_cal {
+        (tau_global * 0.67).clamp(0.15, 0.30)
+    } else {
+        tau_global
+    };
+    let two_ex_min_tau = if use_residual_cal {
+        0.22
+    } else if net.has_se_head() {
         V8_TWO_EXON_STRATUM_MIN_TAU
     } else {
         TWO_EXON_STRATUM_MIN_TAU

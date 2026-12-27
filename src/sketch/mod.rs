@@ -669,7 +669,8 @@ mod tests {
     }
 
     #[test]
-    fn long_read_tile_builder_and_sketch_store_roundtrip_deterministically_across_tiles_and_spill() {
+    fn long_read_tile_builder_and_sketch_store_roundtrip_deterministically_across_tiles_and_spill()
+    {
         let mut chrom_reg = ChromRegistry::new();
         let chr1 = chrom_reg.get_or_insert("chr1", 6_500_000);
 

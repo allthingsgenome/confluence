@@ -3,12 +3,12 @@
 
 use crate::sketch::store::SketchStore;
 use crate::types::{
-    AlignedRead, CrossTileBridge, JunctionStats, LongReadCalibration, LongReadChain,
+    AlignedRead, CrossTileBridge, FastHashMap, JunctionStats, LongReadCalibration, LongReadChain,
     LongReadTileSketch, RawJunctionKey, RawOrient, Strand, BOUNDARY_BRIDGE_MARGIN, TILE_SIZE,
 };
 use anyhow::{bail, Result};
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 /// Endpoint clustering tolerance (bp) when collapsing identical long-read intron chains.
@@ -205,8 +205,8 @@ type ChainIntronKey = (Strand, SmallVec<[(u32, u32); 6]>);
 #[derive(Default)]
 struct LongReadTileAccum {
     /// Raw chain observations grouped by `(strand, introns)` for deterministic endpoint clustering.
-    chains_by_introns: BTreeMap<ChainIntronKey, Vec<RawChainObs>>,
-    junctions: HashMap<RawJunctionKey, JunctionStats>,
+    chains_by_introns: FastHashMap<ChainIntronKey, Vec<RawChainObs>>,
+    junctions: FastHashMap<RawJunctionKey, JunctionStats>,
     tss_ends: Vec<(u32, Strand, f32)>,
     tes_ends: Vec<(u32, Strand, f32)>,
 }
@@ -215,6 +215,8 @@ struct LongReadTileAccum {
 pub struct LongReadTileBuilder {
     sample_idx: usize,
     assume_direct_rna: bool,
+    cur_key: Option<(usize, u32)>,
+    cur_tile: LongReadTileAccum,
     tiles: BTreeMap<(usize, u32), LongReadTileAccum>,
     bridges: BTreeMap<(usize, u32), CrossTileBridge>,
     last_pos: Option<(usize, u32)>,
@@ -225,9 +227,40 @@ impl LongReadTileBuilder {
         Self {
             sample_idx,
             assume_direct_rna: false,
+            cur_key: None,
+            cur_tile: LongReadTileAccum::default(),
             tiles: BTreeMap::new(),
             bridges: BTreeMap::new(),
             last_pos: None,
+        }
+    }
+
+    #[inline]
+    fn tile_mut(&mut self, chrom_id: usize, tile_idx: u32) -> &mut LongReadTileAccum {
+        if self.cur_key == Some((chrom_id, tile_idx)) {
+            return &mut self.cur_tile;
+        }
+        self.tile_mut_slow(chrom_id, tile_idx)
+    }
+
+    #[cold]
+    fn tile_mut_slow(&mut self, chrom_id: usize, tile_idx: u32) -> &mut LongReadTileAccum {
+        if let Some(old_k) = self.cur_key.take() {
+            let prev = std::mem::take(&mut self.cur_tile);
+            self.tiles.insert(old_k, prev);
+        }
+        if let Some(existing) = self.tiles.remove(&(chrom_id, tile_idx)) {
+            self.cur_tile = existing;
+        }
+        self.cur_key = Some((chrom_id, tile_idx));
+        &mut self.cur_tile
+    }
+
+    #[inline]
+    fn flush_cur_tile(&mut self) {
+        if let Some(old_k) = self.cur_key.take() {
+            let prev = std::mem::take(&mut self.cur_tile);
+            self.tiles.insert(old_k, prev);
         }
     }
 
@@ -327,7 +360,7 @@ impl LongReadTileBuilder {
             let ro = read.right_overhangs.get(i).copied().unwrap_or(0);
             let ovh_bin = overhang_bucket(lo.min(ro));
 
-            let tile_acc = self.tiles.entry((chrom_id, t_donor)).or_default();
+            let tile_acc = self.tile_mut(chrom_id, t_donor);
             let stats = tile_acc.junctions.entry(key).or_default();
             if read.nh <= 1 {
                 stats.unique_cnt += w;
@@ -353,22 +386,30 @@ impl LongReadTileBuilder {
         };
         let t_tss = tss_pos / TILE_SIZE;
         let t_tes = tes_pos / TILE_SIZE;
-        self.tiles
-            .entry((chrom_id, t_tss))
-            .or_default()
-            .tss_ends
-            .push((tss_pos, strand, w));
-        self.tiles
-            .entry((chrom_id, t_tes))
-            .or_default()
-            .tes_ends
-            .push((tes_pos, strand, w));
+        let tss_vec = &mut self.tile_mut(chrom_id, t_tss).tss_ends;
+        if let Some(last) = tss_vec.last_mut() {
+            if last.0 == tss_pos && last.1 == strand {
+                last.2 += w;
+            } else {
+                tss_vec.push((tss_pos, strand, w));
+            }
+        } else {
+            tss_vec.push((tss_pos, strand, w));
+        }
+        let tes_vec = &mut self.tile_mut(chrom_id, t_tes).tes_ends;
+        if let Some(last) = tes_vec.last_mut() {
+            if last.0 == tes_pos && last.1 == strand {
+                last.2 += w;
+            } else {
+                tes_vec.push((tes_pos, strand, w));
+            }
+        } else {
+            tes_vec.push((tes_pos, strand, w));
+        }
 
         // Anchor the full chain in its leftmost tile (`t_left`); bridges guarantee cross-tile
         // chains are materialized together inside one TileGroup.
-        self.tiles
-            .entry((chrom_id, t_left))
-            .or_default()
+        self.tile_mut(chrom_id, t_left)
             .chains_by_introns
             .entry((strand, introns))
             .or_default()
@@ -404,13 +445,26 @@ impl LongReadTileBuilder {
         entry.has_boundary_cov |= has_boundary_cov;
     }
 
-    /// Finalizes and flushes all tiles strictly preceding `(chrom_id, tile_idx)` into `store`.
+    /// Finalizes and flushes all long-read tiles strictly preceding `(chrom_id, tile_idx)` into `store`.
     pub fn flush_before(
         &mut self,
         chrom_id: usize,
         tile_idx: u32,
         store: &mut SketchStore,
     ) -> Result<()> {
+        self.flush_before_concurrent(chrom_id, tile_idx, store)
+    }
+
+    /// Thread-safe concurrent variant of `flush_before` using `&SketchStore`.
+    pub fn flush_before_concurrent(
+        &mut self,
+        chrom_id: usize,
+        tile_idx: u32,
+        store: &SketchStore,
+    ) -> Result<()> {
+        if self.cur_key.is_some_and(|k| k < (chrom_id, tile_idx)) {
+            self.flush_cur_tile();
+        }
         let keys_to_flush: Vec<(usize, u32)> = self
             .tiles
             .keys()
@@ -421,7 +475,7 @@ impl LongReadTileBuilder {
         for (c, t) in keys_to_flush {
             if let Some(accum) = self.tiles.remove(&(c, t)) {
                 let sketch = finalize_long_read_tile(accum);
-                store.insert_long_read_sample_tile(c, t, self.sample_idx, sketch)?;
+                store.insert_long_read_sample_tile_concurrent(c, t, self.sample_idx, sketch)?;
             }
         }
 
@@ -435,7 +489,7 @@ impl LongReadTileBuilder {
             .collect();
         for k in bridge_keys {
             if let Some(b) = self.bridges.remove(&k) {
-                store.insert_bridge(b);
+                store.insert_bridge_concurrent(b);
             }
         }
 
@@ -443,16 +497,22 @@ impl LongReadTileBuilder {
     }
 
     /// Finalizes all remaining long-read tiles and cross-tile bridges into `store`.
-    pub fn finish_into_store(mut self, store: &mut SketchStore) -> Result<()> {
+    pub fn finish_into_store(self, store: &mut SketchStore) -> Result<()> {
+        self.finish_into_store_concurrent(store)
+    }
+
+    /// Thread-safe concurrent variant of `finish_into_store` using `&SketchStore`.
+    pub fn finish_into_store_concurrent(mut self, store: &SketchStore) -> Result<()> {
+        self.flush_cur_tile();
         let tiles = std::mem::take(&mut self.tiles);
         for ((c, t), accum) in tiles {
             let sketch = finalize_long_read_tile(accum);
-            store.insert_long_read_sample_tile(c, t, self.sample_idx, sketch)?;
+            store.insert_long_read_sample_tile_concurrent(c, t, self.sample_idx, sketch)?;
         }
 
         let bridges = std::mem::take(&mut self.bridges);
         for (_, b) in bridges {
-            store.insert_bridge(b);
+            store.insert_bridge_concurrent(b);
         }
 
         Ok(())
@@ -460,6 +520,7 @@ impl LongReadTileBuilder {
 
     /// Standalone finalization returning `(chrom_id, tile_idx, LongReadTileSketch)` and bridges.
     pub fn finish(mut self) -> (Vec<(usize, u32, LongReadTileSketch)>, Vec<CrossTileBridge>) {
+        self.flush_cur_tile();
         let tiles = std::mem::take(&mut self.tiles);
         let out_tiles = tiles
             .into_iter()
@@ -595,22 +656,29 @@ fn finalize_long_read_tile(accum: LongReadTileAccum) -> LongReadTileSketch {
     }
 
     sort_long_read_chains(&mut chains);
-    chains.shrink_to_fit();
+    shrink_if_oversized(&mut chains);
 
     let mut junctions: Vec<(RawJunctionKey, JunctionStats)> = accum.junctions.into_iter().collect();
     junctions.sort_unstable_by_key(|a| a.0);
-    junctions.shrink_to_fit();
+    shrink_if_oversized(&mut junctions);
 
     let mut tss_ends = aggregate_strand_ends(accum.tss_ends);
-    tss_ends.shrink_to_fit();
+    shrink_if_oversized(&mut tss_ends);
     let mut tes_ends = aggregate_strand_ends(accum.tes_ends);
-    tes_ends.shrink_to_fit();
+    shrink_if_oversized(&mut tes_ends);
 
     LongReadTileSketch {
         chains,
         junctions,
         tss_ends,
         tes_ends,
+    }
+}
+
+#[inline]
+fn shrink_if_oversized<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len().saturating_mul(2).saturating_add(64) {
+        v.shrink_to_fit();
     }
 }
 
@@ -629,21 +697,24 @@ fn aggregate_strand_ends(mut raw: Vec<(u32, Strand, f32)>) -> Vec<(u32, Strand, 
     if raw.is_empty() {
         return raw;
     }
-    raw.sort_unstable_by_key(|a| (a.0, a.1));
-    let mut out: Vec<(u32, Strand, f32)> = Vec::with_capacity(raw.len());
-    for (pos, strand, cnt) in raw {
+    if !raw.is_sorted_by_key(|a| (a.0, a.1)) {
+        raw.sort_unstable_by_key(|a| (a.0, a.1));
+    }
+    let mut write = 0usize;
+    for read in 0..raw.len() {
+        let (pos, strand, cnt) = raw[read];
         if cnt <= 0.0 || !cnt.is_finite() {
             continue;
         }
-        if let Some(last) = out.last_mut() {
-            if last.0 == pos && last.1 == strand {
-                last.2 += cnt;
-                continue;
-            }
+        if write > 0 && raw[write - 1].0 == pos && raw[write - 1].1 == strand {
+            raw[write - 1].2 += cnt;
+        } else {
+            raw[write] = (pos, strand, cnt);
+            write += 1;
         }
-        out.push((pos, strand, cnt));
     }
-    out
+    raw.truncate(write);
+    raw
 }
 
 /// Returns true iff a `LongReadTileSketch` has no chains, junctions, or endpoints.
@@ -687,27 +758,95 @@ pub fn merge_two_long_read_tiles(dst: &mut LongReadTileSketch, src: &LongReadTil
     }
 
     if !src.junctions.is_empty() {
-        let mut jmap: BTreeMap<RawJunctionKey, JunctionStats> =
-            std::mem::take(&mut dst.junctions).into_iter().collect();
-        for (k, st) in &src.junctions {
-            jmap.entry(*k)
-                .and_modify(|e| e.merge(st))
-                .or_insert_with(|| st.clone());
+        if dst.junctions.is_empty() {
+            dst.junctions = src.junctions.clone();
+        } else {
+            let old_dst = std::mem::take(&mut dst.junctions);
+            let mut merged = Vec::with_capacity(old_dst.len() + src.junctions.len());
+            let mut i = 0usize;
+            let mut j = 0usize;
+            let b = &src.junctions;
+            while i < old_dst.len() && j < b.len() {
+                match old_dst[i].0.cmp(&b[j].0) {
+                    std::cmp::Ordering::Less => {
+                        merged.push(old_dst[i].clone());
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        merged.push(b[j].clone());
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let mut st = old_dst[i].1.clone();
+                        st.merge(&b[j].1);
+                        merged.push((old_dst[i].0, st));
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            if i < old_dst.len() {
+                merged.extend_from_slice(&old_dst[i..]);
+            }
+            if j < b.len() {
+                merged.extend_from_slice(&b[j..]);
+            }
+            dst.junctions = merged;
         }
-        dst.junctions = jmap.into_iter().collect();
     }
 
     if !src.tss_ends.is_empty() {
-        let mut combined = std::mem::take(&mut dst.tss_ends);
-        combined.extend_from_slice(&src.tss_ends);
-        dst.tss_ends = aggregate_strand_ends(combined);
+        merge_sorted_strand_ends(&mut dst.tss_ends, &src.tss_ends);
     }
 
     if !src.tes_ends.is_empty() {
-        let mut combined = std::mem::take(&mut dst.tes_ends);
-        combined.extend_from_slice(&src.tes_ends);
-        dst.tes_ends = aggregate_strand_ends(combined);
+        merge_sorted_strand_ends(&mut dst.tes_ends, &src.tes_ends);
     }
+}
+
+fn merge_sorted_strand_ends(dst: &mut Vec<(u32, Strand, f32)>, src: &[(u32, Strand, f32)]) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        dst.extend_from_slice(src);
+        return;
+    }
+    if dst.last().map(|x| (x.0, x.1)) < src.first().map(|x| (x.0, x.1)) {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let old = std::mem::take(dst);
+    let mut out = Vec::with_capacity(old.len() + src.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < old.len() && j < src.len() {
+        match (old[i].0, old[i].1).cmp(&(src[j].0, src[j].1)) {
+            std::cmp::Ordering::Less => {
+                out.push(old[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(src[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let sum = old[i].2 + src[j].2;
+                if sum > 0.0 && sum.is_finite() {
+                    out.push((old[i].0, old[i].1, sum));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if i < old.len() {
+        out.extend_from_slice(&old[i..]);
+    }
+    if j < src.len() {
+        out.extend_from_slice(&src[j..]);
+    }
+    *dst = out;
 }
 
 // ---------------------------------------------------------------------------
@@ -715,55 +854,69 @@ pub fn merge_two_long_read_tiles(dst: &mut LongReadTileSketch, src: &LongReadTil
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn write_u8<W: Write>(w: &mut W, v: u8) -> Result<()> {
-    w.write_all(&[v])?;
-    Ok(())
+fn push_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
 }
 
 #[inline]
-fn write_u16<W: Write>(w: &mut W, v: u16) -> Result<()> {
-    w.write_all(&v.to_le_bytes())?;
-    Ok(())
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
 }
 
 #[inline]
-fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<()> {
-    w.write_all(&v.to_le_bytes())?;
-    Ok(())
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
 }
 
 #[inline]
-fn write_f32<W: Write>(w: &mut W, v: f32) -> Result<()> {
-    w.write_all(&v.to_le_bytes())?;
-    Ok(())
+fn push_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
 }
 
-#[inline]
-fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
-    let mut buf = [0u8; 1];
-    r.read_exact(&mut buf)?;
-    Ok(buf[0])
+struct LrSliceCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
 }
 
-#[inline]
-fn read_u16<R: Read>(r: &mut R) -> Result<u16> {
-    let mut buf = [0u8; 2];
-    r.read_exact(&mut buf)?;
-    Ok(u16::from_le_bytes(buf))
-}
+impl<'a> LrSliceCursor<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
 
-#[inline]
-fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
-    let mut buf = [0u8; 4];
-    r.read_exact(&mut buf)?;
-    Ok(u32::from_le_bytes(buf))
-}
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos + n;
+        if end > self.buf.len() {
+            bail!("unexpected EOF in long-read tile sketch");
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
 
-#[inline]
-fn read_f32<R: Read>(r: &mut R) -> Result<f32> {
-    let mut buf = [0u8; 4];
-    r.read_exact(&mut buf)?;
-    Ok(f32::from_le_bytes(buf))
+    #[inline]
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    #[inline]
+    fn read_u16(&mut self) -> Result<u16> {
+        let s = self.take(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    #[inline]
+    fn read_f32(&mut self) -> Result<f32> {
+        let s = self.take(4)?;
+        Ok(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
 }
 
 fn encode_strand(s: Strand) -> u8 {
@@ -797,96 +950,100 @@ fn decode_opt_strand(v: u8) -> Result<Option<Strand>> {
     }
 }
 
-/// Deterministically encode a `LongReadTileSketch` with zstd compression.
-pub fn encode_long_read_tile_zst<W: Write>(w: W, tile: &LongReadTileSketch) -> Result<()> {
-    let mut enc = zstd::stream::Encoder::new(w, LR_ZSTD_LEVEL)?;
-    enc.write_all(&LR_MAGIC)?;
-    write_u16(&mut enc, LR_VERSION)?;
+/// Deterministically encode a `LongReadTileSketch` into a zstd-compressed `Vec<u8>`.
+pub fn encode_long_read_tile_zst_vec(tile: &LongReadTileSketch) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(estimate_long_read_tile_bytes(tile) + 64);
+    raw.extend_from_slice(&LR_MAGIC);
+    push_u16(&mut raw, LR_VERSION);
 
-    write_u32(&mut enc, tile.chains.len() as u32)?;
+    push_u32(&mut raw, tile.chains.len() as u32);
     for c in &tile.chains {
-        write_u32(&mut enc, c.start)?;
-        write_u32(&mut enc, c.end)?;
-        write_u8(&mut enc, encode_strand(c.strand))?;
-        write_u32(&mut enc, c.introns.len() as u32)?;
+        push_u32(&mut raw, c.start);
+        push_u32(&mut raw, c.end);
+        push_u8(&mut raw, encode_strand(c.strand));
+        push_u32(&mut raw, c.introns.len() as u32);
         for &(d, a) in &c.introns {
-            write_u32(&mut enc, d)?;
-            write_u32(&mut enc, a)?;
+            push_u32(&mut raw, d);
+            push_u32(&mut raw, a);
         }
-        write_f32(&mut enc, c.support)?;
-        write_f32(&mut enc, c.polya_support)?;
-        write_f32(&mut enc, c.five_prime_complete)?;
-        write_u8(&mut enc, u8::from(c.is_internal_priming_suspect))?;
+        push_f32(&mut raw, c.support);
+        push_f32(&mut raw, c.polya_support);
+        push_f32(&mut raw, c.five_prime_complete);
+        push_u8(&mut raw, u8::from(c.is_internal_priming_suspect));
     }
 
-    write_u32(&mut enc, tile.junctions.len() as u32)?;
+    push_u32(&mut raw, tile.junctions.len() as u32);
     for (key, stats) in &tile.junctions {
-        write_u32(&mut enc, key.donor)?;
-        write_u32(&mut enc, key.acceptor)?;
-        write_u8(&mut enc, encode_opt_strand(key.xs_strand))?;
+        push_u32(&mut raw, key.donor);
+        push_u32(&mut raw, key.acceptor);
+        push_u8(&mut raw, encode_opt_strand(key.xs_strand));
 
-        write_f32(&mut enc, stats.unique_cnt)?;
-        write_f32(&mut enc, stats.multi_wt)?;
+        push_f32(&mut raw, stats.unique_cnt);
+        push_f32(&mut raw, stats.multi_wt);
         for &oc in &stats.orient_counts {
-            write_f32(&mut enc, oc)?;
+            push_f32(&mut raw, oc);
         }
-        write_u16(&mut enc, stats.max_left_overhang)?;
-        write_u16(&mut enc, stats.max_right_overhang)?;
+        push_u16(&mut raw, stats.max_left_overhang);
+        push_u16(&mut raw, stats.max_right_overhang);
         for &h in &stats.overhang_hist {
-            write_u16(&mut enc, h)?;
+            push_u16(&mut raw, h);
         }
-        write_f32(&mut enc, stats.mismatch_sum)?;
-        write_u32(&mut enc, stats.read_count)?;
+        push_f32(&mut raw, stats.mismatch_sum);
+        push_u32(&mut raw, stats.read_count);
     }
 
-    write_u32(&mut enc, tile.tss_ends.len() as u32)?;
+    push_u32(&mut raw, tile.tss_ends.len() as u32);
     for &(pos, strand, cnt) in &tile.tss_ends {
-        write_u32(&mut enc, pos)?;
-        write_u8(&mut enc, encode_strand(strand))?;
-        write_f32(&mut enc, cnt)?;
+        push_u32(&mut raw, pos);
+        push_u8(&mut raw, encode_strand(strand));
+        push_f32(&mut raw, cnt);
     }
 
-    write_u32(&mut enc, tile.tes_ends.len() as u32)?;
+    push_u32(&mut raw, tile.tes_ends.len() as u32);
     for &(pos, strand, cnt) in &tile.tes_ends {
-        write_u32(&mut enc, pos)?;
-        write_u8(&mut enc, encode_strand(strand))?;
-        write_f32(&mut enc, cnt)?;
+        push_u32(&mut raw, pos);
+        push_u8(&mut raw, encode_strand(strand));
+        push_f32(&mut raw, cnt);
     }
 
-    enc.finish()?;
+    Ok(zstd::bulk::compress(&raw, LR_ZSTD_LEVEL)?)
+}
+
+/// Deterministically encode a `LongReadTileSketch` with zstd compression.
+pub fn encode_long_read_tile_zst<W: Write>(mut w: W, tile: &LongReadTileSketch) -> Result<()> {
+    let compressed = encode_long_read_tile_zst_vec(tile)?;
+    w.write_all(&compressed)?;
     Ok(())
 }
 
-/// Deterministically decode a zstd-compressed `LongReadTileSketch`.
-pub fn decode_long_read_tile_zst<R: Read>(r: R) -> Result<LongReadTileSketch> {
-    let mut dec = zstd::stream::Decoder::new(r)?;
-    let mut magic = [0u8; 4];
-    dec.read_exact(&mut magic)?;
+fn decode_long_read_tile_raw_slice(raw: &[u8]) -> Result<LongReadTileSketch> {
+    let mut c = LrSliceCursor::new(raw);
+    let magic = c.take(4)?;
     if magic != LR_MAGIC {
         bail!("invalid long-read tile sketch magic: {:?}", magic);
     }
-    let version = read_u16(&mut dec)?;
+    let version = c.read_u16()?;
     if version != LR_VERSION {
         bail!("unsupported long-read tile sketch version: {version}");
     }
 
-    let n_chains = read_u32(&mut dec)? as usize;
+    let n_chains = c.read_u32()? as usize;
     let mut chains = Vec::with_capacity(n_chains);
     for _ in 0..n_chains {
-        let start = read_u32(&mut dec)?;
-        let end = read_u32(&mut dec)?;
-        let strand = decode_strand(read_u8(&mut dec)?)?;
-        let n_introns = read_u32(&mut dec)? as usize;
+        let start = c.read_u32()?;
+        let end = c.read_u32()?;
+        let strand = decode_strand(c.read_u8()?)?;
+        let n_introns = c.read_u32()? as usize;
         let mut introns = SmallVec::with_capacity(n_introns);
         for _ in 0..n_introns {
-            let d = read_u32(&mut dec)?;
-            let a = read_u32(&mut dec)?;
+            let d = c.read_u32()?;
+            let a = c.read_u32()?;
             introns.push((d, a));
         }
-        let support = read_f32(&mut dec)?;
-        let polya_support = read_f32(&mut dec)?;
-        let five_prime_complete = read_f32(&mut dec)?;
-        let is_internal_priming_suspect = read_u8(&mut dec)? != 0;
+        let support = c.read_f32()?;
+        let polya_support = c.read_f32()?;
+        let five_prime_complete = c.read_f32()?;
+        let is_internal_priming_suspect = c.read_u8()? != 0;
         chains.push(LongReadChain {
             start,
             end,
@@ -899,26 +1056,26 @@ pub fn decode_long_read_tile_zst<R: Read>(r: R) -> Result<LongReadTileSketch> {
         });
     }
 
-    let n_juncs = read_u32(&mut dec)? as usize;
+    let n_juncs = c.read_u32()? as usize;
     let mut junctions = Vec::with_capacity(n_juncs);
     for _ in 0..n_juncs {
-        let donor = read_u32(&mut dec)?;
-        let acceptor = read_u32(&mut dec)?;
-        let xs_strand = decode_opt_strand(read_u8(&mut dec)?)?;
-        let unique_cnt = read_f32(&mut dec)?;
-        let multi_wt = read_f32(&mut dec)?;
+        let donor = c.read_u32()?;
+        let acceptor = c.read_u32()?;
+        let xs_strand = decode_opt_strand(c.read_u8()?)?;
+        let unique_cnt = c.read_f32()?;
+        let multi_wt = c.read_f32()?;
         let mut orient_counts = [0.0f32; 4];
         for oc in &mut orient_counts {
-            *oc = read_f32(&mut dec)?;
+            *oc = c.read_f32()?;
         }
-        let max_left_overhang = read_u16(&mut dec)?;
-        let max_right_overhang = read_u16(&mut dec)?;
+        let max_left_overhang = c.read_u16()?;
+        let max_right_overhang = c.read_u16()?;
         let mut overhang_hist = [0u16; 8];
         for h in &mut overhang_hist {
-            *h = read_u16(&mut dec)?;
+            *h = c.read_u16()?;
         }
-        let mismatch_sum = read_f32(&mut dec)?;
-        let read_count = read_u32(&mut dec)?;
+        let mismatch_sum = c.read_f32()?;
+        let read_count = c.read_u32()?;
         junctions.push((
             RawJunctionKey {
                 donor,
@@ -938,21 +1095,21 @@ pub fn decode_long_read_tile_zst<R: Read>(r: R) -> Result<LongReadTileSketch> {
         ));
     }
 
-    let n_tss = read_u32(&mut dec)? as usize;
+    let n_tss = c.read_u32()? as usize;
     let mut tss_ends = Vec::with_capacity(n_tss);
     for _ in 0..n_tss {
-        let pos = read_u32(&mut dec)?;
-        let strand = decode_strand(read_u8(&mut dec)?)?;
-        let cnt = read_f32(&mut dec)?;
+        let pos = c.read_u32()?;
+        let strand = decode_strand(c.read_u8()?)?;
+        let cnt = c.read_f32()?;
         tss_ends.push((pos, strand, cnt));
     }
 
-    let n_tes = read_u32(&mut dec)? as usize;
+    let n_tes = c.read_u32()? as usize;
     let mut tes_ends = Vec::with_capacity(n_tes);
     for _ in 0..n_tes {
-        let pos = read_u32(&mut dec)?;
-        let strand = decode_strand(read_u8(&mut dec)?)?;
-        let cnt = read_f32(&mut dec)?;
+        let pos = c.read_u32()?;
+        let strand = decode_strand(c.read_u8()?)?;
+        let cnt = c.read_f32()?;
         tes_ends.push((pos, strand, cnt));
     }
 
@@ -962,6 +1119,18 @@ pub fn decode_long_read_tile_zst<R: Read>(r: R) -> Result<LongReadTileSketch> {
         tss_ends,
         tes_ends,
     })
+}
+
+/// Deterministically decode a zstd-compressed `LongReadTileSketch` slice.
+pub fn decode_long_read_tile_zst_slice(compressed: &[u8]) -> Result<LongReadTileSketch> {
+    let raw = zstd::stream::decode_all(compressed)?;
+    decode_long_read_tile_raw_slice(&raw)
+}
+
+/// Deterministically decode a zstd-compressed `LongReadTileSketch`.
+pub fn decode_long_read_tile_zst<R: Read>(r: R) -> Result<LongReadTileSketch> {
+    let raw = zstd::stream::decode_all(r)?;
+    decode_long_read_tile_raw_slice(&raw)
 }
 
 /// Estimates the heap footprint in bytes of a `LongReadTileSketch`.
@@ -999,7 +1168,10 @@ mod tests {
                 chrom_id: 0,
                 start,
                 end: start + len + 500,
-                blocks: smallvec![(start, start + half), (start + half + 500, start + len + 500)],
+                blocks: smallvec![
+                    (start, start + half),
+                    (start + half + 500, start + len + 500)
+                ],
                 introns: smallvec![(start + half, start + half + 500)],
                 left_overhangs: smallvec![half as u16],
                 right_overhangs: smallvec![(len - half) as u16],
@@ -1033,7 +1205,11 @@ mod tests {
             let r = make_lr(
                 1000 + i * 100,
                 1200 + i * 20,
-                if plus { RawOrient::R1Fwd } else { RawOrient::R1Rev },
+                if plus {
+                    RawOrient::R1Fwd
+                } else {
+                    RawOrient::R1Rev
+                },
                 Some(if plus { Strand::Plus } else { Strand::Minus }),
                 i < 15,
                 if plus { 12 } else { 0 },

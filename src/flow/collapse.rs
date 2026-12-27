@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::Ordering;
 
 use crate::flow::irls::{
-    evaluate_objective_parts_ws, solve_irls_nnls_ws, FlowPath, FlowProblem, IrlsWorkspace,
+    evaluate_loo_masked_comp_cached_ws, evaluate_objective_parts_indexed,
+    evaluate_objective_parts_ws, prepare_loo_base_ws, solve_irls_nnls_ws, FlowPath, FlowProblem,
+    IrlsWorkspace,
 };
 use crate::flow::safe_fdsc::{compute_identifiability_certs, path_contradicts_spanning_phasing};
 use crate::graph::builder::{
@@ -129,98 +132,167 @@ fn is_protected_guide(path: &FlowPath, weights: &[f64], graph: &SpliceGraph) -> 
         })
 }
 
-fn crossover_respects_phasing(
-    problem: &FlowProblem,
-    graph: &SpliceGraph,
-    cand: &FlowPath,
-    cross_node_idx: usize,
-) -> bool {
-    if graph.phased_subpaths.is_empty()
-        || cross_node_idx == 0
-        || cross_node_idx + 1 >= cand.edges.len()
-    {
-        return true;
-    }
-    let left_edges = &cand.edges[1..=cross_node_idx];
-    let right_edges = &cand.edges[(cross_node_idx + 1)..cand.edges.len().saturating_sub(1)];
-    if left_edges.is_empty() || right_edges.is_empty() {
-        return true;
-    }
+struct CrossoverPhasingIndex {
+    q_cnts: Vec<f32>,
+    strong_by_a: Vec<Vec<(usize, usize, usize)>>, // a -> (b, eb.from, q_idx)
+    strong_by_b: Vec<Vec<(usize, usize, usize)>>, // b -> (a, ea.to, q_idx)
+}
 
-    // 1. Direct positive support across crossover (supports contiguous, gapped, and long-read subpaths)
-    for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
-        let cnt: f32 = q.counts_per_sample.iter().sum();
-        if cnt < 1.0 || q.edge_seq.len() < 2 {
-            continue;
-        }
-        if problem.subpath_matches_path(graph, q_idx, cand) {
-            let hits_l = q.edge_seq.iter().any(|e| left_edges.contains(e));
-            let hits_r = q.edge_seq.iter().any(|e| right_edges.contains(e));
-            if hits_l && hits_r {
-                return true;
-            }
-        }
-    }
-
-    let min_cov_pair = |el: usize, er: usize| -> f32 {
-        let cl: f32 = graph.edges[el].cov_per_sample.iter().sum();
-        let cr: f32 = graph.edges[er].cov_per_sample.iter().sum();
-        cl.min(cr).max(1.0)
-    };
-
-    let left_nodes = &cand.nodes[..=cross_node_idx];
-    let right_nodes = &cand.nodes[cross_node_idx..];
-
-    // 2. Reject crossover if it contradicts any strongly supported contiguous, gapped, or long-read subpath
-    for q in &graph.phased_subpaths {
-        let q_cnt: f32 = q.counts_per_sample.iter().sum();
-        if q.edge_seq.len() < 2 {
-            continue;
-        }
-        let min_abs = if q.is_long_read { 1.0 } else { 2.0 };
-        if q_cnt < min_abs {
-            continue;
-        }
-        for i in 0..q.edge_seq.len() {
-            let a = q.edge_seq[i];
-            let Some(ea) = graph.edges.get(a) else {
-                continue;
-            };
-            if ea.kind == EdgeKind::Contiguous {
-                continue;
-            }
-            for &b in &q.edge_seq[(i + 1)..] {
-                let Some(eb) = graph.edges.get(b) else {
-                    continue;
-                };
-                if eb.kind == EdgeKind::Contiguous {
+impl CrossoverPhasingIndex {
+    fn new(graph: &SpliceGraph) -> Self {
+        let n_edges = graph.edges.len();
+        let edge_cov_sum: Vec<f32> = graph
+            .edges
+            .iter()
+            .map(|e| e.cov_per_sample.iter().sum())
+            .collect();
+        let mut q_cnts = Vec::with_capacity(graph.phased_subpaths.len());
+        let mut strong_by_a: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+        let mut strong_by_b: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+        if !graph.phased_subpaths.is_empty() {
+            strong_by_a.resize_with(n_edges, Vec::new);
+            strong_by_b.resize_with(n_edges, Vec::new);
+            for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
+                let q_cnt: f32 = q.counts_per_sample.iter().sum();
+                q_cnts.push(q_cnt);
+                if q.edge_seq.len() < 2 {
                     continue;
                 }
-                let strong = q.is_long_read || q_cnt >= 0.15 * min_cov_pair(a, b);
-                if !strong {
+                let min_abs = if q.is_long_read { 1.0 } else { 2.0 };
+                if q_cnt < min_abs {
                     continue;
                 }
-                // Downstream contradiction: cand took anchor `a` on left, arrived at fork `eb.from` on right,
-                // yet did NOT take `b`!
-                if left_edges.contains(&a)
-                    && !right_edges.contains(&b)
-                    && right_nodes.contains(&eb.from)
-                {
-                    return false;
-                }
-                // Upstream contradiction: cand took `b` on right, traversed `ea.to` on left,
-                // yet did NOT take `a`!
-                if right_edges.contains(&b)
-                    && !left_edges.contains(&a)
-                    && left_nodes.contains(&ea.to)
-                {
-                    return false;
+                for i in 0..q.edge_seq.len() {
+                    let a = q.edge_seq[i];
+                    let Some(ea) = graph.edges.get(a) else {
+                        continue;
+                    };
+                    if ea.kind == EdgeKind::Contiguous {
+                        continue;
+                    }
+                    let ca = edge_cov_sum[a];
+                    for &b in &q.edge_seq[(i + 1)..] {
+                        let Some(eb) = graph.edges.get(b) else {
+                            continue;
+                        };
+                        if eb.kind == EdgeKind::Contiguous {
+                            continue;
+                        }
+                        let min_cov = ca.min(edge_cov_sum[b]).max(1.0);
+                        if q.is_long_read || q_cnt >= 0.15 * min_cov {
+                            strong_by_a[a].push((b, eb.from, q_idx));
+                            strong_by_b[b].push((a, ea.to, q_idx));
+                        }
+                    }
                 }
             }
         }
+        Self {
+            q_cnts,
+            strong_by_a,
+            strong_by_b,
+        }
     }
 
-    true
+    fn status(
+        &self,
+        problem: &FlowProblem,
+        graph: &SpliceGraph,
+        cand: &FlowPath,
+        cross_node_idx: usize,
+    ) -> (bool, bool) {
+        if graph.phased_subpaths.is_empty()
+            || cross_node_idx == 0
+            || cross_node_idx + 1 >= cand.edges.len()
+        {
+            return (true, false);
+        }
+        let left_edges = &cand.edges[1..=cross_node_idx];
+        let right_edges = &cand.edges[(cross_node_idx + 1)..cand.edges.len().saturating_sub(1)];
+        if left_edges.is_empty() || right_edges.is_empty() {
+            return (true, false);
+        }
+
+        // 1. Direct positive support across crossover (last edge of any matching subpath lies in cand[cross+1..])
+        for &eid in &cand.edges[(cross_node_idx + 1)..] {
+            if let Some(q_list) = problem.phased_by_last_edge_vec.get(eid) {
+                for &q_idx in q_list {
+                    let q = &graph.phased_subpaths[q_idx];
+                    if self.q_cnts[q_idx] < 1.0 || q.edge_seq.len() < 2 {
+                        continue;
+                    }
+                    if problem.subpath_matches_path(graph, q_idx, cand) {
+                        let hits_l = q.edge_seq.iter().any(|e| left_edges.contains(e));
+                        let hits_r = q.edge_seq.iter().any(|e| right_edges.contains(e));
+                        if hits_l && hits_r {
+                            return (true, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        let left_nodes = &cand.nodes[..=cross_node_idx];
+        let right_nodes = &cand.nodes[cross_node_idx..];
+
+        // 2. Reject crossover if it contradicts any strongly supported contiguous, gapped, or long-read subpath
+        for &a in left_edges {
+            if let Some(pairs) = self.strong_by_a.get(a) {
+                for &(b, eb_from, q_idx) in pairs {
+                    if !right_edges.contains(&b) && right_nodes.contains(&eb_from) {
+                        let pos_eb = cand.nodes.iter().position(|&nid| nid == eb_from);
+                        if let Some(cand_e) = pos_eb.and_then(|p| cand.edges.get(p + 1).copied()) {
+                            let q = &graph.phased_subpaths[q_idx];
+                            let n_samp = graph.edges[cand_e].cov_per_sample.len();
+                            let all_covered = n_samp <= 1
+                                || q.is_long_read
+                                || (0..n_samp).all(|s| {
+                                    let cov_cand = graph.edges[cand_e]
+                                        .cov_per_sample
+                                        .get(s)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    let cov_q = q.counts_per_sample.get(s).copied().unwrap_or(0.0);
+                                    cov_cand < 1.0 || cov_q >= 0.5
+                                });
+                            if all_covered {
+                                return (false, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &b in right_edges {
+            if let Some(pairs) = self.strong_by_b.get(b) {
+                for &(a, ea_to, q_idx) in pairs {
+                    if !left_edges.contains(&a) && left_nodes.contains(&ea_to) {
+                        let pos_ea = cand.nodes.iter().position(|&nid| nid == ea_to);
+                        if let Some(cand_e) = pos_ea.and_then(|p| cand.edges.get(p).copied()) {
+                            let q = &graph.phased_subpaths[q_idx];
+                            let n_samp = graph.edges[cand_e].cov_per_sample.len();
+                            let all_covered = n_samp <= 1
+                                || q.is_long_read
+                                || (0..n_samp).all(|s| {
+                                    let cov_cand = graph.edges[cand_e]
+                                        .cov_per_sample
+                                        .get(s)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    let cov_q = q.counts_per_sample.get(s).copied().unwrap_or(0.0);
+                                    cov_cand < 1.0 || cov_q >= 0.5
+                                });
+                            if all_covered {
+                                return (false, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (true, false)
+    }
 }
 
 /// Prunes low-weight non-guide crossover chimeras whose non-contiguous splice edges are already
@@ -384,7 +456,7 @@ fn prune_phasing_contradicting_chimeras(
     }
 
     let refit_w = solve_irls_nnls_ws(ws, problem, graph, &next_paths, Some(&next_w_init));
-    *j_cur = evaluate_objective_parts_ws(ws, problem, graph, &next_paths, &refit_w).0;
+    *j_cur = evaluate_objective_parts_indexed(ws, problem, &next_paths, &refit_w).0;
     *paths = next_paths;
     *w = refit_w;
     *last_deltas = next_deltas;
@@ -400,25 +472,11 @@ fn expand_rank_degenerate_crossovers(
     j_cur: &mut f64,
 ) {
     let k = paths.len();
-    let (max_k_expand, max_seeds, max_cands) = if graph.exons.len() > 80 {
-        (96, 16, 16)
-    } else {
-        (96, 32, 32)
-    };
+    let (max_k_expand, max_seeds, max_cands) = (256, 48, 64);
     if k < 2 || k >= max_k_expand {
         return;
     }
     let n = problem.n_samples;
-
-    let mut existing_edges: HashSet<Vec<usize>> = paths.iter().map(|p| p.edges.clone()).collect();
-    let mut existing_nodes: HashSet<Vec<usize>> = paths.iter().map(|p| p.nodes.clone()).collect();
-    let mut existing_introns: HashSet<Vec<(u32, u32)>> = paths
-        .iter()
-        .filter(|p| !p.introns.is_empty())
-        .map(|p| p.introns.clone())
-        .collect();
-
-    let mut cands: Vec<(f32, FlowPath, Vec<f64>)> = Vec::new();
 
     let has_retained_intron = |p: &FlowPath| -> bool {
         p.edges
@@ -442,12 +500,45 @@ fn expand_rank_degenerate_crossovers(
             }
         })
         .collect();
+    if active_multi.is_empty() {
+        return;
+    }
     active_multi.sort_by(|x, y| y.0.total_cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
     active_multi.truncate(max_seeds);
 
-    for &(_, a) in &active_multi {
-        for &(_, b) in &active_multi {
+    let mut existing_edges: HashSet<Vec<usize>> = paths.iter().map(|p| p.edges.clone()).collect();
+    let mut existing_nodes: HashSet<Vec<usize>> = paths.iter().map(|p| p.nodes.clone()).collect();
+    let mut existing_introns: HashSet<Vec<(u32, u32)>> = paths
+        .iter()
+        .filter(|p| !p.introns.is_empty())
+        .map(|p| p.introns.clone())
+        .collect();
+
+    struct ExpandCand {
+        prio: f32,
+        min_w_keep: f64,
+        cand: FlowPath,
+        seed_w: Vec<f64>,
+    }
+    let mut cands: Vec<ExpandCand> = Vec::new();
+    let mut tmp_nodes: Vec<usize> = Vec::new();
+    let active_norms: Vec<f64> = active_multi
+        .iter()
+        .map(|&(_, idx)| w[idx].iter().map(|&v| v * v).sum::<f64>().sqrt())
+        .collect();
+    let phasing_idx = CrossoverPhasingIndex::new(graph);
+
+    for (pos_a, &(_, a)) in active_multi.iter().enumerate() {
+        let na = active_norms[pos_a];
+        let pa_nodes = &paths[a].nodes;
+        let pa_min = pa_nodes[1];
+        let pa_max = pa_nodes[pa_nodes.len() - 2];
+        for (pos_b, &(_, b)) in active_multi.iter().enumerate() {
             if a == b {
+                continue;
+            }
+            let pb_nodes = &paths[b].nodes;
+            if pa_max < pb_nodes[1] || pb_nodes[pb_nodes.len() - 2] < pa_min {
                 continue;
             }
             let shared_active = (0..n)
@@ -458,15 +549,9 @@ fn expand_rank_degenerate_crossovers(
             }
 
             let dot: f64 = (0..n).map(|s| w[a][s] * w[b][s]).sum();
-            let na: f64 = w[a].iter().map(|&v| v * v).sum::<f64>().sqrt();
-            let nb: f64 = w[b].iter().map(|&v| v * v).sum::<f64>().sqrt();
+            let nb = active_norms[pos_b];
             let cos = dot / (na * nb).max(1e-12);
             let is_rank_degenerate = shared_active <= 1 || cos >= 0.85;
-            // Do NOT inject crossover chimeras between paths already separated by
-            // non-degenerate multi-sample covariation (shared_active >= 2 && cos < 0.85).
-            if !is_rank_degenerate {
-                continue;
-            }
 
             for idx_a in 1..paths[a].nodes.len() - 1 {
                 let v = paths[a].nodes[idx_a];
@@ -480,43 +565,70 @@ fn expand_rank_degenerate_crossovers(
                         continue;
                     }
 
+                    tmp_nodes.clear();
+                    tmp_nodes.extend_from_slice(&paths[a].nodes[..=idx_a]);
+                    tmp_nodes.extend_from_slice(&paths[b].nodes[idx_b + 1..]);
+                    if existing_nodes.contains(&tmp_nodes) {
+                        continue;
+                    }
+
                     let mut new_edges =
                         Vec::with_capacity(idx_a + 1 + paths[b].edges.len() - (idx_b + 1));
                     new_edges.extend_from_slice(&paths[a].edges[..=idx_a]);
                     new_edges.extend_from_slice(&paths[b].edges[idx_b + 1..]);
 
-                    if !existing_edges.insert(new_edges.clone()) {
+                    if existing_edges.contains(&new_edges) {
                         continue;
                     }
+                    existing_edges.insert(new_edges.clone());
                     let Some(cand) = problem.build_flow_path(graph, new_edges, false, None) else {
                         continue;
                     };
-                    if existing_nodes.contains(&cand.nodes) {
-                        continue;
-                    }
                     if !cand.introns.is_empty() && existing_introns.contains(&cand.introns) {
                         continue;
                     }
-                    if !crossover_respects_phasing(problem, graph, &cand, idx_a) {
+                    let (passes_phasing, has_direct_bridge) =
+                        phasing_idx.status(problem, graph, &cand, idx_a);
+                    if !passes_phasing || (!is_rank_degenerate && !has_direct_bridge) {
                         continue;
-                    }
-
-                    existing_nodes.insert(cand.nodes.clone());
-                    if !cand.introns.is_empty() {
-                        existing_introns.insert(cand.introns.clone());
                     }
 
                     let min_sup = cand.edges[1..cand.edges.len() - 1]
                         .iter()
                         .map(|&eid| graph.edges[eid].cov_per_sample.iter().sum::<f32>())
                         .fold(f32::INFINITY, f32::min);
+
+                    existing_nodes.insert(cand.nodes.clone());
+                    if !cand.introns.is_empty() {
+                        existing_introns.insert(cand.introns.clone());
+                    }
+
+                    let prio = if has_direct_bridge {
+                        min_sup * 4.0 + 10.0
+                    } else if is_rank_degenerate {
+                        min_sup
+                    } else {
+                        0.5 * min_sup
+                    };
+                    let min_w_keep = if cand.introns.is_empty() {
+                        1.0
+                    } else if is_rank_degenerate || has_direct_bridge {
+                        0.35
+                    } else {
+                        0.50
+                    };
                     let mut seed_w = vec![0.0f64; n];
                     for s in 0..n {
                         if w[a][s] >= 0.20 && w[b][s] >= 0.20 {
                             seed_w[s] = 0.35 * w[a][s].min(w[b][s]);
                         }
                     }
-                    cands.push((min_sup, cand, seed_w));
+                    cands.push(ExpandCand {
+                        prio,
+                        min_w_keep,
+                        cand,
+                        seed_w,
+                    });
                 }
             }
         }
@@ -540,6 +652,14 @@ fn expand_rank_degenerate_crossovers(
         }
     }
     if !splice_lookup.is_empty() {
+        let mut used_splice_edges: HashSet<usize> = HashSet::new();
+        for p in paths.iter() {
+            for &eid in &p.edges {
+                if graph.edges[eid].kind == EdgeKind::Splice {
+                    used_splice_edges.insert(eid);
+                }
+            }
+        }
         for &(mw, a) in active_multi.iter().take(12) {
             if mw < 1.0 {
                 break;
@@ -572,7 +692,18 @@ fn expand_rank_degenerate_crossovers(
                                 existing_introns.insert(cand.introns.clone());
                             }
                             let seed_w: Vec<f64> = w[a].iter().map(|&v| 0.35 * v).collect();
-                            cands.push((cov_s, cand, seed_w));
+                            let min_w_keep = if cand.introns.is_empty() { 1.0 } else { 0.35 };
+                            let prio = if !used_splice_edges.contains(&eid_s) {
+                                cov_s * 4.0 + 25.0
+                            } else {
+                                cov_s
+                            };
+                            cands.push(ExpandCand {
+                                prio,
+                                min_w_keep,
+                                cand,
+                                seed_w,
+                            });
                         }
                     }
                 }
@@ -585,31 +716,90 @@ fn expand_rank_degenerate_crossovers(
     }
 
     cands.sort_by(|x, y| {
-        y.0.partial_cmp(&x.0)
+        y.prio
+            .partial_cmp(&x.prio)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| x.1.edges.cmp(&y.1.edges))
+            .then_with(|| x.cand.edges.cmp(&y.cand.edges))
     });
+    cands.truncate(max_cands * 2);
+
+    crate::flow::irls::prepare_base_mu_ws(ws, problem, graph, paths, w);
+    cands.retain(|ec| crate::flow::irls::cand_has_positive_kkt_ws(ws, problem, graph, &ec.cand));
+    if cands.is_empty() {
+        return;
+    }
     cands.truncate(max_cands);
 
+    let old_w = w.clone();
     let mut all_paths = paths.clone();
     let mut w_init = w.clone();
-    for (_, cand, seed_w) in &cands {
-        all_paths.push(cand.clone());
-        w_init.push(seed_w.clone());
+    for ec in &cands {
+        all_paths.push(ec.cand.clone());
+        w_init.push(ec.seed_w.clone());
     }
 
-    let w_refit = solve_irls_nnls_ws(ws, problem, graph, &all_paths, Some(&w_init));
+    let all_k = all_paths.len();
+    ws.index_paths(problem, graph, &all_paths);
+    let all_comps = crate::flow::irls::compute_path_components_ws(ws, all_k, problem.num_rows);
+    let mut dirty_c = vec![false; all_k];
+    for &c in &all_comps[k..all_k] {
+        if c < dirty_c.len() {
+            dirty_c[c] = true;
+        }
+    }
+    let sub_indices: Vec<usize> = (0..all_k)
+        .filter(|&i| all_comps[i] < dirty_c.len() && dirty_c[all_comps[i]])
+        .collect();
+
+    let mut w_refit = w_init;
+    if sub_indices.len() == all_k {
+        ws.cand_w_flat.resize(n * all_k, 0.0);
+        for (i, row) in w_refit.iter().enumerate().take(all_k) {
+            for (s, &val) in row.iter().enumerate().take(n) {
+                ws.cand_w_flat[s * all_k + i] = val.max(0.0);
+            }
+        }
+        crate::flow::irls::solve_irls_nnls_indexed_iters_flat_ws(ws, problem, all_k, all_k, 3);
+        for s in 0..n {
+            let src = &ws.cand_w_flat[s * all_k..(s + 1) * all_k];
+            for i in 0..all_k {
+                w_refit[i][s] = src[i];
+            }
+        }
+    } else if !sub_indices.is_empty() {
+        let sub_paths: Vec<FlowPath> = sub_indices.iter().map(|&i| all_paths[i].clone()).collect();
+        let sub_k = sub_paths.len();
+        ws.index_paths(problem, graph, &sub_paths);
+        ws.cand_w_flat.resize(n * sub_k, 0.0);
+        for (pos, &gi) in sub_indices.iter().enumerate() {
+            let row = &w_refit[gi];
+            for (s, &val) in row.iter().enumerate().take(n) {
+                ws.cand_w_flat[s * sub_k + pos] = val.max(0.0);
+            }
+        }
+        crate::flow::irls::solve_irls_nnls_indexed_iters_flat_ws(ws, problem, sub_k, sub_k, 3);
+        for s in 0..n {
+            let src = &ws.cand_w_flat[s * sub_k..(s + 1) * sub_k];
+            for (pos, &gi) in sub_indices.iter().enumerate() {
+                w_refit[gi][s] = src[pos];
+            }
+        }
+    }
 
     let mut added_any = false;
+    let mut max_dropped_w = 0.0f64;
     let mut kept_w_init = w_refit[..k].to_vec();
-    for (j, (_, cand, _)) in cands.into_iter().enumerate() {
+    let mut kept_sub_indices: Vec<usize> = sub_indices.iter().copied().filter(|&i| i < k).collect();
+    for (j, ec) in cands.into_iter().enumerate() {
         let row = &w_refit[k + j];
         let max_w = row.iter().copied().fold(0.0f64, f64::max);
-        let min_w_keep = if cand.introns.is_empty() { 1.0 } else { 0.35 };
-        if max_w >= min_w_keep {
-            paths.push(cand);
+        if max_w >= ec.min_w_keep {
+            kept_sub_indices.push(paths.len());
+            paths.push(ec.cand);
             kept_w_init.push(row.clone());
             added_any = true;
+        } else {
+            max_dropped_w = max_dropped_w.max(max_w);
         }
     }
 
@@ -617,39 +807,113 @@ fn expand_rank_degenerate_crossovers(
         return;
     }
 
-    *w = solve_irls_nnls_ws(ws, problem, graph, paths, Some(&kept_w_init));
-    *j_cur = evaluate_objective_parts_ws(ws, problem, graph, paths, w).0;
+    if max_dropped_w < 1e-3 {
+        *w = kept_w_init;
+        *j_cur = crate::flow::irls::evaluate_objective_parts_ws(ws, problem, graph, paths, w).0;
+    } else if kept_sub_indices.len() == paths.len() {
+        let pk = paths.len();
+        ws.index_paths(problem, graph, paths);
+        ws.cand_w_flat.resize(n * pk, 0.0);
+        for (i, row) in kept_w_init.iter().enumerate().take(pk) {
+            for (s, &val) in row.iter().enumerate().take(n) {
+                ws.cand_w_flat[s * pk + i] = val.max(0.0);
+            }
+        }
+        crate::flow::irls::solve_irls_nnls_indexed_iters_flat_ws(ws, problem, pk, pk, 3);
+        for s in 0..n {
+            let src = &ws.cand_w_flat[s * pk..(s + 1) * pk];
+            for i in 0..pk {
+                kept_w_init[i][s] = src[i];
+            }
+        }
+        *w = kept_w_init;
+        *j_cur = evaluate_objective_parts_indexed(ws, problem, paths, w).0;
+    } else {
+        let sub_paths: Vec<FlowPath> = kept_sub_indices.iter().map(|&i| paths[i].clone()).collect();
+        let sub_k = sub_paths.len();
+        ws.index_paths(problem, graph, &sub_paths);
+        ws.cand_w_flat.resize(n * sub_k, 0.0);
+        for (pos, &gi) in kept_sub_indices.iter().enumerate() {
+            let row = &kept_w_init[gi];
+            for (s, &val) in row.iter().enumerate().take(n) {
+                ws.cand_w_flat[s * sub_k + pos] = val.max(0.0);
+            }
+        }
+        crate::flow::irls::solve_irls_nnls_indexed_iters_flat_ws(ws, problem, sub_k, sub_k, 3);
+        for s in 0..n {
+            let src = &ws.cand_w_flat[s * sub_k..(s + 1) * sub_k];
+            for (pos, &gi) in kept_sub_indices.iter().enumerate() {
+                kept_w_init[gi][s] = src[pos];
+            }
+        }
+        *w = kept_w_init;
+        *j_cur = crate::flow::irls::evaluate_objective_parts_ws(ws, problem, graph, paths, w).0;
+    }
+    let sample_nb_cur = ws.sample_nb.clone();
     let new_k = paths.len();
     last_deltas.resize(new_k, 0.0);
-    ws.index_paths(problem, graph, paths);
-    let new_comps = compute_path_components(ws, new_k, problem.num_rows);
+    let new_comps = crate::flow::irls::compute_path_components_ws(ws, new_k, problem.num_rows);
     let mut dirty_comps = vec![false; new_k];
     for i in k..new_k {
         if new_comps[i] < dirty_comps.len() {
             dirty_comps[new_comps[i]] = true;
         }
     }
-    let mut sub_paths: Vec<FlowPath> = Vec::with_capacity(new_k);
-    let mut sub_w_init: Vec<Vec<f64>> = Vec::with_capacity(new_k);
-    for i in 0..new_k {
-        if i < k && new_comps[i] < dirty_comps.len() && !dirty_comps[new_comps[i]] {
-            continue;
-        }
-        sub_paths.clear();
-        sub_w_init.clear();
-        for (idx, p) in paths.iter().enumerate() {
-            if idx != i {
-                sub_paths.push(p.clone());
-                sub_w_init.push(w[idx].clone());
+    let mut row_dirty = vec![false; problem.num_rows];
+    for (i, wi) in w.iter().enumerate().take(new_k).skip(k) {
+        if wi.iter().any(|&v| v > 1e-4) {
+            for &r in ws.path_row_slice(i) {
+                row_dirty[r] = true;
             }
         }
-        let j_minus_i = if sub_paths.is_empty() {
-            evaluate_objective_parts_ws(ws, problem, graph, &[], &[]).0
-        } else {
-            let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_paths, Some(&sub_w_init));
-            evaluate_objective_parts_ws(ws, problem, graph, &sub_paths, &sw).0
-        };
-        last_deltas[i] = *j_cur - j_minus_i;
+    }
+    for i in 0..k {
+        if (0..n).any(|s| (w[i][s] - old_w[i][s]).abs() > 1e-3) {
+            for &r in ws.path_row_slice(i) {
+                row_dirty[r] = true;
+            }
+        }
+    }
+    let mut need_loo = Vec::new();
+    for i in 0..new_k {
+        if !w[i].iter().any(|&v| v > 1e-4) {
+            last_deltas[i] = paths[i].pen_end + 0.35 * paths[i].struct_mdl;
+            continue;
+        }
+        if i < k {
+            if new_comps[i] < dirty_comps.len() && !dirty_comps[new_comps[i]] {
+                continue;
+            }
+            if !ws.path_row_slice(i).iter().any(|&r| row_dirty[r]) {
+                continue;
+            }
+            let max_old_w = old_w[i].iter().copied().fold(0.0f64, f64::max);
+            let max_dw = (0..n)
+                .map(|s| (w[i][s] - old_w[i][s]).abs())
+                .fold(0.0f64, f64::max);
+            if last_deltas[i] < -15.0 && max_dw <= 0.05 * max_old_w.max(1.0) {
+                continue;
+            }
+        }
+        need_loo.push(i);
+    }
+    if !need_loo.is_empty() {
+        let loo_cache_ready = prepare_loo_base_ws(ws, problem, paths, w, &new_comps);
+        for i in need_loo {
+            let j_minus_i = crate::flow::irls::evaluate_loo_masked_comp_cached_iters_ws(
+                ws,
+                problem,
+                graph,
+                paths,
+                w,
+                i,
+                &sample_nb_cur,
+                &new_comps,
+                loo_cache_ready,
+                2,
+            );
+            last_deltas[i] = *j_cur - j_minus_i;
+        }
     }
 }
 
@@ -742,19 +1006,38 @@ pub fn prune_and_collapse_with_certs_ws(
     if keep_idx.is_empty() {
         return Vec::new();
     }
-    if keep_idx.len() < paths.len() {
+    let mut j_cur = if keep_idx.len() < paths.len() {
         paths = keep_idx.iter().map(|&i| paths[i].clone()).collect();
         let w_sub: Vec<Vec<f64>> = keep_idx.iter().map(|&i| w[i].clone()).collect();
         w = solve_irls_nnls_ws(ws, problem, graph, &paths, Some(&w_sub));
-    }
-
-    // 2. Backward leave-one-out MDL pruning with connected-component delta caching
-    let mut j_cur = evaluate_objective_parts_ws(ws, problem, graph, &paths, &w).0;
+        evaluate_objective_parts_indexed(ws, problem, &paths, &w).0
+    } else {
+        evaluate_objective_parts_ws(ws, problem, graph, &paths, &w).0
+    };
+    let mut sample_nb_cur = ws.sample_nb.clone();
     let mut last_deltas = vec![0.0f64; paths.len()];
     let mut valid_delta = vec![false; paths.len()];
-    let mut sub_paths: Vec<FlowPath> = Vec::with_capacity(paths.len());
-    let mut sub_w_init: Vec<Vec<f64>> = Vec::with_capacity(paths.len());
+    let mut has_prior_delta = vec![false; paths.len()];
+    let last_comps: Vec<usize>;
 
+    let mut has_non_src_in = vec![false; graph.exons.len()];
+    let mut has_non_snk_out = vec![false; graph.exons.len()];
+    for e in &graph.edges {
+        if matches!(
+            e.kind,
+            EdgeKind::Contiguous | EdgeKind::Splice | EdgeKind::RetainedIntron
+        ) {
+            if e.to < has_non_src_in.len() {
+                has_non_src_in[e.to] = true;
+            }
+            if e.from < has_non_snk_out.len() {
+                has_non_snk_out[e.from] = true;
+            }
+        }
+    }
+
+    let mut loo_cache_ready;
+    let t_loo = crate::flow::flow_prof_now();
     loop {
         if paths.is_empty() {
             return Vec::new();
@@ -764,9 +1047,12 @@ pub fn prune_and_collapse_with_certs_ws(
         let mut worst_excess = f64::NEG_INFINITY;
         last_deltas.resize(k, 0.0);
         valid_delta.resize(k, false);
+        has_prior_delta.resize(k, false);
 
         ws.index_paths(problem, graph, &paths);
         let comps = compute_path_components(ws, k, problem.num_rows);
+        let mut loo_cache_built = false;
+        loo_cache_ready = false;
 
         let mut splice_cover_count = vec![0usize; graph.edges.len()];
         let mut node_cover_count = vec![0usize; graph.exons.len()];
@@ -782,21 +1068,32 @@ pub fn prune_and_collapse_with_certs_ws(
                 }
             }
         }
-        let mut has_non_src_in = vec![false; graph.exons.len()];
-        let mut has_non_snk_out = vec![false; graph.exons.len()];
-        for e in &graph.edges {
-            if matches!(
-                e.kind,
-                EdgeKind::Contiguous | EdgeKind::Splice | EdgeKind::RetainedIntron
-            ) {
-                if e.to < has_non_src_in.len() {
-                    has_non_src_in[e.to] = true;
+
+        let num_exons = graph.exons.len();
+        let active_non_guide: Vec<bool> = (0..k)
+            .map(|j| {
+                !paths[j].is_guide_seeded
+                    && !paths[j].nodes.is_empty()
+                    && w[j].iter().any(|&v| v > 1e-4)
+            })
+            .collect();
+        let mut by_first_node: Vec<Vec<usize>> = vec![Vec::new(); num_exons];
+        let mut by_last_node: Vec<Vec<usize>> = vec![Vec::new(); num_exons];
+        for j in 0..k {
+            if active_non_guide[j] {
+                let f = paths[j].nodes[0];
+                let l = *paths[j].nodes.last().unwrap();
+                if f < num_exons {
+                    by_first_node[f].push(j);
                 }
-                if e.from < has_non_snk_out.len() {
-                    has_non_snk_out[e.from] = true;
+                if l < num_exons {
+                    by_last_node[l].push(j);
                 }
             }
         }
+
+        let mut zero_drop: Vec<usize> = Vec::new();
+        let mut deferred_loo: Vec<usize> = Vec::new();
 
         for i in 0..k {
             let protect_guide = is_protected_guide(&paths[i], &w[i], graph);
@@ -834,17 +1131,39 @@ pub fn prune_and_collapse_with_certs_ws(
                 && !protect_unique_splice
                 && !protect_unique_terminal
                 && max_w >= 0.25
-                && (0..k).any(|l| {
-                    l != i
-                        && w[l].iter().any(|&v| v > 1e-4)
-                        && (0..k).any(|r| {
-                            r != i
-                                && r != l
-                                && w[r].iter().any(|&v| v > 1e-4)
-                                && path_pair_splits_weak_internal(
-                                    graph, &paths[i], &paths[l], &paths[r],
-                                )
-                        })
+                && !paths[i].introns.is_empty()
+                && paths[i].nodes.len() >= 3
+                && (0..(paths[i].nodes.len() - 1)).any(|pos_l| {
+                    let u = paths[i].nodes[pos_l];
+                    if u >= num_exons || by_last_node[u].is_empty() {
+                        return false;
+                    }
+                    let mut r_nodes = [usize::MAX, usize::MAX];
+                    if pos_l > 0 {
+                        r_nodes[0] = u;
+                    }
+                    if pos_l + 1 < paths[i].nodes.len()
+                        && paths[i]
+                            .edges
+                            .get(pos_l + 1)
+                            .copied()
+                            .is_some_and(|eid| graph.edges[eid].kind == EdgeKind::Contiguous)
+                    {
+                        r_nodes[1] = paths[i].nodes[pos_l + 1];
+                    }
+                    by_last_node[u].iter().any(|&l| {
+                        l != i
+                            && r_nodes.iter().any(|&wn| {
+                                wn < num_exons
+                                    && by_first_node[wn].iter().any(|&r| {
+                                        r != i
+                                            && r != l
+                                            && path_pair_splits_weak_internal(
+                                                graph, &paths[i], &paths[l], &paths[r],
+                                            )
+                                    })
+                            })
+                    })
                 });
             if protect_guide
                 || protect_unique_splice
@@ -854,26 +1173,51 @@ pub fn prune_and_collapse_with_certs_ws(
                 continue;
             }
 
+            if !valid_delta[i] && w[i].iter().all(|&v| v <= 0.0) {
+                let d = paths[i].pen_end + 0.35 * paths[i].struct_mdl;
+                last_deltas[i] = d;
+                valid_delta[i] = true;
+                has_prior_delta[i] = true;
+                zero_drop.push(i);
+                continue;
+            }
+
+            if !zero_drop.is_empty() {
+                continue;
+            }
+
+            if !valid_delta[i] && has_prior_delta[i] && last_deltas[i] < -5.0 {
+                deferred_loo.push(i);
+                continue;
+            }
+
             let delta = if valid_delta[i] {
                 last_deltas[i]
             } else {
-                sub_paths.clear();
-                sub_w_init.clear();
-                for (idx, p) in paths.iter().enumerate() {
-                    if idx != i {
-                        sub_paths.push(p.clone());
-                        sub_w_init.push(w[idx].clone());
-                    }
+                if crate::flow::flow_prof_enabled() {
+                    crate::flow::FLOW_SOLVE_PROFILE
+                        .n_prune_loo_calls
+                        .fetch_add(1, Ordering::Relaxed);
                 }
-                let j_minus_i = if sub_paths.is_empty() {
-                    evaluate_objective_parts_ws(ws, problem, graph, &[], &[]).0
-                } else {
-                    let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_paths, Some(&sub_w_init));
-                    evaluate_objective_parts_ws(ws, problem, graph, &sub_paths, &sw).0
-                };
+                if !loo_cache_built {
+                    loo_cache_ready = prepare_loo_base_ws(ws, problem, &paths, &w, &comps);
+                    loo_cache_built = true;
+                }
+                let j_minus_i = evaluate_loo_masked_comp_cached_ws(
+                    ws,
+                    problem,
+                    graph,
+                    &paths,
+                    &w,
+                    i,
+                    &sample_nb_cur,
+                    &comps,
+                    loo_cache_ready,
+                );
                 let d = j_cur - j_minus_i;
                 last_deltas[i] = d;
                 valid_delta[i] = true;
+                has_prior_delta[i] = true;
                 d
             };
 
@@ -883,53 +1227,145 @@ pub fn prune_and_collapse_with_certs_ws(
             }
         }
 
+        if !zero_drop.is_empty() {
+            let mut drop_pen = 0.0f64;
+            for &zi in zero_drop.iter().rev() {
+                drop_pen += paths[zi].pen_end + 0.35 * paths[zi].struct_mdl;
+                paths.remove(zi);
+                w.remove(zi);
+                last_deltas.remove(zi);
+                valid_delta.remove(zi);
+                has_prior_delta.remove(zi);
+            }
+            if paths.is_empty() {
+                return Vec::new();
+            }
+            j_cur -= drop_pen;
+            continue;
+        }
+
+        if worst_excess < 0.0 && !deferred_loo.is_empty() {
+            for &i in &deferred_loo {
+                if crate::flow::flow_prof_enabled() {
+                    crate::flow::FLOW_SOLVE_PROFILE
+                        .n_prune_loo_calls
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if !loo_cache_built {
+                    loo_cache_ready = prepare_loo_base_ws(ws, problem, &paths, &w, &comps);
+                    loo_cache_built = true;
+                }
+                let j_minus_i = evaluate_loo_masked_comp_cached_ws(
+                    ws,
+                    problem,
+                    graph,
+                    &paths,
+                    &w,
+                    i,
+                    &sample_nb_cur,
+                    &comps,
+                    loo_cache_ready,
+                );
+                let d = j_cur - j_minus_i;
+                last_deltas[i] = d;
+                valid_delta[i] = true;
+                has_prior_delta[i] = true;
+                if d > worst_excess {
+                    worst_excess = d;
+                    worst_idx = Some(i);
+                }
+            }
+        }
+
         if worst_excess >= 0.0 {
             if let Some(rm) = worst_idx {
                 let rm_comp = comps[rm];
-                for j in 0..k {
-                    if comps[j] == rm_comp {
-                        valid_delta[j] = false;
-                    }
-                }
                 paths.remove(rm);
                 w.remove(rm);
                 last_deltas.remove(rm);
                 valid_delta.remove(rm);
+                has_prior_delta.remove(rm);
                 if paths.is_empty() {
                     return Vec::new();
                 }
-                w = solve_irls_nnls_ws(ws, problem, graph, &paths, Some(&w));
-                j_cur = evaluate_objective_parts_ws(ws, problem, graph, &paths, &w).0;
+                let sub_indices: Vec<usize> = (0..k)
+                    .filter(|&j| j != rm && comps[j] == rm_comp)
+                    .map(|j| if j > rm { j - 1 } else { j })
+                    .collect();
+                if sub_indices.len() == paths.len() || sub_indices.is_empty() {
+                    w = solve_irls_nnls_ws(ws, problem, graph, &paths, Some(&w));
+                    j_cur = evaluate_objective_parts_indexed(ws, problem, &paths, &w).0;
+                } else {
+                    let sub_paths: Vec<FlowPath> =
+                        sub_indices.iter().map(|&idx| paths[idx].clone()).collect();
+                    let sub_w_init: Vec<Vec<f64>> =
+                        sub_indices.iter().map(|&idx| w[idx].clone()).collect();
+                    let sub_w =
+                        solve_irls_nnls_ws(ws, problem, graph, &sub_paths, Some(&sub_w_init));
+                    for (pos, &idx) in sub_indices.iter().enumerate() {
+                        w[idx] = sub_w[pos].clone();
+                    }
+                    j_cur = evaluate_objective_parts_ws(ws, problem, graph, &paths, &w).0;
+                }
+                sample_nb_cur = ws.sample_nb.clone();
+                for (idx, vd) in valid_delta.iter_mut().enumerate().take(paths.len()) {
+                    let orig = if idx >= rm { idx + 1 } else { idx };
+                    if comps[orig] == rm_comp {
+                        *vd = false;
+                    }
+                }
                 continue;
             }
         }
+        last_comps = comps;
         break;
+    }
+    if let Some(t) = t_loo {
+        crate::flow::FLOW_SOLVE_PROFILE
+            .prune_loo_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     // Compute exact delta_mdl_on_removal for any protected paths skipped during the removal loop
+    let t_prot = crate::flow::flow_prof_now();
+    let mut prot_cache_checked = false;
     for i in 0..paths.len() {
         if !valid_delta[i] {
-            sub_paths.clear();
-            sub_w_init.clear();
-            for (idx, p) in paths.iter().enumerate() {
-                if idx != i {
-                    sub_paths.push(p.clone());
-                    sub_w_init.push(w[idx].clone());
-                }
+            if crate::flow::flow_prof_enabled() {
+                crate::flow::FLOW_SOLVE_PROFILE
+                    .n_prune_prot_calls
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            let j_minus_i = if sub_paths.is_empty() {
-                evaluate_objective_parts_ws(ws, problem, graph, &[], &[]).0
-            } else {
-                let sw = solve_irls_nnls_ws(ws, problem, graph, &sub_paths, Some(&sub_w_init));
-                evaluate_objective_parts_ws(ws, problem, graph, &sub_paths, &sw).0
-            };
+            if !prot_cache_checked {
+                if !loo_cache_ready {
+                    loo_cache_ready = prepare_loo_base_ws(ws, problem, &paths, &w, &last_comps);
+                }
+                prot_cache_checked = true;
+            }
+            let j_minus_i = evaluate_loo_masked_comp_cached_ws(
+                ws,
+                problem,
+                graph,
+                &paths,
+                &w,
+                i,
+                &sample_nb_cur,
+                &last_comps,
+                loo_cache_ready,
+            );
             last_deltas[i] = j_cur - j_minus_i;
             valid_delta[i] = true;
         }
     }
+    if let Some(t) = t_prot {
+        crate::flow::FLOW_SOLVE_PROFILE
+            .prune_prot_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 
     // 2a. Prune low-weight phasing-contradicting crossover chimeras (e.g. cov=0.20 noise crossover
     // whose splice edges are already 100% covered by two strongly phased parent isoforms)
+    let t_chim = crate::flow::flow_prof_now();
     prune_phasing_contradicting_chimeras(
         problem,
         graph,
@@ -939,8 +1375,14 @@ pub fn prune_and_collapse_with_certs_ws(
         &mut last_deltas,
         &mut j_cur,
     );
+    if let Some(t) = t_chim {
+        crate::flow::FLOW_SOLVE_PROFILE
+            .prune_chimera_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 
     // 2b. Bounded single-crossover rank-degeneracy expansion
+    let t_exp = crate::flow::flow_prof_now();
     expand_rank_degenerate_crossovers(
         problem,
         graph,
@@ -950,6 +1392,11 @@ pub fn prune_and_collapse_with_certs_ws(
         &mut last_deltas,
         &mut j_cur,
     );
+    if let Some(t) = t_exp {
+        crate::flow::FLOW_SOLVE_PROFILE
+            .prune_expand_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 
     // Drop any path whose weights collapsed to 0 after pruning
     let mut active_paths: Vec<FlowPath> = Vec::with_capacity(paths.len());
@@ -977,8 +1424,15 @@ pub fn prune_and_collapse_with_certs_ws(
     }
 
     // 2c. Compute deterministic bubble safety & covariation identifiability certificates
+    let t_cert = crate::flow::flow_prof_now();
     let certs =
         compute_identifiability_certs(problem, graph, ws, &active_paths, &active_w, solver_exact);
+    if let Some(t) = t_cert {
+        crate::flow::FLOW_SOLVE_PROFILE
+            .prune_cert_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let t_col = crate::flow::flow_prof_now();
 
     let mut surviving: Vec<SurvivingPath> = Vec::with_capacity(active_paths.len());
     for (i, path) in active_paths.into_iter().enumerate() {
@@ -1030,6 +1484,11 @@ pub fn prune_and_collapse_with_certs_ws(
             .then_with(|| a.exons.cmp(&b.exons))
             .then_with(|| a.reference_id.cmp(&b.reference_id))
     });
+    if let Some(t) = t_col {
+        crate::flow::FLOW_SOLVE_PROFILE
+            .prune_collapse_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 
     candidates
 }

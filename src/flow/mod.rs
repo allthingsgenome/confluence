@@ -8,23 +8,98 @@ pub mod safe_fdsc;
 
 pub use collapse::{prune_and_collapse, prune_and_collapse_with_certs_ws, prune_and_collapse_ws};
 pub use irls::{
-    build_initial_paths, evaluate_objective, evaluate_objective_parts, evaluate_objective_parts_ws,
-    fragment_spanning_fraction, map_long_read_chain_to_edges, solve_irls_nnls, solve_irls_nnls_ws,
-    FlowPath, FlowProblem, IrlsWorkspace,
+    build_initial_paths, compute_path_components_ws, evaluate_insert_candidate_ws,
+    evaluate_loo_masked_comp_ws, evaluate_loo_masked_ws, evaluate_loo_subproblem_ws,
+    evaluate_objective, evaluate_objective_parts, evaluate_objective_parts_indexed,
+    evaluate_objective_parts_ws, evaluate_swap1_rm_comp_ws, evaluate_swap1_rm_fast_ws,
+    fragment_spanning_fraction, map_long_read_chain_to_edges, materialize_insert_w,
+    materialize_swap1_fast_w, materialize_swap1_w, prepare_insert_base_ws, prepare_swap1_cand_ws,
+    solve_irls_nnls, solve_irls_nnls_ws, splice_edge_zero_loss, FlowPath, FlowProblem,
+    IrlsWorkspace,
 };
 pub use kinetics::{
-    effective_transcript_length, normalize_cohort_half_lives, refit_post_cutoff_quantification,
-    solve_locus_kinetics,
+    effective_transcript_length, normalize_candidate_half_lives, normalize_cohort_half_lives,
+    refit_post_cutoff_quantification, solve_locus_kinetics,
 };
 pub use pricing::{
     compute_resid_flat_ws, compute_resid_mat, has_uncovered_splice_edges,
     has_uncovered_splice_edges_ws, peel_bottleneck_spliced_paths_ws, price_next_path,
-    price_next_path_ws, price_unexplained_splice_paths, price_unexplained_splice_paths_ws,
-    rescue_uncovered_splice_paths_ws, CsrGraph, PricingWorkspace,
+    price_next_path_capped_ws, price_next_path_ws, price_unexplained_splice_paths,
+    price_unexplained_splice_paths_ws, rescue_uncovered_splice_paths_ws, CsrGraph,
+    PricingWorkspace,
 };
 pub use safe_fdsc::{compute_identifiability_certs, solve_exact_fdsc, ExactFdscResult};
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+#[derive(Default)]
+pub struct FlowSolveProfile {
+    pub exact_fdsc_ns: AtomicU64,
+    pub round0_ns: AtomicU64,
+    pub colgen_price_ns: AtomicU64,
+    pub colgen_insert_ns: AtomicU64,
+    pub colgen_swap1_ns: AtomicU64,
+    pub colgen_swap2_ns: AtomicU64,
+    pub rescue_ns: AtomicU64,
+    pub prune_ns: AtomicU64,
+    pub prune_loo_ns: AtomicU64,
+    pub prune_prot_ns: AtomicU64,
+    pub prune_chimera_ns: AtomicU64,
+    pub prune_expand_ns: AtomicU64,
+    pub prune_cert_ns: AtomicU64,
+    pub prune_collapse_ns: AtomicU64,
+    pub n_exact: AtomicU64,
+    pub n_colgen_loci: AtomicU64,
+    pub n_colgen_iters: AtomicU64,
+    pub n_irls_calls: AtomicU64,
+    pub n_prune_loo_calls: AtomicU64,
+    pub n_prune_prot_calls: AtomicU64,
+    pub n_cert_irls_calls: AtomicU64,
+}
+
+pub static FLOW_SOLVE_PROFILE: FlowSolveProfile = FlowSolveProfile {
+    exact_fdsc_ns: AtomicU64::new(0),
+    round0_ns: AtomicU64::new(0),
+    colgen_price_ns: AtomicU64::new(0),
+    colgen_insert_ns: AtomicU64::new(0),
+    colgen_swap1_ns: AtomicU64::new(0),
+    colgen_swap2_ns: AtomicU64::new(0),
+    rescue_ns: AtomicU64::new(0),
+    prune_ns: AtomicU64::new(0),
+    prune_loo_ns: AtomicU64::new(0),
+    prune_prot_ns: AtomicU64::new(0),
+    prune_chimera_ns: AtomicU64::new(0),
+    prune_expand_ns: AtomicU64::new(0),
+    prune_cert_ns: AtomicU64::new(0),
+    prune_collapse_ns: AtomicU64::new(0),
+    n_exact: AtomicU64::new(0),
+    n_colgen_loci: AtomicU64::new(0),
+    n_colgen_iters: AtomicU64::new(0),
+    n_irls_calls: AtomicU64::new(0),
+    n_prune_loo_calls: AtomicU64::new(0),
+    n_prune_prot_calls: AtomicU64::new(0),
+    n_cert_irls_calls: AtomicU64::new(0),
+};
+
+#[inline]
+pub(crate) fn flow_prof_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("CONFLUENCE_PROFILE").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+#[inline]
+pub(crate) fn flow_prof_now() -> Option<Instant> {
+    if flow_prof_enabled() {
+        Some(Instant::now())
+    } else {
+        None
+    }
+}
 
 use crate::types::{
     CandidateTranscript, CohortCalibration, EdgeKind, SpliceGraph, MAX_LOCUS_PATHS_CAP,
@@ -68,14 +143,30 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
     let mut solver_exact = false;
     let mut w: Vec<Vec<f64>>;
 
-    if let Some(exact_res) = solve_exact_fdsc(&problem, graph, &csr, &mut irls_ws, &paths) {
+    let t_exact = flow_prof_now();
+    let exact_opt = solve_exact_fdsc(&problem, graph, &csr, &mut irls_ws, &paths);
+    if let Some(t) = t_exact {
+        FLOW_SOLVE_PROFILE
+            .exact_fdsc_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if let Some(exact_res) = exact_opt {
+        if flow_prof_enabled() {
+            FLOW_SOLVE_PROFILE.n_exact.fetch_add(1, Ordering::Relaxed);
+        }
         paths = exact_res.paths;
         w = exact_res.weights;
         solver_exact = true;
     } else {
+        if flow_prof_enabled() {
+            FLOW_SOLVE_PROFILE
+                .n_colgen_loci
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let t_r0 = flow_prof_now();
         w = solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &paths, None);
         let (mut j_cur, mut nb_cur) =
-            evaluate_objective_parts_ws(&mut irls_ws, &problem, graph, &paths, &w);
+            evaluate_objective_parts_indexed(&mut irls_ws, &problem, &paths, &w);
 
         // Round 0: Bottleneck-capacity flow peeling seeds (scaling budget with cohort size N)
         // so high-depth direct-splice & 1-of-N sample-specific paths enter cand_pool early.
@@ -85,22 +176,16 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                 if paths.len() >= max_k {
                     break;
                 }
-                let mut trial_paths = paths.clone();
-                trial_paths.push(cand);
-                let trial_w =
-                    solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &trial_paths, Some(&w));
-                let (trial_j, trial_nb) = evaluate_objective_parts_ws(
-                    &mut irls_ws,
-                    &problem,
-                    graph,
-                    &trial_paths,
-                    &trial_w,
-                );
+                paths.push(cand);
+                let trial_w = solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &paths, Some(&w));
+                let (trial_j, trial_nb) =
+                    evaluate_objective_parts_indexed(&mut irls_ws, &problem, &paths, &trial_w);
                 if trial_j < j_cur - 1e-6 {
-                    paths = trial_paths;
                     w = trial_w;
                     j_cur = trial_j;
                     nb_cur = trial_nb;
+                } else {
+                    let _ = paths.pop();
                 }
             }
         }
@@ -117,40 +202,52 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                     if paths.len() >= max_k {
                         break;
                     }
-                    let mut trial_paths = paths.clone();
-                    trial_paths.push(cand);
+                    paths.push(cand);
                     let trial_w =
-                        solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &trial_paths, Some(&w));
-                    let (trial_j, trial_nb) = evaluate_objective_parts_ws(
-                        &mut irls_ws,
-                        &problem,
-                        graph,
-                        &trial_paths,
-                        &trial_w,
-                    );
+                        solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &paths, Some(&w));
+                    let (trial_j, trial_nb) =
+                        evaluate_objective_parts_indexed(&mut irls_ws, &problem, &paths, &trial_w);
                     if trial_j < j_cur - 1e-6 {
-                        paths = trial_paths;
                         w = trial_w;
                         j_cur = trial_j;
                         nb_cur = trial_nb;
+                    } else {
+                        let _ = paths.pop();
                     }
                 }
             }
         }
 
+        if let Some(t) = t_r0 {
+            FLOW_SOLVE_PROFILE
+                .round0_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+
         let mut swap_paths: Vec<FlowPath> = Vec::new();
         let mut w_swap: Vec<Vec<f64>> = Vec::new();
+        let mut node_stamp: Vec<u32> = vec![0u32; graph.exons.len() + 2];
+        let mut stamp: u32 = 0;
         let colgen_cand_cap = 10usize.max(problem.n_samples.min(32));
         let colgen_eval_cap = (colgen_cand_cap + 4).min(36);
 
         while paths.len() < max_k {
-            let mut candidates: Vec<FlowPath> =
-                price_next_path_ws(&problem, graph, &csr, &mut price_ws, &paths, &w)
-                    .into_iter()
-                    .take(colgen_cand_cap)
-                    .collect();
+            let t_pr = flow_prof_now();
+            if flow_prof_enabled() {
+                FLOW_SOLVE_PROFILE
+                    .n_colgen_iters
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let mut candidates: Vec<FlowPath> = price_next_path_capped_ws(
+                &problem,
+                graph,
+                &csr,
+                &mut price_ws,
+                &paths,
+                &w,
+                colgen_cand_cap,
+            );
 
-            compute_resid_flat_ws(&problem, graph, &mut price_ws, &paths, &w);
             let has_uncov = has_uncovered_splice_edges_ws(&csr, &mut price_ws, &paths);
             let mut unexp_cands: Vec<FlowPath> = Vec::new();
             if has_uncov {
@@ -166,77 +263,197 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
             }
 
             if candidates.is_empty() {
+                if let Some(t) = t_pr {
+                    FLOW_SOLVE_PROFILE
+                        .colgen_price_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 break;
+            }
+            if let Some(t) = t_pr {
+                FLOW_SOLVE_PROFILE
+                    .colgen_price_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
 
             // Best move: first check pure insertions (P U {cand}); only if no pure insertion lowers J,
             // evaluate targeted 1-for-1 swaps with overlapping non-guide paths (warm-started) and 2-for-1 splits.
+            let t_ins = flow_prof_now();
             let mut best_move: BestFlowMove = None;
-            let mut nb_reducing_cands: Vec<FlowPath> = Vec::new();
+            let mut nb_reducing_cands: Vec<(FlowPath, f64)> = Vec::new();
 
-            for cand in candidates.into_iter().take(colgen_eval_cap) {
-                let mut trial_paths = paths.clone();
-                trial_paths.push(cand.clone());
-                let trial_w =
-                    solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &trial_paths, Some(&w));
-                let (trial_j, trial_nb) = evaluate_objective_parts_ws(
-                    &mut irls_ws,
-                    &problem,
-                    graph,
-                    &trial_paths,
-                    &trial_w,
-                );
-
-                if trial_j < j_cur - 1e-6 {
-                    if best_move
-                        .as_ref()
-                        .map(|(bj, _, _, _)| trial_j < *bj)
-                        .unwrap_or(true)
-                    {
-                        best_move = Some((trial_j, trial_nb, trial_paths, trial_w));
+            if paths.is_empty() {
+                let mut trial_paths = Vec::with_capacity(1);
+                for cand in candidates.into_iter().take(colgen_eval_cap) {
+                    if flow_prof_enabled() {
+                        FLOW_SOLVE_PROFILE
+                            .n_irls_calls
+                            .fetch_add(1, Ordering::Relaxed);
                     }
-                } else if trial_nb < nb_cur - 0.5 {
-                    nb_reducing_cands.push(cand);
+                    trial_paths.push(cand);
+                    let trial_w =
+                        solve_irls_nnls_ws(&mut irls_ws, &problem, graph, &trial_paths, Some(&w));
+                    let (trial_j, trial_nb) = evaluate_objective_parts_indexed(
+                        &mut irls_ws,
+                        &problem,
+                        &trial_paths,
+                        &trial_w,
+                    );
+
+                    if trial_j < j_cur - 1e-6 {
+                        if best_move
+                            .as_ref()
+                            .map(|(bj, _, _, _)| trial_j < *bj)
+                            .unwrap_or(true)
+                        {
+                            best_move = Some((trial_j, trial_nb, trial_paths.clone(), trial_w));
+                        }
+                        trial_paths.pop();
+                    } else {
+                        let cand_back = trial_paths.pop().unwrap();
+                        if trial_nb < nb_cur - 0.5 {
+                            nb_reducing_cands.push((cand_back, trial_nb));
+                        }
+                    }
+                }
+            } else {
+                prepare_insert_base_ws(&mut irls_ws, &problem, graph, &paths, &w);
+                let base_k = paths.len();
+                let n_samps = problem.n_samples;
+                for cand in candidates.into_iter().take(colgen_eval_cap) {
+                    if flow_prof_enabled() {
+                        FLOW_SOLVE_PROFILE
+                            .n_irls_calls
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    let (trial_j, trial_nb) = evaluate_insert_candidate_ws(
+                        &mut irls_ws,
+                        &problem,
+                        graph,
+                        &paths,
+                        &w,
+                        &cand,
+                    );
+
+                    if trial_j < j_cur - 1e-6 {
+                        if best_move
+                            .as_ref()
+                            .map(|(bj, _, _, _)| trial_j < *bj)
+                            .unwrap_or(true)
+                        {
+                            let mut next_paths = Vec::with_capacity(base_k + 1);
+                            next_paths.extend_from_slice(&paths);
+                            next_paths.push(cand);
+                            let trial_w = materialize_insert_w(&irls_ws, &w, base_k, n_samps);
+                            best_move = Some((trial_j, trial_nb, next_paths, trial_w));
+                        }
+                    } else if trial_nb < nb_cur - 0.5 {
+                        nb_reducing_cands.push((cand, trial_nb));
+                    }
                 }
             }
 
-            if best_move.is_none() && paths.len() <= 64 {
-                let mut path_node_sets: Vec<HashSet<usize>> = paths
-                    .iter()
-                    .map(|p| p.nodes.iter().copied().collect())
-                    .collect();
-                for cand in nb_reducing_cands.into_iter().take(4) {
+            if let Some(t) = t_ins {
+                FLOW_SOLVE_PROFILE
+                    .colgen_insert_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+
+            let t_s1 = flow_prof_now();
+            if best_move.is_none()
+                && !paths.is_empty()
+                && paths.len() <= 64
+                && !nb_reducing_cands.is_empty()
+            {
+                let n_samps = problem.n_samples;
+                let n_edges = graph.edges.len();
+                let mut splice_cov_cnt = vec![0u16; n_edges];
+                for p in &paths {
+                    for &eid in &p.non_contig_edges {
+                        if graph.edges[eid].kind == EdgeKind::Splice {
+                            splice_cov_cnt[eid] = splice_cov_cnt[eid].saturating_add(1);
+                        }
+                    }
+                }
+                let mut sole_edge_loss = vec![0.0f64; n_edges];
+                for (eid, &cnt) in splice_cov_cnt.iter().enumerate() {
+                    if cnt == 1 {
+                        sole_edge_loss[eid] = splice_edge_zero_loss(&irls_ws, &problem, eid);
+                    }
+                }
+                let mut edge_cand_stamp = vec![0u32; n_edges];
+                let mut ec_stamp = 0u32;
+                let max_rm_bic = (n_samps as f64).sqrt() * 0.15 * problem.m_eff.ln();
+
+                for (cand, cand_nb) in nb_reducing_cands.into_iter().take(4) {
                     let min_shared = cand.nodes.len().min(2);
-                    for (rm, rm_nodes) in path_node_sets.iter_mut().enumerate() {
+                    stamp = stamp.wrapping_add(1);
+                    if stamp == 0 {
+                        node_stamp.fill(0);
+                        stamp = 1;
+                    }
+                    for &nid in &cand.nodes {
+                        if let Some(slot) = node_stamp.get_mut(nid) {
+                            *slot = stamp;
+                        }
+                    }
+                    let any_rm = paths.iter().any(|p| {
+                        !p.is_guide_seeded
+                            && p.nodes
+                                .iter()
+                                .filter(|&&nid| node_stamp.get(nid).copied().unwrap_or(0) == stamp)
+                                .count()
+                                >= min_shared
+                    });
+                    if !any_rm {
+                        continue;
+                    }
+                    ec_stamp = ec_stamp.wrapping_add(1);
+                    if ec_stamp == 0 {
+                        edge_cand_stamp.fill(0);
+                        ec_stamp = 1;
+                    }
+                    for &eid in &cand.non_contig_edges {
+                        edge_cand_stamp[eid] = ec_stamp;
+                    }
+                    let nb_headroom = (nb_cur - cand_nb).max(0.0);
+                    prepare_swap1_cand_ws(&mut irls_ws, &problem, graph, &cand);
+
+                    for rm in 0..paths.len() {
                         if paths[rm].is_guide_seeded {
                             continue;
                         }
-                        let shared = cand.nodes.iter().filter(|n| rm_nodes.contains(n)).count();
+                        let shared = paths[rm]
+                            .nodes
+                            .iter()
+                            .filter(|&&nid| node_stamp.get(nid).copied().unwrap_or(0) == stamp)
+                            .count();
                         if shared < min_shared {
                             continue;
                         }
-                        swap_paths.clear();
-                        w_swap.clear();
-                        for (i, p) in paths.iter().enumerate() {
-                            if i != rm {
-                                swap_paths.push(p.clone());
-                                w_swap.push(w[i].clone());
+                        let mut uncovered_loss = 0.0f64;
+                        for &eid in &paths[rm].non_contig_edges {
+                            if splice_cov_cnt[eid] == 1 && edge_cand_stamp[eid] != ec_stamp {
+                                uncovered_loss += sole_edge_loss[eid];
                             }
                         }
-                        swap_paths.push(cand.clone());
-                        let swap_w = solve_irls_nnls_ws(
+                        let rm_max_pen =
+                            paths[rm].pen_end + 0.35 * paths[rm].struct_mdl + max_rm_bic;
+                        if uncovered_loss > rm_max_pen + nb_headroom + 25.0 {
+                            continue;
+                        }
+                        if flow_prof_enabled() {
+                            FLOW_SOLVE_PROFILE
+                                .n_irls_calls
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        let (swap_j, swap_nb) = evaluate_swap1_rm_fast_ws(
                             &mut irls_ws,
                             &problem,
-                            graph,
-                            &swap_paths,
-                            Some(&w_swap),
-                        );
-                        let (swap_j, swap_nb) = evaluate_objective_parts_ws(
-                            &mut irls_ws,
-                            &problem,
-                            graph,
-                            &swap_paths,
-                            &swap_w,
+                            &paths,
+                            &w,
+                            &cand,
+                            rm,
                         );
                         if swap_j < j_cur - 1e-6
                             && best_move
@@ -244,26 +461,44 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                                 .map(|(bj, _, _, _)| swap_j < *bj)
                                 .unwrap_or(true)
                         {
-                            best_move = Some((swap_j, swap_nb, swap_paths.clone(), swap_w));
+                            let (next_paths, next_w) =
+                                materialize_swap1_fast_w(&irls_ws, &paths, &w, &cand, rm, n_samps);
+                            best_move = Some((swap_j, swap_nb, next_paths, next_w));
                         }
                     }
                 }
             }
 
+            if let Some(t) = t_s1 {
+                FLOW_SOLVE_PROFILE
+                    .colgen_swap1_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+
             // Fallback 2-for-1 chimera/super-path split if 1-for-1 failed and uncovered splice paths remain
+            let t_s2 = flow_prof_now();
             if best_move.is_none() && unexp_cands.len() >= 2 && paths.len() <= 48 {
                 let top_u: Vec<FlowPath> = unexp_cands.into_iter().take(4).collect();
                 'chimera: for rm in 0..paths.len() {
                     if paths[rm].is_guide_seeded {
                         continue;
                     }
-                    let rm_nodes: HashSet<usize> = paths[rm].nodes.iter().copied().collect();
+                    stamp = stamp.wrapping_add(1);
+                    if stamp == 0 {
+                        node_stamp.fill(0);
+                        stamp = 1;
+                    }
+                    for &nid in &paths[rm].nodes {
+                        if let Some(slot) = node_stamp.get_mut(nid) {
+                            *slot = stamp;
+                        }
+                    }
                     for a in 0..top_u.len() {
                         let min_a = top_u[a].nodes.len().min(2);
                         if top_u[a]
                             .nodes
                             .iter()
-                            .filter(|n| rm_nodes.contains(n))
+                            .filter(|&&nid| node_stamp.get(nid).copied().unwrap_or(0) == stamp)
                             .count()
                             < min_a
                         {
@@ -274,7 +509,7 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                             if top_u[b]
                                 .nodes
                                 .iter()
-                                .filter(|n| rm_nodes.contains(n))
+                                .filter(|&&nid| node_stamp.get(nid).copied().unwrap_or(0) == stamp)
                                 .count()
                                 < min_b
                             {
@@ -295,6 +530,11 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                             }
                             swap_paths.push(top_u[a].clone());
                             swap_paths.push(top_u[b].clone());
+                            if flow_prof_enabled() {
+                                FLOW_SOLVE_PROFILE
+                                    .n_irls_calls
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                             let swap_w = solve_irls_nnls_ws(
                                 &mut irls_ws,
                                 &problem,
@@ -302,10 +542,9 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                                 &swap_paths,
                                 Some(&w_swap),
                             );
-                            let (swap_j, swap_nb) = evaluate_objective_parts_ws(
+                            let (swap_j, swap_nb) = evaluate_objective_parts_indexed(
                                 &mut irls_ws,
                                 &problem,
-                                graph,
                                 &swap_paths,
                                 &swap_w,
                             );
@@ -324,6 +563,12 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                 }
             }
 
+            if let Some(t) = t_s2 {
+                FLOW_SOLVE_PROFILE
+                    .colgen_swap2_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+
             if let Some((new_j, new_nb, new_paths, new_w)) = best_move {
                 paths = new_paths;
                 w = new_w;
@@ -338,6 +583,7 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
     // Post-ColGen Uncovered Splice Edge Rescue (batched IRLS):
     // Ensure every kept Splice edge with positive expression is covered by at least one
     // IRLS-supported candidate path so PathScorerNet + collapse decide final emission.
+    let t_res = flow_prof_now();
     if paths.len() < max_k {
         compute_resid_flat_ws(&problem, graph, &mut price_ws, &paths, &w);
         if has_uncovered_splice_edges_ws(&csr, &mut price_ws, &paths) {
@@ -402,7 +648,28 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
         }
     }
 
-    prune_and_collapse_with_certs_ws(&problem, graph, &mut irls_ws, paths, w, calib, solver_exact)
+    if let Some(t) = t_res {
+        FLOW_SOLVE_PROFILE
+            .rescue_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    let t_prn = flow_prof_now();
+    let res = prune_and_collapse_with_certs_ws(
+        &problem,
+        graph,
+        &mut irls_ws,
+        paths,
+        w,
+        calib,
+        solver_exact,
+    );
+    if let Some(t) = t_prn {
+        FLOW_SOLVE_PROFILE
+            .prune_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    res
 }
 
 #[cfg(test)]
