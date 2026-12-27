@@ -13,8 +13,8 @@ pub use codec::{
 };
 pub use long_read::{
     decode_long_read_tile_zst, encode_long_read_tile_zst, estimate_long_read_tile_bytes,
-    merge_two_long_read_tiles, LongReadCalibAccumulator, LongReadTileBuilder,
-    LONG_READ_END_CLUSTER_TOL_BP,
+    extract_verified_lr_tes_clusters, merge_two_long_read_tiles, LongReadCalibAccumulator,
+    LongReadTileBuilder, VerifiedLrTesCluster, LONG_READ_END_CLUSTER_TOL_BP,
 };
 pub use nascent::{merge_sorted_pos_vals, sum_sorted_pos_vals, NascentTileBuilder};
 pub use rna::{

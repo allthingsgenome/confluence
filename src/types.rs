@@ -327,6 +327,9 @@ pub struct AlignedRead {
     /// Leading T-rich soft-clip length at left alignment end (direct 3' polyA signal on '-' strand).
     #[serde(default)]
     pub polya_softclip_5p: u16,
+    /// Total CIGAR insertion + deletion bases (populated in long-read mode for Pass-1 noise calibration).
+    #[serde(default)]
+    pub indel_bp: u32,
 }
 
 impl Default for AlignedRead {
@@ -353,6 +356,7 @@ impl Default for AlignedRead {
             qname_hash: 0,
             polya_softclip_3p: 0,
             polya_softclip_5p: 0,
+            indel_bp: 0,
         }
     }
 }
@@ -497,6 +501,21 @@ pub struct LongReadCalibration {
     pub spliced_frac: f32,
     pub polya_frac: f32,
     pub is_direct_rna: bool,
+    /// Mean alignment edit-distance rate (`sum(NM) / sum(aligned_bp)`).
+    #[serde(default)]
+    pub mean_error_rate: f32,
+    /// Mean CIGAR indel rate (`sum(I+D bp) / sum(aligned_bp)`).
+    #[serde(default)]
+    pub mean_indel_rate: f32,
+    /// Fraction of primary long reads lacking strand (`ts`/`XS`/poly(A) clip).
+    #[serde(default)]
+    pub unstranded_frac: f32,
+    /// Fraction of sampled unique splice junctions with single-read support (`count == 1`).
+    #[serde(default)]
+    pub junc_singleton_frac: f32,
+    /// Fraction of sampled unique splice junctions within `±15 bp` of a strictly higher-support junction.
+    #[serde(default)]
+    pub junc_jitter_frac: f32,
 }
 
 impl Default for LongReadCalibration {
@@ -508,7 +527,36 @@ impl Default for LongReadCalibration {
             spliced_frac: 0.0,
             polya_frac: 0.0,
             is_direct_rna: false,
+            mean_error_rate: 0.0,
+            mean_indel_rate: 0.0,
+            unstranded_frac: 0.0,
+            junc_singleton_frac: 0.0,
+            junc_jitter_frac: 0.0,
         }
+    }
+}
+
+impl LongReadCalibration {
+    /// Returns true when Pass-1 error/indel/junction-jitter statistics indicate a noisy long-read
+    /// protocol (e.g. ONT cDNA/dRNA) rather than high-accuracy PacBio HiFi/Iso-Seq.
+    #[inline]
+    pub fn is_noisy_long_read(&self) -> bool {
+        self.mean_error_rate >= 0.010
+            || self.mean_indel_rate >= 0.008
+            || (self.junc_singleton_frac >= 0.50 && self.junc_jitter_frac >= 0.12)
+    }
+
+    /// Continuous noise severity in `[0.0, 1.0]` combining edit/indel rate and junction jitter.
+    #[inline]
+    pub fn noise_severity(&self) -> f32 {
+        let err_s = ((self.mean_error_rate - 0.004) / 0.020).clamp(0.0, 1.0);
+        let ind_s = ((self.mean_indel_rate - 0.003) / 0.018).clamp(0.0, 1.0);
+        let j_s = if self.junc_singleton_frac >= 0.45 {
+            ((self.junc_jitter_frac - 0.08) / 0.12).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        err_s.max(ind_s).max(j_s)
     }
 }
 
@@ -679,6 +727,9 @@ pub struct LongReadTileSketch {
     pub junctions: Vec<(RawJunctionKey, JunctionStats)>,
     pub tss_ends: Vec<(u32, Strand, f32)>,
     pub tes_ends: Vec<(u32, Strand, f32)>,
+    /// Verified poly(A)-soft-clipped 3' termini `(pos, strand, weight)` (strand-matched `>= 6 bp` poly(A)/(T) clip).
+    #[serde(default)]
+    pub polya_tes_ends: Vec<(u32, Strand, f32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

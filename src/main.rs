@@ -2346,7 +2346,32 @@ fn cohort_calibration_to_pretty_json(calib: &CohortCalibration) -> Result<String
                 "      \"polya_frac\": {},",
                 fmt_json_f32(lc.polya_frac)
             )?;
-            writeln!(out, "      \"is_direct_rna\": {}", lc.is_direct_rna)?;
+            writeln!(out, "      \"is_direct_rna\": {},", lc.is_direct_rna)?;
+            writeln!(
+                out,
+                "      \"mean_error_rate\": {},",
+                fmt_json_f32(lc.mean_error_rate)
+            )?;
+            writeln!(
+                out,
+                "      \"mean_indel_rate\": {},",
+                fmt_json_f32(lc.mean_indel_rate)
+            )?;
+            writeln!(
+                out,
+                "      \"unstranded_frac\": {},",
+                fmt_json_f32(lc.unstranded_frac)
+            )?;
+            writeln!(
+                out,
+                "      \"junc_singleton_frac\": {},",
+                fmt_json_f32(lc.junc_singleton_frac)
+            )?;
+            writeln!(
+                out,
+                "      \"junc_jitter_frac\": {}",
+                fmt_json_f32(lc.junc_jitter_frac)
+            )?;
             writeln!(out, "    }}{comma}")?;
         }
         writeln!(out, "  ]")?;

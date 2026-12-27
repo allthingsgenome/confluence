@@ -1,10 +1,13 @@
 //! Per-sample streaming long-read calibration, fixed 2 Mb tile sketch builder,
 //! deterministic binary+zstd spill codec, and tile merging (PacBio HiFi / Iso-Seq & ONT).
 
+use crate::boundary::priors::FastaPriors;
+use crate::io::fasta::FastaStore;
 use crate::sketch::store::SketchStore;
 use crate::types::{
-    AlignedRead, CrossTileBridge, FastHashMap, JunctionStats, LongReadCalibration, LongReadChain,
-    LongReadTileSketch, RawJunctionKey, RawOrient, Strand, BOUNDARY_BRIDGE_MARGIN, TILE_SIZE,
+    AlignedRead, CohortCalibration, CrossTileBridge, FastHashMap, JunctionStats,
+    LongReadCalibration, LongReadChain, LongReadTileSketch, RawJunctionKey, RawOrient, Strand,
+    TileGroup, BOUNDARY_BRIDGE_MARGIN, TILE_SIZE,
 };
 use anyhow::{bail, Result};
 use smallvec::SmallVec;
@@ -20,8 +23,10 @@ const COARSE_LEN_BIN_BP: usize = 10;
 const COARSE_LEN_BINS: usize = 4600; // Covers [4096, 50096) at 10-bp resolution + 1 overflow bin
 
 const LR_MAGIC: [u8; 4] = *b"CFLR";
-const LR_VERSION: u16 = 1;
+const LR_VERSION: u16 = 2;
 const LR_ZSTD_LEVEL: i32 = 3;
+const MAX_CALIB_JUNCS: usize = 100_000;
+const CALIB_JITTER_TOL_BP: u32 = 15;
 
 // ---------------------------------------------------------------------------
 // Pass-1 Long-Read Self-Calibration Accumulator
@@ -33,6 +38,11 @@ pub struct LongReadCalibAccumulator {
     read_count: u64,
     spliced_reads: u64,
     polya_reads: u64,
+    unstranded_reads: u64,
+    total_aligned_bp: u64,
+    spliced_aligned_bp: u64,
+    total_mismatches: u64,
+    total_indel_bp: u64,
     strand_sense_concordant: u64,
     strand_antisense_discordant: u64,
     polya_sense_concordant: u64,
@@ -40,6 +50,7 @@ pub struct LongReadCalibAccumulator {
     exact_len_hist: Vec<u64>,
     coarse_len_hist: Vec<u64>,
     overflow_len_cnt: u64,
+    sampled_juncs: FastHashMap<(usize, u32, u32), u32>,
 }
 
 impl LongReadCalibAccumulator {
@@ -49,6 +60,11 @@ impl LongReadCalibAccumulator {
             read_count: 0,
             spliced_reads: 0,
             polya_reads: 0,
+            unstranded_reads: 0,
+            total_aligned_bp: 0,
+            spliced_aligned_bp: 0,
+            total_mismatches: 0,
+            total_indel_bp: 0,
             strand_sense_concordant: 0,
             strand_antisense_discordant: 0,
             polya_sense_concordant: 0,
@@ -56,6 +72,7 @@ impl LongReadCalibAccumulator {
             exact_len_hist: vec![0u64; EXACT_LEN_HIST_CAP],
             coarse_len_hist: vec![0u64; COARSE_LEN_BINS],
             overflow_len_cnt: 0,
+            sampled_juncs: FastHashMap::default(),
         }
     }
 
@@ -75,6 +92,13 @@ impl LongReadCalibAccumulator {
                 .sum()
         };
 
+        self.total_aligned_bp = self.total_aligned_bp.saturating_add(aligned_len as u64);
+        if !read.introns.is_empty() {
+            self.spliced_aligned_bp = self.spliced_aligned_bp.saturating_add(aligned_len as u64);
+            self.total_mismatches = self.total_mismatches.saturating_add(read.mismatches as u64);
+        }
+        self.total_indel_bp = self.total_indel_bp.saturating_add(read.indel_bp as u64);
+
         if aligned_len < EXACT_LEN_HIST_CAP {
             self.exact_len_hist[aligned_len] += 1;
         } else {
@@ -88,12 +112,27 @@ impl LongReadCalibAccumulator {
 
         if !read.introns.is_empty() {
             self.spliced_reads += 1;
+            for &(d, a) in &read.introns {
+                if d < a {
+                    let key = (read.chrom_id, d, a);
+                    if let Some(cnt) = self.sampled_juncs.get_mut(&key) {
+                        *cnt = cnt.saturating_add(1);
+                    } else if self.sampled_juncs.len() < MAX_CALIB_JUNCS {
+                        self.sampled_juncs.insert(key, 1);
+                    }
+                }
+            }
         }
 
         let has_3p = read.polya_softclip_3p >= MIN_POLYA_SOFTCLIP_LEN;
         let has_5p = read.polya_softclip_5p >= MIN_POLYA_SOFTCLIP_LEN;
         if has_3p || has_5p {
             self.polya_reads += 1;
+        }
+
+        let has_xs = read.xs_strand.is_some_and(|s| s != Strand::Unstranded);
+        if !has_xs && !has_3p && !has_5p {
+            self.unstranded_reads += 1;
         }
 
         let align_strand = match read.raw_orient {
@@ -131,18 +170,79 @@ impl LongReadCalibAccumulator {
         if self.read_count == 0 {
             return LongReadCalibration {
                 sample_name: self.sample_name,
-                read_count: 0,
-                median_read_len: 0.0,
-                spliced_frac: 0.0,
-                polya_frac: 0.0,
-                is_direct_rna: false,
+                ..Default::default()
             };
         }
 
         let rc_f = self.read_count as f32;
         let spliced_frac = (self.spliced_reads as f32 / rc_f).clamp(0.0, 1.0);
         let polya_frac = (self.polya_reads as f32 / rc_f).clamp(0.0, 1.0);
+        let unstranded_frac = (self.unstranded_reads as f32 / rc_f).clamp(0.0, 1.0);
         let median_read_len = self.compute_median_len();
+
+        let bp_denom = self.total_aligned_bp.max(1) as f64;
+        let mean_indel_rate = (self.total_indel_bp as f64 / bp_denom).clamp(0.0, 1.0) as f32;
+        let raw_err_rate = if self.spliced_aligned_bp > 0 {
+            (self.total_mismatches as f64 / self.spliced_aligned_bp as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let mean_error_rate = raw_err_rate.max(mean_indel_rate);
+
+        // Compute deterministic junction singleton & ±15 bp jitter rates on sampled junctions.
+        let (junc_singleton_frac, junc_jitter_frac) = if self.sampled_juncs.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let mut jlist: Vec<(usize, u32, u32, u32)> = self
+                .sampled_juncs
+                .into_iter()
+                .map(|((c, d, a), cnt)| (c, d, a, cnt))
+                .collect();
+            jlist.sort_unstable_by_key(|&(c, d, a, _)| (c, d, a));
+            let n_j = jlist.len();
+            let mut n_sing = 0usize;
+            let mut n_jitter = 0usize;
+            for i in 0..n_j {
+                let (c, d, a, cnt) = jlist[i];
+                if cnt <= 1 {
+                    n_sing += 1;
+                }
+                let mut found_higher = false;
+                let mut j = i;
+                while j > 0 {
+                    j -= 1;
+                    let (oc, od, oa, ocnt) = jlist[j];
+                    if oc != c || d.saturating_sub(od) > CALIB_JITTER_TOL_BP {
+                        break;
+                    }
+                    if a.abs_diff(oa) <= CALIB_JITTER_TOL_BP && ocnt > cnt {
+                        found_higher = true;
+                        break;
+                    }
+                }
+                if !found_higher {
+                    let mut j = i + 1;
+                    while j < n_j {
+                        let (oc, od, oa, ocnt) = jlist[j];
+                        if oc != c || od.saturating_sub(d) > CALIB_JITTER_TOL_BP {
+                            break;
+                        }
+                        if a.abs_diff(oa) <= CALIB_JITTER_TOL_BP && ocnt > cnt {
+                            found_higher = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                if found_higher {
+                    n_jitter += 1;
+                }
+            }
+            (
+                (n_sing as f32 / n_j as f32).clamp(0.0, 1.0),
+                (n_jitter as f32 / n_j as f32).clamp(0.0, 1.0),
+            )
+        };
 
         let xs_total = self.strand_sense_concordant + self.strand_antisense_discordant;
         let pa_total = self.polya_sense_concordant + self.polya_discordant;
@@ -165,6 +265,11 @@ impl LongReadCalibAccumulator {
             spliced_frac,
             polya_frac,
             is_direct_rna,
+            mean_error_rate,
+            mean_indel_rate,
+            unstranded_frac,
+            junc_singleton_frac,
+            junc_jitter_frac,
         }
     }
 
@@ -209,6 +314,7 @@ struct LongReadTileAccum {
     junctions: FastHashMap<RawJunctionKey, JunctionStats>,
     tss_ends: Vec<(u32, Strand, f32)>,
     tes_ends: Vec<(u32, Strand, f32)>,
+    polya_tes_ends: Vec<(u32, Strand, f32)>,
 }
 
 /// Per-sample streaming fixed 2 Mb tile builder for long-read alignments (PacBio / ONT).
@@ -405,6 +511,18 @@ impl LongReadTileBuilder {
             }
         } else {
             tes_vec.push((tes_pos, strand, w));
+        }
+        if has_polya && strand != Strand::Unstranded {
+            let p_vec = &mut self.tile_mut(chrom_id, t_tes).polya_tes_ends;
+            if let Some(last) = p_vec.last_mut() {
+                if last.0 == tes_pos && last.1 == strand {
+                    last.2 += w;
+                } else {
+                    p_vec.push((tes_pos, strand, w));
+                }
+            } else {
+                p_vec.push((tes_pos, strand, w));
+            }
         }
 
         // Anchor the full chain in its leftmost tile (`t_left`); bridges guarantee cross-tile
@@ -666,12 +784,15 @@ fn finalize_long_read_tile(accum: LongReadTileAccum) -> LongReadTileSketch {
     shrink_if_oversized(&mut tss_ends);
     let mut tes_ends = aggregate_strand_ends(accum.tes_ends);
     shrink_if_oversized(&mut tes_ends);
+    let mut polya_tes_ends = aggregate_strand_ends(accum.polya_tes_ends);
+    shrink_if_oversized(&mut polya_tes_ends);
 
     LongReadTileSketch {
         chains,
         junctions,
         tss_ends,
         tes_ends,
+        polya_tes_ends,
     }
 }
 
@@ -723,6 +844,7 @@ pub fn is_long_read_tile_empty(tile: &LongReadTileSketch) -> bool {
         && tile.junctions.is_empty()
         && tile.tss_ends.is_empty()
         && tile.tes_ends.is_empty()
+        && tile.polya_tes_ends.is_empty()
 }
 
 /// Deterministically merges `src` into `dst` (used when merging across tiles in a `TileGroup`
@@ -801,6 +923,10 @@ pub fn merge_two_long_read_tiles(dst: &mut LongReadTileSketch, src: &LongReadTil
 
     if !src.tes_ends.is_empty() {
         merge_sorted_strand_ends(&mut dst.tes_ends, &src.tes_ends);
+    }
+
+    if !src.polya_tes_ends.is_empty() {
+        merge_sorted_strand_ends(&mut dst.polya_tes_ends, &src.polya_tes_ends);
     }
 }
 
@@ -1006,6 +1132,13 @@ pub fn encode_long_read_tile_zst_vec(tile: &LongReadTileSketch) -> Result<Vec<u8
         push_f32(&mut raw, cnt);
     }
 
+    push_u32(&mut raw, tile.polya_tes_ends.len() as u32);
+    for &(pos, strand, cnt) in &tile.polya_tes_ends {
+        push_u32(&mut raw, pos);
+        push_u8(&mut raw, encode_strand(strand));
+        push_f32(&mut raw, cnt);
+    }
+
     Ok(zstd::bulk::compress(&raw, LR_ZSTD_LEVEL)?)
 }
 
@@ -1023,7 +1156,7 @@ fn decode_long_read_tile_raw_slice(raw: &[u8]) -> Result<LongReadTileSketch> {
         bail!("invalid long-read tile sketch magic: {:?}", magic);
     }
     let version = c.read_u16()?;
-    if version != LR_VERSION {
+    if version != 1 && version != LR_VERSION {
         bail!("unsupported long-read tile sketch version: {version}");
     }
 
@@ -1113,11 +1246,26 @@ fn decode_long_read_tile_raw_slice(raw: &[u8]) -> Result<LongReadTileSketch> {
         tes_ends.push((pos, strand, cnt));
     }
 
+    let polya_tes_ends = if version >= 2 {
+        let n_ptes = c.read_u32()? as usize;
+        let mut v = Vec::with_capacity(n_ptes);
+        for _ in 0..n_ptes {
+            let pos = c.read_u32()?;
+            let strand = decode_strand(c.read_u8()?)?;
+            let cnt = c.read_f32()?;
+            v.push((pos, strand, cnt));
+        }
+        v
+    } else {
+        Vec::new()
+    };
+
     Ok(LongReadTileSketch {
         chains,
         junctions,
         tss_ends,
         tes_ends,
+        polya_tes_ends,
     })
 }
 
@@ -1145,7 +1293,280 @@ pub fn estimate_long_read_tile_bytes(tile: &LongReadTileSketch) -> usize {
     bytes += tile.junctions.capacity() * std::mem::size_of::<(RawJunctionKey, JunctionStats)>();
     bytes += tile.tss_ends.capacity() * std::mem::size_of::<(u32, Strand, f32)>();
     bytes += tile.tes_ends.capacity() * std::mem::size_of::<(u32, Strand, f32)>();
+    bytes += tile.polya_tes_ends.capacity() * std::mem::size_of::<(u32, Strand, f32)>();
     bytes
+}
+
+// ---------------------------------------------------------------------------
+// Verified Long-Read 3' TES Clustering & Bayes Log-Odds Prior Extraction
+// ---------------------------------------------------------------------------
+
+/// Verified clustered long-read 3' cleavage terminus extracted from `LongReadTileSketch`
+/// (`polya_tes_ends` + `tes_ends`) for post-`BoundaryNet` Bayes log-odds updates and
+/// hybrid terminal-exon snapping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedLrTesCluster {
+    /// 0-based half-open cleavage coordinate (`exon.end` on `+`, `exon.start` on `-`).
+    pub pos: u32,
+    /// Total long-read 3' terminus support within `±25 bp` of `pos`.
+    pub total_support: f32,
+    /// Support from reads carrying a strand-matched `>= 6 bp` non-genomic poly(A)/(T) soft-clip.
+    pub polya_support: f32,
+    /// Local peak sharpness (`weight(±15 bp) / weight(±150 bp)` in `[0.0, 1.0]`).
+    pub sharpness: f32,
+    /// True iff a canonical or variant PAS hexamer occurs upstream (`[-40, -10]`).
+    pub has_pas: bool,
+    /// True iff a downstream genomic A-tract (`>= 6 A` in 8 bp on `+` / `>= 6 T` on `-`) is
+    /// present WITHOUT an upstream PAS hexamer (must be vetoed unless rescued by nascent TTZ).
+    pub is_atract_no_pas: bool,
+    /// Calibrated positive Bayes log-odds delta (`0.0` if below confidence floor).
+    pub log_odds_delta: f32,
+}
+
+#[inline]
+fn has_genomic_atract_at_tes(
+    fasta: &FastaStore,
+    chrom_id: usize,
+    tes_pos: u32,
+    strand: Strand,
+) -> bool {
+    let (win_s, win_e, target_base) = match strand {
+        Strand::Plus => (tes_pos.saturating_sub(2), tes_pos.saturating_add(20), b'A'),
+        Strand::Minus => (tes_pos.saturating_sub(20), tes_pos.saturating_add(2), b'T'),
+        Strand::Unstranded => return false,
+    };
+    fasta
+        .with_seq(chrom_id, win_s, win_e, |seq| {
+            if seq.len() < 8 {
+                return false;
+            }
+            seq.windows(8).any(|w| {
+                w.iter()
+                    .filter(|&&b| b.to_ascii_uppercase() == target_base)
+                    .count()
+                    >= 6
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Extracts deterministically clustered long-read 3' TES anchors on `strand` across all
+/// `tg.long_read_samples`, scoring both direct poly(A)-soft-clipped termini (`polya_tes_ends`)
+/// and sharp pre-trimmed long-read 3' termini (`tes_ends`) with genomic A-tract veto metadata.
+///
+/// Returns an empty `Vec` immediately when `tg.long_read_samples.is_empty()` or
+/// `strand == Strand::Unstranded`.
+pub fn extract_verified_lr_tes_clusters(
+    tg: &TileGroup,
+    strand: Strand,
+    calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
+) -> Vec<VerifiedLrTesCluster> {
+    if tg.long_read_samples.is_empty() || strand == Strand::Unstranded {
+        return Vec::new();
+    }
+
+    let is_noisy_lr = calib.long_reads.iter().any(|lc| lc.is_noisy_long_read());
+
+    // 1. Aggregate exact 1-bp half-open 3' cleavage coordinates `(coord -> (tot_w, polya_w))`.
+    let mut by_pos: BTreeMap<u32, (f32, f32)> = BTreeMap::new();
+    let mut any_raw_ends = false;
+    for lr in &tg.long_read_samples {
+        if !lr.tes_ends.is_empty() || !lr.polya_tes_ends.is_empty() {
+            any_raw_ends = true;
+            for &(p, st, w) in &lr.tes_ends {
+                if st == strand && w > 0.0 && w.is_finite() {
+                    let coord = if strand == Strand::Plus {
+                        p.saturating_add(1)
+                    } else {
+                        p
+                    };
+                    by_pos.entry(coord).or_insert((0.0, 0.0)).0 += w;
+                }
+            }
+            for &(p, st, w) in &lr.polya_tes_ends {
+                if st == strand && w > 0.0 && w.is_finite() {
+                    let coord = if strand == Strand::Plus {
+                        p.saturating_add(1)
+                    } else {
+                        p
+                    };
+                    let entry = by_pos.entry(coord).or_insert((0.0, 0.0));
+                    entry.1 += w;
+                    if entry.0 < entry.1 {
+                        entry.0 = entry.1;
+                    }
+                }
+            }
+        }
+    }
+    // Synthetic test fallback when caller populated only `lr.chains` without `tes_ends`.
+    if !any_raw_ends {
+        for lr in &tg.long_read_samples {
+            for c in &lr.chains {
+                if c.strand == strand && c.support > 0.0 && c.support.is_finite() && c.start < c.end
+                {
+                    let coord = if strand == Strand::Plus {
+                        c.end
+                    } else {
+                        c.start
+                    };
+                    let entry = by_pos.entry(coord).or_insert((0.0, 0.0));
+                    entry.0 += c.support;
+                    entry.1 += c.polya_support.max(0.0);
+                }
+            }
+        }
+    }
+    if by_pos.is_empty() {
+        return Vec::new();
+    }
+
+    let pts: Vec<(u32, f32, f32)> = by_pos
+        .into_iter()
+        .map(|(p, (tw, pw))| (p, tw, pw))
+        .collect();
+    let m = pts.len();
+
+    // 2. Compute ±5 bp smoothed peak priority and ±150 bp local background mass via two pointers.
+    let mut win5_score = vec![0.0f32; m];
+    let mut win150_tot = vec![0.0f32; m];
+    {
+        let mut l5 = 0usize;
+        let mut r5 = 0usize;
+        let mut sum5 = 0.0f64;
+        let mut l150 = 0usize;
+        let mut r150 = 0usize;
+        let mut sum150 = 0.0f64;
+        for i in 0..m {
+            let p = pts[i].0;
+            while r5 < m && pts[r5].0 <= p.saturating_add(5) {
+                sum5 += (pts[r5].1 as f64) + 3.0 * (pts[r5].2 as f64);
+                r5 += 1;
+            }
+            while l5 < i && pts[l5].0.saturating_add(5) < p {
+                sum5 -= (pts[l5].1 as f64) + 3.0 * (pts[l5].2 as f64);
+                l5 += 1;
+            }
+            win5_score[i] = sum5.max(0.0) as f32;
+
+            while r150 < m && pts[r150].0 <= p.saturating_add(150) {
+                sum150 += pts[r150].1 as f64;
+                r150 += 1;
+            }
+            while l150 < i && pts[l150].0.saturating_add(150) < p {
+                sum150 -= pts[l150].1 as f64;
+                l150 += 1;
+            }
+            win150_tot[i] = sum150.max(0.0) as f32;
+        }
+    }
+
+    // 3. Deterministic mode-first greedy clustering with ±25 bp radius.
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| {
+        win5_score[b]
+            .total_cmp(&win5_score[a])
+            .then_with(|| pts[b].2.total_cmp(&pts[a].2))
+            .then_with(|| pts[b].1.total_cmp(&pts[a].1))
+            .then_with(|| pts[a].0.cmp(&pts[b].0))
+    });
+
+    const CLUSTER_RAD: u32 = 25;
+    const CORE_RAD: u32 = 15;
+    let mut claimed = vec![false; m];
+    let mut out: Vec<VerifiedLrTesCluster> = Vec::new();
+
+    for idx in order {
+        if claimed[idx] {
+            continue;
+        }
+        let center_p = pts[idx].0;
+        let lo = pts.partition_point(|&(p, _, _)| p < center_p.saturating_sub(CLUSTER_RAD));
+        let hi = pts.partition_point(|&(p, _, _)| p <= center_p.saturating_add(CLUSTER_RAD));
+
+        let mut total_support = 0.0f32;
+        let mut polya_support = 0.0f32;
+        let mut mode_idx = idx;
+        let mut mode_pa = -1.0f32;
+        let mut mode_tot = -1.0f32;
+        for j in lo..hi {
+            if claimed[j] {
+                continue;
+            }
+            claimed[j] = true;
+            let (_, tw, pw) = pts[j];
+            total_support += tw;
+            polya_support += pw;
+            let better = (pw > 0.0 && mode_pa <= 0.0)
+                || ((pw > 0.0) == (mode_pa > 0.0)
+                    && (pw > mode_pa + 1e-6
+                        || ((pw - mode_pa).abs() <= 1e-6
+                            && (tw > mode_tot + 1e-6
+                                || ((tw - mode_tot).abs() <= 1e-6
+                                    && pts[j].0 < pts[mode_idx].0)))));
+            if better {
+                mode_idx = j;
+                mode_pa = pw;
+                mode_tot = tw;
+            }
+        }
+
+        // Quick pre-screen before FASTA lookup.
+        if polya_support < 1.0 && total_support < 2.0 {
+            continue;
+        }
+
+        let mode_pos = pts[mode_idx].0;
+        let clo = pts.partition_point(|&(p, _, _)| p < mode_pos.saturating_sub(CORE_RAD));
+        let chi = pts.partition_point(|&(p, _, _)| p <= mode_pos.saturating_add(CORE_RAD));
+        let core_15: f32 = pts[clo..chi].iter().map(|&(_, tw, _)| tw).sum();
+        let flank_150 = win150_tot[mode_idx].max(core_15).max(1e-6);
+        let sharpness = (core_15 / flank_150).clamp(0.0, 1.0);
+
+        let has_pas = fasta.is_some_and(|fa| {
+            FastaPriors::polya_hexamer_logodds(Some(fa), tg.chrom_id, mode_pos, strand) > 0.0
+        });
+        let has_atract =
+            fasta.is_some_and(|fa| has_genomic_atract_at_tes(fa, tg.chrom_id, mode_pos, strand));
+        let is_atract_no_pas = has_atract && !has_pas;
+
+        let delta = if polya_support >= 1.0 {
+            if is_noisy_lr && polya_support < 2.0 && !has_pas && total_support < 3.0 {
+                0.0
+            } else {
+                (1.5 + 0.9 * polya_support.ln_1p() + if has_pas { 0.5 } else { 0.0 }).min(3.5)
+            }
+        } else {
+            let pass_sup = if is_noisy_lr {
+                total_support >= 3.0 || (total_support >= 2.0 && has_pas)
+            } else {
+                total_support >= 2.0
+            };
+            if pass_sup && (sharpness >= 0.35 || has_pas) {
+                ((0.85 + 0.75 * total_support.ln_1p() + if has_pas { 0.45 } else { 0.0 })
+                    * sharpness.clamp(0.45, 1.0))
+                .min(2.8)
+            } else {
+                0.0
+            }
+        };
+
+        if delta > 0.0 {
+            out.push(VerifiedLrTesCluster {
+                pos: mode_pos,
+                total_support,
+                polya_support,
+                sharpness,
+                has_pas,
+                is_atract_no_pas,
+                log_odds_delta: delta,
+            });
+        }
+    }
+
+    out.sort_unstable_by_key(|c| c.pos);
+    out
 }
 
 #[cfg(test)]
@@ -1240,5 +1661,152 @@ mod tests {
         assert!(!cal_cdna.is_direct_rna);
         assert!((cal_cdna.polya_frac - 0.0).abs() < 1e-6);
         assert!((cal_cdna.median_read_len - 1800.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn long_read_calib_separates_noisy_ont_from_clean_pacbio_and_codec_v2_roundtrips_polya_ends() {
+        // 1) Noisy ONT profile: high indel/error rate + jittered singleton splice junctions.
+        let mut ont = LongReadCalibAccumulator::new("ont_brain");
+        for i in 0..40u32 {
+            let mut r = make_lr(
+                2000 + (i % 5) * 10,
+                1000,
+                RawOrient::R1Fwd,
+                Some(Strand::Plus),
+                true,
+                0,
+                0,
+            );
+            // Add jittered introns within ±6 bp on half of reads + 3% indels/mismatches.
+            let jitter = if i < 20 { 0 } else { (i % 7) + 1 };
+            r.introns = smallvec![(2500 + jitter, 3000 - jitter)];
+            r.mismatches = 35;
+            r.indel_bp = 28;
+            ont.observe_read(&r);
+        }
+        let cal_ont = ont.finalize();
+        assert!(
+            cal_ont.is_noisy_long_read(),
+            "noisy ONT must be flagged: {cal_ont:?}"
+        );
+        assert!(cal_ont.mean_indel_rate > 0.02);
+        assert!(cal_ont.junc_jitter_frac > 0.15);
+
+        // 2) Clean PacBio HiFi profile: low error/indel rate + exact repeated junctions.
+        let mut pb = LongReadCalibAccumulator::new("pb_hifi");
+        for i in 0..40u32 {
+            let mut r = make_lr(
+                2000,
+                1000,
+                RawOrient::R1Fwd,
+                Some(Strand::Plus),
+                true,
+                if i < 10 { 12 } else { 0 },
+                0,
+            );
+            r.introns = smallvec![(2500, 3000)];
+            r.mismatches = 2;
+            r.indel_bp = 1;
+            pb.observe_read(&r);
+        }
+        let cal_pb = pb.finalize();
+        assert!(
+            !cal_pb.is_noisy_long_read(),
+            "clean PacBio must NOT be flagged noisy: {cal_pb:?}"
+        );
+        assert!(cal_pb.mean_indel_rate < 0.005);
+
+        // 3) polya_tes_ends tracking + v2 binary/zstd codec roundtrip!
+        let mut builder = LongReadTileBuilder::new(0);
+        for i in 0..4u32 {
+            let r = make_lr(
+                5000,
+                800,
+                RawOrient::R1Fwd,
+                Some(Strand::Plus),
+                true,
+                if i < 2 { 10 } else { 0 },
+                0,
+            );
+            builder.ingest_read(&r);
+        }
+        let (tiles, _) = builder.finish();
+        assert_eq!(tiles.len(), 1);
+        let tile = &tiles[0].2;
+        assert_eq!(tile.tes_ends, vec![(6299, Strand::Plus, 4.0)]);
+        assert_eq!(tile.polya_tes_ends, vec![(6299, Strand::Plus, 2.0)]);
+
+        let enc = encode_long_read_tile_zst_vec(tile).unwrap();
+        let dec = decode_long_read_tile_zst_slice(&enc).unwrap();
+        assert_eq!(*tile, dec);
+    }
+
+    #[test]
+    fn extract_verified_lr_tes_clusters_scores_polya_sharp_and_flags_atract() {
+        use crate::types::ChromRegistry;
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        // Reference (3000 bp):
+        // - Site 1 at 1000 (+): canonical AATAAA at 975..981, clean downstream -> verified + PAS!
+        // - Site 2 at 1800 (+): NO upstream PAS, downstream A-tract [1800..1810) -> is_atract_no_pas!
+        let mut seq = vec![b'C'; 3000];
+        seq[975..981].copy_from_slice(b"AATAAA");
+        seq[1800..1810].copy_from_slice(b"AAAAAAAAAA");
+        let dir = TempDir::new().unwrap();
+        let fa_path = dir.path().join("ref.fa");
+        let fai_path = dir.path().join("ref.fa.fai");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(
+                f,
+                "chr1\t{}\t6\t{}\t{}",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            )
+            .unwrap();
+        }
+        let mut reg = ChromRegistry::new();
+        reg.get_or_insert("chr1", seq.len() as u32);
+        let fa = FastaStore::open_with_registry(&fa_path, &reg).unwrap();
+
+        let tg = TileGroup {
+            chrom_id: 0,
+            start: 0,
+            end: 3000,
+            tile_indices: vec![0],
+            long_read_samples: vec![LongReadTileSketch {
+                // Note: tes_ends stores 0-based inclusive right_base (coord - 1 on Plus)
+                tes_ends: vec![(999, Strand::Plus, 5.0), (1799, Strand::Plus, 6.0)],
+                polya_tes_ends: vec![(999, Strand::Plus, 3.0), (1799, Strand::Plus, 2.0)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut calib = CohortCalibration::default();
+        calib.long_reads.push(LongReadCalibration::default());
+
+        let clusters = extract_verified_lr_tes_clusters(&tg, Strand::Plus, &calib, Some(&fa));
+        assert_eq!(clusters.len(), 2);
+        let c1 = clusters.iter().find(|c| c.pos == 1000).unwrap();
+        let c2 = clusters.iter().find(|c| c.pos == 1800).unwrap();
+        assert!(c1.has_pas);
+        assert!(!c1.is_atract_no_pas);
+        assert!(c1.log_odds_delta >= 2.5);
+        assert!(!c2.has_pas);
+        assert!(c2.is_atract_no_pas);
+
+        // Empty long_read_samples returns empty immediately.
+        let empty_tg = TileGroup::default();
+        assert!(
+            extract_verified_lr_tes_clusters(&empty_tg, Strand::Plus, &calib, Some(&fa)).is_empty()
+        );
     }
 }
