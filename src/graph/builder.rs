@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use smallvec::SmallVec;
 
+use crate::flow::haplotype::{extract_locus_snv_phasing, SampleLocusSnvInput};
 use crate::graph::filters::{
     bins_10bp_mean, filter_junctions_with_context, filter_retained_introns_and_baselines, rle_mean,
     rle_mean_and_cv, FilteredJunction, UnretainedBaselineMap,
@@ -10,11 +11,13 @@ use crate::io::fasta::FastaStore;
 use crate::types::{
     BoundaryOutput, BoundaryStrandPreds, CohortCalibration, EdgeKind, ExonNode, FastHashMap,
     FastHasher, GraphEdge, GuideTranscript, JunctionKey, JunctionStats, NascentCalibration,
-    NascentTu, PhasedSubpath, RnaCalibration, SpliceGraph, Strand, StrandMode, TileGroup,
-    BOUNDARY_PEAK_THRESHOLD,
+    NascentTu, PhasedSubpath, RnaCalibration, SnvTransConflict, SpliceGraph, Strand, StrandMode,
+    TileGroup, TileSnvPairLink, TileSnvSite, BOUNDARY_PEAK_THRESHOLD,
 };
 
 type FastHashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FastHasher>>;
+/// Strand-compatible SNV-to-junction link `(snv_pos, donor, acceptor, ref_cnt, alt_cnt)`.
+type ProjectedSnvJuncLink = (u32, u32, u32, u32, u32);
 
 #[derive(Copy, Clone, Debug, Default)]
 struct CutpointFlags {
@@ -61,6 +64,13 @@ pub struct ProjectedStrandSignals {
     pub nasc_rle: Vec<Vec<(u32, u32, f32)>>,
     /// Phased multi-junction chains sorted by `min_donor`.
     phased_indexed: Vec<IndexedPhasedSubpath>,
+    /// Per-sample verified het SNV sites sorted by `pos` (empty when `-f` omitted).
+    snv_sites_per_sample: Vec<Vec<TileSnvSite>>,
+    /// Per-sample strand-compatible `(snv_pos, donor, acceptor, ref_cnt, alt_cnt)` sorted by `snv_pos`.
+    snv_junc_links_per_sample: Vec<Vec<ProjectedSnvJuncLink>>,
+    /// Per-sample verified het SNV pair links sorted by `(pos1, pos2)`.
+    snv_pair_links_per_sample: Vec<Vec<TileSnvPairLink>>,
+    has_any_snv: bool,
     /// Sorted 1-bp refined peaks from `BoundaryStrandPreds` (empty if absent).
     sorted_refined_tss: Vec<(u32, f32)>,
     sorted_refined_tes: Vec<(u32, f32)>,
@@ -83,6 +93,11 @@ impl ProjectedStrandSignals {
         let mut ends_3p = Vec::with_capacity(n_rna);
         let mut juncs_per_sample = Vec::with_capacity(n_rna);
         let mut phased_indexed: Vec<IndexedPhasedSubpath> = Vec::new();
+        let mut snv_sites_per_sample: Vec<Vec<TileSnvSite>> = Vec::with_capacity(n_rna);
+        let mut snv_junc_links_per_sample: Vec<Vec<ProjectedSnvJuncLink>> =
+            Vec::with_capacity(n_rna);
+        let mut snv_pair_links_per_sample: Vec<Vec<TileSnvPairLink>> = Vec::with_capacity(n_rna);
+        let mut has_any_snv = false;
 
         for s in 0..n_rna {
             if s < tile_group.rna_samples.len() {
@@ -92,12 +107,12 @@ impl ProjectedStrandSignals {
                 let juncs = tile_group.rna_resolved_junctions(s, calib);
 
                 let sk = &tile_group.rna_samples[s];
+                let mode = calib
+                    .rna
+                    .get(s)
+                    .map(|c| c.strand_mode)
+                    .unwrap_or(StrandMode::Unstranded);
                 if !sk.phased_subpaths.is_empty() && !sk.junctions.is_empty() {
-                    let mode = calib
-                        .rna
-                        .get(s)
-                        .map(|c| c.strand_mode)
-                        .unwrap_or(StrandMode::Unstranded);
                     for (idx_chain, cnt) in &sk.phased_subpaths {
                         if idx_chain.len() < 2 || *cnt == 0 {
                             continue;
@@ -137,6 +152,41 @@ impl ProjectedStrandSignals {
                     }
                 }
 
+                if !sk.snv_sites.is_empty() && !sk.snv_junc_links.is_empty() {
+                    let mut links: Vec<(u32, u32, u32, u32, u32)> =
+                        Vec::with_capacity(sk.snv_junc_links.len());
+                    for l in &sk.snv_junc_links {
+                        if let Some((rk, st)) = sk.junctions.get(l.junc_idx as usize) {
+                            if rk.donor < rk.acceptor {
+                                let j_strand = resolve_raw_junc_strand(rk, st, mode);
+                                if strands_compatible(j_strand, strand) {
+                                    links.push((
+                                        l.snv_pos,
+                                        rk.donor,
+                                        rk.acceptor,
+                                        l.ref_cnt,
+                                        l.alt_cnt,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if !links.is_empty() {
+                        has_any_snv = true;
+                        snv_sites_per_sample.push(sk.snv_sites.clone());
+                        snv_junc_links_per_sample.push(links);
+                        snv_pair_links_per_sample.push(sk.snv_pair_links.clone());
+                    } else {
+                        snv_sites_per_sample.push(Vec::new());
+                        snv_junc_links_per_sample.push(Vec::new());
+                        snv_pair_links_per_sample.push(Vec::new());
+                    }
+                } else {
+                    snv_sites_per_sample.push(Vec::new());
+                    snv_junc_links_per_sample.push(Vec::new());
+                    snv_pair_links_per_sample.push(Vec::new());
+                }
+
                 sense_covs.push(sc);
                 anti_covs.push(ac);
                 starts_5p.push(s5);
@@ -148,6 +198,9 @@ impl ProjectedStrandSignals {
                 starts_5p.push(Vec::new());
                 ends_3p.push(Vec::new());
                 juncs_per_sample.push(Vec::new());
+                snv_sites_per_sample.push(Vec::new());
+                snv_junc_links_per_sample.push(Vec::new());
+                snv_pair_links_per_sample.push(Vec::new());
             }
         }
 
@@ -210,6 +263,10 @@ impl ProjectedStrandSignals {
             nasc_1bp,
             nasc_rle,
             phased_indexed,
+            snv_sites_per_sample,
+            snv_junc_links_per_sample,
+            snv_pair_links_per_sample,
+            has_any_snv,
             sorted_refined_tss,
             sorted_refined_tes,
         }
@@ -1556,6 +1613,30 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 }
             }
 
+            let mut contig_next = vec![usize::MAX; exons.len()];
+            for e in &edges {
+                if e.kind == EdgeKind::Contiguous && e.from < exons.len() && e.to < exons.len() {
+                    contig_next[e.from] = e.to;
+                }
+            }
+            let is_edge_seq_gapped = |seq: &[usize]| -> bool {
+                for pair in seq.windows(2) {
+                    let mut cur = edges[pair[0]].to;
+                    let dst = edges[pair[1]].from;
+                    while cur < dst && cur < contig_next.len() {
+                        let nxt = contig_next[cur];
+                        if nxt == usize::MAX || nxt <= cur {
+                            break;
+                        }
+                        cur = nxt;
+                    }
+                    if cur != dst {
+                        return true;
+                    }
+                }
+                false
+            };
+
             let mut phased_per_edge: FastHashMap<usize, f32> = FastHashMap::default();
             let subpaths: Vec<PhasedSubpath> = phased_agg
                 .into_iter()
@@ -1564,9 +1645,11 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                     for &eid in &edge_seq {
                         *phased_per_edge.entry(eid).or_insert(0.0) += total_cnt;
                     }
+                    let is_gapped = is_edge_seq_gapped(&edge_seq);
                     PhasedSubpath {
                         edge_seq,
                         counts_per_sample,
+                        is_gapped,
                         ..Default::default()
                     }
                 })
@@ -1580,6 +1663,91 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
             }
             subpaths
         };
+
+    // 10b. Per-sample heterozygous SNV diploid haplotype phasing (100% no-op when `-f` omitted).
+    let (phased_subpaths, snv_trans_conflicts) = if proj.has_any_snv && !junc_to_edge_id.is_empty()
+    {
+        let mut snv_inputs: Vec<SampleLocusSnvInput> = Vec::with_capacity(n_rna);
+        let mut any_locus_snv = false;
+        for s in 0..n_rna {
+            let s_sites = &proj.snv_sites_per_sample[s];
+            let s_links = &proj.snv_junc_links_per_sample[s];
+            if s_sites.is_empty() || s_links.is_empty() {
+                snv_inputs.push(SampleLocusSnvInput::default());
+                continue;
+            }
+            let s_lo = s_sites.partition_point(|x| x.pos < eff_start);
+            let s_hi = s_sites.partition_point(|x| x.pos < eff_end);
+            if s_lo >= s_hi {
+                snv_inputs.push(SampleLocusSnvInput::default());
+                continue;
+            }
+            let mut locus_sites: Vec<TileSnvSite> = Vec::new();
+            for site in &s_sites[s_lo..s_hi] {
+                let ex_idx = exons.partition_point(|ex| ex.end <= site.pos);
+                if ex_idx < exons.len()
+                    && exons[ex_idx].start <= site.pos
+                    && site.pos < exons[ex_idx].end
+                {
+                    locus_sites.push(*site);
+                }
+            }
+            if locus_sites.is_empty() {
+                snv_inputs.push(SampleLocusSnvInput::default());
+                continue;
+            }
+            let l_lo = s_links.partition_point(|x| x.0 < eff_start);
+            let l_hi = s_links.partition_point(|x| x.0 < eff_end);
+            let mut locus_links: Vec<(u32, usize, u32, u32)> = Vec::new();
+            for &(snv_pos, donor, acceptor, rc, ac) in &s_links[l_lo..l_hi] {
+                if let Some(&eid) = junc_to_edge_id.get(&(donor, acceptor)) {
+                    if locus_sites
+                        .binary_search_by_key(&snv_pos, |x| x.pos)
+                        .is_ok()
+                    {
+                        locus_links.push((snv_pos, eid, rc, ac));
+                    }
+                }
+            }
+            if locus_links.is_empty() {
+                snv_inputs.push(SampleLocusSnvInput::default());
+                continue;
+            }
+            let s_pairs = &proj.snv_pair_links_per_sample[s];
+            let p_lo = s_pairs.partition_point(|x| x.pos1 < eff_start);
+            let p_hi = s_pairs.partition_point(|x| x.pos1 < eff_end);
+            let mut locus_pairs: Vec<TileSnvPairLink> = Vec::new();
+            for pair in &s_pairs[p_lo..p_hi] {
+                if pair.pos2 < eff_end
+                    && locus_sites
+                        .binary_search_by_key(&pair.pos1, |x| x.pos)
+                        .is_ok()
+                    && locus_sites
+                        .binary_search_by_key(&pair.pos2, |x| x.pos)
+                        .is_ok()
+                {
+                    locus_pairs.push(*pair);
+                }
+            }
+            any_locus_snv = true;
+            snv_inputs.push(SampleLocusSnvInput {
+                sites: locus_sites,
+                junc_links: locus_links,
+                pair_links: locus_pairs,
+            });
+        }
+        if any_locus_snv {
+            let (snv_cis, snv_trans) =
+                extract_locus_snv_phasing(&exons, &edges, n_rna, &phased_subpaths, &snv_inputs);
+            let mut merged = phased_subpaths;
+            merged.extend(snv_cis);
+            (merged, snv_trans)
+        } else {
+            (phased_subpaths, Vec::new())
+        }
+    } else {
+        (phased_subpaths, Vec::new())
+    };
 
     // 11. Populate per-edge matched nascent signal (for coupled two-compartment kinetics)
     //     and compute locus nascent summary fields using ONLY matched active nascent tracks.
@@ -1688,6 +1856,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         nascent_intron_rate_per_edge,
         nascent_tss_pause_per_node,
         nascent_ttz_drop_per_node,
+        snv_trans_conflicts,
         ..Default::default()
     }
 }
@@ -2534,7 +2703,24 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
                 phased_subpaths.push(PhasedSubpath {
                     edge_seq: new_seq,
                     counts_per_sample: ps.counts_per_sample.clone(),
-                    ..Default::default()
+                    is_gapped: ps.is_gapped,
+                    is_long_read: ps.is_long_read,
+                    is_snv_phased: ps.is_snv_phased,
+                    expected_span_bp: ps.expected_span_bp,
+                });
+            }
+        }
+
+        let mut snv_trans_conflicts = Vec::new();
+        for tc in &g.snv_trans_conflicts {
+            if let (Some(&na), Some(&nb)) = (
+                old_edge_to_new.get(&tc.edge_a),
+                old_edge_to_new.get(&tc.edge_b),
+            ) {
+                snv_trans_conflicts.push(SnvTransConflict {
+                    edge_a: na,
+                    edge_b: nb,
+                    counts_per_sample: tc.counts_per_sample.clone(),
                 });
             }
         }
@@ -2570,6 +2756,7 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
             nascent_intron_rate_per_edge,
             nascent_tss_pause_per_node,
             nascent_ttz_drop_per_node,
+            snv_trans_conflicts,
             ..Default::default()
         });
     }

@@ -844,4 +844,258 @@ mod tests {
         assert_eq!(tg.rna_samples[0].phased_subpaths.len(), 1);
         assert_eq!(tg.rna_samples[0].phased_subpaths[0].0.as_slice(), &[0, 1]);
     }
+
+    #[test]
+    fn snv_pass1_bam_extraction_filters_artifacts_noop_without_fasta_and_codec_v3_roundtrip() {
+        use crate::io::align::AlignmentStream;
+        use crate::io::fasta::FastaStore;
+        use crate::sketch::codec::{decode_sample_tile_zst_slice, encode_sample_tile_zst_vec};
+        use noodles::bam;
+        use noodles::core::Position;
+        use noodles::sam;
+        use noodles::sam::alignment::io::Write as AlignmentWrite;
+        use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+        use noodles::sam::alignment::record::data::field::Tag;
+        use noodles::sam::alignment::record::Flags;
+        use noodles::sam::alignment::record_buf::{
+            data::field::Value as BufValue, Cigar as BufCigar, Data as BufData,
+            QualityScores as BufQuals, RecordBuf, Sequence as BufSeq,
+        };
+        use noodles::sam::header::record::value::map::header::tag::SORT_ORDER;
+        use noodles::sam::header::record::value::map::{
+            Header as SamHeaderRecord, Map, ReferenceSequence,
+        };
+        use std::fs::File;
+        use std::io::Write as IoWrite;
+        use std::num::NonZeroUsize;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let fa_path = dir.path().join("ref.fa");
+        let fai_path = dir.path().join("ref.fa.fai");
+        let bam_path = dir.path().join("snv_test.bam");
+
+        // 4000 bp reference of 'A' bases (ref_base = 0 everywhere).
+        let ref_len = 4000usize;
+        let ref_seq = vec![b'A'; ref_len];
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            f.write_all(b">chr1\n").unwrap();
+            f.write_all(&ref_seq).unwrap();
+            f.write_all(b"\n").unwrap();
+            let mut fi = File::create(&fai_path).unwrap();
+            writeln!(fi, "chr1\t{ref_len}\t6\t{ref_len}\t{}", ref_len + 1).unwrap();
+        }
+
+        let mut hd = Map::<SamHeaderRecord>::default();
+        hd.other_fields_mut()
+            .insert(SORT_ORDER, "coordinate".into());
+        let header = sam::Header::builder()
+            .set_header(hd)
+            .add_reference_sequence(
+                "chr1",
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(ref_len).unwrap()),
+            )
+            .build();
+
+        // Build paired-end coordinate-sorted records:
+        // - True het SNV at 0-based pos 200 (A->G): 10 REF pairs + 10 ALT pairs, staggered starts
+        //   170..190, BQ=35, MAPQ=60, NH=1; Mate 2 spliced across intron (500, 900)!
+        // - Low-BQ sequencing error at pos 210 (A->C, BQ=10) on 10 ALT reads -> MUST BE REJECTED!
+        // - Constant-qoff read-end artifact at pos 192 (only 2 bp from start=190) -> MUST BE REJECTED!
+        // - Multi-mapper NH=3 artifact at pos 220 (A->T) -> MUST BE REJECTED!
+        // - Overlapping-mate conflict at pos 230 (R1=G, R2=A) -> MUST BE MARKED AMBIG & REJECTED!
+        let mut recs: Vec<(usize, RecordBuf)> = Vec::new();
+        let mk_data = |nh: i32, nm: i32| {
+            let mut d = BufData::default();
+            d.insert(Tag::ALIGNMENT_HIT_COUNT, BufValue::from(nh));
+            d.insert(Tag::EDIT_DISTANCE, BufValue::from(nm));
+            d.insert(Tag::new(b'X', b'S'), BufValue::Character(b'+'));
+            d
+        };
+
+        for i in 0..20usize {
+            let is_alt = i >= 10;
+            let start0 = 170 + (i % 10) * 2; // staggered 170..=188 -> pos 200 has qoff 12..=30
+            let rlen = 60usize;
+            let mut seq = vec![b'A'; rlen];
+            let mut quals = vec![35u8; rlen];
+            let mut nm = 0i32;
+            if is_alt {
+                seq[200 - start0] = b'G'; // True het SNV at 200
+                nm += 1;
+                // Low-BQ sequencing error at 210 (BQ=10 < 20)
+                seq[210 - start0] = b'C';
+                quals[210 - start0] = 10;
+                nm += 1;
+            }
+            let m2_start0 = 470usize; // 30M 400N 30M -> intron (500, 900)
+            let qname = format!("pair_{i:02}");
+            let r1 = RecordBuf::builder()
+                .set_name(qname.as_str())
+                .set_flags(Flags::SEGMENTED | Flags::PROPERLY_SEGMENTED | Flags::FIRST_SEGMENT)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(start0 + 1).unwrap())
+                .set_mapping_quality(
+                    noodles::sam::alignment::record::MappingQuality::try_from(60).unwrap(),
+                )
+                .set_cigar(BufCigar::from(vec![Op::new(Kind::Match, rlen)]))
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::try_from(m2_start0 + 1).unwrap())
+                .set_sequence(BufSeq::from(seq))
+                .set_quality_scores(BufQuals::from(quals))
+                .set_data(mk_data(1, nm))
+                .build();
+            let r2 = RecordBuf::builder()
+                .set_name(qname.as_str())
+                .set_flags(
+                    Flags::SEGMENTED
+                        | Flags::PROPERLY_SEGMENTED
+                        | Flags::LAST_SEGMENT
+                        | Flags::REVERSE_COMPLEMENTED,
+                )
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(m2_start0 + 1).unwrap())
+                .set_mapping_quality(
+                    noodles::sam::alignment::record::MappingQuality::try_from(60).unwrap(),
+                )
+                .set_cigar(BufCigar::from(vec![
+                    Op::new(Kind::Match, 30),
+                    Op::new(Kind::Skip, 400),
+                    Op::new(Kind::Match, 30),
+                ]))
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::try_from(start0 + 1).unwrap())
+                .set_sequence(BufSeq::from(vec![b'A'; 60]))
+                .set_quality_scores(BufQuals::from(vec![35u8; 60]))
+                .set_data(mk_data(1, 0))
+                .build();
+            recs.push((start0, r1));
+            recs.push((m2_start0, r2));
+        }
+
+        // Add 10 read-end artifact reads (mismatch at 192 with start0=190, dist=2 < 4bp)
+        for i in 0..10usize {
+            let start0 = 190usize;
+            let mut seq = vec![b'A'; 50];
+            seq[2] = b'C';
+            let r = RecordBuf::builder()
+                .set_name(format!("border_{i}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(start0 + 1).unwrap())
+                .set_mapping_quality(
+                    noodles::sam::alignment::record::MappingQuality::try_from(60).unwrap(),
+                )
+                .set_cigar(BufCigar::from(vec![Op::new(Kind::Match, 50)]))
+                .set_sequence(BufSeq::from(seq))
+                .set_quality_scores(BufQuals::from(vec![35u8; 50]))
+                .set_data(mk_data(1, 1))
+                .build();
+            recs.push((start0, r));
+        }
+
+        // Add 10 multi-mapper NH=3 reads with mismatch at pos 220
+        for i in 0..10usize {
+            let start0 = 195 + (i % 5) * 2;
+            let mut seq = vec![b'A'; 50];
+            seq[220 - start0] = b'T';
+            let r = RecordBuf::builder()
+                .set_name(format!("mm_{i}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(start0 + 1).unwrap())
+                .set_mapping_quality(
+                    noodles::sam::alignment::record::MappingQuality::try_from(60).unwrap(),
+                )
+                .set_cigar(BufCigar::from(vec![Op::new(Kind::Match, 50)]))
+                .set_sequence(BufSeq::from(seq))
+                .set_quality_scores(BufQuals::from(vec![35u8; 50]))
+                .set_data(mk_data(3, 1))
+                .build();
+            recs.push((start0, r));
+        }
+
+        recs.sort_by_key(|(s, _)| *s);
+        {
+            let file = File::create(&bam_path).unwrap();
+            let mut writer = bam::io::Writer::new(file);
+            writer.write_header(&header).unwrap();
+            for (_, r) in recs {
+                writer.write_alignment_record(&header, &r).unwrap();
+            }
+            writer.try_finish().unwrap();
+        }
+
+        // 1. Verify 100% NO-OP when FASTA is omitted
+        let mut reg_nofa = ChromRegistry::new();
+        let mut stream_nofa =
+            AlignmentStream::open_with_multimap(&bam_path, &mut reg_nofa, None, true)
+                .unwrap()
+                .with_rna_fast_mode(true)
+                .with_snv_fasta(None);
+        let mut builder_nofa = RnaTileBuilder::new(0).with_snv_phasing(false);
+        stream_nofa
+            .stream_reads_reused(|r| {
+                assert!(!r.snv_eligible);
+                assert!(r.snv_calls.is_empty());
+                builder_nofa.ingest_read(r);
+                Ok(())
+            })
+            .unwrap();
+        let (tiles_nofa, _) = builder_nofa.finish();
+        assert!(tiles_nofa[0].2.snv_sites.is_empty());
+        assert!(tiles_nofa[0].2.snv_junc_links.is_empty());
+        assert!(tiles_nofa[0].2.snv_pair_links.is_empty());
+
+        // 2. Verify with FASTA: ONLY true het SNV at pos 200 survives & links to intron (500, 900)
+        let mut reg = ChromRegistry::new();
+        let fa = Arc::new(FastaStore::open(&fa_path).unwrap());
+        let mut stream = AlignmentStream::open_with_multimap(&bam_path, &mut reg, Some(&fa), true)
+            .unwrap()
+            .with_rna_fast_mode(true)
+            .with_snv_fasta(Some(Arc::clone(&fa)));
+        fa.bind_registry(&reg);
+        let mut builder = RnaTileBuilder::new(0).with_snv_phasing(true);
+        stream
+            .stream_reads_reused(|r| {
+                builder.ingest_read(r);
+                Ok(())
+            })
+            .unwrap();
+        let (tiles, _) = builder.finish();
+        assert_eq!(tiles.len(), 1);
+        let sk = &tiles[0].2;
+        assert_eq!(
+            sk.snv_sites.len(),
+            1,
+            "only true het SNV at 200 should survive (artifacts rejected), got {:?}",
+            sk.snv_sites
+        );
+        assert_eq!(sk.snv_sites[0].pos, 200);
+        assert_eq!(sk.snv_sites[0].ref_base, 0); // A
+        assert_eq!(sk.snv_sites[0].alt_base, 2); // G
+        assert_eq!(sk.snv_junc_links.len(), 1);
+        assert_eq!(sk.snv_junc_links[0].snv_pos, 200);
+        assert_eq!(sk.snv_junc_links[0].ref_cnt, 10);
+        assert_eq!(sk.snv_junc_links[0].alt_cnt, 10);
+
+        // 3. Verify codec v3 zstd roundtrip + SketchStore spill/reload bit-exactness
+        let zst = encode_sample_tile_zst_vec(sk).unwrap();
+        let decoded = decode_sample_tile_zst_slice(&zst).unwrap();
+        assert_eq!(
+            &decoded, sk,
+            "codec v3 roundtrip must preserve SNV fields bit-for-bit"
+        );
+
+        let mut store = SketchStore::with_spill_limit(1, 0, 1).unwrap(); // force immediate spill!
+        store.insert_rna_sample_tile(0, 0, 0, sk.clone()).unwrap();
+        assert!(store.spilled_tile_count() >= 1);
+        let tg = store
+            .materialize_tile_group(0, &[0], &CohortCalibration::default())
+            .unwrap();
+        assert_eq!(&tg.rna_samples[0].snv_sites, &sk.snv_sites);
+        assert_eq!(&tg.rna_samples[0].snv_junc_links, &sk.snv_junc_links);
+    }
 }

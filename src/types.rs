@@ -298,6 +298,37 @@ impl ChromRegistry {
 // Alignment & Junction Primitives (0-based half-open [start, end))
 // ---------------------------------------------------------------------------
 
+/// Pack `(ref_code: 0..4, alt_code: 0..5, qoff)` into a single `u16` for zero-alloc SNV streaming.
+/// `alt_code == 4` marks an ambiguous/low-quality non-reference base so the read is not counted as REF.
+#[inline]
+pub fn pack_snv_call(ref_code: u8, alt_code: u8, qoff: usize) -> u16 {
+    let r = (ref_code & 0x03) as u16;
+    let a = (alt_code.min(4) & 0x07) as u16;
+    let q = (qoff.min(2047) as u16) << 5;
+    q | (r << 3) | a
+}
+
+/// Unpack a packed SNV call into `(ref_code: 0..4, alt_code: 0..5, qoff: 0..=2047)`.
+#[inline]
+pub fn unpack_snv_call(packed: u16) -> (u8, u8, u16) {
+    let alt_code = (packed & 0x07) as u8;
+    let ref_code = ((packed >> 3) & 0x03) as u8;
+    let qoff = packed >> 5;
+    (ref_code, alt_code, qoff)
+}
+
+/// Map an uppercase/lowercase DNA base byte to `0=A, 1=C, 2=G, 3=T`, or `None` for non-ACGT.
+#[inline]
+pub fn dna_base_to_code(b: u8) -> Option<u8> {
+    match b {
+        b'A' | b'a' => Some(0),
+        b'C' | b'c' => Some(1),
+        b'G' | b'g' => Some(2),
+        b'T' | b't' => Some(3),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlignedRead {
     pub chrom_id: usize,
@@ -327,6 +358,12 @@ pub struct AlignedRead {
     /// Leading T-rich soft-clip length at left alignment end (direct 3' polyA signal on '-' strand).
     #[serde(default)]
     pub polya_softclip_5p: u16,
+    /// Interior non-reference/lowQ SNV base calls `(genomic_pos, packed_call)` populated when `-f` FASTA is supplied.
+    #[serde(default)]
+    pub snv_calls: SmallVec<[(u32, u16); 2]>,
+    /// True iff this read passed unique high-MAPQ & low-mismatch eligibility for SNV phasing (only when `-f` is supplied).
+    #[serde(default)]
+    pub snv_eligible: bool,
 }
 
 impl Default for AlignedRead {
@@ -353,6 +390,8 @@ impl Default for AlignedRead {
             qname_hash: 0,
             polya_softclip_3p: 0,
             polya_softclip_5p: 0,
+            snv_calls: SmallVec::new(),
+            snv_eligible: false,
         }
     }
 }
@@ -622,6 +661,44 @@ impl CohortCalibration {
 // Streaming Tile Sketches & Cross-Tile Merging Contracts
 // ---------------------------------------------------------------------------
 
+/// Verified per-sample heterozygous SNV site inside a 2 Mb tile (populated only with `-f` FASTA).
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct TileSnvSite {
+    pub pos: u32,
+    /// 0=A, 1=C, 2=G, 3=T
+    pub ref_base: u8,
+    /// 0=A, 1=C, 2=G, 3=T
+    pub alt_base: u8,
+    pub ref_cnt: u32,
+    pub alt_cnt: u32,
+}
+
+/// Direct read/mate link between a verified het SNV and a splice junction in `SampleTileSketch.junctions`.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct TileSnvJuncLink {
+    pub snv_pos: u32,
+    pub junc_idx: u32,
+    pub ref_cnt: u32,
+    pub alt_cnt: u32,
+}
+
+/// Direct read/mate co-occurrence between two verified het SNVs `(pos1 < pos2)` for haplotype chaining.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct TileSnvPairLink {
+    pub pos1: u32,
+    pub pos2: u32,
+    pub c00: u32,
+    pub c01: u32,
+    pub c10: u32,
+    pub c11: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SampleTileSketch {
     /// 4 orientation-raw RLE coverage intervals `[start, end, depth)` indexed by `RawOrient as usize`.
@@ -634,6 +711,15 @@ pub struct SampleTileSketch {
     pub junctions: Vec<(RawJunctionKey, JunctionStats)>,
     /// Phased multi-junction / mate-pair subpaths: `(junction_indices_in_tile, count)`.
     pub phased_subpaths: Vec<(SmallVec<[u32; 4]>, u32)>,
+    /// Verified heterozygous SNV sites in this tile (empty when `-f` FASTA is omitted).
+    #[serde(default)]
+    pub snv_sites: Vec<TileSnvSite>,
+    /// Verified `(het_snv, junction_idx)` allele counts (empty when `-f` FASTA is omitted).
+    #[serde(default)]
+    pub snv_junc_links: Vec<TileSnvJuncLink>,
+    /// Verified `(het_snv_1, het_snv_2)` haplotype co-occurrence counts (empty when `-f` FASTA is omitted).
+    #[serde(default)]
+    pub snv_pair_links: Vec<TileSnvPairLink>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -874,9 +960,21 @@ pub struct PhasedSubpath {
     /// True when derived from a full-length long read (PacBio/ONT).
     #[serde(default)]
     pub is_long_read: bool,
+    /// True when derived from heterozygous SNV cis-haplotype phasing (`-f` FASTA).
+    #[serde(default)]
+    pub is_snv_phased: bool,
     /// Intervening exonic/genomic span (bp) between first and last edge for fragment-spanning scaling.
     #[serde(default)]
     pub expected_span_bp: u32,
+}
+
+/// Statistically proven trans-haplotype incompatibility between two splice edges `(edge_a, edge_b)`
+/// linked to opposite alleles of the same phased diploid SNV block in sample(s) `s`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SnvTransConflict {
+    pub edge_a: usize,
+    pub edge_b: usize,
+    pub counts_per_sample: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -909,6 +1007,9 @@ pub struct SpliceGraph {
     /// Snapped, nascent-filtered long-read chains overlapping this locus.
     #[serde(default)]
     pub long_read_chains: Vec<LongReadChain>,
+    /// Per-locus trans-haplotype splice-edge incompatibilities inferred from heterozygous SNV blocks.
+    #[serde(default)]
+    pub snv_trans_conflicts: Vec<SnvTransConflict>,
 }
 
 /// Isoform-resolved coupled nascent-mature kinetic metrics (Track C Pillar 1).
@@ -930,6 +1031,12 @@ pub struct IdentifiabilityCert {
     pub phased_bubbles: u16,
     pub total_bubbles: u16,
     pub solver_exact: bool,
+    /// Number of bubbles certified via heterozygous SNV haplotype phasing.
+    #[serde(default)]
+    pub snv_phased_bubbles: u16,
+    /// Cumulative SNV cis-haplotype support across bubble transitions along this path.
+    #[serde(default)]
+    pub snv_haplotype_support: f32,
 }
 
 impl Default for IdentifiabilityCert {
@@ -940,6 +1047,8 @@ impl Default for IdentifiabilityCert {
             phased_bubbles: 0,
             total_bubbles: 0,
             solver_exact: false,
+            snv_phased_bubbles: 0,
+            snv_haplotype_support: 0.0,
         }
     }
 }

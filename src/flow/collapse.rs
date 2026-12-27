@@ -136,6 +136,7 @@ struct CrossoverPhasingIndex {
     q_cnts: Vec<f32>,
     strong_by_a: Vec<Vec<(usize, usize, usize)>>, // a -> (b, eb.from, q_idx)
     strong_by_b: Vec<Vec<(usize, usize, usize)>>, // b -> (a, ea.to, q_idx)
+    trans_by_a: Vec<Vec<(usize, usize)>>,         // a -> (b, tc_idx)
 }
 
 impl CrossoverPhasingIndex {
@@ -155,7 +156,8 @@ impl CrossoverPhasingIndex {
             for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
                 let q_cnt: f32 = q.counts_per_sample.iter().sum();
                 q_cnts.push(q_cnt);
-                if q.edge_seq.len() < 2 {
+                // SNV cis subpaths are positive-only; trans incompatibilities use `trans_by_a`.
+                if q.is_snv_phased || q.edge_seq.len() < 2 {
                     continue;
                 }
                 let min_abs = if q.is_long_read { 1.0 } else { 2.0 };
@@ -179,7 +181,7 @@ impl CrossoverPhasingIndex {
                             continue;
                         }
                         let min_cov = ca.min(edge_cov_sum[b]).max(1.0);
-                        if q.is_long_read || q_cnt >= 0.15 * min_cov {
+                        if q.is_long_read || q.is_snv_phased || q_cnt >= 0.15 * min_cov {
                             strong_by_a[a].push((b, eb.from, q_idx));
                             strong_by_b[b].push((a, ea.to, q_idx));
                         }
@@ -187,10 +189,20 @@ impl CrossoverPhasingIndex {
                 }
             }
         }
+        let mut trans_by_a: Vec<Vec<(usize, usize)>> = Vec::new();
+        if !graph.snv_trans_conflicts.is_empty() {
+            trans_by_a.resize_with(n_edges, Vec::new);
+            for (tc_idx, tc) in graph.snv_trans_conflicts.iter().enumerate() {
+                if tc.edge_a < n_edges && tc.edge_b < n_edges {
+                    trans_by_a[tc.edge_a].push((tc.edge_b, tc_idx));
+                }
+            }
+        }
         Self {
             q_cnts,
             strong_by_a,
             strong_by_b,
+            trans_by_a,
         }
     }
 
@@ -201,7 +213,7 @@ impl CrossoverPhasingIndex {
         cand: &FlowPath,
         cross_node_idx: usize,
     ) -> (bool, bool) {
-        if graph.phased_subpaths.is_empty()
+        if (graph.phased_subpaths.is_empty() && graph.snv_trans_conflicts.is_empty())
             || cross_node_idx == 0
             || cross_node_idx + 1 >= cand.edges.len()
         {
@@ -226,6 +238,41 @@ impl CrossoverPhasingIndex {
                         let hits_r = q.edge_seq.iter().any(|e| right_edges.contains(e));
                         if hits_l && hits_r {
                             return (true, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1b. Reject explicit SNV trans-haplotype incompatibilities across the crossover
+        if !self.trans_by_a.is_empty() {
+            for &a in left_edges {
+                if let Some(tlist) = self.trans_by_a.get(a) {
+                    for &(b, tc_idx) in tlist {
+                        if right_edges.contains(&b) {
+                            let tc = &graph.snv_trans_conflicts[tc_idx];
+                            let n_samp = problem.n_samples;
+                            let tc_tot: f32 = tc.counts_per_sample.iter().sum();
+                            let all_trans = tc_tot >= 4.0
+                                && (n_samp <= 1
+                                    || (0..n_samp).all(|s| {
+                                        let ca = graph.edges[a]
+                                            .cov_per_sample
+                                            .get(s)
+                                            .copied()
+                                            .unwrap_or(0.0);
+                                        let cb = graph.edges[b]
+                                            .cov_per_sample
+                                            .get(s)
+                                            .copied()
+                                            .unwrap_or(0.0);
+                                        let ct =
+                                            tc.counts_per_sample.get(s).copied().unwrap_or(0.0);
+                                        ca < 1.0 || cb < 1.0 || ct >= 3.0
+                                    }));
+                            if all_trans {
+                                return (false, false);
+                            }
                         }
                     }
                 }
@@ -309,7 +356,11 @@ fn prune_phasing_contradicting_chimeras(
     j_cur: &mut f64,
 ) {
     let k = paths.len();
-    if k < 3 || (graph.phased_subpaths.is_empty() && graph.long_read_chains.is_empty()) {
+    if k < 3
+        || (graph.phased_subpaths.is_empty()
+            && graph.long_read_chains.is_empty()
+            && graph.snv_trans_conflicts.is_empty())
+    {
         return;
     }
     let n = problem.n_samples;
@@ -517,6 +568,7 @@ fn expand_rank_degenerate_crossovers(
     struct ExpandCand {
         prio: f32,
         min_w_keep: f64,
+        bypass_kkt: bool,
         cand: FlowPath,
         seed_w: Vec<f64>,
     }
@@ -626,6 +678,7 @@ fn expand_rank_degenerate_crossovers(
                     cands.push(ExpandCand {
                         prio,
                         min_w_keep,
+                        bypass_kkt: false,
                         cand,
                         seed_w,
                     });
@@ -634,29 +687,136 @@ fn expand_rank_degenerate_crossovers(
         }
     }
 
-    // Single-bubble splice-substitution repair: recover spliced alternatives across Contiguous exon spans
-    let mut splice_lookup: HashMap<(usize, usize), (usize, f32)> = HashMap::new();
-    for e in &graph.edges {
-        if e.kind == EdgeKind::Splice {
-            let cov: f32 = e.cov_per_sample.iter().sum();
-            if cov >= 2.0 {
-                splice_lookup
-                    .entry((e.from, e.to))
-                    .and_modify(|cur| {
-                        if cov > cur.1 {
-                            *cur = (e.id, cov);
-                        }
-                    })
-                    .or_insert((e.id, cov));
+    // Non-destructive same-gene overlapping-fragment stitching:
+    // Reconnects high-coverage spliced halves (e.g. TUBA1B, MARS1, CS) that share >=1 identical
+    // Splice edge across a weak internal boundary, bypassing the KKT residual filter because the
+    // two halves already saturate the edges, and letting batched IRLS redistribute weight cleanly
+    // without prematurely deleting any genuine shorter isoform!
+    for &(mw_a, a) in active_multi.iter().take(24) {
+        if mw_a < 1.0 {
+            break;
+        }
+        let pa = &paths[a];
+        let a_first = pa.nodes[0];
+        let a_last = *pa.nodes.last().unwrap();
+        let p_end_a = match graph.strand {
+            Strand::Minus => graph.exons[a_last].p_tss,
+            Strand::Plus | Strand::Unstranded => graph.exons[a_last].p_tes,
+        };
+        for &(mw_b, b) in active_multi.iter().take(24) {
+            if a == b || mw_b < 1.0 {
+                continue;
             }
+            let pb = &paths[b];
+            let b_first = pb.nodes[0];
+            let b_last = *pb.nodes.last().unwrap();
+            if !(a_first < b_first && b_first <= a_last && a_last < b_last) {
+                continue;
+            }
+            let p_start_b = match graph.strand {
+                Strand::Minus => graph.exons[b_first].p_tes,
+                Strand::Plus | Strand::Unstranded => graph.exons[b_first].p_tss,
+            };
+            if (p_end_a >= 0.50 && p_start_b >= 0.50) || p_end_a >= 0.65 || p_start_b >= 0.65 {
+                continue;
+            }
+            if mw_a.min(mw_b) < 0.10 * mw_a.max(mw_b) {
+                continue;
+            }
+            if !(0..n).any(|s| w[a][s] >= 0.5 && w[b][s] >= 0.5) {
+                continue;
+            }
+            let Some(pos_b_in_a) = pa.nodes.iter().position(|&nid| nid == b_first) else {
+                continue;
+            };
+            let Some(pos_a_in_b) = pb.nodes.iter().position(|&nid| nid == a_last) else {
+                continue;
+            };
+            let ov_nodes = pa.nodes.len() - pos_b_in_a;
+            if ov_nodes != pos_a_in_b + 1 || ov_nodes < 2 {
+                continue;
+            }
+            if pa.nodes[pos_b_in_a..] != pb.nodes[..=pos_a_in_b]
+                || pa.edges[(pos_b_in_a + 1)..(pa.edges.len() - 1)] != pb.edges[1..=pos_a_in_b]
+            {
+                continue;
+            }
+            let has_shared_splice = pb.edges[1..=pos_a_in_b]
+                .iter()
+                .any(|&eid| graph.edges[eid].kind == EdgeKind::Splice);
+            if !has_shared_splice {
+                continue;
+            }
+            let mut stitched_edges =
+                Vec::with_capacity(pa.edges.len() - 1 + pb.edges.len() - (pos_a_in_b + 1));
+            stitched_edges.extend_from_slice(&pa.edges[..pa.edges.len() - 1]);
+            stitched_edges.extend_from_slice(&pb.edges[(pos_a_in_b + 1)..]);
+            if !existing_edges.insert(stitched_edges.clone()) {
+                continue;
+            }
+            let Some(cand) = problem.build_flow_path(graph, stitched_edges, false, None) else {
+                continue;
+            };
+            if existing_nodes.contains(&cand.nodes)
+                || (!cand.introns.is_empty() && existing_introns.contains(&cand.introns))
+            {
+                continue;
+            }
+            let (passes_phasing, _) = phasing_idx.status(problem, graph, &cand, pa.nodes.len() - 1);
+            if !passes_phasing {
+                continue;
+            }
+            existing_nodes.insert(cand.nodes.clone());
+            if !cand.introns.is_empty() {
+                existing_introns.insert(cand.introns.clone());
+            }
+            let seed_w: Vec<f64> = (0..n).map(|s| 0.50 * w[a][s].min(w[b][s])).collect();
+            cands.push(ExpandCand {
+                prio: (mw_a.min(mw_b) as f32) * 2.0 + 15.0,
+                min_w_keep: 0.35,
+                bypass_kkt: true,
+                cand,
+                seed_w,
+            });
+        }
+    }
+
+    // Single-bubble 1-hop & 2-hop splice-substitution repair: recover spliced alternatives
+    // (alt-5'SS/3'SS, NAGNAG, cassette skip/insertion) on top dominant full-length backbones.
+    let mut splice_lookup: HashMap<(usize, usize), (usize, f32)> = HashMap::new();
+    let mut out_splices: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); graph.exons.len()];
+    let mut out_sc: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); graph.exons.len()];
+    for e in &graph.edges {
+        if e.from >= graph.exons.len() || e.to >= graph.exons.len() || e.from >= e.to {
+            continue;
+        }
+        let cov: f32 = e.cov_per_sample.iter().sum();
+        if e.kind == EdgeKind::Splice && cov >= 2.0 {
+            splice_lookup
+                .entry((e.from, e.to))
+                .and_modify(|cur| {
+                    if cov > cur.1 {
+                        *cur = (e.id, cov);
+                    }
+                })
+                .or_insert((e.id, cov));
+            out_splices[e.from].push((e.to, e.id, cov));
+            out_sc[e.from].push((e.to, e.id, cov));
+        } else if e.kind == EdgeKind::Contiguous && cov >= 2.0 {
+            out_sc[e.from].push((e.to, e.id, cov));
         }
     }
     if !splice_lookup.is_empty() {
         let mut used_splice_edges: HashSet<usize> = HashSet::new();
+        let mut max_len_for_splice = vec![0usize; graph.edges.len()];
         for p in paths.iter() {
+            let plen = p.nodes.len();
             for &eid in &p.edges {
                 if graph.edges[eid].kind == EdgeKind::Splice {
                     used_splice_edges.insert(eid);
+                    if plen > max_len_for_splice[eid] {
+                        max_len_for_splice[eid] = plen;
+                    }
                 }
             }
         }
@@ -667,11 +827,13 @@ fn expand_rank_degenerate_crossovers(
             let p = &paths[a];
             let m_nodes = p.nodes.len();
             for i in 0..m_nodes {
+                let u = p.nodes[i];
                 for j in (i + 1)..m_nodes {
+                    let v = p.nodes[j];
                     if j == i + 1 && graph.edges[p.edges[j]].kind == EdgeKind::Splice {
                         continue;
                     }
-                    if let Some(&(eid_s, cov_s)) = splice_lookup.get(&(p.nodes[i], p.nodes[j])) {
+                    if let Some(&(eid_s, cov_s)) = splice_lookup.get(&(u, v)) {
                         let mut new_edges = Vec::with_capacity(p.edges.len());
                         new_edges.extend_from_slice(&p.edges[..=i]);
                         new_edges.push(eid_s);
@@ -687,23 +849,94 @@ fn expand_rank_degenerate_crossovers(
                             && (cand.introns.is_empty()
                                 || !existing_introns.contains(&cand.introns))
                         {
+                            let (passes_phasing, _) =
+                                phasing_idx.status(problem, graph, &cand, i + 1);
+                            if !passes_phasing {
+                                continue;
+                            }
                             existing_nodes.insert(cand.nodes.clone());
                             if !cand.introns.is_empty() {
                                 existing_introns.insert(cand.introns.clone());
                             }
+                            let stub_only = max_len_for_splice[eid_s] * 2 < m_nodes
+                                && m_nodes >= 4
+                                && cov_s >= 4.0;
                             let seed_w: Vec<f64> = w[a].iter().map(|&v| 0.35 * v).collect();
                             let min_w_keep = if cand.introns.is_empty() { 1.0 } else { 0.35 };
                             let prio = if !used_splice_edges.contains(&eid_s) {
                                 cov_s * 4.0 + 25.0
+                            } else if stub_only {
+                                cov_s * 2.0 + 10.0
                             } else {
                                 cov_s
                             };
                             cands.push(ExpandCand {
                                 prio,
                                 min_w_keep,
+                                bypass_kkt: stub_only,
                                 cand,
                                 seed_w,
                             });
+                        }
+                    }
+                    // 2-hop cassette-exon / alt-SS local bubble substitution (u -> w -> v) on top-8 backbones
+                    if j <= i + 3 && i < m_nodes.saturating_sub(1) && mw >= 2.0 {
+                        for &(w_node, e1, c1) in &out_splices[u] {
+                            if w_node <= u || w_node >= v || p.nodes[i..=j].contains(&w_node) {
+                                continue;
+                            }
+                            for &(to_v, e2, c2) in &out_sc[w_node] {
+                                if to_v != v {
+                                    continue;
+                                }
+                                let min_c = c1.min(c2);
+                                if min_c < 3.0 {
+                                    continue;
+                                }
+                                let stub_only = (max_len_for_splice[e1] * 2 < m_nodes
+                                    || (graph.edges[e2].kind == EdgeKind::Splice
+                                        && max_len_for_splice[e2] * 2 < m_nodes))
+                                    && m_nodes >= 4;
+                                if !stub_only && used_splice_edges.contains(&e1) {
+                                    continue;
+                                }
+                                let mut new_edges = Vec::with_capacity(p.edges.len() + 2);
+                                new_edges.extend_from_slice(&p.edges[..=i]);
+                                new_edges.push(e1);
+                                new_edges.push(e2);
+                                new_edges.extend_from_slice(&p.edges[j + 1..]);
+                                if !existing_edges.insert(new_edges.clone()) {
+                                    continue;
+                                }
+                                let Some(cand) =
+                                    problem.build_flow_path(graph, new_edges, false, None)
+                                else {
+                                    continue;
+                                };
+                                if existing_nodes.contains(&cand.nodes)
+                                    || (!cand.introns.is_empty()
+                                        && existing_introns.contains(&cand.introns))
+                                {
+                                    continue;
+                                }
+                                let (passes_phasing, _) =
+                                    phasing_idx.status(problem, graph, &cand, i + 1);
+                                if !passes_phasing {
+                                    continue;
+                                }
+                                existing_nodes.insert(cand.nodes.clone());
+                                if !cand.introns.is_empty() {
+                                    existing_introns.insert(cand.introns.clone());
+                                }
+                                let seed_w: Vec<f64> = w[a].iter().map(|&v| 0.30 * v).collect();
+                                cands.push(ExpandCand {
+                                    prio: min_c * 2.0 + 10.0,
+                                    min_w_keep: 0.35,
+                                    bypass_kkt: stub_only,
+                                    cand,
+                                    seed_w,
+                                });
+                            }
                         }
                     }
                 }
@@ -724,7 +957,15 @@ fn expand_rank_degenerate_crossovers(
     cands.truncate(max_cands * 2);
 
     crate::flow::irls::prepare_base_mu_ws(ws, problem, graph, paths, w);
-    cands.retain(|ec| crate::flow::irls::cand_has_positive_kkt_ws(ws, problem, graph, &ec.cand));
+    let mut bypass_kept = 0usize;
+    cands.retain(|ec| {
+        if ec.bypass_kkt && bypass_kept < 16 {
+            bypass_kept += 1;
+            true
+        } else {
+            crate::flow::irls::cand_has_positive_kkt_ws(ws, problem, graph, &ec.cand)
+        }
+    });
     if cands.is_empty() {
         return;
     }
@@ -1381,7 +1622,8 @@ pub fn prune_and_collapse_with_certs_ws(
             .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    // 2b. Bounded single-crossover rank-degeneracy expansion
+    // 2b. Bounded single-crossover rank-degeneracy expansion + non-destructive fragment stitching
+    //     + 1-hop/2-hop local alternative-splicing bubble substitution
     let t_exp = crate::flow::flow_prof_now();
     expand_rank_degenerate_crossovers(
         problem,
@@ -2412,6 +2654,110 @@ mod tests {
         assert!(
             !path_pair_splits_weak_internal(&graph, &full, &left, &right),
             "true guide boundary at 200 must allow splitting at 200"
+        );
+    }
+
+    #[test]
+    fn non_destructive_fragment_stitcher_recovers_full_length_isoform_without_fusing_strong_genes()
+    {
+        // Two overlapping fragments sharing an internal splice edge (E1 -> E2):
+        //   Frag A: E0 -> E1 -> E2 (weak p_tes=0.05 at E2)
+        //   Frag B: E1 -> E2 -> E3 (weak p_tss=0.05 at E1)
+        // Must non-destructively recover stitched full-length E0 -> E1 -> E2 -> E3!
+        let mk_exon = |id: usize, start: u32, end: u32, p_tss: f32, p_tes: f32| ExonNode {
+            id,
+            start,
+            end,
+            is_tss_candidate: p_tss >= 0.5,
+            is_tes_candidate: p_tes >= 0.5,
+            p_tss,
+            p_tes,
+            cov_per_sample: vec![40.0],
+            cov_cv_per_sample: vec![0.1],
+            adj_intron_cov_per_sample: vec![0.0],
+        };
+        let mk_edge = |id: usize, from: usize, to: usize, kind: EdgeKind| GraphEdge {
+            id,
+            from,
+            to,
+            kind,
+            cov_per_sample: vec![40.0],
+            eff_len: 100.0,
+            overhang_entropy: 2.0,
+            junc_canonical_logodds: 4.0,
+            junc_active_sample_frac: 1.0,
+            junc_support: 40.0,
+            junc_phasing_ratio: 0.0,
+        };
+
+        let build_case = |p_tes_e2: f32, p_tss_e1: f32| {
+            let exons = vec![
+                mk_exon(0, 100, 300, 0.95, 0.02),
+                mk_exon(1, 500, 700, p_tss_e1, 0.02),
+                mk_exon(2, 900, 1100, 0.02, p_tes_e2),
+                mk_exon(3, 1300, 1500, 0.02, 0.95),
+            ];
+            // Source=4, Sink=5
+            let edges = vec![
+                mk_edge(0, 4, 0, EdgeKind::SourceToExon),
+                mk_edge(1, 4, 1, EdgeKind::SourceToExon),
+                mk_edge(2, 0, 1, EdgeKind::Splice),
+                mk_edge(3, 1, 2, EdgeKind::Splice),
+                mk_edge(4, 2, 3, EdgeKind::Splice),
+                mk_edge(5, 2, 5, EdgeKind::ExonToSink),
+                mk_edge(6, 3, 5, EdgeKind::ExonToSink),
+            ];
+            let graph = SpliceGraph {
+                chrom_id: 0,
+                start: 100,
+                end: 1500,
+                strand: Strand::Plus,
+                source_node: 4,
+                sink_node: 5,
+                exons,
+                edges,
+                locus_bg_per_sample: vec![0.05],
+                ..Default::default()
+            };
+            let mut calib = CohortCalibration::default();
+            calib.rna.push(RnaCalibration::default());
+            let problem = FlowProblem::from_graph(&graph, &calib);
+            let frag_a = problem
+                .build_flow_path(&graph, vec![0, 2, 3, 5], false, None)
+                .unwrap();
+            let frag_b = problem
+                .build_flow_path(&graph, vec![1, 3, 4, 6], false, None)
+                .unwrap();
+            let mut paths = vec![frag_a, frag_b];
+            let mut w = vec![vec![20.0], vec![20.0]];
+            let mut deltas = vec![10.0, 10.0];
+            let mut ws = crate::flow::irls::IrlsWorkspace::new();
+            let mut j_cur = evaluate_objective_parts_ws(&mut ws, &problem, &graph, &paths, &w).0;
+            expand_rank_degenerate_crossovers(
+                &problem,
+                &graph,
+                &mut ws,
+                &mut paths,
+                &mut w,
+                &mut deltas,
+                &mut j_cur,
+            );
+            paths
+        };
+
+        // Case 1: weak internal boundaries -> MUST recover full-length [0, 2, 3, 4, 6]!
+        let stitched_paths = build_case(0.05, 0.05);
+        assert!(
+            stitched_paths.iter().any(|p| p.edges == vec![0, 2, 3, 4, 6]),
+            "overlapping fragments with weak internal boundaries must stitch into full-length isoform, got {:?}",
+            stitched_paths.iter().map(|p| &p.edges).collect::<Vec<_>>()
+        );
+
+        // Case 2: strong TES/TSS boundaries -> MUST NOT fuse two distinct genes!
+        let strong_paths = build_case(0.85, 0.85);
+        assert!(
+            !strong_paths.iter().any(|p| p.edges == vec![0, 2, 3, 4, 6]),
+            "overlapping transcripts with strong TSS/TES boundaries must NOT fuse"
         );
     }
 }

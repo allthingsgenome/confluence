@@ -17,12 +17,13 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::io::fasta::FastaStore;
 use crate::io::spec::is_bigwig_path;
 use crate::types::{
-    AlignedRead, ChromRegistry, LongReadInputSpec, NascentInputKind, NascentInputSpec, RawOrient,
-    RnaInputSpec, Strand,
+    dna_base_to_code, pack_snv_call, AlignedRead, ChromRegistry, LongReadInputSpec,
+    NascentInputKind, NascentInputSpec, RawOrient, RnaInputSpec, Strand,
 };
 
 /// Minimum leading/trailing soft-clip length (bp) checked for non-genomic poly(A)/(T) tails.
@@ -226,6 +227,8 @@ pub struct AlignmentStream {
     long_read_mode: bool,
     nascent_mode: bool,
     rna_fast_mode: bool,
+    snv_fasta: Option<Arc<FastaStore>>,
+    snv_ref_cache: Option<(usize, u32, Arc<Vec<u8>>)>,
 }
 
 impl AlignmentStream {
@@ -294,6 +297,8 @@ impl AlignmentStream {
                 long_read_mode: false,
                 nascent_mode: false,
                 rna_fast_mode: false,
+                snv_fasta: None,
+                snv_ref_cache: None,
             })
         } else if bgzf_workers > 1 {
             let file = File::open(&path)
@@ -321,6 +326,8 @@ impl AlignmentStream {
                 long_read_mode: false,
                 nascent_mode: false,
                 rna_fast_mode: false,
+                snv_fasta: None,
+                snv_ref_cache: None,
             })
         } else {
             let file = File::open(&path)
@@ -345,6 +352,8 @@ impl AlignmentStream {
                 long_read_mode: false,
                 nascent_mode: false,
                 rna_fast_mode: false,
+                snv_fasta: None,
+                snv_ref_cache: None,
             })
         }
     }
@@ -402,6 +411,13 @@ impl AlignmentStream {
     /// Enable or disable RNA fast parsing mode (skips polyA soft-clips, unspliced XS/NM tags, and unpaired/distant QNAME hashing).
     pub fn with_rna_fast_mode(mut self, rna_fast_mode: bool) -> Self {
         self.rna_fast_mode = rna_fast_mode;
+        self
+    }
+
+    /// Enable Pass-1 interior SNV base-call extraction against a reference FASTA (100% no-op when `None`).
+    pub fn with_snv_fasta(mut self, snv_fasta: Option<Arc<FastaStore>>) -> Self {
+        self.snv_fasta = snv_fasta;
+        self.snv_ref_cache = None;
         self
     }
 
@@ -493,6 +509,8 @@ impl AlignmentStream {
                         self.long_read_mode,
                         self.nascent_mode,
                         self.rna_fast_mode,
+                        self.snv_fasta.as_deref(),
+                        &mut self.snv_ref_cache,
                         out,
                     );
                 }
@@ -509,6 +527,8 @@ impl AlignmentStream {
                         self.long_read_mode,
                         self.nascent_mode,
                         self.rna_fast_mode,
+                        self.snv_fasta.as_deref(),
+                        &mut self.snv_ref_cache,
                         out,
                     );
                 }
@@ -633,6 +653,8 @@ impl AlignmentStream {
                         &self.local_to_canonical,
                         preparsed_aux,
                         self.long_read_mode,
+                        self.snv_fasta.as_deref(),
+                        &mut self.snv_ref_cache,
                     )? {
                         *out = aligned;
                         return Ok(true);
@@ -654,6 +676,8 @@ impl AlignmentStream {
         long_read_mode: bool,
         nascent_mode: bool,
         rna_fast_mode: bool,
+        snv_fasta: Option<&FastaStore>,
+        snv_ref_cache: &mut Option<(usize, u32, Arc<Vec<u8>>)>,
         out: &mut AlignedRead,
     ) -> Result<bool> {
         loop {
@@ -738,6 +762,8 @@ impl AlignmentStream {
                 long_read_mode,
                 nascent_mode,
                 rna_fast_mode,
+                snv_fasta,
+                snv_ref_cache,
                 out,
             )? {
                 return Ok(true);
@@ -962,6 +988,101 @@ fn scan_bam_aux_raw(bytes: &[u8], nh_only: bool, parse_nm: bool) -> Option<Parse
     } else {
         None
     }
+}
+
+/// Fast BAM auxiliary tag scanner returning `(NH, Option<NM>, Option<nM>)` for SNV fast-pathing.
+#[inline]
+fn parse_bam_aux_nh_nm(record: &bam::Record) -> (u16, Option<u16>, Option<u16>) {
+    let data = record.data();
+    let bytes: &[u8] = data.as_ref();
+    let mut nh: u16 = 1;
+    let mut seen_nh = false;
+    let mut nm: Option<u16> = None;
+    let mut star_nm: Option<u16> = None;
+    let mut pos = 0usize;
+    let mut raw_ok = true;
+    while pos + 3 <= bytes.len() {
+        let t0 = bytes[pos];
+        let t1 = bytes[pos + 1];
+        let vtype = bytes[pos + 2];
+        pos += 3;
+        let rest = &bytes[pos..];
+        if t0 == b'N' && t1 == b'H' {
+            if let Some((n, adv)) = read_bam_aux_int(vtype, rest) {
+                nh = n.clamp(1, u16::MAX as i64) as u16;
+                seen_nh = true;
+                pos += adv;
+                if seen_nh && nm.is_some() {
+                    return (nh, nm, star_nm);
+                }
+                continue;
+            }
+            if let Some(adv) = skip_bam_aux_val(vtype, rest) {
+                pos += adv;
+            } else {
+                raw_ok = false;
+                break;
+            }
+        } else if t0 == b'N' && t1 == b'M' {
+            if let Some((n, adv)) = read_bam_aux_int(vtype, rest) {
+                nm = Some(n.clamp(0, u16::MAX as i64) as u16);
+                pos += adv;
+                if seen_nh && nm.is_some() {
+                    return (nh, nm, star_nm);
+                }
+                continue;
+            }
+            if let Some(adv) = skip_bam_aux_val(vtype, rest) {
+                pos += adv;
+            } else {
+                raw_ok = false;
+                break;
+            }
+        } else if t0 == b'n' && t1 == b'M' {
+            if let Some((n, adv)) = read_bam_aux_int(vtype, rest) {
+                star_nm = Some(n.clamp(0, u16::MAX as i64) as u16);
+                pos += adv;
+                continue;
+            }
+            if let Some(adv) = skip_bam_aux_val(vtype, rest) {
+                pos += adv;
+            } else {
+                raw_ok = false;
+                break;
+            }
+        } else if let Some(adv) = skip_bam_aux_val(vtype, rest) {
+            pos += adv;
+        } else {
+            raw_ok = false;
+            break;
+        }
+    }
+    if raw_ok && pos == bytes.len() {
+        return (nh, nm, star_nm);
+    }
+    nh = 1;
+    nm = None;
+    star_nm = None;
+    let star_nm_tag = Tag::new(b'n', b'M');
+    for item in record.data().iter() {
+        let Ok((tag, val)) = item else {
+            break;
+        };
+        if tag == Tag::ALIGNMENT_HIT_COUNT {
+            if let Some(n) = val.as_int() {
+                nh = n.clamp(1, u16::MAX as i64) as u16;
+            }
+        } else if tag == Tag::EDIT_DISTANCE {
+            if let Some(n) = val.as_int() {
+                nm = Some(n.clamp(0, u16::MAX as i64) as u16);
+            }
+        } else if tag == star_nm_tag {
+            if let Some(n) = val.as_int() {
+                star_nm = Some(n.clamp(0, u16::MAX as i64) as u16);
+            }
+        }
+    }
+    (nh, nm, star_nm)
 }
 
 /// Fast BAM auxiliary tag scanner that only extracts `NH`, returning early once found.
@@ -1499,6 +1620,455 @@ fn resolve_xs_or_ts_strand(xs: Option<Strand>, ts: Option<Strand>, flags: Flags)
     })
 }
 
+/// Minimum base quality (Phred) to call an interior non-reference SNV base.
+const SNV_MIN_BASE_QUAL: u8 = 20;
+/// Minimum mapping quality (MAPQ) for a read to participate in heterozygous SNV phasing.
+const SNV_MIN_MAPQ: u8 = 20;
+/// Maximum total mismatches allowed on a read to participate in SNV phasing.
+const SNV_MAX_READ_MISMATCHES: u16 = 4;
+/// Minimum distance (bp) from match-run / splice / indel / read ends for interior SNV calling.
+const SNV_INTERIOR_MARGIN_BP: usize = 4;
+
+#[inline]
+fn bam_nibble_to_code(nibble: u8, ref_code: u8) -> Option<u8> {
+    match nibble {
+        0 => Some(ref_code), // '=' matches reference
+        1 => Some(0),        // A
+        2 => Some(1),        // C
+        4 => Some(2),        // G
+        8 => Some(3),        // T
+        _ => None,
+    }
+}
+
+#[inline]
+fn get_cached_ref_window<'a>(
+    fasta: &FastaStore,
+    cache: &'a mut Option<(usize, u32, Arc<Vec<u8>>)>,
+    chrom_id: usize,
+    pos: u32,
+) -> Option<(u32, &'a [u8])> {
+    let hit = cache.as_ref().is_some_and(|(cid, wstart, buf)| {
+        *cid == chrom_id && pos >= *wstart && ((pos - *wstart) as usize) < buf.len()
+    });
+    if !hit {
+        let (wstart, arc) = fasta.get_seq_window_arc(chrom_id, pos)?;
+        *cache = Some((chrom_id, wstart, arc));
+    }
+    let (_, wstart, buf) = cache.as_ref()?;
+    Some((*wstart, buf.as_slice()))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn scan_bam_match_run_snvs(
+    chrom_id: usize,
+    run_rstart: u32,
+    run_qstart: usize,
+    run_len: usize,
+    seq_packed: &[u8],
+    seq_len: usize,
+    quals: &[u8],
+    fasta: &FastaStore,
+    cache: &mut Option<(usize, u32, Arc<Vec<u8>>)>,
+    total_mm: &mut u16,
+    out_calls: &mut SmallVec<[(u32, u16); 2]>,
+) -> bool {
+    if run_len < 2 * SNV_INTERIOR_MARGIN_BP + 1 {
+        return true;
+    }
+    let lo = SNV_INTERIOR_MARGIN_BP;
+    let hi = run_len - SNV_INTERIOR_MARGIN_BP;
+    if run_qstart + hi > seq_len {
+        return false;
+    }
+    let has_quals = quals.len() == seq_len;
+    let mut off = lo;
+    while off < hi {
+        let gpos = run_rstart.saturating_add(off as u32);
+        let Some((wstart, wbuf)) = get_cached_ref_window(fasta, cache, chrom_id, gpos) else {
+            return false;
+        };
+        let w_off = (gpos - wstart) as usize;
+        let chunk_len = (hi - off).min(wbuf.len().saturating_sub(w_off));
+        if chunk_len == 0 {
+            return false;
+        }
+        let ref_slice = &wbuf[w_off..w_off + chunk_len];
+        for (k, &ref_b) in ref_slice.iter().enumerate() {
+            let Some(ref_code) = dna_base_to_code(ref_b) else {
+                continue;
+            };
+            let qpos = run_qstart + off + k;
+            let byte = seq_packed[qpos >> 1];
+            let nibble = if (qpos & 1) == 0 {
+                byte >> 4
+            } else {
+                byte & 0x0f
+            };
+            let read_code = bam_nibble_to_code(nibble, ref_code);
+            if read_code == Some(ref_code) {
+                continue;
+            }
+            *total_mm = total_mm.saturating_add(1);
+            if *total_mm > SNV_MAX_READ_MISMATCHES {
+                out_calls.clear();
+                return false;
+            }
+            let bq = if has_quals { quals[qpos] } else { 0 };
+            let alt_code = match read_code {
+                Some(ac) if bq >= SNV_MIN_BASE_QUAL && bq != 0xff => ac,
+                _ => 4,
+            };
+            out_calls.push((gpos + k as u32, pack_snv_call(ref_code, alt_code, qpos)));
+        }
+        off += chunk_len;
+    }
+    true
+}
+
+/// Extract interior non-reference/ambiguous SNV base calls from a BAM record against a cached reference.
+/// Returns `true` iff the read remains SNV-eligible (`total_mismatches <= SNV_MAX_READ_MISMATCHES`).
+fn extract_bam_snv_calls(
+    record: &bam::Record,
+    chrom_id: usize,
+    start: u32,
+    cigar_bytes: &[u8],
+    fasta: &FastaStore,
+    cache: &mut Option<(usize, u32, Arc<Vec<u8>>)>,
+    out_calls: &mut SmallVec<[(u32, u16); 2]>,
+) -> bool {
+    out_calls.clear();
+    let seq = record.sequence();
+    let seq_len = seq.len();
+    if seq_len < 2 * SNV_INTERIOR_MARGIN_BP + 1 {
+        return false;
+    }
+    let seq_packed = seq.as_bytes();
+    let quals = record.quality_scores().as_bytes();
+    if quals.len() != seq_len {
+        return false;
+    }
+
+    let mut total_mm: u16 = 0;
+    let mut rpos = start;
+    let mut qpos = 0usize;
+    let mut run_active = false;
+    let mut run_rstart = 0u32;
+    let mut run_qstart = 0usize;
+    let mut run_len = 0usize;
+
+    if cigar_bytes.len().is_multiple_of(4) {
+        for &chunk in cigar_bytes.as_chunks::<4>().0 {
+            let raw = u32::from_le_bytes(chunk);
+            let op_code = raw & 0x0f;
+            let len = (raw >> 4) as usize;
+            match op_code {
+                0 | 7 | 8 => {
+                    // M, =, X: coalesce into contiguous match run
+                    if !run_active {
+                        run_active = true;
+                        run_rstart = rpos;
+                        run_qstart = qpos;
+                        run_len = len;
+                    } else {
+                        run_len += len;
+                    }
+                    rpos = rpos.saturating_add(len as u32);
+                    qpos += len;
+                }
+                1 | 4 => {
+                    // I, S: break match run, advance query
+                    if run_active {
+                        if !scan_bam_match_run_snvs(
+                            chrom_id,
+                            run_rstart,
+                            run_qstart,
+                            run_len,
+                            seq_packed,
+                            seq_len,
+                            quals,
+                            fasta,
+                            cache,
+                            &mut total_mm,
+                            out_calls,
+                        ) {
+                            return false;
+                        }
+                        run_active = false;
+                    }
+                    qpos += len;
+                }
+                2 | 3 => {
+                    // D, N: break match run, advance reference
+                    if run_active {
+                        if !scan_bam_match_run_snvs(
+                            chrom_id,
+                            run_rstart,
+                            run_qstart,
+                            run_len,
+                            seq_packed,
+                            seq_len,
+                            quals,
+                            fasta,
+                            cache,
+                            &mut total_mm,
+                            out_calls,
+                        ) {
+                            return false;
+                        }
+                        run_active = false;
+                    }
+                    rpos = rpos.saturating_add(len as u32);
+                }
+                _ => {}
+            }
+        }
+    } else {
+        for op_res in record.cigar().iter() {
+            let Ok(op) = op_res else {
+                out_calls.clear();
+                return false;
+            };
+            let len = op.len();
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    if !run_active {
+                        run_active = true;
+                        run_rstart = rpos;
+                        run_qstart = qpos;
+                        run_len = len;
+                    } else {
+                        run_len += len;
+                    }
+                    rpos = rpos.saturating_add(len as u32);
+                    qpos += len;
+                }
+                Kind::Insertion | Kind::SoftClip => {
+                    if run_active {
+                        if !scan_bam_match_run_snvs(
+                            chrom_id,
+                            run_rstart,
+                            run_qstart,
+                            run_len,
+                            seq_packed,
+                            seq_len,
+                            quals,
+                            fasta,
+                            cache,
+                            &mut total_mm,
+                            out_calls,
+                        ) {
+                            return false;
+                        }
+                        run_active = false;
+                    }
+                    qpos += len;
+                }
+                Kind::Deletion | Kind::Skip => {
+                    if run_active {
+                        if !scan_bam_match_run_snvs(
+                            chrom_id,
+                            run_rstart,
+                            run_qstart,
+                            run_len,
+                            seq_packed,
+                            seq_len,
+                            quals,
+                            fasta,
+                            cache,
+                            &mut total_mm,
+                            out_calls,
+                        ) {
+                            return false;
+                        }
+                        run_active = false;
+                    }
+                    rpos = rpos.saturating_add(len as u32);
+                }
+                Kind::HardClip | Kind::Pad => {}
+            }
+        }
+    }
+
+    !run_active
+        || scan_bam_match_run_snvs(
+            chrom_id,
+            run_rstart,
+            run_qstart,
+            run_len,
+            seq_packed,
+            seq_len,
+            quals,
+            fasta,
+            cache,
+            &mut total_mm,
+            out_calls,
+        )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn scan_slice_match_run_snvs(
+    chrom_id: usize,
+    run_rstart: u32,
+    run_qstart: usize,
+    run_len: usize,
+    seq: &[u8],
+    quals: &[u8],
+    fasta: &FastaStore,
+    cache: &mut Option<(usize, u32, Arc<Vec<u8>>)>,
+    total_mm: &mut u16,
+    out_calls: &mut SmallVec<[(u32, u16); 2]>,
+) -> bool {
+    if run_len < 2 * SNV_INTERIOR_MARGIN_BP + 1 {
+        return true;
+    }
+    let lo = SNV_INTERIOR_MARGIN_BP;
+    let hi = run_len - SNV_INTERIOR_MARGIN_BP;
+    if run_qstart + hi > seq.len() {
+        return false;
+    }
+    let has_quals = quals.len() == seq.len();
+    let mut off = lo;
+    while off < hi {
+        let gpos = run_rstart.saturating_add(off as u32);
+        let Some((wstart, wbuf)) = get_cached_ref_window(fasta, cache, chrom_id, gpos) else {
+            return false;
+        };
+        let w_off = (gpos - wstart) as usize;
+        let chunk_len = (hi - off).min(wbuf.len().saturating_sub(w_off));
+        if chunk_len == 0 {
+            return false;
+        }
+        let ref_slice = &wbuf[w_off..w_off + chunk_len];
+        for (k, &ref_b) in ref_slice.iter().enumerate() {
+            let Some(ref_code) = dna_base_to_code(ref_b) else {
+                continue;
+            };
+            let qpos = run_qstart + off + k;
+            let read_b = seq[qpos];
+            let read_code = if read_b == b'=' {
+                Some(ref_code)
+            } else {
+                dna_base_to_code(read_b)
+            };
+            if read_code == Some(ref_code) {
+                continue;
+            }
+            *total_mm = total_mm.saturating_add(1);
+            if *total_mm > SNV_MAX_READ_MISMATCHES {
+                out_calls.clear();
+                return false;
+            }
+            let bq = if has_quals { quals[qpos] } else { 0 };
+            let alt_code = match read_code {
+                Some(ac) if bq >= SNV_MIN_BASE_QUAL && bq != 0xff => ac,
+                _ => 4,
+            };
+            out_calls.push((gpos + k as u32, pack_snv_call(ref_code, alt_code, qpos)));
+        }
+        off += chunk_len;
+    }
+    true
+}
+
+fn extract_cram_snv_calls(
+    record: &sam::alignment::RecordBuf,
+    chrom_id: usize,
+    start: u32,
+    fasta: &FastaStore,
+    cache: &mut Option<(usize, u32, Arc<Vec<u8>>)>,
+    out_calls: &mut SmallVec<[(u32, u16); 2]>,
+) -> bool {
+    out_calls.clear();
+    let seq = record.sequence().as_ref();
+    let quals = record.quality_scores().as_ref();
+    if seq.len() < 2 * SNV_INTERIOR_MARGIN_BP + 1 || quals.len() != seq.len() {
+        return false;
+    }
+    let mut total_mm: u16 = 0;
+    let mut rpos = start;
+    let mut qpos = 0usize;
+    let mut run_active = false;
+    let mut run_rstart = 0u32;
+    let mut run_qstart = 0usize;
+    let mut run_len = 0usize;
+
+    for &op in record.cigar().as_ref() {
+        let len = op.len();
+        match op.kind() {
+            Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                if !run_active {
+                    run_active = true;
+                    run_rstart = rpos;
+                    run_qstart = qpos;
+                    run_len = len;
+                } else {
+                    run_len += len;
+                }
+                rpos = rpos.saturating_add(len as u32);
+                qpos += len;
+            }
+            Kind::Insertion | Kind::SoftClip => {
+                if run_active {
+                    if !scan_slice_match_run_snvs(
+                        chrom_id,
+                        run_rstart,
+                        run_qstart,
+                        run_len,
+                        seq,
+                        quals,
+                        fasta,
+                        cache,
+                        &mut total_mm,
+                        out_calls,
+                    ) {
+                        return false;
+                    }
+                    run_active = false;
+                }
+                qpos += len;
+            }
+            Kind::Deletion | Kind::Skip => {
+                if run_active {
+                    if !scan_slice_match_run_snvs(
+                        chrom_id,
+                        run_rstart,
+                        run_qstart,
+                        run_len,
+                        seq,
+                        quals,
+                        fasta,
+                        cache,
+                        &mut total_mm,
+                        out_calls,
+                    ) {
+                        return false;
+                    }
+                    run_active = false;
+                }
+                rpos = rpos.saturating_add(len as u32);
+            }
+            Kind::HardClip | Kind::Pad => {}
+        }
+    }
+
+    !run_active
+        || scan_slice_match_run_snvs(
+            chrom_id,
+            run_rstart,
+            run_qstart,
+            run_len,
+            seq,
+            quals,
+            fasta,
+            cache,
+            &mut total_mm,
+            out_calls,
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_bam_aligned_read_into(
     record: &bam::Record,
@@ -1511,6 +2081,8 @@ fn extract_bam_aligned_read_into(
     long_read_mode: bool,
     nascent_mode: bool,
     rna_fast_mode: bool,
+    snv_fasta: Option<&FastaStore>,
+    snv_ref_cache: &mut Option<(usize, u32, Arc<Vec<u8>>)>,
     out: &mut AlignedRead,
 ) -> Result<bool> {
     let need_softclips = long_read_mode || (!nascent_mode && !rna_fast_mode);
@@ -1573,21 +2145,39 @@ fn extract_bam_aligned_read_into(
     }
 
     let is_spliced = !out.introns.is_empty();
-    let (nh, xs_strand, mismatches) = if nascent_mode {
+    let snv_enabled = snv_fasta.is_some() && !nascent_mode && !long_read_mode;
+    let (nh, xs_strand, mismatches, aux_nm_opt, star_nm_opt) = if nascent_mode {
         let nh = preparsed_aux
             .map(|a| a.nh)
             .unwrap_or_else(|| parse_bam_aux_nh_only(record));
-        (nh, None, 0)
+        (nh, None, 0, None, None)
     } else if rna_fast_mode && !is_spliced && !long_read_mode {
-        let nh = match preparsed_aux {
-            Some(a) => a.nh,
-            None => parse_bam_aux_nh_only(record),
-        };
-        (nh, None, x_mismatches.min(u16::MAX as u32) as u16)
+        if snv_enabled && !flags.is_secondary() && mapq >= SNV_MIN_MAPQ && preparsed_aux.is_none() {
+            let (nh, nm_opt, snm_opt) = parse_bam_aux_nh_nm(record);
+            (
+                nh,
+                None,
+                x_mismatches.min(u16::MAX as u32) as u16,
+                nm_opt,
+                snm_opt,
+            )
+        } else {
+            let nh = match preparsed_aux {
+                Some(a) => a.nh,
+                None => parse_bam_aux_nh_only(record),
+            };
+            (
+                nh,
+                None,
+                x_mismatches.min(u16::MAX as u32) as u16,
+                preparsed_aux.and_then(|a| a.nm),
+                None,
+            )
+        }
     } else {
         let aux = match preparsed_aux {
             Some(a) if !rna_fast_mode || a.xs.is_some() || a.ts.is_some() || a.nm.is_some() => a,
-            _ => parse_bam_aux(record, is_spliced),
+            _ => parse_bam_aux(record, is_spliced || snv_enabled),
         };
         let xs = resolve_xs_or_ts_strand(aux.xs, aux.ts, flags);
         let mm = if is_spliced {
@@ -1596,8 +2186,33 @@ fn extract_bam_aligned_read_into(
         } else {
             x_mismatches.min(u16::MAX as u32) as u16
         };
-        (aux.nh, xs, mm)
+        (aux.nh, xs, mm, aux.nm, None)
     };
+
+    out.snv_calls.clear();
+    out.snv_eligible = false;
+    if let Some(fasta) = snv_fasta {
+        if !nascent_mode
+            && !long_read_mode
+            && !flags.is_secondary()
+            && nh == 1
+            && mapq >= SNV_MIN_MAPQ
+        {
+            if aux_nm_opt == Some(0) || (aux_nm_opt.is_none() && star_nm_opt == Some(0)) {
+                out.snv_eligible = true;
+            } else if aux_nm_opt.is_none_or(|nm| nm <= SNV_MAX_READ_MISMATCHES) {
+                out.snv_eligible = extract_bam_snv_calls(
+                    record,
+                    chrom_id,
+                    start,
+                    cigar_bytes,
+                    fasta,
+                    snv_ref_cache,
+                    &mut out.snv_calls,
+                );
+            }
+        }
+    }
 
     let (polya_softclip_5p, polya_softclip_3p) = if need_softclips {
         extract_bam_polya_softclips(record, leading_softclip, trailing_softclip)
@@ -1629,8 +2244,10 @@ fn extract_bam_aligned_read_into(
         0
     } else if rna_fast_mode {
         if mate_chrom_id == Some(chrom_id)
-            && mate_start
-                .is_some_and(|ms| start.abs_diff(ms) <= 100_000 && (is_spliced || ms <= start))
+            && mate_start.is_some_and(|ms| {
+                start.abs_diff(ms) <= 100_000
+                    && (is_spliced || ms <= start || (snv_enabled && out.snv_eligible))
+            })
         {
             record
                 .name()
@@ -1680,6 +2297,7 @@ fn extract_cram_aligned_read(
     mapq: u8,
     local_to_canonical: &[usize],
 ) -> Result<Option<AlignedRead>> {
+    let mut cache = None;
     extract_cram_aligned_read_inner(
         record,
         chrom_id,
@@ -1689,6 +2307,8 @@ fn extract_cram_aligned_read(
         local_to_canonical,
         None,
         false,
+        None,
+        &mut cache,
     )
 }
 
@@ -1701,7 +2321,9 @@ fn extract_cram_aligned_read_inner(
     mapq: u8,
     local_to_canonical: &[usize],
     preparsed_aux: Option<ParsedAux>,
-    _long_read_mode: bool,
+    long_read_mode: bool,
+    snv_fasta: Option<&FastaStore>,
+    snv_ref_cache: &mut Option<(usize, u32, Arc<Vec<u8>>)>,
 ) -> Result<Option<AlignedRead>> {
     let ops = record.cigar().as_ref().iter().copied().map(Ok);
     let parsed = parse_cigar_ops(start, ops)?;
@@ -1710,7 +2332,8 @@ fn extract_cram_aligned_read_inner(
     }
 
     let is_spliced = !parsed.introns.is_empty();
-    let aux = preparsed_aux.unwrap_or_else(|| parse_cram_aux(record, is_spliced));
+    let aux =
+        preparsed_aux.unwrap_or_else(|| parse_cram_aux(record, is_spliced || snv_fasta.is_some()));
     let nh = aux.nh;
     let xs_strand = resolve_xs_or_ts_strand(aux.xs, aux.ts, flags);
     let mismatches = if is_spliced {
@@ -1719,6 +2342,25 @@ fn extract_cram_aligned_read_inner(
     } else {
         parsed.x_mismatches.min(u16::MAX as u32) as u16
     };
+
+    let mut snv_calls: SmallVec<[(u32, u16); 2]> = SmallVec::new();
+    let mut snv_eligible = false;
+    if let Some(fasta) = snv_fasta {
+        if !long_read_mode && !flags.is_secondary() && nh == 1 && mapq >= SNV_MIN_MAPQ {
+            if aux.nm == Some(0) {
+                snv_eligible = true;
+            } else if aux.nm.is_none_or(|nm| nm <= SNV_MAX_READ_MISMATCHES) {
+                snv_eligible = extract_cram_snv_calls(
+                    record,
+                    chrom_id,
+                    start,
+                    fasta,
+                    snv_ref_cache,
+                    &mut snv_calls,
+                );
+            }
+        }
+    }
 
     let qname_hash = record
         .name()
@@ -1768,6 +2410,8 @@ fn extract_cram_aligned_read_inner(
         qname_hash,
         polya_softclip_3p,
         polya_softclip_5p,
+        snv_calls,
+        snv_eligible,
     }))
 }
 

@@ -2,15 +2,17 @@
 
 use crate::sketch::store::SketchStore;
 use crate::types::{
-    AlignedRead, CrossTileBridge, FastHashMap, JunctionKey, JunctionStats, RawJunctionKey,
-    RawOrient, SampleTileSketch, Strand, StrandMode, BOUNDARY_BRIDGE_MARGIN, TILE_SIZE,
+    unpack_snv_call, AlignedRead, CrossTileBridge, FastHashMap, JunctionKey, JunctionStats,
+    RawJunctionKey, RawOrient, SampleTileSketch, Strand, StrandMode, TileSnvJuncLink,
+    TileSnvPairLink, TileSnvSite, BOUNDARY_BRIDGE_MARGIN, TILE_SIZE,
 };
 use anyhow::Result;
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 const MAX_MATE_BRIDGE_SPAN: u32 = 100_000;
 const MAX_PENDING_MATES: usize = 32_768;
+const SNV_INTERIOR_MARGIN_U32: u32 = 4;
 
 pub type RleSeg = (u32, u32, f32);
 pub type RlePair = (Vec<RleSeg>, Vec<RleSeg>);
@@ -108,6 +110,96 @@ struct PendingHashedMate {
     chain: SmallVec<[RawJunctionKey; 4]>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SnvAltAccum {
+    ref_base: u8,
+    alt_counts: [u32; 4],
+    ambig_cnt: u32,
+    min_qoff: u16,
+    max_qoff: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SnvFragRecord {
+    min_pos: u32,
+    max_pos: u32,
+    block_off: u32,
+    block_len: u16,
+    junc_off: u32,
+    junc_len: u16,
+    call_off: u32,
+    call_len: u16,
+}
+
+#[derive(Default)]
+struct SnvFragArena {
+    frags: Vec<SnvFragRecord>,
+    blocks: Vec<(u32, u32)>,
+    juncs: Vec<RawJunctionKey>,
+    calls: Vec<(u32, u8)>,
+}
+
+impl SnvFragArena {
+    #[inline]
+    fn push_frag(&mut self, blocks: &[(u32, u32)], juncs: &[RawJunctionKey], calls: &[(u32, u8)]) {
+        if blocks.is_empty() {
+            return;
+        }
+        let min_pos = blocks.first().unwrap().0;
+        let max_pos = blocks.last().unwrap().1;
+        let Ok(block_off) = u32::try_from(self.blocks.len()) else {
+            return;
+        };
+        let Ok(junc_off) = u32::try_from(self.juncs.len()) else {
+            return;
+        };
+        let Ok(call_off) = u32::try_from(self.calls.len()) else {
+            return;
+        };
+        let block_len = blocks.len().min(u16::MAX as usize) as u16;
+        let junc_len = juncs.len().min(u16::MAX as usize) as u16;
+        let call_len = calls.len().min(u16::MAX as usize) as u16;
+        self.blocks.extend_from_slice(&blocks[..block_len as usize]);
+        self.juncs.extend_from_slice(&juncs[..junc_len as usize]);
+        self.calls.extend_from_slice(&calls[..call_len as usize]);
+        self.frags.push(SnvFragRecord {
+            min_pos,
+            max_pos,
+            block_off,
+            block_len,
+            junc_off,
+            junc_len,
+            call_off,
+            call_len,
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RichPendingSnvMate {
+    blocks: SmallVec<[(u32, u32); 4]>,
+    juncs: SmallVec<[RawJunctionKey; 2]>,
+    calls: SmallVec<[(u32, u8); 2]>,
+}
+
+#[derive(Clone, Debug)]
+enum PendingSnvPayload {
+    /// Compact fast path (~85% of left mates): single unspliced interior interval, 0 juncs, 0 calls.
+    UnsplicedRef(u32, u32),
+    /// Spliced or alt-carrying left mate boxed out-of-line so hash-table entries stay tiny (32B).
+    Rich(Box<RichPendingSnvMate>),
+}
+
+#[derive(Clone, Debug)]
+struct PendingSnvMate {
+    start: u32,
+    mate_start: u32,
+    is_r1: bool,
+    is_rev: bool,
+    is_proper: bool,
+    payload: PendingSnvPayload,
+}
+
 #[derive(Default)]
 struct RnaTileAccum {
     cov_intervals: [Vec<(u32, u32, f32)>; 4],
@@ -115,11 +207,14 @@ struct RnaTileAccum {
     ends_3p: Vec<(u32, RawOrient, f32)>,
     junctions: FastHashMap<RawJunctionKey, JunctionStats>,
     raw_subpaths: FastHashMap<SmallVec<[RawJunctionKey; 4]>, u32>,
+    snv_alt_stats: FastHashMap<u32, SnvAltAccum>,
+    snv_frags: SnvFragArena,
 }
 
 /// Per-sample streaming fixed 2 Mb tile builder for RNA-seq alignments.
 pub struct RnaTileBuilder {
     sample_idx: usize,
+    snv_phasing: bool,
     cur_key: Option<(usize, u32)>,
     cur_tile: RnaTileAccum,
     tiles: BTreeMap<(usize, u32), RnaTileAccum>,
@@ -133,6 +228,11 @@ pub struct RnaTileBuilder {
     min_pending_hashed: Option<(usize, u32)>,
     /// Coordinate fallback mate pairing table for synthetic/legacy reads with `qname_hash == 0`.
     pending_mates_coord: BTreeMap<(usize, u32, u32), SmallVec<[PendingMate; 2]>>,
+    /// Separate bounded mate pairing table for SNV haplotype phasing (unused when `snv_phasing == false`).
+    pending_snv_mates: FastHashMap<(usize, u64), PendingSnvMate>,
+    /// O(1) coordinate-ordered FIFO queue `(chrom_id, start, qname_hash)` with lazy deletion.
+    pending_snv_mates_order: VecDeque<(usize, u32, u64)>,
+    min_pending_snv: Option<(usize, u32)>,
     flushed_before: Option<(usize, u32)>,
     last_pos: Option<(usize, u32)>,
 }
@@ -141,6 +241,7 @@ impl RnaTileBuilder {
     pub fn new(sample_idx: usize) -> Self {
         Self {
             sample_idx,
+            snv_phasing: false,
             cur_key: None,
             cur_tile: RnaTileAccum::default(),
             tiles: BTreeMap::new(),
@@ -150,9 +251,18 @@ impl RnaTileBuilder {
             pending_mates_hashed_order: BTreeMap::new(),
             min_pending_hashed: None,
             pending_mates_coord: BTreeMap::new(),
+            pending_snv_mates: FastHashMap::default(),
+            pending_snv_mates_order: VecDeque::new(),
+            min_pending_snv: None,
             flushed_before: None,
             last_pos: None,
         }
+    }
+
+    /// Enable or disable Pass-1 heterozygous SNV site & haplotype link accumulation (no-op when `false`).
+    pub fn with_snv_phasing(mut self, enabled: bool) -> Self {
+        self.snv_phasing = enabled;
+        self
     }
 
     #[inline]
@@ -319,6 +429,9 @@ impl RnaTileBuilder {
             {
                 self.process_phased_chain(read, SmallVec::new());
             }
+            if self.snv_phasing && read.snv_eligible {
+                self.ingest_snv_read(read, &[]);
+            }
             return;
         }
         let mut chain: SmallVec<[RawJunctionKey; 4]> = SmallVec::new();
@@ -365,7 +478,420 @@ impl RnaTileBuilder {
             chain.dedup();
         }
 
+        if self.snv_phasing && read.snv_eligible {
+            self.ingest_snv_read(read, &chain);
+        }
+
         self.process_phased_chain(read, chain);
+    }
+
+    fn ingest_snv_read(&mut self, read: &AlignedRead, chain: &[RawJunctionKey]) {
+        let chrom_id = read.chrom_id;
+        // 1. Update per-tile alt-allele statistics for every interior non-ref/ambig call.
+        for &(pos, packed) in &read.snv_calls {
+            let (ref_base, alt_code, qoff) = unpack_snv_call(packed);
+            let t_pos = pos / TILE_SIZE;
+            if self.flushed_before.is_some_and(|fb| (chrom_id, t_pos) < fb) {
+                continue;
+            }
+            let tile = self.tile_mut(chrom_id, t_pos);
+            let entry = tile.snv_alt_stats.entry(pos).or_insert(SnvAltAccum {
+                ref_base,
+                alt_counts: [0; 4],
+                ambig_cnt: 0,
+                min_qoff: u16::MAX,
+                max_qoff: 0,
+            });
+            if alt_code < 4 {
+                entry.alt_counts[alt_code as usize] =
+                    entry.alt_counts[alt_code as usize].saturating_add(1);
+                entry.min_qoff = entry.min_qoff.min(qoff);
+                entry.max_qoff = entry.max_qoff.max(qoff);
+            } else {
+                entry.ambig_cnt = entry.ambig_cnt.saturating_add(1);
+            }
+        }
+
+        // Fast skip for unpaired unspliced REF-only reads (zero SNV-junction or SNV-SNV link signal).
+        let is_pair_eligible = read.is_paired
+            && read.qname_hash != 0
+            && read.mate_chrom_id == Some(chrom_id)
+            && read
+                .mate_start
+                .is_some_and(|ms| read.start.abs_diff(ms) <= MAX_MATE_BRIDGE_SPAN);
+        if !is_pair_eligible && chain.is_empty() && read.snv_calls.is_empty() {
+            return;
+        }
+
+        // Ultra-fast zero-alloc path for paired unspliced REF-only reads (~85% of Illumina reads).
+        if is_pair_eligible && chain.is_empty() && read.snv_calls.is_empty() {
+            let (bs, be) = if read.blocks.len() == 1 {
+                read.blocks[0]
+            } else {
+                (read.start, read.end)
+            };
+            if be < bs.saturating_add(2 * SNV_INTERIOR_MARGIN_U32 + 1) {
+                return;
+            }
+            let ib = (bs + SNV_INTERIOR_MARGIN_U32, be - SNV_INTERIOR_MARGIN_U32);
+            self.evict_stale_pending_snv_mates(chrom_id, read.start);
+            let is_r1 = matches!(read.raw_orient, RawOrient::R1Fwd | RawOrient::R1Rev);
+            let is_rev = matches!(read.raw_orient, RawOrient::R1Rev | RawOrient::R2Rev);
+            let mate_start = read.mate_start.unwrap();
+            let convergent_ok =
+                read.is_proper_pair || is_convergent_mate_candidate(read.start, mate_start, is_rev);
+            if !convergent_ok {
+                return;
+            }
+            let hkey = (chrom_id, read.qname_hash);
+            if let std::collections::hash_map::Entry::Occupied(occ) =
+                self.pending_snv_mates.entry(hkey)
+            {
+                let existing = occ.get();
+                let orient_compat = existing.is_r1 != is_r1
+                    && (existing.is_proper || read.is_proper_pair || existing.is_rev != is_rev);
+                if orient_compat {
+                    let mate = occ.remove();
+                    match mate.payload {
+                        PendingSnvPayload::UnsplicedRef(_, _) => {
+                            // Both mates unspliced REF-only: drop immediately with zero merge work!
+                            return;
+                        }
+                        PendingSnvPayload::Rich(rich) => {
+                            self.merge_and_record_snv_pair(
+                                chrom_id,
+                                &rich.blocks,
+                                &rich.juncs,
+                                &rich.calls,
+                                &[ib],
+                                &[],
+                                &[],
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            if read.start <= mate_start {
+                self.insert_pending_snv_mate(
+                    chrom_id,
+                    hkey,
+                    PendingSnvMate {
+                        start: read.start,
+                        mate_start,
+                        is_r1,
+                        is_rev,
+                        is_proper: read.is_proper_pair,
+                        payload: PendingSnvPayload::UnsplicedRef(ib.0, ib.1),
+                    },
+                );
+            }
+            return;
+        }
+
+        // 2. Build interior alignment intervals (>= 4 bp inside each aligned block).
+        let mut blocks: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+        if read.blocks.is_empty() {
+            if read.end >= read.start.saturating_add(2 * SNV_INTERIOR_MARGIN_U32 + 1) {
+                blocks.push((
+                    read.start + SNV_INTERIOR_MARGIN_U32,
+                    read.end - SNV_INTERIOR_MARGIN_U32,
+                ));
+            }
+        } else {
+            for &(bs, be) in &read.blocks {
+                if be >= bs.saturating_add(2 * SNV_INTERIOR_MARGIN_U32 + 1) {
+                    blocks.push((bs + SNV_INTERIOR_MARGIN_U32, be - SNV_INTERIOR_MARGIN_U32));
+                }
+            }
+        }
+        if blocks.is_empty() && chain.is_empty() {
+            return;
+        }
+        let mut calls: SmallVec<[(u32, u8); 2]> = SmallVec::with_capacity(read.snv_calls.len());
+        for &(pos, packed) in &read.snv_calls {
+            let (_r, alt_code, _q) = unpack_snv_call(packed);
+            calls.push((pos, alt_code));
+        }
+        if calls.len() > 1 {
+            calls.sort_unstable_by_key(|a| a.0);
+        }
+
+        self.evict_stale_pending_snv_mates(chrom_id, read.start);
+
+        let is_r1 = matches!(read.raw_orient, RawOrient::R1Fwd | RawOrient::R1Rev);
+        let is_rev = matches!(read.raw_orient, RawOrient::R1Rev | RawOrient::R2Rev);
+        if is_pair_eligible {
+            let mate_start = read.mate_start.unwrap();
+            let convergent_ok =
+                read.is_proper_pair || is_convergent_mate_candidate(read.start, mate_start, is_rev);
+            if convergent_ok {
+                let hkey = (chrom_id, read.qname_hash);
+                if let std::collections::hash_map::Entry::Occupied(occ) =
+                    self.pending_snv_mates.entry(hkey)
+                {
+                    let existing = occ.get();
+                    let orient_compat = existing.is_r1 != is_r1
+                        && (existing.is_proper || read.is_proper_pair || existing.is_rev != is_rev);
+                    if orient_compat {
+                        let mate = occ.remove();
+                        match mate.payload {
+                            PendingSnvPayload::UnsplicedRef(ms, me) => {
+                                self.merge_and_record_snv_pair(
+                                    chrom_id,
+                                    &[(ms, me)],
+                                    &[],
+                                    &[],
+                                    &blocks,
+                                    chain,
+                                    &calls,
+                                );
+                            }
+                            PendingSnvPayload::Rich(rich) => {
+                                self.merge_and_record_snv_pair(
+                                    chrom_id,
+                                    &rich.blocks,
+                                    &rich.juncs,
+                                    &rich.calls,
+                                    &blocks,
+                                    chain,
+                                    &calls,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                }
+
+                if read.start <= mate_start {
+                    let mut juncs_sv: SmallVec<[RawJunctionKey; 2]> = SmallVec::new();
+                    juncs_sv.extend_from_slice(chain);
+                    self.insert_pending_snv_mate(
+                        chrom_id,
+                        hkey,
+                        PendingSnvMate {
+                            start: read.start,
+                            mate_start,
+                            is_r1,
+                            is_rev,
+                            is_proper: read.is_proper_pair,
+                            payload: PendingSnvPayload::Rich(Box::new(RichPendingSnvMate {
+                                blocks,
+                                juncs: juncs_sv,
+                                calls,
+                            })),
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+
+        self.record_snv_frag(chrom_id, &blocks, chain, &calls);
+    }
+
+    #[inline]
+    fn emit_evicted_snv_mate(&mut self, chrom_id: usize, evicted: PendingSnvMate) {
+        if let PendingSnvPayload::Rich(rich) = evicted.payload {
+            self.record_snv_frag(chrom_id, &rich.blocks, &rich.juncs, &rich.calls);
+        }
+    }
+
+    fn insert_pending_snv_mate(
+        &mut self,
+        chrom_id: usize,
+        hkey: (usize, u64),
+        entry: PendingSnvMate,
+    ) {
+        if self.pending_snv_mates.len() >= MAX_PENDING_MATES {
+            while let Some((oc, ostart, ohash)) = self.pending_snv_mates_order.pop_front() {
+                let is_live = self
+                    .pending_snv_mates
+                    .get(&(oc, ohash))
+                    .is_some_and(|m| m.start == ostart);
+                if is_live {
+                    if let Some(evicted) = self.pending_snv_mates.remove(&(oc, ohash)) {
+                        self.emit_evicted_snv_mate(oc, evicted);
+                    }
+                    break;
+                }
+            }
+        } else if self.pending_snv_mates_order.len() > MAX_PENDING_MATES * 2 {
+            while let Some(&(oc, ostart, ohash)) = self.pending_snv_mates_order.front() {
+                let is_live = self
+                    .pending_snv_mates
+                    .get(&(oc, ohash))
+                    .is_some_and(|m| m.start == ostart);
+                if is_live {
+                    break;
+                }
+                self.pending_snv_mates_order.pop_front();
+            }
+        }
+        let start = entry.start;
+        let qhash = hkey.1;
+        if let Some(prev) = self.pending_snv_mates.insert(hkey, entry) {
+            self.emit_evicted_snv_mate(chrom_id, prev);
+        }
+        self.pending_snv_mates_order
+            .push_back((chrom_id, start, qhash));
+        let key_cs = (chrom_id, start);
+        if self.min_pending_snv.is_none_or(|m| key_cs < m) {
+            self.min_pending_snv = Some(key_cs);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_and_record_snv_pair(
+        &mut self,
+        chrom_id: usize,
+        blocks1: &[(u32, u32)],
+        juncs1: &[RawJunctionKey],
+        calls1: &[(u32, u8)],
+        blocks2: &[(u32, u32)],
+        juncs2: &[RawJunctionKey],
+        calls2: &[(u32, u8)],
+    ) {
+        // Resolve overlapping-mate SNV conflicts: disagreeing bases (including REF vs ALT) -> AMBIG (4).
+        let mut merged_calls: SmallVec<[(u32, u8); 4]> =
+            SmallVec::with_capacity(calls1.len() + calls2.len());
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < calls1.len() || j < calls2.len() {
+            if j >= calls2.len() || (i < calls1.len() && calls1[i].0 < calls2[j].0) {
+                let (pos, c1) = calls1[i];
+                let code = if pos_in_sorted_blocks(blocks2, pos) {
+                    4 // mate2 covered pos as REF while mate1 called non-REF -> conflict
+                } else {
+                    c1
+                };
+                merged_calls.push((pos, code));
+                i += 1;
+            } else if i >= calls1.len() || calls2[j].0 < calls1[i].0 {
+                let (pos, c2) = calls2[j];
+                let code = if pos_in_sorted_blocks(blocks1, pos) {
+                    4 // mate1 covered pos as REF while mate2 called non-REF -> conflict
+                } else {
+                    c2
+                };
+                merged_calls.push((pos, code));
+                j += 1;
+            } else {
+                let (pos, c1) = calls1[i];
+                let c2 = calls2[j].1;
+                merged_calls.push((pos, if c1 == c2 { c1 } else { 4 }));
+                i += 1;
+                j += 1;
+            }
+        }
+
+        // Merge & coalesce sorted interior blocks from both mates.
+        let mut merged_blocks: SmallVec<[(u32, u32); 6]> =
+            SmallVec::with_capacity(blocks1.len() + blocks2.len());
+        merged_blocks.extend_from_slice(blocks1);
+        merged_blocks.extend_from_slice(blocks2);
+        if merged_blocks.len() > 1 {
+            merged_blocks.sort_unstable_by_key(|b| b.0);
+            let mut w = 0usize;
+            for r in 0..merged_blocks.len() {
+                let (s, e) = merged_blocks[r];
+                if w > 0 && s <= merged_blocks[w - 1].1 {
+                    merged_blocks[w - 1].1 = merged_blocks[w - 1].1.max(e);
+                } else {
+                    merged_blocks[w] = (s, e);
+                    w += 1;
+                }
+            }
+            merged_blocks.truncate(w);
+        }
+
+        let mut merged_juncs: SmallVec<[RawJunctionKey; 4]> =
+            SmallVec::with_capacity(juncs1.len() + juncs2.len());
+        merged_juncs.extend_from_slice(juncs1);
+        merged_juncs.extend_from_slice(juncs2);
+        if merged_juncs.len() > 1 {
+            merged_juncs.sort_unstable();
+            merged_juncs.dedup();
+            // Reject mutually overlapping introns on a single fragment.
+            if !merged_juncs.windows(2).all(|w| w[0].acceptor <= w[1].donor) {
+                self.record_snv_frag(chrom_id, blocks1, juncs1, calls1);
+                self.record_snv_frag(chrom_id, blocks2, juncs2, calls2);
+                return;
+            }
+        }
+
+        self.record_snv_frag(chrom_id, &merged_blocks, &merged_juncs, &merged_calls);
+    }
+
+    fn record_snv_frag(
+        &mut self,
+        chrom_id: usize,
+        blocks: &[(u32, u32)],
+        juncs: &[RawJunctionKey],
+        calls: &[(u32, u8)],
+    ) {
+        // Drop unspliced REF-only fragments (~85% of reads): they carry zero SNV-junction links
+        // and zero ALT alleles (while cis ALT-ALT and trans REF-ALT/ALT-REF pair links plus all
+        // spliced REF/ALT links are 100% preserved!).
+        if blocks.is_empty() || (juncs.is_empty() && calls.is_empty()) {
+            return;
+        }
+        let t_left = blocks.first().unwrap().0 / TILE_SIZE;
+        let t_right = blocks.last().unwrap().1.saturating_sub(1) / TILE_SIZE;
+        if !self
+            .flushed_before
+            .is_some_and(|fb| (chrom_id, t_left) < fb)
+        {
+            self.tile_mut(chrom_id, t_left)
+                .snv_frags
+                .push_frag(blocks, juncs, calls);
+        } else if t_right != t_left
+            && !self
+                .flushed_before
+                .is_some_and(|fb| (chrom_id, t_right) < fb)
+        {
+            self.tile_mut(chrom_id, t_right)
+                .snv_frags
+                .push_frag(blocks, juncs, calls);
+        }
+    }
+
+    fn evict_stale_pending_snv_mates(&mut self, chrom_id: usize, read_start: u32) {
+        let cutoff = read_start.saturating_sub(MAX_MATE_BRIDGE_SPAN);
+        if self
+            .min_pending_snv
+            .is_some_and(|(mc, ms)| mc < chrom_id || (mc == chrom_id && ms < cutoff))
+        {
+            while let Some(&(c, start, hash)) = self.pending_snv_mates_order.front() {
+                if c > chrom_id || (c == chrom_id && start >= cutoff) {
+                    break;
+                }
+                self.pending_snv_mates_order.pop_front();
+                let is_live = self
+                    .pending_snv_mates
+                    .get(&(c, hash))
+                    .is_some_and(|m| m.start == start);
+                if is_live {
+                    if let Some(evicted) = self.pending_snv_mates.remove(&(c, hash)) {
+                        self.emit_evicted_snv_mate(c, evicted);
+                    }
+                }
+            }
+            while let Some(&(c, start, hash)) = self.pending_snv_mates_order.front() {
+                let is_live = self
+                    .pending_snv_mates
+                    .get(&(c, hash))
+                    .is_some_and(|m| m.start == start);
+                if is_live {
+                    break;
+                }
+                self.pending_snv_mates_order.pop_front();
+            }
+            self.min_pending_snv = self
+                .pending_snv_mates_order
+                .front()
+                .map(|&(c, s, _)| (c, s));
+        }
     }
 
     fn process_phased_chain(&mut self, read: &AlignedRead, chain: SmallVec<[RawJunctionKey; 4]>) {
@@ -743,6 +1269,40 @@ impl RnaTileBuilder {
             }
         }
 
+        if self
+            .min_pending_snv
+            .is_some_and(|(mc, ms)| mc < chrom_id || (mc == chrom_id && ms < cutoff_pos))
+        {
+            let mut keep_cross_boundary: Vec<(usize, u32, u64)> = Vec::new();
+            while let Some(&(c, start, hash)) = self.pending_snv_mates_order.front() {
+                if c > chrom_id || (c == chrom_id && start >= cutoff_pos) {
+                    break;
+                }
+                self.pending_snv_mates_order.pop_front();
+                let live_mate_start = self
+                    .pending_snv_mates
+                    .get(&(c, hash))
+                    .and_then(|pm| (pm.start == start).then_some(pm.mate_start));
+                let Some(ms) = live_mate_start else {
+                    continue;
+                };
+                if c == chrom_id && ms >= cutoff_pos {
+                    keep_cross_boundary.push((c, start, hash));
+                    continue;
+                }
+                if let Some(evicted) = self.pending_snv_mates.remove(&(c, hash)) {
+                    self.emit_evicted_snv_mate(c, evicted);
+                }
+            }
+            for item in keep_cross_boundary.into_iter().rev() {
+                self.pending_snv_mates_order.push_front(item);
+            }
+            self.min_pending_snv = self
+                .pending_snv_mates_order
+                .front()
+                .map(|&(c, s, _)| (c, s));
+        }
+
         if self.cur_key.is_some_and(|k| k < (chrom_id, tile_idx)) {
             self.flush_cur_tile();
         }
@@ -859,6 +1419,18 @@ impl RnaTileBuilder {
                 }
             }
         }
+
+        let snv_order = std::mem::take(&mut self.pending_snv_mates_order);
+        let mut snv_map = std::mem::take(&mut self.pending_snv_mates);
+        self.min_pending_snv = None;
+        for (c, start, hash) in snv_order {
+            let is_live = snv_map.get(&(c, hash)).is_some_and(|m| m.start == start);
+            if is_live {
+                if let Some(evicted) = snv_map.remove(&(c, hash)) {
+                    self.emit_evicted_snv_mate(c, evicted);
+                }
+            }
+        }
     }
 
     /// Finalizes all remaining tiles, cross-tile phased subpaths, and bridges into `store`.
@@ -954,13 +1526,231 @@ fn finalize_rna_tile(accum: RnaTileAccum) -> SampleTileSketch {
         phased_subpaths.shrink_to_fit();
     }
 
+    let (snv_sites, snv_junc_links, snv_pair_links) =
+        finalize_tile_snvs(accum.snv_alt_stats, accum.snv_frags, &cov_rle, &junctions);
+
     SampleTileSketch {
         cov_rle,
         starts_5p,
         ends_3p,
         junctions,
         phased_subpaths,
+        snv_sites,
+        snv_junc_links,
+        snv_pair_links,
     }
+}
+
+#[inline]
+fn pos_in_sorted_blocks(blocks: &[(u32, u32)], pos: u32) -> bool {
+    for &(s, e) in blocks {
+        if pos < s {
+            return false;
+        }
+        if pos < e {
+            return true;
+        }
+    }
+    false
+}
+
+/// Call verified heterozygous SNVs and extract fragment-level SNV-junction & SNV-SNV links.
+fn finalize_tile_snvs(
+    alt_stats: FastHashMap<u32, SnvAltAccum>,
+    frags: SnvFragArena,
+    cov_rle: &[Vec<(u32, u32, f32)>; 4],
+    junctions: &[(RawJunctionKey, JunctionStats)],
+) -> (Vec<TileSnvSite>, Vec<TileSnvJuncLink>, Vec<TileSnvPairLink>) {
+    if alt_stats.is_empty() || frags.frags.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    // 1. Filter candidate alt positions (minimum alt depth, read-position diversity, biallelic).
+    let mut raw_cands: Vec<(u32, u8, u8, u32, u32, u32)> = Vec::new();
+    for (pos, st) in alt_stats {
+        let mut best_alt = 0u8;
+        let mut best_cnt = 0u32;
+        let mut sum_alt = 0u32;
+        for (code, &cnt) in st.alt_counts.iter().enumerate() {
+            if code as u8 == st.ref_base {
+                continue;
+            }
+            sum_alt = sum_alt.saturating_add(cnt);
+            if cnt > best_cnt {
+                best_cnt = cnt;
+                best_alt = code as u8;
+            }
+        }
+        // Require >=3 high-Q alt calls, >=3 bp read-offset spread (rejects splice-border/PCR artifacts),
+        // and >=95% dominance of a single alt allele among non-ref high-Q calls.
+        if best_cnt < 3
+            || st.max_qoff.saturating_sub(st.min_qoff) < 3
+            || best_cnt.saturating_mul(20) < sum_alt.saturating_mul(19)
+        {
+            continue;
+        }
+        raw_cands.push((
+            pos,
+            st.ref_base,
+            best_alt,
+            best_cnt,
+            sum_alt.saturating_sub(best_cnt),
+            st.ambig_cnt,
+        ));
+    }
+    if raw_cands.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    raw_cands.sort_unstable_by_key(|c| c.0);
+
+    // 2. Linear 4-pointer merge scan against cov_rle[0..4] to verify heterozygous SNVs directly
+    //    (depth >= 10, ref >= 3, alt >= 3, MAF >= 0.20, biallelic >= 95%), rejecting sequencing
+    //    noise and homozygous ALT variants before touching fragment links.
+    let mut rle_ptrs = [0usize; 4];
+    let mut snv_sites: Vec<TileSnvSite> = Vec::new();
+    for (pos, ref_base, alt_base, alt_cnt, other_alt, ambig_cnt) in raw_cands {
+        let mut cov_sum = 0.0f32;
+        for o in 0..4 {
+            let rle = &cov_rle[o];
+            let ptr = &mut rle_ptrs[o];
+            while *ptr < rle.len() && rle[*ptr].1 <= pos {
+                *ptr += 1;
+            }
+            if *ptr < rle.len() && rle[*ptr].0 <= pos && pos < rle[*ptr].1 {
+                cov_sum += rle[*ptr].2;
+            }
+        }
+        let tot_cov = cov_sum.round() as u32;
+        let non_ref = alt_cnt.saturating_add(other_alt).saturating_add(ambig_cnt);
+        let ref_cnt = tot_cov.saturating_sub(non_ref);
+        let tot = ref_cnt.saturating_add(alt_cnt);
+        let all_called = tot.saturating_add(other_alt);
+        if ref_cnt < 3
+            || alt_cnt < 3
+            || tot < 10
+            || ref_cnt.min(alt_cnt).saturating_mul(5) < tot
+            || tot.saturating_mul(20) < all_called.saturating_mul(19)
+        {
+            continue;
+        }
+        snv_sites.push(TileSnvSite {
+            pos,
+            ref_base,
+            alt_base,
+            ref_cnt,
+            alt_cnt,
+        });
+    }
+    if snv_sites.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    snv_sites.shrink_to_fit();
+
+    // 3. Single fragment scan over retained (spliced or alt-carrying) fragments against verified
+    //    het SNVs to build exact SNV-junction links and SNV-SNV pair co-occurrence links.
+    let n_sites = snv_sites.len();
+    let mut junc_links: FastHashMap<(usize, u32), (u32, u32)> = FastHashMap::default();
+    let mut pair_links: FastHashMap<(usize, usize), [u32; 4]> = FastHashMap::default();
+    let mut obs: SmallVec<[(usize, u8); 4]> = SmallVec::new();
+
+    for f in &frags.frags {
+        let start_idx = snv_sites.partition_point(|s| s.pos < f.min_pos);
+        if start_idx >= n_sites || snv_sites[start_idx].pos >= f.max_pos {
+            continue;
+        }
+        let f_blocks =
+            &frags.blocks[f.block_off as usize..f.block_off as usize + f.block_len as usize];
+        let f_calls = &frags.calls[f.call_off as usize..f.call_off as usize + f.call_len as usize];
+        obs.clear();
+        let mut ci = start_idx;
+        while ci < n_sites && snv_sites[ci].pos < f.max_pos {
+            let site = &snv_sites[ci];
+            if pos_in_sorted_blocks(f_blocks, site.pos) {
+                match f_calls.iter().find(|&&(p, _)| p == site.pos) {
+                    None => obs.push((ci, 0)),                                // REF
+                    Some(&(_, c)) if c == site.alt_base => obs.push((ci, 1)), // ALT
+                    _ => {}                                                   // 3rd / AMBIG
+                }
+            }
+            ci += 1;
+        }
+        if obs.is_empty() {
+            continue;
+        }
+
+        if f.junc_len > 0 && !junctions.is_empty() {
+            let f_juncs =
+                &frags.juncs[f.junc_off as usize..f.junc_off as usize + f.junc_len as usize];
+            for rk in f_juncs {
+                if let Ok(j_idx) = junctions.binary_search_by(|(k, _)| k.cmp(rk)) {
+                    let j_u32 = j_idx as u32;
+                    for &(sci, allele) in &obs {
+                        let e = junc_links.entry((sci, j_u32)).or_insert((0, 0));
+                        if allele == 0 {
+                            e.0 = e.0.saturating_add(1);
+                        } else {
+                            e.1 = e.1.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if obs.len() >= 2 {
+            for a in 0..obs.len() {
+                let (c1, a1) = obs[a];
+                for &(c2, a2) in &obs[a + 1..] {
+                    let slot = ((a1 as usize) << 1) | (a2 as usize);
+                    let e = pair_links.entry((c1, c2)).or_insert([0; 4]);
+                    e[slot] = e[slot].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let mut snv_junc_links: Vec<TileSnvJuncLink> = junc_links
+        .into_iter()
+        .filter_map(|((ci, junc_idx), (ref_cnt, alt_cnt))| {
+            if ref_cnt.saturating_add(alt_cnt) >= 2 {
+                Some(TileSnvJuncLink {
+                    snv_pos: snv_sites[ci].pos,
+                    junc_idx,
+                    ref_cnt,
+                    alt_cnt,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    snv_junc_links.sort_unstable_by_key(|l| (l.snv_pos, l.junc_idx));
+    snv_junc_links.shrink_to_fit();
+
+    let mut snv_pair_links: Vec<TileSnvPairLink> = pair_links
+        .into_iter()
+        .filter_map(|((c1, c2), c)| {
+            let sum = c[0]
+                .saturating_add(c[1])
+                .saturating_add(c[2])
+                .saturating_add(c[3]);
+            if sum >= 2 {
+                Some(TileSnvPairLink {
+                    pos1: snv_sites[c1].pos,
+                    pos2: snv_sites[c2].pos,
+                    c00: c[0],
+                    c01: c[1],
+                    c10: c[2],
+                    c11: c[3],
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    snv_pair_links.sort_unstable_by_key(|p| (p.pos1, p.pos2));
+    snv_pair_links.shrink_to_fit();
+
+    (snv_sites, snv_junc_links, snv_pair_links)
 }
 
 #[inline]

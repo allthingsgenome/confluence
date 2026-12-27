@@ -925,6 +925,7 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                             phased_bubbles: 2,
                             total_bubbles: 3,
                             solver_exact: true,
+                            ..Default::default()
                         };
                         c.long_read_support = 19.5;
                         c.kinetics = Some(IsoformKineticMetrics {

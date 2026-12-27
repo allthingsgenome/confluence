@@ -431,7 +431,7 @@ fn run() -> Result<()> {
                                 s,
                                 &rna_specs[s],
                                 &chrom_reg,
-                                fasta_ref,
+                                fasta.as_ref(),
                                 &store,
                                 bgzf_workers,
                                 offload_tiles,
@@ -1376,6 +1376,15 @@ fn print_pipeline_profile(
         confluence::flow::FLOW_SOLVE_PROFILE.n_cert_irls_calls.load(Ordering::Relaxed),
         ns_to_ms(confluence::flow::FLOW_SOLVE_PROFILE.prune_collapse_ns.load(Ordering::Relaxed)),
     );
+    eprintln!(
+        "[confluence::profile] snv_phasing: loci={} sites={} cis_subpaths={} trans_conflicts={} cert_paths={} cert_bubbles={}",
+        confluence::flow::FLOW_SOLVE_PROFILE.n_snv_loci.load(Ordering::Relaxed),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_snv_sites_used.load(Ordering::Relaxed),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_snv_cis_emitted.load(Ordering::Relaxed),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_snv_trans_emitted.load(Ordering::Relaxed),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_snv_cert_paths.load(Ordering::Relaxed),
+        confluence::flow::FLOW_SOLVE_PROFILE.n_snv_cert_bubbles.load(Ordering::Relaxed),
+    );
 
     if !top_tile_groups.is_empty() {
         eprintln!("[confluence::profile] top10_slowest_tile_groups:");
@@ -1465,7 +1474,7 @@ fn stream_rna_sample(
     sample_idx: usize,
     spec: &RnaInputSpec,
     chrom_reg: &ChromRegistry,
-    fasta: Option<&FastaStore>,
+    fasta: Option<&Arc<FastaStore>>,
     store: &Arc<SketchStore>,
     bgzf_workers: usize,
     offload_tiles: bool,
@@ -1475,15 +1484,16 @@ fn stream_rna_sample(
     let mut stream = AlignmentStream::open_readonly_with_multimap_workers(
         &spec.path,
         chrom_reg,
-        fasta,
+        fasta.map(Arc::as_ref),
         true,
         bgzf_workers,
     )?
-    .with_rna_fast_mode(true);
+    .with_rna_fast_mode(true)
+    .with_snv_fasta(fasta.cloned());
     let mut decomp_direct_ns = t_open.elapsed().as_nanos() as u64;
 
     let mut cal = RnaCalibAccumulator::new(&spec.sample_name);
-    let mut builder = RnaTileBuilder::new(sample_idx);
+    let mut builder = RnaTileBuilder::new(sample_idx).with_snv_phasing(fasta.is_some());
     let mut prev_tile: Option<(usize, u32)> = None;
 
     let mut read_idx: u64 = 0;
@@ -1541,7 +1551,7 @@ fn stream_rna_sample(
                     }
                 }
                 let t_cal_fin = Instant::now();
-                let summary = cal.finalize_with_fasta(chrom_reg, fasta);
+                let summary = cal.finalize_with_fasta(chrom_reg, fasta.map(Arc::as_ref));
                 let cf_ns = t_cal_fin.elapsed().as_nanos() as u64;
                 (Some(summary), c_ns, cf_ns)
             });
@@ -1797,7 +1807,7 @@ fn stream_rna_sample(
 
             // Overlap calibration finalization with any remaining spawned tile finalizations.
             let t_cal_fin = Instant::now();
-            let summary = cal.finalize_with_fasta(chrom_reg, fasta);
+            let summary = cal.finalize_with_fasta(chrom_reg, fasta.map(Arc::as_ref));
             let cal_fin_ns = t_cal_fin.elapsed().as_nanos() as u64;
             (Ok(()), Some(summary), fin_store_ns, cal_fin_ns)
         })
