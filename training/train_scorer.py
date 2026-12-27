@@ -1585,16 +1585,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         metrics = evaluate_scorer(model, val_loader, device)
         val_nll = metrics["val_nll"]
         val_f1 = metrics["val_f1"]
-        # Composite early-stop metric: when training only se_head, maximize Val SE AUC-PR
-        # (immune to uncalibrated pos_weight logit drift); otherwise balance NLL, overall F1, and SE F1.
+        # Composite early-stop metric: maximize threshold- and temperature-invariant Val AUC-PR
+        # (pooled + ME + SE) since exact (T*, delta_b) / (se_T*, se_delta_b) calibration runs post-training.
         if args.freeze_backbone_for_se:
             val_obj = -float(metrics.get("val_se_auc_pr", 0.0))
         else:
-            val_obj = (
-                val_nll
-                - 0.35 * float(metrics.get("val_auc_pr", 0.0))
-                - 0.25 * val_f1
-                - 0.15 * float(metrics.get("val_se_auc_pr", 0.0))
+            val_obj = -(
+                0.50 * float(metrics.get("val_auc_pr", 0.0))
+                + 0.30 * float(metrics.get("val_multi_auc_pr", 0.0))
+                + 0.20 * float(metrics.get("val_se_auc_pr", 0.0))
             )
         now = time.monotonic()
         print(
