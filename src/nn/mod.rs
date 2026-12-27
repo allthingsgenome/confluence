@@ -38,60 +38,58 @@ pub fn load_embedded_path_scorer_net() -> Result<PathScorerNet, NnError> {
     PathScorerNet::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES)
 }
 
-fn apply_f16_patches(w: &mut CflwWeights, patches: &[(&str, &[u8])]) -> Result<(), NnError> {
-    for &(name, raw) in patches {
+fn apply_cflw_patch(w: &mut CflwWeights, patch_bytes: &[u8]) -> Result<(), NnError> {
+    let patch = CflwWeights::from_bytes(patch_bytes)?;
+    for (name, pt) in patch.tensors {
         let tensor = w
             .tensors
-            .get_mut(name)
-            .ok_or_else(|| NnError::MissingTensor(name.to_string()))?;
-        if tensor.data.len() * 2 != raw.len() {
+            .get_mut(&name)
+            .ok_or_else(|| NnError::MissingTensor(name.clone()))?;
+        if tensor.shape != pt.shape || tensor.data.len() != pt.data.len() {
             return Err(NnError::ShapeMismatch {
-                name: name.to_string(),
-                expected: vec![tensor.data.len()],
-                actual: vec![raw.len() / 2],
+                name,
+                expected: tensor.shape.clone(),
+                actual: pt.shape,
             });
         }
-        let (chunks, _) = raw.as_chunks::<2>();
-        for (dst, &ch) in tensor.data.iter_mut().zip(chunks.iter()) {
-            *dst = half::f16::from_le_bytes(ch).to_f32();
-        }
+        tensor.data = pt.data;
     }
     Ok(())
 }
 
 pub fn load_calibrated_boundary_net() -> Result<BoundaryNet, NnError> {
-    if calib_patch::BOUNDARY_PATCHES.is_empty() {
+    if calib_patch::BOUNDARY_PATCH_MAIN_BYTES.is_empty() {
         return load_embedded_boundary_net();
     }
     let mut w = CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)?;
-    apply_f16_patches(&mut w, calib_patch::BOUNDARY_PATCHES)?;
+    apply_cflw_patch(&mut w, calib_patch::BOUNDARY_PATCH_MAIN_BYTES)?;
     BoundaryNet::from_cflw(&w)
 }
 
 pub fn load_calibrated_boundary_net_for_nascent() -> Result<BoundaryNet, NnError> {
-    if calib_patch::BOUNDARY_NASC_PATCHES.is_empty() {
+    if calib_patch::BOUNDARY_PATCH_NASC_BYTES.is_empty() {
         return load_calibrated_boundary_net();
     }
     let mut w = CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)?;
-    apply_f16_patches(&mut w, calib_patch::BOUNDARY_NASC_PATCHES)?;
+    apply_cflw_patch(&mut w, calib_patch::BOUNDARY_PATCH_NASC_BYTES)?;
     BoundaryNet::from_cflw(&w)
 }
 
 pub fn load_calibrated_boundary_net_for_nascent_frag() -> Result<BoundaryNet, NnError> {
-    if calib_patch::BOUNDARY_NASC_FRAG_PATCHES.is_empty() {
+    if calib_patch::BOUNDARY_PATCH_NASC_FRAG_BYTES.is_empty() {
         return load_calibrated_boundary_net_for_nascent();
     }
     let mut w = CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)?;
-    apply_f16_patches(&mut w, calib_patch::BOUNDARY_NASC_FRAG_PATCHES)?;
+    apply_cflw_patch(&mut w, calib_patch::BOUNDARY_PATCH_NASC_FRAG_BYTES)?;
     BoundaryNet::from_cflw(&w)
 }
 
 pub fn load_calibrated_path_scorer_net() -> Result<PathScorerNet, NnError> {
-    if calib_patch::SCORER_PATCHES.is_empty() {
+    if calib_patch::SCORER_PATCH_BYTES.is_empty() {
         return load_embedded_path_scorer_net();
     }
     let mut w = CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES)?;
-    apply_f16_patches(&mut w, calib_patch::SCORER_PATCHES)?;
+    apply_cflw_patch(&mut w, calib_patch::SCORER_PATCH_BYTES)?;
     PathScorerNet::from_cflw(&w)
 }
 
@@ -270,6 +268,78 @@ mod tests {
         assert!(matches!(
             CflwWeights::from_bytes(truncated),
             Err(NnError::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn calibrated_cflw_patches_load_and_validate() {
+        for patch_bytes in [
+            calib_patch::BOUNDARY_PATCH_MAIN_BYTES,
+            calib_patch::BOUNDARY_PATCH_NASC_BYTES,
+            calib_patch::BOUNDARY_PATCH_NASC_FRAG_BYTES,
+        ] {
+            let cflw = CflwWeights::from_bytes(patch_bytes).expect("parse boundary patch CFLW");
+            assert_eq!(cflw.num_tensors(), 120);
+            for t in cflw.tensors.values() {
+                assert!(t.data.iter().all(|v| v.is_finite()));
+            }
+        }
+        let sp = CflwWeights::from_bytes(calib_patch::SCORER_PATCH_BYTES)
+            .expect("parse scorer patch CFLW");
+        assert_eq!(sp.num_tensors(), 73);
+        for t in sp.tensors.values() {
+            assert!(t.data.iter().all(|v| v.is_finite()));
+        }
+
+        let b_main = load_calibrated_boundary_net().expect("load calibrated boundary_net");
+        let b_nasc = load_calibrated_boundary_net_for_nascent()
+            .expect("load calibrated nascent boundary_net");
+        let b_frag = load_calibrated_boundary_net_for_nascent_frag()
+            .expect("load calibrated nascent-frag boundary_net");
+        let len = 32;
+        let feats: Vec<f32> = (0..NUM_BOUNDARY_CHANNELS * len)
+            .map(|i| ((i as f32) * 0.07).sin())
+            .collect();
+        for net in [&b_main, &b_nasc, &b_frag] {
+            let out = net.forward_coarse(&feats, len);
+            assert!(out.tss_logits.iter().all(|v| v.is_finite()));
+        }
+
+        let scorer = load_calibrated_path_scorer_net().expect("load calibrated path_scorer_net");
+        let tokens = [[0.5_f32; PATH_TOKEN_DIM], [1.0_f32; PATH_TOKEN_DIM]];
+        let global = [0.25_f32; PATH_GLOBAL_DIM];
+        let (raw, scaled) = scorer.forward(&tokens, &global);
+        assert!(raw.is_finite() && scaled.is_finite());
+
+        // Verify apply_cflw_patch rejects missing tensors and shape mismatches.
+        let mut base = CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES).unwrap();
+        let make_single = |name: &str, shape: &[u32]| {
+            let numel: usize = shape.iter().map(|&d| d as usize).product();
+            let mut blob = Vec::new();
+            blob.extend_from_slice(&CFLW_MAGIC);
+            blob.extend_from_slice(&CFLW_VERSION.to_le_bytes());
+            blob.extend_from_slice(&1_u32.to_le_bytes());
+            blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            blob.extend_from_slice(name.as_bytes());
+            blob.push(shape.len() as u8);
+            for &d in shape {
+                blob.extend_from_slice(&d.to_le_bytes());
+            }
+            blob.push(CFLW_DTYPE_F16);
+            for _ in 0..numel {
+                blob.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+            }
+            blob
+        };
+        let bad_missing = make_single("nonexistent.tensor", &[1]);
+        assert!(matches!(
+            apply_cflw_patch(&mut base, &bad_missing),
+            Err(NnError::MissingTensor(_))
+        ));
+        let bad_shape = make_single("temperature", &[2]);
+        assert!(matches!(
+            apply_cflw_patch(&mut base, &bad_shape),
+            Err(NnError::ShapeMismatch { .. })
         ));
     }
 
