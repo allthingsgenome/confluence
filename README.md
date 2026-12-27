@@ -75,6 +75,7 @@ Evaluated across **12 core cohorts** (10 human cell lines/tissues including full
 | **Mechanistic & Regulatory Outputs** | Certificates, `.kinetics.tsv`, 5-state NDR & `.ep_links.tsv` | `36.0% → 67.5%` certified multi-bubble (`N=2→12`); `3.2×–4.8×` PC vs. lncRNA half-life | `2.5×–4.1×` candidate precision enrichment; top E–P link `r = +0.77–0.79` (`97% > 0`); **4/4** nascent TU F1 wins (`46.9%–71.5%` vs. `35.3%–45.1%` HOMER) |
 | **Sequencing Depth (`100% → 1%`)** | 140 runs across 3 held-out cohorts | **4× read efficiency** (`25%` Confluence > `100%` StringTie3); `21/21` ME TES wins | Fixed GRO-cap rescues ME 5′ TSS by `+6.5 to +8.4` pp down to `1%` depth (`2.8M` reads); honest sensitivity crossover below ~10–15M reads |
 | **14 Library Chemistries & 4th Phylum** | PolyA+/Total, RF/FR/Unstr., PE/SE, 10 pg SMART-seq, Heart/Liver/H1-hESC, *C. elegans* | **100% (21/21)** zero-flag Pass-1 calibration; `44.7%` IC-F1 / `0.1886` AUC-PR on *C. elegans* | Beats `StringTie3` on `12/13` library protocols & `3/3` unseen tissues; #1 AUC-PR & `2.8×–22.3×` faster than every baseline on *C. elegans* (`25.2 s`) |
+| **Novel De Novo Gene Validation** | 12 human cohorts (`GENCODE v46`-unannotated ME `u`/`x`/`i`) | **`63.3%–64.0%`** `≥1` ev (`22.6%–22.9%` `≥2` ev, `42` 3/3-ev, `230–233` exact PB IC); **`0.00%–0.05%`** `CT-AC` flips | **`34.5%–38.3%`** RefSeq, **`64.9%–74.5%`** ENCODE cCRE V4, **`46.6%`** Confluence-unique validation (vs. `36.2%` ST3-N / `16.8%` Sc2 / `22.5%` Ale; `42.5%–58.3%` SOTA `CT-AC` flips) |
 | **Runtime, Memory & Determinism** | 16 threads, 256 MiB Zstd spill | `26.8–150.2 s` (chr/panel), `25.2–181.1 s` (full genome); **`≤ 4.88 GiB` RSS** (`3.16×` lower) | `4.84×` scaling (`-t 1` vs. `-t 16`) with **100% SHA-256 bit-identical** `.gtf` & `.quant.tsv` |
 
 <p align="center">
@@ -146,6 +147,19 @@ Confluence leads de novo lncRNA F1 on **11 of 11** annotated human and mouse coh
 
 <p align="center">
   <img src="bench/reports/fig_lncrna_benchmark.png" alt="Confluence lncRNA Assembly Benchmark" width="100%" />
+</p>
+
+</details>
+
+<details>
+<summary><strong>Orthogonal Validation &amp; Cross-Assembler Overlap of Novel De Novo Genes (12 Human Cohorts)</strong></summary>
+
+<br />
+
+Across 12 human cohorts (6 full 3-modality cohorts with PacBio Iso-Seq, CAGE/PRO-cap, and PolyASite 2.0), Confluence's GENCODE-unannotated multi-exon de novo genes validate at **`63.3%–64.0%`** `≥1` modality (`22.6%–22.9%` `≥2` ev, **`42`** 3-of-3 confirmed loci, **`230–233`** exact PacBio chains) with **`0.00%–0.05%`** reverse-complement `CT-AC` strand-flip artifacts (vs. `42.5%` Scallop2 and `58.3%` Aletsch), **`34.5%–38.3%`** NCBI RefSeq overlap (`6.1%` curated), **`64.9%–74.5%`** ENCODE cCRE V4 promoter/enhancer enrichment (`2.6×–3.0×` random control), **`6.18×`** faster mRNA turnover explaining GENCODE omission, and **`46.6%`** validation even among Confluence-unique loci completely missed by all four competing assemblers (including 8 raw-verified case studies):
+
+<p align="center">
+  <img src="bench/reports/fig_denovo_novel_genes.png" alt="Confluence Orthogonal Validation of Novel De Novo Genes" width="100%" />
 </p>
 
 </details>

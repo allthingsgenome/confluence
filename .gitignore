@@ -70,6 +70,7 @@ shards/
 *.vcf.gz
 *.bcf
 *.tsv
+*.tsv.gz
 *.parquet
 *.h5
 *.hdf5

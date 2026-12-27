@@ -1,0 +1,835 @@
+[
+  {
+    "rank_score": 12.7,
+    "cohort": "hepg2_full",
+    "confluence_mode": "confluence_rna",
+    "transcript_id": "CONF.G9860.1",
+    "gene_id": "CONF.G9860",
+    "chrom": "chr15",
+    "start": 84354308,
+    "end": 84358515,
+    "strand": "+",
+    "tss": 84354308,
+    "tes": 84358515,
+    "class_code": "u",
+    "gencode_context": "nearest:ENSG00000259683(unprocessed_pseudogene)(+,31214bp)",
+    "nearest_same_strand_gene": "ENSG00000259683(unprocessed_pseudogene) (31214 bp)",
+    "n_exons": 4,
+    "spliced_len": 2696,
+    "genomic_span": 4208,
+    "exons": [
+      [
+        84354308,
+        84354847
+      ],
+      [
+        84355114,
+        84355174
+      ],
+      [
+        84356211,
+        84356313
+      ],
+      [
+        84356524,
+        84358515
+      ]
+    ],
+    "introns": [
+      [
+        84354848,
+        84355113
+      ],
+      [
+        84355175,
+        84356210
+      ],
+      [
+        84356314,
+        84356523
+      ]
+    ],
+    "splice_motifs": [
+      "GT-AG",
+      "GT-AG",
+      "GT-AG"
+    ],
+    "sota_me_overlap_count": 0,
+    "sota_valid_me_checked": [
+      "stringtie_default",
+      "stringtie_total",
+      "scallop2",
+      "psiclass",
+      "aletsch"
+    ],
+    "sota_se_fragment_overlap": [
+      "aletsch"
+    ],
+    "pb_exact": true,
+    "pb_exact_id": "ENCFF231EVD:ENCLB940BIET000261455",
+    "pb_junc_ids": [
+      "ENCFF231EVD:ENCLB940BIET000261455",
+      "ENCFF231EVD:ENCLB940BIET000261455",
+      "ENCFF231EVD:ENCLB940BIET000261455"
+    ],
+    "pb_junc_supported": 3,
+    "pb_junc_total": 3,
+    "pb_locus_id": "",
+    "tss_dist_bp": null,
+    "tss_peak": "",
+    "tes_dist_bp": null,
+    "tes_cluster": "",
+    "tes_polyasite_pas": "",
+    "upstream_pas_hexamer": "",
+    "downstream_20bp_a_count": 7,
+    "ccre_type_500": "",
+    "ccre_acc_500": "",
+    "ccre_dist_500": -1,
+    "ccre_span_500": "",
+    "refseq_all_locus": true,
+    "refseq_all_exact_ic": false,
+    "refseq_cur_locus": false,
+    "refseq_tx_id": "LOC102724093",
+    "refseq_gene": "LOC102724093",
+    "refseq_class": "other",
+    "phastcons_elem_bp_frac": 0.3205,
+    "longest_orf_nt": 366,
+    "longest_orf_aa": 121,
+    "other_cohorts_exact_ic": [],
+    "other_cohorts_locus": [],
+    "confluence_attrs": {
+      "cov": "1.41",
+      "TPM": "0.25",
+      "FPKM": "0.30",
+      "conf": "0.2487",
+      "samples_active": "2",
+      "identifiability": "1.000",
+      "safe_core_frac": "1.000"
+    },
+    "mean_phylop241": 0.9139,
+    "max_exon_phylop241": 1.33277,
+    "pacbio_bam_spliced_reads": 1,
+    "case_id": "CS1",
+    "mean_phylop100": 0.04468,
+    "max_exon_phylop100": 0.27165,
+    "mean_phastcons100": 0.31434,
+    "max_exon_phastcons100": 0.3965
+  },
+  {
+    "rank_score": 9.9,
+    "cohort": "hepg2_full",
+    "confluence_mode": "confluence_rna",
+    "transcript_id": "CONF.G12791.1",
+    "gene_id": "CONF.G12791",
+    "chrom": "chr20",
+    "start": 30570712,
+    "end": 30579988,
+    "strand": "-",
+    "tss": 30579988,
+    "tes": 30570712,
+    "class_code": "u",
+    "gencode_context": "nearest:ENSG00000290901(lncRNA)(+,14285bp)",
+    "nearest_same_strand_gene": "ANKRD20A21P(transcribed_unprocessed_pseudogene) (76045 bp)",
+    "n_exons": 2,
+    "spliced_len": 847,
+    "genomic_span": 9277,
+    "exons": [
+      [
+        30570712,
+        30570885
+      ],
+      [
+        30579316,
+        30579988
+      ]
+    ],
+    "introns": [
+      [
+        30570886,
+        30579315
+      ]
+    ],
+    "splice_motifs": [
+      "GT-AG"
+    ],
+    "sota_me_overlap_count": 0,
+    "sota_valid_me_checked": [
+      "stringtie_default",
+      "stringtie_total",
+      "scallop2",
+      "psiclass",
+      "aletsch"
+    ],
+    "sota_se_fragment_overlap": [
+      "psiclass",
+      "aletsch"
+    ],
+    "pb_exact": true,
+    "pb_exact_id": "ENCFF231EVD:ENCLB940BIET000320942",
+    "pb_junc_ids": [
+      "ENCFF231EVD:ENCLB940BIET000320942"
+    ],
+    "pb_junc_supported": 1,
+    "pb_junc_total": 1,
+    "pb_locus_id": "",
+    "tss_dist_bp": null,
+    "tss_peak": "",
+    "tes_dist_bp": 265,
+    "tes_cluster": "20:30570447:- (chr20:30570444-30570466)",
+    "tes_polyasite_pas": "ATTAAA@-36@30570482;AAGAAA@-31@30570477;AATAAA@-22@30570468;AATGAA@-17@30570463",
+    "upstream_pas_hexamer": "",
+    "downstream_20bp_a_count": 6,
+    "ccre_type_500": "dELS",
+    "ccre_acc_500": "EH38E2105970",
+    "ccre_dist_500": 0,
+    "ccre_span_500": "chr20:30579909-30580258",
+    "refseq_all_locus": true,
+    "refseq_all_exact_ic": true,
+    "refseq_cur_locus": false,
+    "refseq_tx_id": "XR_007067755.1",
+    "refseq_gene": "LOC107987280",
+    "refseq_class": "predicted_ncrna",
+    "phastcons_elem_bp_frac": 0.0,
+    "longest_orf_nt": 297,
+    "longest_orf_aa": 98,
+    "other_cohorts_exact_ic": [],
+    "other_cohorts_locus": [],
+    "confluence_attrs": {
+      "cov": "1.95",
+      "TPM": "0.10",
+      "FPKM": "0.17",
+      "conf": "0.2261",
+      "samples_active": "1",
+      "identifiability": "1.000",
+      "safe_core_frac": "1.000"
+    },
+    "mean_phylop241": -0.07663,
+    "max_exon_phylop241": -0.06875,
+    "pacbio_bam_spliced_reads": 2,
+    "case_id": "CS2",
+    "mean_phylop100": -0.06527,
+    "max_exon_phylop100": -0.02673,
+    "mean_phastcons100": 0.0144,
+    "max_exon_phastcons100": 0.01732
+  },
+  {
+    "rank_score": 14.486,
+    "cohort": "hepg2_full",
+    "confluence_mode": "confluence_rna",
+    "transcript_id": "CONF.G7063.1",
+    "gene_id": "CONF.G7063",
+    "chrom": "chr10",
+    "start": 76018605,
+    "end": 76033597,
+    "strand": "-",
+    "tss": 76033597,
+    "tes": 76018605,
+    "class_code": "i",
+    "gencode_context": "LRMDA",
+    "nearest_same_strand_gene": "RN7SL518P(misc_RNA) (208425 bp)",
+    "n_exons": 2,
+    "spliced_len": 474,
+    "genomic_span": 14993,
+    "exons": [
+      [
+        76018605,
+        76018878
+      ],
+      [
+        76033398,
+        76033597
+      ]
+    ],
+    "introns": [
+      [
+        76018879,
+        76033397
+      ]
+    ],
+    "splice_motifs": [
+      "GT-AG"
+    ],
+    "sota_me_overlap_count": 0,
+    "sota_valid_me_checked": [
+      "stringtie_default",
+      "stringtie_total",
+      "scallop2",
+      "psiclass",
+      "aletsch"
+    ],
+    "sota_se_fragment_overlap": [
+      "psiclass",
+      "aletsch"
+    ],
+    "pb_exact": true,
+    "pb_exact_id": "ENCFF382WAU:ENCLB663CCAT000221101",
+    "pb_junc_ids": [
+      "ENCFF382WAU:ENCLB663CCAT000221101"
+    ],
+    "pb_junc_supported": 1,
+    "pb_junc_total": 1,
+    "pb_locus_id": "",
+    "tss_dist_bp": 0,
+    "tss_peak": "ENCFF373BNI:chr10:76033095-76033619(-)",
+    "tes_dist_bp": null,
+    "tes_cluster": "",
+    "tes_polyasite_pas": "",
+    "upstream_pas_hexamer": "ATTAAA",
+    "downstream_20bp_a_count": 7,
+    "ccre_type_500": "dELS",
+    "ccre_acc_500": "EH38E2909755",
+    "ccre_dist_500": 30,
+    "ccre_span_500": "chr10:76033627-76033975",
+    "refseq_all_locus": false,
+    "refseq_all_exact_ic": false,
+    "refseq_cur_locus": false,
+    "refseq_tx_id": "",
+    "refseq_gene": "",
+    "refseq_class": "",
+    "phastcons_elem_bp_frac": 0.1983,
+    "longest_orf_nt": 126,
+    "longest_orf_aa": 41,
+    "other_cohorts_exact_ic": [],
+    "other_cohorts_locus": [],
+    "confluence_attrs": {
+      "cov": "4.56",
+      "TPM": "0.80",
+      "FPKM": "1.18",
+      "conf": "0.2261",
+      "samples_active": "2",
+      "identifiability": "1.000",
+      "safe_core_frac": "1.000"
+    },
+    "mean_phylop241": 0.11192,
+    "max_exon_phylop241": 0.36642,
+    "pacbio_bam_spliced_reads": 0,
+    "case_id": "CS3",
+    "mean_phylop100": 0.29184,
+    "max_exon_phylop100": 0.9117,
+    "mean_phastcons100": 0.24253,
+    "max_exon_phastcons100": 0.47457
+  },
+  {
+    "rank_score": 14.1,
+    "cohort": "hepg2_full",
+    "confluence_mode": "confluence_rna",
+    "transcript_id": "CONF.G10003.1",
+    "gene_id": "CONF.G10003",
+    "chrom": "chr16",
+    "start": 1940063,
+    "end": 1944630,
+    "strand": "+",
+    "tss": 1940063,
+    "tes": 1944630,
+    "class_code": "x",
+    "gencode_context": "MSRB1",
+    "nearest_same_strand_gene": "NDUFB10(protein_coding) (14908 bp)",
+    "n_exons": 2,
+    "spliced_len": 2275,
+    "genomic_span": 4568,
+    "exons": [
+      [
+        1940063,
+        1940691
+      ],
+      [
+        1942985,
+        1944630
+      ]
+    ],
+    "introns": [
+      [
+        1940692,
+        1942984
+      ]
+    ],
+    "splice_motifs": [
+      "GT-AG"
+    ],
+    "sota_me_overlap_count": 0,
+    "sota_valid_me_checked": [
+      "stringtie_default",
+      "stringtie_total",
+      "scallop2",
+      "psiclass",
+      "aletsch"
+    ],
+    "sota_se_fragment_overlap": [
+      "psiclass",
+      "aletsch"
+    ],
+    "pb_exact": true,
+    "pb_exact_id": "ENCFF382WAU:ENCLB663CCAT000250064",
+    "pb_junc_ids": [
+      "ENCFF382WAU:ENCLB663CCAT000250064"
+    ],
+    "pb_junc_supported": 1,
+    "pb_junc_total": 1,
+    "pb_locus_id": "",
+    "tss_dist_bp": null,
+    "tss_peak": "",
+    "tes_dist_bp": 2,
+    "tes_cluster": "16:1944632:+ (chr16:1944612-1944638)",
+    "tes_polyasite_pas": "AATAAT@-31@1944602;AATAAA@-28@1944605;CATAAA@-21@1944612",
+    "upstream_pas_hexamer": "AATAAA",
+    "downstream_20bp_a_count": 4,
+    "ccre_type_500": "dELS",
+    "ccre_acc_500": "EH38E3162541",
+    "ccre_dist_500": 0,
+    "ccre_span_500": "chr16:1939950-1940133",
+    "refseq_all_locus": true,
+    "refseq_all_exact_ic": false,
+    "refseq_cur_locus": false,
+    "refseq_tx_id": "XR_007064940.1",
+    "refseq_gene": "LOC124903625",
+    "refseq_class": "predicted_ncrna",
+    "phastcons_elem_bp_frac": 0.0251,
+    "longest_orf_nt": 519,
+    "longest_orf_aa": 172,
+    "other_cohorts_exact_ic": [],
+    "other_cohorts_locus": [],
+    "confluence_attrs": {
+      "cov": "4.28",
+      "TPM": "0.58",
+      "FPKM": "0.78",
+      "conf": "0.3610",
+      "samples_active": "2",
+      "identifiability": "1.000",
+      "safe_core_frac": "1.000"
+    },
+    "mean_phylop241": -0.08073,
+    "max_exon_phylop241": 0.01555,
+    "pacbio_bam_spliced_reads": 0,
+    "case_id": "CS4",
+    "mean_phylop100": -0.26125,
+    "max_exon_phylop100": -0.24989,
+    "mean_phastcons100": 0.03925,
+    "max_exon_phastcons100": 0.05135
+  },
+  {
+    "rank_score": 8.53,
+    "cohort": "k562_test_chrs",
+    "confluence_mode": "confluence_rna",
+    "transcript_id": "CONF.G2982.1",
+    "gene_id": "CONF.G2982",
+    "chrom": "chrX",
+    "start": 71775293,
+    "end": 71784707,
+    "strand": "-",
+    "tss": 71784707,
+    "tes": 71775293,
+    "class_code": "u",
+    "gencode_context": "nearest:ENSG00000224617(processed_pseudogene)(-,4679bp)",
+    "nearest_same_strand_gene": "ENSG00000224617(processed_pseudogene) (4679 bp)",
+    "n_exons": 3,
+    "spliced_len": 4269,
+    "genomic_span": 9415,
+    "exons": [
+      [
+        71775293,
+        71778903
+      ],
+      [
+        71780531,
+        71780753
+      ],
+      [
+        71784273,
+        71784707
+      ]
+    ],
+    "introns": [
+      [
+        71778904,
+        71780530
+      ],
+      [
+        71780754,
+        71784272
+      ]
+    ],
+    "splice_motifs": [
+      "GT-AG",
+      "GT-AG"
+    ],
+    "sota_me_overlap_count": 0,
+    "sota_valid_me_checked": [
+      "stringtie_default",
+      "stringtie_total",
+      "psiclass"
+    ],
+    "sota_se_fragment_overlap": [
+      "aletsch"
+    ],
+    "pb_exact": true,
+    "pb_exact_id": "ENCFF207OOQ:ENCLB986KGXT000311175",
+    "pb_junc_ids": [
+      "ENCFF207OOQ:ENCLB986KGXT000311175",
+      "ENCFF207OOQ:ENCLB986KGXT000311175"
+    ],
+    "pb_junc_supported": 2,
+    "pb_junc_total": 2,
+    "pb_locus_id": "",
+    "tss_dist_bp": null,
+    "tss_peak": "",
+    "tes_dist_bp": null,
+    "tes_cluster": "",
+    "tes_polyasite_pas": "",
+    "upstream_pas_hexamer": "",
+    "downstream_20bp_a_count": 6,
+    "ccre_type_500": "",
+    "ccre_acc_500": "",
+    "ccre_dist_500": -1,
+    "ccre_span_500": "",
+    "refseq_all_locus": true,
+    "refseq_all_exact_ic": true,
+    "refseq_cur_locus": true,
+    "refseq_tx_id": "NR_034004.1",
+    "refseq_gene": "LOC100132741",
+    "refseq_class": "curated_ncrna",
+    "phastcons_elem_bp_frac": 0.0288,
+    "longest_orf_nt": 285,
+    "longest_orf_aa": 94,
+    "other_cohorts_exact_ic": [],
+    "other_cohorts_locus": [],
+    "confluence_attrs": {
+      "cov": "4.04",
+      "TPM": "2.78",
+      "FPKM": "4.29",
+      "conf": "0.5817",
+      "samples_active": "4",
+      "identifiability": "1.000",
+      "safe_core_frac": "1.000"
+    },
+    "mean_phylop241": -0.07324,
+    "max_exon_phylop241": 0.05171,
+    "pacbio_bam_spliced_reads": 1,
+    "nascent_pol2_sense_reads": 26,
+    "nascent_pol2_assay": "GRO-seq (GSM1480325, orthogonal to all assemblers)",
+    "case_id": "CS5",
+    "mean_phylop100": -0.14647,
+    "max_exon_phylop100": 0.08443,
+    "mean_phastcons100": 0.07048,
+    "max_exon_phastcons100": 0.2596,
+    "sota_note": "Scallop2 merge crashed ec=139 on K562 (independently verified 0/4 hits in unmerged scallop2 sample_0..3.gtf); Aletsch emitted 0 ME"
+  },
+  {
+    "rank_score": 9.8,
+    "cohort": "k562_test_chrs",
+    "confluence_mode": "confluence_rna",
+    "transcript_id": "CONF.G568.1",
+    "gene_id": "CONF.G568",
+    "chrom": "chr1",
+    "start": 43120080,
+    "end": 43139570,
+    "strand": "+",
+    "tss": 43120080,
+    "tes": 43139570,
+    "class_code": "u",
+    "gencode_context": "nearest:CFAP144(protein_coding)(+,5583bp)",
+    "nearest_same_strand_gene": "CFAP144(protein_coding) (5583 bp)",
+    "n_exons": 3,
+    "spliced_len": 2533,
+    "genomic_span": 19491,
+    "exons": [
+      [
+        43120080,
+        43120272
+      ],
+      [
+        43135783,
+        43135873
+      ],
+      [
+        43137322,
+        43139570
+      ]
+    ],
+    "introns": [
+      [
+        43120273,
+        43135782
+      ],
+      [
+        43135874,
+        43137321
+      ]
+    ],
+    "splice_motifs": [
+      "GT-AG",
+      "GT-AG"
+    ],
+    "sota_me_overlap_count": 0,
+    "sota_valid_me_checked": [
+      "stringtie_default",
+      "stringtie_total",
+      "psiclass"
+    ],
+    "sota_se_fragment_overlap": [
+      "stringtie_default",
+      "stringtie_total",
+      "aletsch"
+    ],
+    "pb_exact": true,
+    "pb_exact_id": "ENCFF584GRG:ENCLB743TEQT000212089",
+    "pb_junc_ids": [
+      "ENCFF584GRG:ENCLB743TEQT000212089",
+      "ENCFF584GRG:ENCLB743TEQT000212089"
+    ],
+    "pb_junc_supported": 2,
+    "pb_junc_total": 2,
+    "pb_locus_id": "",
+    "tss_dist_bp": null,
+    "tss_peak": "",
+    "tes_dist_bp": 383,
+    "tes_cluster": "1:43139953:+ (chr1:43139931-43139954)",
+    "tes_polyasite_pas": "ATTACA@-22@43139932",
+    "upstream_pas_hexamer": "AATAAA",
+    "downstream_20bp_a_count": 4,
+    "ccre_type_500": "dELS",
+    "ccre_acc_500": "EH38E3963196",
+    "ccre_dist_500": 69,
+    "ccre_span_500": "chr1:43120149-43120435",
+    "refseq_all_locus": false,
+    "refseq_all_exact_ic": false,
+    "refseq_cur_locus": false,
+    "refseq_tx_id": "",
+    "refseq_gene": "",
+    "refseq_class": "",
+    "phastcons_elem_bp_frac": 0.0,
+    "longest_orf_nt": 342,
+    "longest_orf_aa": 113,
+    "other_cohorts_exact_ic": [
+      "h1_hesc_test_chrs"
+    ],
+    "other_cohorts_locus": [
+      "h1_hesc_test_chrs",
+      "hepg2_full",
+      "hetero_panel_n12"
+    ],
+    "confluence_attrs": {
+      "cov": "4.01",
+      "TPM": "3.53",
+      "FPKM": "6.21",
+      "conf": "0.4559",
+      "samples_active": "4",
+      "identifiability": "1.000",
+      "safe_core_frac": "1.000"
+    },
+    "mean_phylop241": 0.02263,
+    "max_exon_phylop241": 0.03525,
+    "pacbio_bam_spliced_reads": 1,
+    "nascent_pol2_sense_reads": 40,
+    "nascent_pol2_assay": "GRO-seq (GSM1480325, orthogonal to all assemblers)",
+    "case_id": "CS6",
+    "mean_phylop100": 0.03295,
+    "max_exon_phylop100": 0.09827,
+    "mean_phastcons100": 0.06498,
+    "max_exon_phastcons100": 0.15043,
+    "sota_note": "Scallop2 merge crashed ec=139 on K562 (independently verified 0/4 hits in unmerged scallop2 sample_0..3.gtf); Aletsch emitted 0 ME"
+  },
+  {
+    "rank_score": 9.4,
+    "cohort": "a549_test_chrs",
+    "confluence_mode": "confluence_joint",
+    "transcript_id": "CONF.G1893.1",
+    "gene_id": "CONF.G1893",
+    "chrom": "chr1",
+    "start": 241639809,
+    "end": 241651234,
+    "strand": "+",
+    "tss": 241639809,
+    "tes": 241651234,
+    "class_code": "x",
+    "gencode_context": "OPN3",
+    "nearest_same_strand_gene": "ENSG00000287513(lncRNA) (0 bp)",
+    "n_exons": 2,
+    "spliced_len": 325,
+    "genomic_span": 11426,
+    "exons": [
+      [
+        241639809,
+        241640023
+      ],
+      [
+        241651125,
+        241651234
+      ]
+    ],
+    "introns": [
+      [
+        241640024,
+        241651124
+      ]
+    ],
+    "splice_motifs": [
+      "GT-AG"
+    ],
+    "sota_me_overlap_count": 0,
+    "sota_valid_me_checked": [
+      "stringtie_default",
+      "stringtie_total",
+      "scallop2",
+      "psiclass"
+    ],
+    "sota_se_fragment_overlap": [
+      "aletsch"
+    ],
+    "pb_exact": false,
+    "pb_exact_id": "",
+    "pb_junc_ids": [],
+    "pb_junc_supported": 0,
+    "pb_junc_total": 1,
+    "pb_locus_id": "",
+    "tss_dist_bp": 14,
+    "tss_peak": "ENCFF554NVI:chr1:241639823-241639911(+)",
+    "tes_dist_bp": null,
+    "tes_cluster": "",
+    "tes_polyasite_pas": "",
+    "upstream_pas_hexamer": "",
+    "downstream_20bp_a_count": 7,
+    "ccre_type_500": "PLS",
+    "ccre_acc_500": "EH38E2877475",
+    "ccre_dist_500": 168,
+    "ccre_span_500": "chr1:241639977-241640180",
+    "refseq_all_locus": false,
+    "refseq_all_exact_ic": false,
+    "refseq_cur_locus": false,
+    "refseq_tx_id": "",
+    "refseq_gene": "",
+    "refseq_class": "",
+    "phastcons_elem_bp_frac": 0.3569,
+    "longest_orf_nt": 36,
+    "longest_orf_aa": 11,
+    "other_cohorts_exact_ic": [],
+    "other_cohorts_locus": [],
+    "confluence_attrs": {
+      "cov": "0.80",
+      "TPM": "1.60",
+      "FPKM": "1.98",
+      "conf": "0.2784",
+      "samples_active": "4",
+      "identifiability": "1.000",
+      "safe_core_frac": "1.000",
+      "nascent_matched": "true",
+      "relative_half_life": "0.099",
+      "cotx_splicing_eff": "0.963",
+      "tss_support": "nascent_pause"
+    },
+    "mean_phylop241": 1.29236,
+    "max_exon_phylop241": 1.89746,
+    "pacbio_bam_spliced_reads": 0,
+    "nascent_pol2_sense_reads": 187,
+    "nascent_pol2_assay": "PRO-seq (ENCODE 6 BAMs, reverse-complement; orthogonal to confluence_rna & all SOTA)",
+    "case_id": "CS7",
+    "mean_phylop100": 0.90652,
+    "max_exon_phylop100": 1.38727,
+    "mean_phastcons100": 0.36688,
+    "max_exon_phastcons100": 0.55213,
+    "also_in_confluence_rna": false
+  },
+  {
+    "rank_score": 7.9,
+    "cohort": "a549_test_chrs",
+    "confluence_mode": "confluence_joint",
+    "transcript_id": "CONF.G1350.1",
+    "gene_id": "CONF.G1350",
+    "chrom": "chr1",
+    "start": 156925774,
+    "end": 156927769,
+    "strand": "-",
+    "tss": 156927769,
+    "tes": 156925774,
+    "class_code": "x",
+    "gencode_context": "LRRC71",
+    "nearest_same_strand_gene": "ARHGEF11(protein_coding) (7071 bp)",
+    "n_exons": 2,
+    "spliced_len": 393,
+    "genomic_span": 1996,
+    "exons": [
+      [
+        156925774,
+        156925853
+      ],
+      [
+        156927457,
+        156927769
+      ]
+    ],
+    "introns": [
+      [
+        156925854,
+        156927456
+      ]
+    ],
+    "splice_motifs": [
+      "GT-AG"
+    ],
+    "sota_me_overlap_count": 0,
+    "sota_valid_me_checked": [
+      "stringtie_default",
+      "stringtie_total",
+      "scallop2",
+      "psiclass"
+    ],
+    "sota_se_fragment_overlap": [
+      "aletsch"
+    ],
+    "pb_exact": false,
+    "pb_exact_id": "",
+    "pb_junc_ids": [],
+    "pb_junc_supported": 0,
+    "pb_junc_total": 1,
+    "pb_locus_id": "",
+    "tss_dist_bp": 55,
+    "tss_peak": "ENCFF554NVI:chr1:156927824-156927840(-)",
+    "tes_dist_bp": 201,
+    "tes_cluster": "1:156925975:- (chr1:156925975-156925975)",
+    "tes_polyasite_pas": "CATAAA@-22@156925996",
+    "upstream_pas_hexamer": "",
+    "downstream_20bp_a_count": 5,
+    "ccre_type_500": "dELS",
+    "ccre_acc_500": "EH38E2841371",
+    "ccre_dist_500": 0,
+    "ccre_span_500": "chr1:156927763-156928087",
+    "refseq_all_locus": false,
+    "refseq_all_exact_ic": false,
+    "refseq_cur_locus": false,
+    "refseq_tx_id": "",
+    "refseq_gene": "",
+    "refseq_class": "",
+    "phastcons_elem_bp_frac": 0.402,
+    "longest_orf_nt": 6,
+    "longest_orf_aa": 1,
+    "other_cohorts_exact_ic": [
+      "hct116_test_chrs"
+    ],
+    "other_cohorts_locus": [
+      "hct116_test_chrs"
+    ],
+    "confluence_attrs": {
+      "cov": "0.73",
+      "TPM": "1.08",
+      "FPKM": "1.33",
+      "conf": "0.3476",
+      "samples_active": "4",
+      "identifiability": "1.000",
+      "safe_core_frac": "1.000",
+      "nascent_matched": "true",
+      "relative_half_life": "0.068",
+      "cotx_splicing_eff": "0.895",
+      "tss_support": "nascent_pause"
+    },
+    "mean_phylop241": 1.8279,
+    "max_exon_phylop241": 2.3049,
+    "pacbio_bam_spliced_reads": 0,
+    "nascent_pol2_sense_reads": 128,
+    "nascent_pol2_assay": "PRO-seq (ENCODE 6 BAMs, reverse-complement; orthogonal to confluence_rna & all SOTA)",
+    "case_id": "CS8",
+    "mean_phylop100": 0.90589,
+    "max_exon_phylop100": 1.18446,
+    "mean_phastcons100": 0.40194,
+    "max_exon_phastcons100": 0.49428,
+    "also_in_confluence_rna": false
+  }
+]

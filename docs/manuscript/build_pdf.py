@@ -318,6 +318,10 @@ def _render_typst_table(
         font_sz = "6.3pt"
         col_widths = "(1.46fr, 1.10fr, 0.68fr, 1.14fr, 1.00fr, 1.04fr, 1.24fr, 1.14fr, 0.88fr)"
         inset = "(x: 2.4pt, y: 3.4pt)"
+    elif "**Table 6" in caption_md:
+        font_sz = "5.95pt"
+        col_widths = "(1.54fr, 0.64fr, 1.44fr, 0.94fr, 0.96fr, 1.56fr, 0.68fr, 0.88fr, 0.96fr, 0.92fr)"
+        inset = "(x: 2.0pt, y: 3.3pt)"
     elif "**Table 5" in caption_md or ncols == 10:
         font_sz = "6.3pt"
         col_widths = "(1.32fr, 0.96fr, 1.16fr, 1.04fr, 0.88fr, 1.14fr, 0.88fr, 0.92fr, 0.94fr, 1.28fr)"
@@ -380,7 +384,7 @@ def _render_typst_figure(img_rel: str, caption_md: str) -> str:
     if "fig_summary_cross_cohort" in img_rel:
         max_h_in = 6.25
         max_w_frac = 1.00
-    elif "fig_lncrna_benchmark" in img_rel:
+    elif "fig_lncrna_benchmark" in img_rel or "fig_denovo_novel_genes" in img_rel:
         max_h_in = 5.95
         max_w_frac = 1.00
     elif any(k in img_rel for k in ("fig_trimodal_benchmark", "fig_track_c_mechanistic", "fig_depth_downsampling", "fig_library_benchmark", "fig_new_datasets")):

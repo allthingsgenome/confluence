@@ -1,0 +1,2542 @@
+{
+  "independent_10_chr1_10_X__confluence_primary__ME": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "confluence_primary",
+      "stratum": "ME",
+      "total_locus_instances": 1774,
+      "unique_merged_loci": 1520,
+      "merged_ge2_cohorts_n": 177,
+      "merged_ge2_cohorts_pct": 11.64,
+      "merged_ge3_cohorts_n": 46,
+      "merged_ge3_cohorts_pct": 3.03,
+      "merged_ge5_cohorts_n": 6,
+      "merged_ge5_cohorts_pct": 0.39,
+      "instance_repro_ge2_pct": 24.3,
+      "instance_repro_ge3_pct": 9.41,
+      "repro_ge2_ev_ge1_pct": 48.26,
+      "spec_1coh_ev_ge1_pct": 34.55,
+      "testis_n_loci": 731,
+      "testis_specific_pct": 88.78,
+      "brain_n_loci": 44,
+      "brain_specific_pct": 50.0
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 157,
+        "n_repro_ge2": 37,
+        "pct_repro_ge2": 23.57,
+        "pct_cohort_specific": 76.43
+      },
+      "hct116_test_chrs": {
+        "n_loci": 124,
+        "n_repro_ge2": 52,
+        "pct_repro_ge2": 41.94,
+        "pct_cohort_specific": 58.06
+      },
+      "a549_test_chrs": {
+        "n_loci": 150,
+        "n_repro_ge2": 62,
+        "pct_repro_ge2": 41.33,
+        "pct_cohort_specific": 58.67
+      },
+      "k562_test_chrs": {
+        "n_loci": 127,
+        "n_repro_ge2": 48,
+        "pct_repro_ge2": 37.8,
+        "pct_cohort_specific": 62.2
+      },
+      "hepg2_full": {
+        "n_loci": 27,
+        "n_repro_ge2": 11,
+        "pct_repro_ge2": 40.74,
+        "pct_cohort_specific": 59.26
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 44,
+        "n_repro_ge2": 22,
+        "pct_repro_ge2": 50.0,
+        "pct_cohort_specific": 50.0
+      },
+      "testis_test_chrs": {
+        "n_loci": 731,
+        "n_repro_ge2": 82,
+        "pct_repro_ge2": 11.22,
+        "pct_cohort_specific": 88.78
+      },
+      "heart_test_chrs": {
+        "n_loci": 75,
+        "n_repro_ge2": 23,
+        "pct_repro_ge2": 30.67,
+        "pct_cohort_specific": 69.33
+      },
+      "liver_test_chrs": {
+        "n_loci": 143,
+        "n_repro_ge2": 40,
+        "pct_repro_ge2": 27.97,
+        "pct_cohort_specific": 72.03
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 196,
+        "n_repro_ge2": 54,
+        "pct_repro_ge2": 27.55,
+        "pct_cohort_specific": 72.45
+      }
+    }
+  },
+  "independent_10_chr1_10_X__confluence_primary__SE": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "confluence_primary",
+      "stratum": "SE",
+      "total_locus_instances": 4986,
+      "unique_merged_loci": 4278,
+      "merged_ge2_cohorts_n": 411,
+      "merged_ge2_cohorts_pct": 9.61,
+      "merged_ge3_cohorts_n": 122,
+      "merged_ge3_cohorts_pct": 2.85,
+      "merged_ge5_cohorts_n": 24,
+      "merged_ge5_cohorts_pct": 0.56,
+      "instance_repro_ge2_pct": 22.44,
+      "instance_repro_ge3_pct": 10.47,
+      "repro_ge2_ev_ge1_pct": 42.36,
+      "spec_1coh_ev_ge1_pct": 25.01,
+      "testis_n_loci": 1396,
+      "testis_specific_pct": 89.11,
+      "brain_n_loci": 696,
+      "brain_specific_pct": 79.6
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 321,
+        "n_repro_ge2": 127,
+        "pct_repro_ge2": 39.56,
+        "pct_cohort_specific": 60.44
+      },
+      "hct116_test_chrs": {
+        "n_loci": 438,
+        "n_repro_ge2": 135,
+        "pct_repro_ge2": 30.82,
+        "pct_cohort_specific": 69.18
+      },
+      "a549_test_chrs": {
+        "n_loci": 116,
+        "n_repro_ge2": 67,
+        "pct_repro_ge2": 57.76,
+        "pct_cohort_specific": 42.24
+      },
+      "k562_test_chrs": {
+        "n_loci": 248,
+        "n_repro_ge2": 100,
+        "pct_repro_ge2": 40.32,
+        "pct_cohort_specific": 59.68
+      },
+      "hepg2_full": {
+        "n_loci": 23,
+        "n_repro_ge2": 19,
+        "pct_repro_ge2": 82.61,
+        "pct_cohort_specific": 17.39
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 696,
+        "n_repro_ge2": 142,
+        "pct_repro_ge2": 20.4,
+        "pct_cohort_specific": 79.6
+      },
+      "testis_test_chrs": {
+        "n_loci": 1396,
+        "n_repro_ge2": 152,
+        "pct_repro_ge2": 10.89,
+        "pct_cohort_specific": 89.11
+      },
+      "heart_test_chrs": {
+        "n_loci": 697,
+        "n_repro_ge2": 134,
+        "pct_repro_ge2": 19.23,
+        "pct_cohort_specific": 80.77
+      },
+      "liver_test_chrs": {
+        "n_loci": 572,
+        "n_repro_ge2": 113,
+        "pct_repro_ge2": 19.76,
+        "pct_cohort_specific": 80.24
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 479,
+        "n_repro_ge2": 130,
+        "pct_repro_ge2": 27.14,
+        "pct_cohort_specific": 72.86
+      }
+    }
+  },
+  "independent_10_chr1_10_X__confluence_rna__ME": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "confluence_rna",
+      "stratum": "ME",
+      "total_locus_instances": 1683,
+      "unique_merged_loci": 1449,
+      "merged_ge2_cohorts_n": 161,
+      "merged_ge2_cohorts_pct": 11.11,
+      "merged_ge3_cohorts_n": 42,
+      "merged_ge3_cohorts_pct": 2.9,
+      "merged_ge5_cohorts_n": 6,
+      "merged_ge5_cohorts_pct": 0.41,
+      "instance_repro_ge2_pct": 23.47,
+      "instance_repro_ge3_pct": 9.21,
+      "repro_ge2_ev_ge1_pct": 47.34,
+      "spec_1coh_ev_ge1_pct": 34.55,
+      "testis_n_loci": 731,
+      "testis_specific_pct": 88.78,
+      "brain_n_loci": 44,
+      "brain_specific_pct": 52.27
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 129,
+        "n_repro_ge2": 38,
+        "pct_repro_ge2": 29.46,
+        "pct_cohort_specific": 70.54
+      },
+      "hct116_test_chrs": {
+        "n_loci": 101,
+        "n_repro_ge2": 38,
+        "pct_repro_ge2": 37.62,
+        "pct_cohort_specific": 62.38
+      },
+      "a549_test_chrs": {
+        "n_loci": 110,
+        "n_repro_ge2": 46,
+        "pct_repro_ge2": 41.82,
+        "pct_cohort_specific": 58.18
+      },
+      "k562_test_chrs": {
+        "n_loci": 127,
+        "n_repro_ge2": 42,
+        "pct_repro_ge2": 33.07,
+        "pct_cohort_specific": 66.93
+      },
+      "hepg2_full": {
+        "n_loci": 27,
+        "n_repro_ge2": 11,
+        "pct_repro_ge2": 40.74,
+        "pct_cohort_specific": 59.26
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 44,
+        "n_repro_ge2": 21,
+        "pct_repro_ge2": 47.73,
+        "pct_cohort_specific": 52.27
+      },
+      "testis_test_chrs": {
+        "n_loci": 731,
+        "n_repro_ge2": 82,
+        "pct_repro_ge2": 11.22,
+        "pct_cohort_specific": 88.78
+      },
+      "heart_test_chrs": {
+        "n_loci": 75,
+        "n_repro_ge2": 23,
+        "pct_repro_ge2": 30.67,
+        "pct_cohort_specific": 69.33
+      },
+      "liver_test_chrs": {
+        "n_loci": 143,
+        "n_repro_ge2": 41,
+        "pct_repro_ge2": 28.67,
+        "pct_cohort_specific": 71.33
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 196,
+        "n_repro_ge2": 53,
+        "pct_repro_ge2": 27.04,
+        "pct_cohort_specific": 72.96
+      }
+    }
+  },
+  "independent_10_chr1_10_X__confluence_rna__SE": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "confluence_rna",
+      "stratum": "SE",
+      "total_locus_instances": 5620,
+      "unique_merged_loci": 4807,
+      "merged_ge2_cohorts_n": 446,
+      "merged_ge2_cohorts_pct": 9.28,
+      "merged_ge3_cohorts_n": 148,
+      "merged_ge3_cohorts_pct": 3.08,
+      "merged_ge5_cohorts_n": 23,
+      "merged_ge5_cohorts_pct": 0.48,
+      "instance_repro_ge2_pct": 22.4,
+      "instance_repro_ge3_pct": 11.05,
+      "repro_ge2_ev_ge1_pct": 38.84,
+      "spec_1coh_ev_ge1_pct": 24.51,
+      "testis_n_loci": 1396,
+      "testis_specific_pct": 88.32,
+      "brain_n_loci": 696,
+      "brain_specific_pct": 79.31
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 364,
+        "n_repro_ge2": 117,
+        "pct_repro_ge2": 32.14,
+        "pct_cohort_specific": 67.86
+      },
+      "hct116_test_chrs": {
+        "n_loci": 1041,
+        "n_repro_ge2": 246,
+        "pct_repro_ge2": 23.63,
+        "pct_cohort_specific": 76.37
+      },
+      "a549_test_chrs": {
+        "n_loci": 104,
+        "n_repro_ge2": 60,
+        "pct_repro_ge2": 57.69,
+        "pct_cohort_specific": 42.31
+      },
+      "k562_test_chrs": {
+        "n_loci": 248,
+        "n_repro_ge2": 115,
+        "pct_repro_ge2": 46.37,
+        "pct_cohort_specific": 53.63
+      },
+      "hepg2_full": {
+        "n_loci": 23,
+        "n_repro_ge2": 19,
+        "pct_repro_ge2": 82.61,
+        "pct_cohort_specific": 17.39
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 696,
+        "n_repro_ge2": 144,
+        "pct_repro_ge2": 20.69,
+        "pct_cohort_specific": 79.31
+      },
+      "testis_test_chrs": {
+        "n_loci": 1396,
+        "n_repro_ge2": 163,
+        "pct_repro_ge2": 11.68,
+        "pct_cohort_specific": 88.32
+      },
+      "heart_test_chrs": {
+        "n_loci": 697,
+        "n_repro_ge2": 149,
+        "pct_repro_ge2": 21.38,
+        "pct_cohort_specific": 78.62
+      },
+      "liver_test_chrs": {
+        "n_loci": 572,
+        "n_repro_ge2": 113,
+        "pct_repro_ge2": 19.76,
+        "pct_cohort_specific": 80.24
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 479,
+        "n_repro_ge2": 133,
+        "pct_repro_ge2": 27.77,
+        "pct_cohort_specific": 72.23
+      }
+    }
+  },
+  "independent_10_chr1_10_X__stringtie_default__ME": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "stringtie_default",
+      "stratum": "ME",
+      "total_locus_instances": 7087,
+      "unique_merged_loci": 6055,
+      "merged_ge2_cohorts_n": 648,
+      "merged_ge2_cohorts_pct": 10.7,
+      "merged_ge3_cohorts_n": 184,
+      "merged_ge3_cohorts_pct": 3.04,
+      "merged_ge5_cohorts_n": 23,
+      "merged_ge5_cohorts_pct": 0.38,
+      "instance_repro_ge2_pct": 23.71,
+      "instance_repro_ge3_pct": 9.95,
+      "repro_ge2_ev_ge1_pct": 27.38,
+      "spec_1coh_ev_ge1_pct": 12.87,
+      "testis_n_loci": 4214,
+      "testis_specific_pct": 86.76,
+      "brain_n_loci": 642,
+      "brain_specific_pct": 67.45
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 427,
+        "n_repro_ge2": 142,
+        "pct_repro_ge2": 33.26,
+        "pct_cohort_specific": 66.74
+      },
+      "hct116_test_chrs": {
+        "n_loci": 177,
+        "n_repro_ge2": 89,
+        "pct_repro_ge2": 50.28,
+        "pct_cohort_specific": 49.72
+      },
+      "a549_test_chrs": {
+        "n_loci": 314,
+        "n_repro_ge2": 166,
+        "pct_repro_ge2": 52.87,
+        "pct_cohort_specific": 47.13
+      },
+      "k562_test_chrs": {
+        "n_loci": 193,
+        "n_repro_ge2": 99,
+        "pct_repro_ge2": 51.3,
+        "pct_cohort_specific": 48.7
+      },
+      "hepg2_full": {
+        "n_loci": 20,
+        "n_repro_ge2": 9,
+        "pct_repro_ge2": 45.0,
+        "pct_cohort_specific": 55.0
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 642,
+        "n_repro_ge2": 209,
+        "pct_repro_ge2": 32.55,
+        "pct_cohort_specific": 67.45
+      },
+      "testis_test_chrs": {
+        "n_loci": 4214,
+        "n_repro_ge2": 558,
+        "pct_repro_ge2": 13.24,
+        "pct_cohort_specific": 86.76
+      },
+      "heart_test_chrs": {
+        "n_loci": 288,
+        "n_repro_ge2": 125,
+        "pct_repro_ge2": 43.4,
+        "pct_cohort_specific": 56.6
+      },
+      "liver_test_chrs": {
+        "n_loci": 452,
+        "n_repro_ge2": 148,
+        "pct_repro_ge2": 32.74,
+        "pct_cohort_specific": 67.26
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 360,
+        "n_repro_ge2": 135,
+        "pct_repro_ge2": 37.5,
+        "pct_cohort_specific": 62.5
+      }
+    }
+  },
+  "independent_10_chr1_10_X__stringtie_default__SE": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "stringtie_default",
+      "stratum": "SE",
+      "total_locus_instances": 15139,
+      "unique_merged_loci": 14004,
+      "merged_ge2_cohorts_n": 666,
+      "merged_ge2_cohorts_pct": 4.76,
+      "merged_ge3_cohorts_n": 158,
+      "merged_ge3_cohorts_pct": 1.13,
+      "merged_ge5_cohorts_n": 32,
+      "merged_ge5_cohorts_pct": 0.23,
+      "instance_repro_ge2_pct": 11.9,
+      "instance_repro_ge3_pct": 4.72,
+      "repro_ge2_ev_ge1_pct": 20.43,
+      "spec_1coh_ev_ge1_pct": 7.61,
+      "testis_n_loci": 6873,
+      "testis_specific_pct": 94.19,
+      "brain_n_loci": 3966,
+      "brain_specific_pct": 89.59
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 531,
+        "n_repro_ge2": 175,
+        "pct_repro_ge2": 32.96,
+        "pct_cohort_specific": 67.04
+      },
+      "hct116_test_chrs": {
+        "n_loci": 1065,
+        "n_repro_ge2": 82,
+        "pct_repro_ge2": 7.7,
+        "pct_cohort_specific": 92.3
+      },
+      "a549_test_chrs": {
+        "n_loci": 100,
+        "n_repro_ge2": 64,
+        "pct_repro_ge2": 64.0,
+        "pct_cohort_specific": 36.0
+      },
+      "k562_test_chrs": {
+        "n_loci": 194,
+        "n_repro_ge2": 60,
+        "pct_repro_ge2": 30.93,
+        "pct_cohort_specific": 69.07
+      },
+      "hepg2_full": {
+        "n_loci": 69,
+        "n_repro_ge2": 55,
+        "pct_repro_ge2": 79.71,
+        "pct_cohort_specific": 20.29
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 3966,
+        "n_repro_ge2": 413,
+        "pct_repro_ge2": 10.41,
+        "pct_cohort_specific": 89.59
+      },
+      "testis_test_chrs": {
+        "n_loci": 6873,
+        "n_repro_ge2": 399,
+        "pct_repro_ge2": 5.81,
+        "pct_cohort_specific": 94.19
+      },
+      "heart_test_chrs": {
+        "n_loci": 433,
+        "n_repro_ge2": 128,
+        "pct_repro_ge2": 29.56,
+        "pct_cohort_specific": 70.44
+      },
+      "liver_test_chrs": {
+        "n_loci": 986,
+        "n_repro_ge2": 233,
+        "pct_repro_ge2": 23.63,
+        "pct_cohort_specific": 76.37
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 922,
+        "n_repro_ge2": 192,
+        "pct_repro_ge2": 20.82,
+        "pct_cohort_specific": 79.18
+      }
+    }
+  },
+  "independent_10_chr1_10_X__stringtie_total__ME": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "stringtie_total",
+      "stratum": "ME",
+      "total_locus_instances": 4925,
+      "unique_merged_loci": 4206,
+      "merged_ge2_cohorts_n": 456,
+      "merged_ge2_cohorts_pct": 10.84,
+      "merged_ge3_cohorts_n": 128,
+      "merged_ge3_cohorts_pct": 3.04,
+      "merged_ge5_cohorts_n": 17,
+      "merged_ge5_cohorts_pct": 0.4,
+      "instance_repro_ge2_pct": 23.86,
+      "instance_repro_ge3_pct": 9.89,
+      "repro_ge2_ev_ge1_pct": 31.32,
+      "spec_1coh_ev_ge1_pct": 15.63,
+      "testis_n_loci": 3035,
+      "testis_specific_pct": 87.18,
+      "brain_n_loci": 369,
+      "brain_specific_pct": 62.33
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 316,
+        "n_repro_ge2": 109,
+        "pct_repro_ge2": 34.49,
+        "pct_cohort_specific": 65.51
+      },
+      "hct116_test_chrs": {
+        "n_loci": 132,
+        "n_repro_ge2": 70,
+        "pct_repro_ge2": 53.03,
+        "pct_cohort_specific": 46.97
+      },
+      "a549_test_chrs": {
+        "n_loci": 265,
+        "n_repro_ge2": 137,
+        "pct_repro_ge2": 51.7,
+        "pct_cohort_specific": 48.3
+      },
+      "k562_test_chrs": {
+        "n_loci": 176,
+        "n_repro_ge2": 84,
+        "pct_repro_ge2": 47.73,
+        "pct_cohort_specific": 52.27
+      },
+      "hepg2_full": {
+        "n_loci": 16,
+        "n_repro_ge2": 10,
+        "pct_repro_ge2": 62.5,
+        "pct_cohort_specific": 37.5
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 369,
+        "n_repro_ge2": 139,
+        "pct_repro_ge2": 37.67,
+        "pct_cohort_specific": 62.33
+      },
+      "testis_test_chrs": {
+        "n_loci": 3035,
+        "n_repro_ge2": 389,
+        "pct_repro_ge2": 12.82,
+        "pct_cohort_specific": 87.18
+      },
+      "heart_test_chrs": {
+        "n_loci": 127,
+        "n_repro_ge2": 56,
+        "pct_repro_ge2": 44.09,
+        "pct_cohort_specific": 55.91
+      },
+      "liver_test_chrs": {
+        "n_loci": 207,
+        "n_repro_ge2": 76,
+        "pct_repro_ge2": 36.71,
+        "pct_cohort_specific": 63.29
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 282,
+        "n_repro_ge2": 105,
+        "pct_repro_ge2": 37.23,
+        "pct_cohort_specific": 62.77
+      }
+    }
+  },
+  "independent_10_chr1_10_X__stringtie_total__SE": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "stringtie_total",
+      "stratum": "SE",
+      "total_locus_instances": 13796,
+      "unique_merged_loci": 12815,
+      "merged_ge2_cohorts_n": 566,
+      "merged_ge2_cohorts_pct": 4.42,
+      "merged_ge3_cohorts_n": 144,
+      "merged_ge3_cohorts_pct": 1.12,
+      "merged_ge5_cohorts_n": 33,
+      "merged_ge5_cohorts_pct": 0.26,
+      "instance_repro_ge2_pct": 11.21,
+      "instance_repro_ge3_pct": 4.7,
+      "repro_ge2_ev_ge1_pct": 22.43,
+      "spec_1coh_ev_ge1_pct": 7.66,
+      "testis_n_loci": 6655,
+      "testis_specific_pct": 95.15,
+      "brain_n_loci": 3350,
+      "brain_specific_pct": 90.3
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 500,
+        "n_repro_ge2": 166,
+        "pct_repro_ge2": 33.2,
+        "pct_cohort_specific": 66.8
+      },
+      "hct116_test_chrs": {
+        "n_loci": 1052,
+        "n_repro_ge2": 82,
+        "pct_repro_ge2": 7.79,
+        "pct_cohort_specific": 92.21
+      },
+      "a549_test_chrs": {
+        "n_loci": 103,
+        "n_repro_ge2": 66,
+        "pct_repro_ge2": 64.08,
+        "pct_cohort_specific": 35.92
+      },
+      "k562_test_chrs": {
+        "n_loci": 191,
+        "n_repro_ge2": 59,
+        "pct_repro_ge2": 30.89,
+        "pct_cohort_specific": 69.11
+      },
+      "hepg2_full": {
+        "n_loci": 69,
+        "n_repro_ge2": 57,
+        "pct_repro_ge2": 82.61,
+        "pct_cohort_specific": 17.39
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 3350,
+        "n_repro_ge2": 325,
+        "pct_repro_ge2": 9.7,
+        "pct_cohort_specific": 90.3
+      },
+      "testis_test_chrs": {
+        "n_loci": 6655,
+        "n_repro_ge2": 323,
+        "pct_repro_ge2": 4.85,
+        "pct_cohort_specific": 95.15
+      },
+      "heart_test_chrs": {
+        "n_loci": 341,
+        "n_repro_ge2": 103,
+        "pct_repro_ge2": 30.21,
+        "pct_cohort_specific": 69.79
+      },
+      "liver_test_chrs": {
+        "n_loci": 663,
+        "n_repro_ge2": 176,
+        "pct_repro_ge2": 26.55,
+        "pct_cohort_specific": 73.45
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 872,
+        "n_repro_ge2": 190,
+        "pct_repro_ge2": 21.79,
+        "pct_cohort_specific": 78.21
+      }
+    }
+  },
+  "independent_10_chr1_10_X__scallop2__ME": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 9,
+      "tool": "scallop2",
+      "stratum": "ME",
+      "total_locus_instances": 11619,
+      "unique_merged_loci": 8810,
+      "merged_ge2_cohorts_n": 1589,
+      "merged_ge2_cohorts_pct": 18.04,
+      "merged_ge3_cohorts_n": 544,
+      "merged_ge3_cohorts_pct": 6.17,
+      "merged_ge5_cohorts_n": 72,
+      "merged_ge5_cohorts_pct": 0.82,
+      "instance_repro_ge2_pct": 37.85,
+      "instance_repro_ge3_pct": 19.1,
+      "repro_ge2_ev_ge1_pct": 15.1,
+      "spec_1coh_ev_ge1_pct": 9.74,
+      "testis_n_loci": 3995,
+      "testis_specific_pct": 78.42,
+      "brain_n_loci": 1138,
+      "brain_specific_pct": 57.29
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 733,
+        "n_repro_ge2": 360,
+        "pct_repro_ge2": 49.11,
+        "pct_cohort_specific": 50.89
+      },
+      "hct116_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "a549_test_chrs": {
+        "n_loci": 1315,
+        "n_repro_ge2": 902,
+        "pct_repro_ge2": 68.59,
+        "pct_cohort_specific": 31.41
+      },
+      "hepg2_full": {
+        "n_loci": 37,
+        "n_repro_ge2": 27,
+        "pct_repro_ge2": 72.97,
+        "pct_cohort_specific": 27.03
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 1138,
+        "n_repro_ge2": 486,
+        "pct_repro_ge2": 42.71,
+        "pct_cohort_specific": 57.29
+      },
+      "testis_test_chrs": {
+        "n_loci": 3995,
+        "n_repro_ge2": 862,
+        "pct_repro_ge2": 21.58,
+        "pct_cohort_specific": 78.42
+      },
+      "heart_test_chrs": {
+        "n_loci": 979,
+        "n_repro_ge2": 409,
+        "pct_repro_ge2": 41.78,
+        "pct_cohort_specific": 58.22
+      },
+      "liver_test_chrs": {
+        "n_loci": 2500,
+        "n_repro_ge2": 1036,
+        "pct_repro_ge2": 41.44,
+        "pct_cohort_specific": 58.56
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 922,
+        "n_repro_ge2": 316,
+        "pct_repro_ge2": 34.27,
+        "pct_cohort_specific": 65.73
+      }
+    }
+  },
+  "independent_10_chr1_10_X__scallop2__SE": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 9,
+      "tool": "scallop2",
+      "stratum": "SE",
+      "total_locus_instances": 1742,
+      "unique_merged_loci": 1697,
+      "merged_ge2_cohorts_n": 28,
+      "merged_ge2_cohorts_pct": 1.65,
+      "merged_ge3_cohorts_n": 10,
+      "merged_ge3_cohorts_pct": 0.59,
+      "merged_ge5_cohorts_n": 2,
+      "merged_ge5_cohorts_pct": 0.12,
+      "instance_repro_ge2_pct": 4.19,
+      "instance_repro_ge3_pct": 2.12,
+      "repro_ge2_ev_ge1_pct": 52.05,
+      "spec_1coh_ev_ge1_pct": 36.01,
+      "testis_n_loci": 41,
+      "testis_specific_pct": 75.61,
+      "brain_n_loci": 38,
+      "brain_specific_pct": 71.05
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 26,
+        "n_repro_ge2": 9,
+        "pct_repro_ge2": 34.62,
+        "pct_cohort_specific": 65.38
+      },
+      "hct116_test_chrs": {
+        "n_loci": 1378,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": 0.0,
+        "pct_cohort_specific": 100.0
+      },
+      "a549_test_chrs": {
+        "n_loci": 21,
+        "n_repro_ge2": 9,
+        "pct_repro_ge2": 42.86,
+        "pct_cohort_specific": 57.14
+      },
+      "hepg2_full": {
+        "n_loci": 11,
+        "n_repro_ge2": 2,
+        "pct_repro_ge2": 18.18,
+        "pct_cohort_specific": 81.82
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 38,
+        "n_repro_ge2": 11,
+        "pct_repro_ge2": 28.95,
+        "pct_cohort_specific": 71.05
+      },
+      "testis_test_chrs": {
+        "n_loci": 41,
+        "n_repro_ge2": 10,
+        "pct_repro_ge2": 24.39,
+        "pct_cohort_specific": 75.61
+      },
+      "heart_test_chrs": {
+        "n_loci": 113,
+        "n_repro_ge2": 14,
+        "pct_repro_ge2": 12.39,
+        "pct_cohort_specific": 87.61
+      },
+      "liver_test_chrs": {
+        "n_loci": 38,
+        "n_repro_ge2": 6,
+        "pct_repro_ge2": 15.79,
+        "pct_cohort_specific": 84.21
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 76,
+        "n_repro_ge2": 12,
+        "pct_repro_ge2": 15.79,
+        "pct_cohort_specific": 84.21
+      }
+    }
+  },
+  "independent_10_chr1_10_X__psiclass__ME": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "psiclass",
+      "stratum": "ME",
+      "total_locus_instances": 2115,
+      "unique_merged_loci": 1985,
+      "merged_ge2_cohorts_n": 110,
+      "merged_ge2_cohorts_pct": 5.54,
+      "merged_ge3_cohorts_n": 14,
+      "merged_ge3_cohorts_pct": 0.71,
+      "merged_ge5_cohorts_n": 1,
+      "merged_ge5_cohorts_pct": 0.05,
+      "instance_repro_ge2_pct": 11.35,
+      "instance_repro_ge3_pct": 2.27,
+      "repro_ge2_ev_ge1_pct": 26.67,
+      "spec_1coh_ev_ge1_pct": 14.61,
+      "testis_n_loci": 778,
+      "testis_specific_pct": 91.26,
+      "brain_n_loci": 399,
+      "brain_specific_pct": 88.22
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 214,
+        "n_repro_ge2": 29,
+        "pct_repro_ge2": 13.55,
+        "pct_cohort_specific": 86.45
+      },
+      "hct116_test_chrs": {
+        "n_loci": 85,
+        "n_repro_ge2": 16,
+        "pct_repro_ge2": 18.82,
+        "pct_cohort_specific": 81.18
+      },
+      "a549_test_chrs": {
+        "n_loci": 125,
+        "n_repro_ge2": 18,
+        "pct_repro_ge2": 14.4,
+        "pct_cohort_specific": 85.6
+      },
+      "k562_test_chrs": {
+        "n_loci": 33,
+        "n_repro_ge2": 1,
+        "pct_repro_ge2": 3.03,
+        "pct_cohort_specific": 96.97
+      },
+      "hepg2_full": {
+        "n_loci": 28,
+        "n_repro_ge2": 9,
+        "pct_repro_ge2": 32.14,
+        "pct_cohort_specific": 67.86
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 399,
+        "n_repro_ge2": 47,
+        "pct_repro_ge2": 11.78,
+        "pct_cohort_specific": 88.22
+      },
+      "testis_test_chrs": {
+        "n_loci": 778,
+        "n_repro_ge2": 68,
+        "pct_repro_ge2": 8.74,
+        "pct_cohort_specific": 91.26
+      },
+      "heart_test_chrs": {
+        "n_loci": 79,
+        "n_repro_ge2": 6,
+        "pct_repro_ge2": 7.59,
+        "pct_cohort_specific": 92.41
+      },
+      "liver_test_chrs": {
+        "n_loci": 353,
+        "n_repro_ge2": 41,
+        "pct_repro_ge2": 11.61,
+        "pct_cohort_specific": 88.39
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 21,
+        "n_repro_ge2": 5,
+        "pct_repro_ge2": 23.81,
+        "pct_cohort_specific": 76.19
+      }
+    }
+  },
+  "independent_10_chr1_10_X__psiclass__SE": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "psiclass",
+      "stratum": "SE",
+      "total_locus_instances": 339338,
+      "unique_merged_loci": 130845,
+      "merged_ge2_cohorts_n": 43695,
+      "merged_ge2_cohorts_pct": 33.39,
+      "merged_ge3_cohorts_n": 21447,
+      "merged_ge3_cohorts_pct": 16.39,
+      "merged_ge5_cohorts_n": 5667,
+      "merged_ge5_cohorts_pct": 4.33,
+      "instance_repro_ge2_pct": 74.32,
+      "instance_repro_ge3_pct": 58.22,
+      "repro_ge2_ev_ge1_pct": 7.92,
+      "spec_1coh_ev_ge1_pct": 5.03,
+      "testis_n_loci": 78196,
+      "testis_specific_pct": 39.15,
+      "brain_n_loci": 102998,
+      "brain_specific_pct": 28.94
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 41267,
+        "n_repro_ge2": 33079,
+        "pct_repro_ge2": 80.16,
+        "pct_cohort_specific": 19.84
+      },
+      "hct116_test_chrs": {
+        "n_loci": 27242,
+        "n_repro_ge2": 23696,
+        "pct_repro_ge2": 86.98,
+        "pct_cohort_specific": 13.02
+      },
+      "a549_test_chrs": {
+        "n_loci": 3768,
+        "n_repro_ge2": 3323,
+        "pct_repro_ge2": 88.19,
+        "pct_cohort_specific": 11.81
+      },
+      "k562_test_chrs": {
+        "n_loci": 1180,
+        "n_repro_ge2": 1061,
+        "pct_repro_ge2": 89.92,
+        "pct_cohort_specific": 10.08
+      },
+      "hepg2_full": {
+        "n_loci": 9646,
+        "n_repro_ge2": 8131,
+        "pct_repro_ge2": 84.29,
+        "pct_cohort_specific": 15.71
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 102998,
+        "n_repro_ge2": 73188,
+        "pct_repro_ge2": 71.06,
+        "pct_cohort_specific": 28.94
+      },
+      "testis_test_chrs": {
+        "n_loci": 78196,
+        "n_repro_ge2": 47586,
+        "pct_repro_ge2": 60.85,
+        "pct_cohort_specific": 39.15
+      },
+      "heart_test_chrs": {
+        "n_loci": 27699,
+        "n_repro_ge2": 24622,
+        "pct_repro_ge2": 88.89,
+        "pct_cohort_specific": 11.11
+      },
+      "liver_test_chrs": {
+        "n_loci": 41922,
+        "n_repro_ge2": 32702,
+        "pct_repro_ge2": 78.01,
+        "pct_cohort_specific": 21.99
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 5420,
+        "n_repro_ge2": 4800,
+        "pct_repro_ge2": 88.56,
+        "pct_cohort_specific": 11.44
+      }
+    }
+  },
+  "independent_10_chr1_10_X__aletsch__ME": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "aletsch",
+      "stratum": "ME",
+      "total_locus_instances": 11970,
+      "unique_merged_loci": 9412,
+      "merged_ge2_cohorts_n": 1378,
+      "merged_ge2_cohorts_pct": 14.64,
+      "merged_ge3_cohorts_n": 367,
+      "merged_ge3_cohorts_pct": 3.9,
+      "merged_ge5_cohorts_n": 1,
+      "merged_ge5_cohorts_pct": 0.01,
+      "instance_repro_ge2_pct": 32.88,
+      "instance_repro_ge3_pct": 13.58,
+      "repro_ge2_ev_ge1_pct": 20.33,
+      "spec_1coh_ev_ge1_pct": 14.16,
+      "testis_n_loci": 0,
+      "testis_specific_pct": null,
+      "brain_n_loci": 0,
+      "brain_specific_pct": null
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 3039,
+        "n_repro_ge2": 1444,
+        "pct_repro_ge2": 47.52,
+        "pct_cohort_specific": 52.48
+      },
+      "hct116_test_chrs": {
+        "n_loci": 5183,
+        "n_repro_ge2": 1239,
+        "pct_repro_ge2": 23.91,
+        "pct_cohort_specific": 76.09
+      },
+      "a549_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "k562_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "hepg2_full": {
+        "n_loci": 442,
+        "n_repro_ge2": 314,
+        "pct_repro_ge2": 71.04,
+        "pct_cohort_specific": 28.96
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "testis_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "heart_test_chrs": {
+        "n_loci": 6,
+        "n_repro_ge2": 3,
+        "pct_repro_ge2": 50.0,
+        "pct_cohort_specific": 50.0
+      },
+      "liver_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 3300,
+        "n_repro_ge2": 936,
+        "pct_repro_ge2": 28.36,
+        "pct_cohort_specific": 71.64
+      }
+    }
+  },
+  "independent_10_chr1_10_X__aletsch__SE": {
+    "summary": {
+      "panel": "independent_10_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "aletsch",
+      "stratum": "SE",
+      "total_locus_instances": 1424562,
+      "unique_merged_loci": 657576,
+      "merged_ge2_cohorts_n": 158739,
+      "merged_ge2_cohorts_pct": 24.14,
+      "merged_ge3_cohorts_n": 64368,
+      "merged_ge3_cohorts_pct": 9.79,
+      "merged_ge5_cohorts_n": 12798,
+      "merged_ge5_cohorts_pct": 1.95,
+      "instance_repro_ge2_pct": 64.98,
+      "instance_repro_ge3_pct": 48.57,
+      "repro_ge2_ev_ge1_pct": 5.28,
+      "spec_1coh_ev_ge1_pct": 3.47,
+      "testis_n_loci": 390567,
+      "testis_specific_pct": 43.98,
+      "brain_n_loci": 202731,
+      "brain_specific_pct": 15.4
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 125741,
+        "n_repro_ge2": 38694,
+        "pct_repro_ge2": 30.77,
+        "pct_cohort_specific": 69.23
+      },
+      "hct116_test_chrs": {
+        "n_loci": 98057,
+        "n_repro_ge2": 27805,
+        "pct_repro_ge2": 28.36,
+        "pct_cohort_specific": 71.64
+      },
+      "a549_test_chrs": {
+        "n_loci": 95747,
+        "n_repro_ge2": 82564,
+        "pct_repro_ge2": 86.23,
+        "pct_cohort_specific": 13.77
+      },
+      "k562_test_chrs": {
+        "n_loci": 54021,
+        "n_repro_ge2": 46471,
+        "pct_repro_ge2": 86.02,
+        "pct_cohort_specific": 13.98
+      },
+      "hepg2_full": {
+        "n_loci": 7091,
+        "n_repro_ge2": 4395,
+        "pct_repro_ge2": 61.98,
+        "pct_cohort_specific": 38.02
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 202731,
+        "n_repro_ge2": 171515,
+        "pct_repro_ge2": 84.6,
+        "pct_cohort_specific": 15.4
+      },
+      "testis_test_chrs": {
+        "n_loci": 390567,
+        "n_repro_ge2": 218806,
+        "pct_repro_ge2": 56.02,
+        "pct_cohort_specific": 43.98
+      },
+      "heart_test_chrs": {
+        "n_loci": 173464,
+        "n_repro_ge2": 147638,
+        "pct_repro_ge2": 85.11,
+        "pct_cohort_specific": 14.89
+      },
+      "liver_test_chrs": {
+        "n_loci": 187697,
+        "n_repro_ge2": 154287,
+        "pct_repro_ge2": 82.2,
+        "pct_cohort_specific": 17.8
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 89446,
+        "n_repro_ge2": 33550,
+        "pct_repro_ge2": 37.51,
+        "pct_cohort_specific": 62.49
+      }
+    }
+  },
+  "all_12_chr1_10_X__confluence_primary__ME": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "confluence_primary",
+      "stratum": "ME",
+      "total_locus_instances": 2129,
+      "unique_merged_loci": 1590,
+      "merged_ge2_cohorts_n": 364,
+      "merged_ge2_cohorts_pct": 22.89,
+      "merged_ge3_cohorts_n": 110,
+      "merged_ge3_cohorts_pct": 6.92,
+      "merged_ge5_cohorts_n": 10,
+      "merged_ge5_cohorts_pct": 0.63,
+      "instance_repro_ge2_pct": 42.41,
+      "instance_repro_ge3_pct": 18.41,
+      "repro_ge2_ev_ge1_pct": 55.81,
+      "spec_1coh_ev_ge1_pct": 31.97,
+      "testis_n_loci": 731,
+      "testis_specific_pct": 87.69,
+      "brain_n_loci": 44,
+      "brain_specific_pct": 18.18
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 157,
+        "n_repro_ge2": 98,
+        "pct_repro_ge2": 62.42,
+        "pct_cohort_specific": 37.58
+      },
+      "hct116_test_chrs": {
+        "n_loci": 124,
+        "n_repro_ge2": 58,
+        "pct_repro_ge2": 46.77,
+        "pct_cohort_specific": 53.23
+      },
+      "a549_test_chrs": {
+        "n_loci": 150,
+        "n_repro_ge2": 70,
+        "pct_repro_ge2": 46.67,
+        "pct_cohort_specific": 53.33
+      },
+      "k562_test_chrs": {
+        "n_loci": 127,
+        "n_repro_ge2": 49,
+        "pct_repro_ge2": 38.58,
+        "pct_cohort_specific": 61.42
+      },
+      "hepg2_full": {
+        "n_loci": 27,
+        "n_repro_ge2": 22,
+        "pct_repro_ge2": 81.48,
+        "pct_cohort_specific": 18.52
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 44,
+        "n_repro_ge2": 36,
+        "pct_repro_ge2": 81.82,
+        "pct_cohort_specific": 18.18
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 44,
+        "n_repro_ge2": 40,
+        "pct_repro_ge2": 90.91,
+        "pct_cohort_specific": 9.09
+      },
+      "testis_test_chrs": {
+        "n_loci": 731,
+        "n_repro_ge2": 90,
+        "pct_repro_ge2": 12.31,
+        "pct_cohort_specific": 87.69
+      },
+      "hetero_panel_n12": {
+        "n_loci": 311,
+        "n_repro_ge2": 242,
+        "pct_repro_ge2": 77.81,
+        "pct_cohort_specific": 22.19
+      },
+      "heart_test_chrs": {
+        "n_loci": 75,
+        "n_repro_ge2": 26,
+        "pct_repro_ge2": 34.67,
+        "pct_cohort_specific": 65.33
+      },
+      "liver_test_chrs": {
+        "n_loci": 143,
+        "n_repro_ge2": 48,
+        "pct_repro_ge2": 33.57,
+        "pct_cohort_specific": 66.43
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 196,
+        "n_repro_ge2": 124,
+        "pct_repro_ge2": 63.27,
+        "pct_cohort_specific": 36.73
+      }
+    }
+  },
+  "all_12_chr1_10_X__confluence_primary__SE": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "confluence_primary",
+      "stratum": "SE",
+      "total_locus_instances": 6505,
+      "unique_merged_loci": 5140,
+      "merged_ge2_cohorts_n": 799,
+      "merged_ge2_cohorts_pct": 15.54,
+      "merged_ge3_cohorts_n": 229,
+      "merged_ge3_cohorts_pct": 4.46,
+      "merged_ge5_cohorts_n": 44,
+      "merged_ge5_cohorts_pct": 0.86,
+      "instance_repro_ge2_pct": 33.27,
+      "instance_repro_ge3_pct": 15.1,
+      "repro_ge2_ev_ge1_pct": 43.44,
+      "spec_1coh_ev_ge1_pct": 25.18,
+      "testis_n_loci": 1396,
+      "testis_specific_pct": 86.96,
+      "brain_n_loci": 696,
+      "brain_specific_pct": 62.07
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 321,
+        "n_repro_ge2": 174,
+        "pct_repro_ge2": 54.21,
+        "pct_cohort_specific": 45.79
+      },
+      "hct116_test_chrs": {
+        "n_loci": 438,
+        "n_repro_ge2": 159,
+        "pct_repro_ge2": 36.3,
+        "pct_cohort_specific": 63.7
+      },
+      "a549_test_chrs": {
+        "n_loci": 116,
+        "n_repro_ge2": 73,
+        "pct_repro_ge2": 62.93,
+        "pct_cohort_specific": 37.07
+      },
+      "k562_test_chrs": {
+        "n_loci": 248,
+        "n_repro_ge2": 111,
+        "pct_repro_ge2": 44.76,
+        "pct_cohort_specific": 55.24
+      },
+      "hepg2_full": {
+        "n_loci": 23,
+        "n_repro_ge2": 21,
+        "pct_repro_ge2": 91.3,
+        "pct_cohort_specific": 8.7
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 696,
+        "n_repro_ge2": 264,
+        "pct_repro_ge2": 37.93,
+        "pct_cohort_specific": 62.07
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 831,
+        "n_repro_ge2": 305,
+        "pct_repro_ge2": 36.7,
+        "pct_cohort_specific": 63.3
+      },
+      "testis_test_chrs": {
+        "n_loci": 1396,
+        "n_repro_ge2": 182,
+        "pct_repro_ge2": 13.04,
+        "pct_cohort_specific": 86.96
+      },
+      "hetero_panel_n12": {
+        "n_loci": 688,
+        "n_repro_ge2": 333,
+        "pct_repro_ge2": 48.4,
+        "pct_cohort_specific": 51.6
+      },
+      "heart_test_chrs": {
+        "n_loci": 697,
+        "n_repro_ge2": 189,
+        "pct_repro_ge2": 27.12,
+        "pct_cohort_specific": 72.88
+      },
+      "liver_test_chrs": {
+        "n_loci": 572,
+        "n_repro_ge2": 136,
+        "pct_repro_ge2": 23.78,
+        "pct_cohort_specific": 76.22
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 479,
+        "n_repro_ge2": 217,
+        "pct_repro_ge2": 45.3,
+        "pct_cohort_specific": 54.7
+      }
+    }
+  },
+  "all_12_chr1_10_X__confluence_rna__ME": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "confluence_rna",
+      "stratum": "ME",
+      "total_locus_instances": 2021,
+      "unique_merged_loci": 1527,
+      "merged_ge2_cohorts_n": 326,
+      "merged_ge2_cohorts_pct": 21.35,
+      "merged_ge3_cohorts_n": 107,
+      "merged_ge3_cohorts_pct": 7.01,
+      "merged_ge5_cohorts_n": 12,
+      "merged_ge5_cohorts_pct": 0.79,
+      "instance_repro_ge2_pct": 40.57,
+      "instance_repro_ge3_pct": 18.7,
+      "repro_ge2_ev_ge1_pct": 55.73,
+      "spec_1coh_ev_ge1_pct": 32.64,
+      "testis_n_loci": 731,
+      "testis_specific_pct": 88.24,
+      "brain_n_loci": 44,
+      "brain_specific_pct": 20.45
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 129,
+        "n_repro_ge2": 88,
+        "pct_repro_ge2": 68.22,
+        "pct_cohort_specific": 31.78
+      },
+      "hct116_test_chrs": {
+        "n_loci": 101,
+        "n_repro_ge2": 40,
+        "pct_repro_ge2": 39.6,
+        "pct_cohort_specific": 60.4
+      },
+      "a549_test_chrs": {
+        "n_loci": 110,
+        "n_repro_ge2": 51,
+        "pct_repro_ge2": 46.36,
+        "pct_cohort_specific": 53.64
+      },
+      "k562_test_chrs": {
+        "n_loci": 127,
+        "n_repro_ge2": 44,
+        "pct_repro_ge2": 34.65,
+        "pct_cohort_specific": 65.35
+      },
+      "hepg2_full": {
+        "n_loci": 27,
+        "n_repro_ge2": 24,
+        "pct_repro_ge2": 88.89,
+        "pct_cohort_specific": 11.11
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 44,
+        "n_repro_ge2": 35,
+        "pct_repro_ge2": 79.55,
+        "pct_cohort_specific": 20.45
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 44,
+        "n_repro_ge2": 40,
+        "pct_repro_ge2": 90.91,
+        "pct_cohort_specific": 9.09
+      },
+      "testis_test_chrs": {
+        "n_loci": 731,
+        "n_repro_ge2": 86,
+        "pct_repro_ge2": 11.76,
+        "pct_cohort_specific": 88.24
+      },
+      "hetero_panel_n12": {
+        "n_loci": 294,
+        "n_repro_ge2": 218,
+        "pct_repro_ge2": 74.15,
+        "pct_cohort_specific": 25.85
+      },
+      "heart_test_chrs": {
+        "n_loci": 75,
+        "n_repro_ge2": 25,
+        "pct_repro_ge2": 33.33,
+        "pct_cohort_specific": 66.67
+      },
+      "liver_test_chrs": {
+        "n_loci": 143,
+        "n_repro_ge2": 45,
+        "pct_repro_ge2": 31.47,
+        "pct_cohort_specific": 68.53
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 196,
+        "n_repro_ge2": 124,
+        "pct_repro_ge2": 63.27,
+        "pct_cohort_specific": 36.73
+      }
+    }
+  },
+  "all_12_chr1_10_X__confluence_rna__SE": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "confluence_rna",
+      "stratum": "SE",
+      "total_locus_instances": 7241,
+      "unique_merged_loci": 5721,
+      "merged_ge2_cohorts_n": 860,
+      "merged_ge2_cohorts_pct": 15.03,
+      "merged_ge3_cohorts_n": 257,
+      "merged_ge3_cohorts_pct": 4.49,
+      "merged_ge5_cohorts_n": 47,
+      "merged_ge5_cohorts_pct": 0.82,
+      "instance_repro_ge2_pct": 32.87,
+      "instance_repro_ge3_pct": 15.29,
+      "repro_ge2_ev_ge1_pct": 40.97,
+      "spec_1coh_ev_ge1_pct": 25.24,
+      "testis_n_loci": 1396,
+      "testis_specific_pct": 86.17,
+      "brain_n_loci": 696,
+      "brain_specific_pct": 60.2
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 364,
+        "n_repro_ge2": 159,
+        "pct_repro_ge2": 43.68,
+        "pct_cohort_specific": 56.32
+      },
+      "hct116_test_chrs": {
+        "n_loci": 1041,
+        "n_repro_ge2": 302,
+        "pct_repro_ge2": 29.01,
+        "pct_cohort_specific": 70.99
+      },
+      "a549_test_chrs": {
+        "n_loci": 104,
+        "n_repro_ge2": 64,
+        "pct_repro_ge2": 61.54,
+        "pct_cohort_specific": 38.46
+      },
+      "k562_test_chrs": {
+        "n_loci": 248,
+        "n_repro_ge2": 124,
+        "pct_repro_ge2": 50.0,
+        "pct_cohort_specific": 50.0
+      },
+      "hepg2_full": {
+        "n_loci": 23,
+        "n_repro_ge2": 20,
+        "pct_repro_ge2": 86.96,
+        "pct_cohort_specific": 13.04
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 696,
+        "n_repro_ge2": 277,
+        "pct_repro_ge2": 39.8,
+        "pct_cohort_specific": 60.2
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 831,
+        "n_repro_ge2": 310,
+        "pct_repro_ge2": 37.3,
+        "pct_cohort_specific": 62.7
+      },
+      "testis_test_chrs": {
+        "n_loci": 1396,
+        "n_repro_ge2": 193,
+        "pct_repro_ge2": 13.83,
+        "pct_cohort_specific": 86.17
+      },
+      "hetero_panel_n12": {
+        "n_loci": 790,
+        "n_repro_ge2": 366,
+        "pct_repro_ge2": 46.33,
+        "pct_cohort_specific": 53.67
+      },
+      "heart_test_chrs": {
+        "n_loci": 697,
+        "n_repro_ge2": 198,
+        "pct_repro_ge2": 28.41,
+        "pct_cohort_specific": 71.59
+      },
+      "liver_test_chrs": {
+        "n_loci": 572,
+        "n_repro_ge2": 139,
+        "pct_repro_ge2": 24.3,
+        "pct_cohort_specific": 75.7
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 479,
+        "n_repro_ge2": 228,
+        "pct_repro_ge2": 47.6,
+        "pct_cohort_specific": 52.4
+      }
+    }
+  },
+  "all_12_chr1_10_X__stringtie_default__ME": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "stringtie_default",
+      "stratum": "ME",
+      "total_locus_instances": 9053,
+      "unique_merged_loci": 6293,
+      "merged_ge2_cohorts_n": 1686,
+      "merged_ge2_cohorts_pct": 26.79,
+      "merged_ge3_cohorts_n": 551,
+      "merged_ge3_cohorts_pct": 8.76,
+      "merged_ge5_cohorts_n": 87,
+      "merged_ge5_cohorts_pct": 1.38,
+      "instance_repro_ge2_pct": 49.11,
+      "instance_repro_ge3_pct": 23.9,
+      "repro_ge2_ev_ge1_pct": 27.82,
+      "spec_1coh_ev_ge1_pct": 11.81,
+      "testis_n_loci": 4214,
+      "testis_specific_pct": 85.69,
+      "brain_n_loci": 642,
+      "brain_specific_pct": 0.93
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 427,
+        "n_repro_ge2": 407,
+        "pct_repro_ge2": 95.32,
+        "pct_cohort_specific": 4.68
+      },
+      "hct116_test_chrs": {
+        "n_loci": 177,
+        "n_repro_ge2": 97,
+        "pct_repro_ge2": 54.8,
+        "pct_cohort_specific": 45.2
+      },
+      "a549_test_chrs": {
+        "n_loci": 314,
+        "n_repro_ge2": 181,
+        "pct_repro_ge2": 57.64,
+        "pct_cohort_specific": 42.36
+      },
+      "k562_test_chrs": {
+        "n_loci": 193,
+        "n_repro_ge2": 101,
+        "pct_repro_ge2": 52.33,
+        "pct_cohort_specific": 47.67
+      },
+      "hepg2_full": {
+        "n_loci": 20,
+        "n_repro_ge2": 20,
+        "pct_repro_ge2": 100.0,
+        "pct_cohort_specific": 0.0
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 642,
+        "n_repro_ge2": 636,
+        "pct_repro_ge2": 99.07,
+        "pct_cohort_specific": 0.93
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 815,
+        "n_repro_ge2": 803,
+        "pct_repro_ge2": 98.53,
+        "pct_cohort_specific": 1.47
+      },
+      "testis_test_chrs": {
+        "n_loci": 4214,
+        "n_repro_ge2": 603,
+        "pct_repro_ge2": 14.31,
+        "pct_cohort_specific": 85.69
+      },
+      "hetero_panel_n12": {
+        "n_loci": 1151,
+        "n_repro_ge2": 949,
+        "pct_repro_ge2": 82.45,
+        "pct_cohort_specific": 17.55
+      },
+      "heart_test_chrs": {
+        "n_loci": 288,
+        "n_repro_ge2": 147,
+        "pct_repro_ge2": 51.04,
+        "pct_cohort_specific": 48.96
+      },
+      "liver_test_chrs": {
+        "n_loci": 452,
+        "n_repro_ge2": 164,
+        "pct_repro_ge2": 36.28,
+        "pct_cohort_specific": 63.72
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 360,
+        "n_repro_ge2": 338,
+        "pct_repro_ge2": 93.89,
+        "pct_cohort_specific": 6.11
+      }
+    }
+  },
+  "all_12_chr1_10_X__stringtie_default__SE": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "stringtie_default",
+      "stratum": "SE",
+      "total_locus_instances": 20388,
+      "unique_merged_loci": 14432,
+      "merged_ge2_cohorts_n": 4797,
+      "merged_ge2_cohorts_pct": 33.24,
+      "merged_ge3_cohorts_n": 520,
+      "merged_ge3_cohorts_pct": 3.6,
+      "merged_ge5_cohorts_n": 83,
+      "merged_ge5_cohorts_pct": 0.58,
+      "instance_repro_ge2_pct": 52.74,
+      "instance_repro_ge3_pct": 10.57,
+      "repro_ge2_ev_ge1_pct": 12.21,
+      "spec_1coh_ev_ge1_pct": 6.41,
+      "testis_n_loci": 6873,
+      "testis_specific_pct": 93.54,
+      "brain_n_loci": 3966,
+      "brain_specific_pct": 8.62
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 531,
+        "n_repro_ge2": 426,
+        "pct_repro_ge2": 80.23,
+        "pct_cohort_specific": 19.77
+      },
+      "hct116_test_chrs": {
+        "n_loci": 1065,
+        "n_repro_ge2": 90,
+        "pct_repro_ge2": 8.45,
+        "pct_cohort_specific": 91.55
+      },
+      "a549_test_chrs": {
+        "n_loci": 100,
+        "n_repro_ge2": 64,
+        "pct_repro_ge2": 64.0,
+        "pct_cohort_specific": 36.0
+      },
+      "k562_test_chrs": {
+        "n_loci": 194,
+        "n_repro_ge2": 60,
+        "pct_repro_ge2": 30.93,
+        "pct_cohort_specific": 69.07
+      },
+      "hepg2_full": {
+        "n_loci": 69,
+        "n_repro_ge2": 63,
+        "pct_repro_ge2": 91.3,
+        "pct_cohort_specific": 8.7
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 3966,
+        "n_repro_ge2": 3624,
+        "pct_repro_ge2": 91.38,
+        "pct_cohort_specific": 8.62
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 3701,
+        "n_repro_ge2": 3592,
+        "pct_repro_ge2": 97.05,
+        "pct_cohort_specific": 2.95
+      },
+      "testis_test_chrs": {
+        "n_loci": 6873,
+        "n_repro_ge2": 444,
+        "pct_repro_ge2": 6.46,
+        "pct_cohort_specific": 93.54
+      },
+      "hetero_panel_n12": {
+        "n_loci": 1548,
+        "n_repro_ge2": 1210,
+        "pct_repro_ge2": 78.17,
+        "pct_cohort_specific": 21.83
+      },
+      "heart_test_chrs": {
+        "n_loci": 433,
+        "n_repro_ge2": 140,
+        "pct_repro_ge2": 32.33,
+        "pct_cohort_specific": 67.67
+      },
+      "liver_test_chrs": {
+        "n_loci": 986,
+        "n_repro_ge2": 254,
+        "pct_repro_ge2": 25.76,
+        "pct_cohort_specific": 74.24
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 922,
+        "n_repro_ge2": 786,
+        "pct_repro_ge2": 85.25,
+        "pct_cohort_specific": 14.75
+      }
+    }
+  },
+  "all_12_chr1_10_X__stringtie_total__ME": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "stringtie_total",
+      "stratum": "ME",
+      "total_locus_instances": 6319,
+      "unique_merged_loci": 4382,
+      "merged_ge2_cohorts_n": 1160,
+      "merged_ge2_cohorts_pct": 26.47,
+      "merged_ge3_cohorts_n": 408,
+      "merged_ge3_cohorts_pct": 9.31,
+      "merged_ge5_cohorts_n": 57,
+      "merged_ge5_cohorts_pct": 1.3,
+      "instance_repro_ge2_pct": 49.01,
+      "instance_repro_ge3_pct": 25.08,
+      "repro_ge2_ev_ge1_pct": 32.64,
+      "spec_1coh_ev_ge1_pct": 14.74,
+      "testis_n_loci": 3035,
+      "testis_specific_pct": 86.13,
+      "brain_n_loci": 369,
+      "brain_specific_pct": 0.54
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 316,
+        "n_repro_ge2": 307,
+        "pct_repro_ge2": 97.15,
+        "pct_cohort_specific": 2.85
+      },
+      "hct116_test_chrs": {
+        "n_loci": 132,
+        "n_repro_ge2": 74,
+        "pct_repro_ge2": 56.06,
+        "pct_cohort_specific": 43.94
+      },
+      "a549_test_chrs": {
+        "n_loci": 265,
+        "n_repro_ge2": 149,
+        "pct_repro_ge2": 56.23,
+        "pct_cohort_specific": 43.77
+      },
+      "k562_test_chrs": {
+        "n_loci": 176,
+        "n_repro_ge2": 86,
+        "pct_repro_ge2": 48.86,
+        "pct_cohort_specific": 51.14
+      },
+      "hepg2_full": {
+        "n_loci": 16,
+        "n_repro_ge2": 16,
+        "pct_repro_ge2": 100.0,
+        "pct_cohort_specific": 0.0
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 369,
+        "n_repro_ge2": 367,
+        "pct_repro_ge2": 99.46,
+        "pct_cohort_specific": 0.54
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 503,
+        "n_repro_ge2": 493,
+        "pct_repro_ge2": 98.01,
+        "pct_cohort_specific": 1.99
+      },
+      "testis_test_chrs": {
+        "n_loci": 3035,
+        "n_repro_ge2": 421,
+        "pct_repro_ge2": 13.87,
+        "pct_cohort_specific": 86.13
+      },
+      "hetero_panel_n12": {
+        "n_loci": 891,
+        "n_repro_ge2": 750,
+        "pct_repro_ge2": 84.18,
+        "pct_cohort_specific": 15.82
+      },
+      "heart_test_chrs": {
+        "n_loci": 127,
+        "n_repro_ge2": 75,
+        "pct_repro_ge2": 59.06,
+        "pct_cohort_specific": 40.94
+      },
+      "liver_test_chrs": {
+        "n_loci": 207,
+        "n_repro_ge2": 89,
+        "pct_repro_ge2": 43.0,
+        "pct_cohort_specific": 57.0
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 282,
+        "n_repro_ge2": 270,
+        "pct_repro_ge2": 95.74,
+        "pct_cohort_specific": 4.26
+      }
+    }
+  },
+  "all_12_chr1_10_X__stringtie_total__SE": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "stringtie_total",
+      "stratum": "SE",
+      "total_locus_instances": 18390,
+      "unique_merged_loci": 13186,
+      "merged_ge2_cohorts_n": 4189,
+      "merged_ge2_cohorts_pct": 31.77,
+      "merged_ge3_cohorts_n": 446,
+      "merged_ge3_cohorts_pct": 3.38,
+      "merged_ge5_cohorts_n": 84,
+      "merged_ge5_cohorts_pct": 0.64,
+      "instance_repro_ge2_pct": 51.08,
+      "instance_repro_ge3_pct": 10.18,
+      "repro_ge2_ev_ge1_pct": 12.91,
+      "spec_1coh_ev_ge1_pct": 6.52,
+      "testis_n_loci": 6655,
+      "testis_specific_pct": 94.58,
+      "brain_n_loci": 3350,
+      "brain_specific_pct": 7.61
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 500,
+        "n_repro_ge2": 395,
+        "pct_repro_ge2": 79.0,
+        "pct_cohort_specific": 21.0
+      },
+      "hct116_test_chrs": {
+        "n_loci": 1052,
+        "n_repro_ge2": 91,
+        "pct_repro_ge2": 8.65,
+        "pct_cohort_specific": 91.35
+      },
+      "a549_test_chrs": {
+        "n_loci": 103,
+        "n_repro_ge2": 66,
+        "pct_repro_ge2": 64.08,
+        "pct_cohort_specific": 35.92
+      },
+      "k562_test_chrs": {
+        "n_loci": 191,
+        "n_repro_ge2": 59,
+        "pct_repro_ge2": 30.89,
+        "pct_cohort_specific": 69.11
+      },
+      "hepg2_full": {
+        "n_loci": 69,
+        "n_repro_ge2": 62,
+        "pct_repro_ge2": 89.86,
+        "pct_cohort_specific": 10.14
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 3350,
+        "n_repro_ge2": 3095,
+        "pct_repro_ge2": 92.39,
+        "pct_cohort_specific": 7.61
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 3155,
+        "n_repro_ge2": 3065,
+        "pct_repro_ge2": 97.15,
+        "pct_cohort_specific": 2.85
+      },
+      "testis_test_chrs": {
+        "n_loci": 6655,
+        "n_repro_ge2": 361,
+        "pct_repro_ge2": 5.42,
+        "pct_cohort_specific": 94.58
+      },
+      "hetero_panel_n12": {
+        "n_loci": 1439,
+        "n_repro_ge2": 1138,
+        "pct_repro_ge2": 79.08,
+        "pct_cohort_specific": 20.92
+      },
+      "heart_test_chrs": {
+        "n_loci": 341,
+        "n_repro_ge2": 117,
+        "pct_repro_ge2": 34.31,
+        "pct_cohort_specific": 65.69
+      },
+      "liver_test_chrs": {
+        "n_loci": 663,
+        "n_repro_ge2": 196,
+        "pct_repro_ge2": 29.56,
+        "pct_cohort_specific": 70.44
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 872,
+        "n_repro_ge2": 748,
+        "pct_repro_ge2": 85.78,
+        "pct_cohort_specific": 14.22
+      }
+    }
+  },
+  "all_12_chr1_10_X__scallop2__ME": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "scallop2",
+      "stratum": "ME",
+      "total_locus_instances": 12746,
+      "unique_merged_loci": 8818,
+      "merged_ge2_cohorts_n": 2234,
+      "merged_ge2_cohorts_pct": 25.33,
+      "merged_ge3_cohorts_n": 743,
+      "merged_ge3_cohorts_pct": 8.43,
+      "merged_ge5_cohorts_n": 139,
+      "merged_ge5_cohorts_pct": 1.58,
+      "instance_repro_ge2_pct": 48.34,
+      "instance_repro_ge3_pct": 24.35,
+      "repro_ge2_ev_ge1_pct": 13.76,
+      "spec_1coh_ev_ge1_pct": 8.76,
+      "testis_n_loci": 3995,
+      "testis_specific_pct": 78.42,
+      "brain_n_loci": 1138,
+      "brain_specific_pct": 0.79
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 733,
+        "n_repro_ge2": 361,
+        "pct_repro_ge2": 49.25,
+        "pct_cohort_specific": 50.75
+      },
+      "hct116_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "a549_test_chrs": {
+        "n_loci": 1315,
+        "n_repro_ge2": 902,
+        "pct_repro_ge2": 68.59,
+        "pct_cohort_specific": 31.41
+      },
+      "hepg2_full": {
+        "n_loci": 37,
+        "n_repro_ge2": 27,
+        "pct_repro_ge2": 72.97,
+        "pct_cohort_specific": 27.03
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 1138,
+        "n_repro_ge2": 1129,
+        "pct_repro_ge2": 99.21,
+        "pct_cohort_specific": 0.79
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 1127,
+        "n_repro_ge2": 1119,
+        "pct_repro_ge2": 99.29,
+        "pct_cohort_specific": 0.71
+      },
+      "testis_test_chrs": {
+        "n_loci": 3995,
+        "n_repro_ge2": 862,
+        "pct_repro_ge2": 21.58,
+        "pct_cohort_specific": 78.42
+      },
+      "heart_test_chrs": {
+        "n_loci": 979,
+        "n_repro_ge2": 410,
+        "pct_repro_ge2": 41.88,
+        "pct_cohort_specific": 58.12
+      },
+      "liver_test_chrs": {
+        "n_loci": 2500,
+        "n_repro_ge2": 1036,
+        "pct_repro_ge2": 41.44,
+        "pct_cohort_specific": 58.56
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 922,
+        "n_repro_ge2": 316,
+        "pct_repro_ge2": 34.27,
+        "pct_cohort_specific": 65.73
+      }
+    }
+  },
+  "all_12_chr1_10_X__scallop2__SE": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 10,
+      "tool": "scallop2",
+      "stratum": "SE",
+      "total_locus_instances": 1777,
+      "unique_merged_loci": 1700,
+      "merged_ge2_cohorts_n": 53,
+      "merged_ge2_cohorts_pct": 3.12,
+      "merged_ge3_cohorts_n": 14,
+      "merged_ge3_cohorts_pct": 0.82,
+      "merged_ge5_cohorts_n": 3,
+      "merged_ge5_cohorts_pct": 0.18,
+      "instance_repro_ge2_pct": 7.32,
+      "instance_repro_ge3_pct": 2.93,
+      "repro_ge2_ev_ge1_pct": 41.54,
+      "spec_1coh_ev_ge1_pct": 35.82,
+      "testis_n_loci": 41,
+      "testis_specific_pct": 75.61,
+      "brain_n_loci": 38,
+      "brain_specific_pct": 7.89
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 26,
+        "n_repro_ge2": 9,
+        "pct_repro_ge2": 34.62,
+        "pct_cohort_specific": 65.38
+      },
+      "hct116_test_chrs": {
+        "n_loci": 1378,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": 0.0,
+        "pct_cohort_specific": 100.0
+      },
+      "a549_test_chrs": {
+        "n_loci": 21,
+        "n_repro_ge2": 9,
+        "pct_repro_ge2": 42.86,
+        "pct_cohort_specific": 57.14
+      },
+      "hepg2_full": {
+        "n_loci": 11,
+        "n_repro_ge2": 2,
+        "pct_repro_ge2": 18.18,
+        "pct_cohort_specific": 81.82
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 38,
+        "n_repro_ge2": 35,
+        "pct_repro_ge2": 92.11,
+        "pct_cohort_specific": 7.89
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 35,
+        "n_repro_ge2": 32,
+        "pct_repro_ge2": 91.43,
+        "pct_cohort_specific": 8.57
+      },
+      "testis_test_chrs": {
+        "n_loci": 41,
+        "n_repro_ge2": 10,
+        "pct_repro_ge2": 24.39,
+        "pct_cohort_specific": 75.61
+      },
+      "heart_test_chrs": {
+        "n_loci": 113,
+        "n_repro_ge2": 15,
+        "pct_repro_ge2": 13.27,
+        "pct_cohort_specific": 86.73
+      },
+      "liver_test_chrs": {
+        "n_loci": 38,
+        "n_repro_ge2": 6,
+        "pct_repro_ge2": 15.79,
+        "pct_cohort_specific": 84.21
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 76,
+        "n_repro_ge2": 12,
+        "pct_repro_ge2": 15.79,
+        "pct_cohort_specific": 84.21
+      }
+    }
+  },
+  "all_12_chr1_10_X__psiclass__ME": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "psiclass",
+      "stratum": "ME",
+      "total_locus_instances": 2586,
+      "unique_merged_loci": 2086,
+      "merged_ge2_cohorts_n": 421,
+      "merged_ge2_cohorts_pct": 20.18,
+      "merged_ge3_cohorts_n": 59,
+      "merged_ge3_cohorts_pct": 2.83,
+      "merged_ge5_cohorts_n": 3,
+      "merged_ge5_cohorts_pct": 0.14,
+      "instance_repro_ge2_pct": 35.61,
+      "instance_repro_ge3_pct": 7.62,
+      "repro_ge2_ev_ge1_pct": 20.3,
+      "spec_1coh_ev_ge1_pct": 14.05,
+      "testis_n_loci": 778,
+      "testis_specific_pct": 90.75,
+      "brain_n_loci": 399,
+      "brain_specific_pct": 21.55
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 214,
+        "n_repro_ge2": 51,
+        "pct_repro_ge2": 23.83,
+        "pct_cohort_specific": 76.17
+      },
+      "hct116_test_chrs": {
+        "n_loci": 85,
+        "n_repro_ge2": 20,
+        "pct_repro_ge2": 23.53,
+        "pct_cohort_specific": 76.47
+      },
+      "a549_test_chrs": {
+        "n_loci": 125,
+        "n_repro_ge2": 20,
+        "pct_repro_ge2": 16.0,
+        "pct_cohort_specific": 84.0
+      },
+      "k562_test_chrs": {
+        "n_loci": 33,
+        "n_repro_ge2": 1,
+        "pct_repro_ge2": 3.03,
+        "pct_cohort_specific": 96.97
+      },
+      "hepg2_full": {
+        "n_loci": 28,
+        "n_repro_ge2": 18,
+        "pct_repro_ge2": 64.29,
+        "pct_cohort_specific": 35.71
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 399,
+        "n_repro_ge2": 313,
+        "pct_repro_ge2": 78.45,
+        "pct_cohort_specific": 21.55
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 385,
+        "n_repro_ge2": 334,
+        "pct_repro_ge2": 86.75,
+        "pct_cohort_specific": 13.25
+      },
+      "testis_test_chrs": {
+        "n_loci": 778,
+        "n_repro_ge2": 72,
+        "pct_repro_ge2": 9.25,
+        "pct_cohort_specific": 90.75
+      },
+      "hetero_panel_n12": {
+        "n_loci": 86,
+        "n_repro_ge2": 37,
+        "pct_repro_ge2": 43.02,
+        "pct_cohort_specific": 56.98
+      },
+      "heart_test_chrs": {
+        "n_loci": 79,
+        "n_repro_ge2": 7,
+        "pct_repro_ge2": 8.86,
+        "pct_cohort_specific": 91.14
+      },
+      "liver_test_chrs": {
+        "n_loci": 353,
+        "n_repro_ge2": 42,
+        "pct_repro_ge2": 11.9,
+        "pct_cohort_specific": 88.1
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 21,
+        "n_repro_ge2": 6,
+        "pct_repro_ge2": 28.57,
+        "pct_cohort_specific": 71.43
+      }
+    }
+  },
+  "all_12_chr1_10_X__psiclass__SE": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "psiclass",
+      "stratum": "SE",
+      "total_locus_instances": 445826,
+      "unique_merged_loci": 131048,
+      "merged_ge2_cohorts_n": 72016,
+      "merged_ge2_cohorts_pct": 54.95,
+      "merged_ge3_cohorts_n": 33557,
+      "merged_ge3_cohorts_pct": 25.61,
+      "merged_ge5_cohorts_n": 10767,
+      "merged_ge5_cohorts_pct": 8.22,
+      "instance_repro_ge2_pct": 86.76,
+      "instance_repro_ge3_pct": 68.7,
+      "repro_ge2_ev_ge1_pct": 7.0,
+      "spec_1coh_ev_ge1_pct": 4.12,
+      "testis_n_loci": 78196,
+      "testis_specific_pct": 38.77,
+      "brain_n_loci": 102998,
+      "brain_specific_pct": 3.02
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 41267,
+        "n_repro_ge2": 34140,
+        "pct_repro_ge2": 82.73,
+        "pct_cohort_specific": 17.27
+      },
+      "hct116_test_chrs": {
+        "n_loci": 27242,
+        "n_repro_ge2": 23939,
+        "pct_repro_ge2": 87.88,
+        "pct_cohort_specific": 12.12
+      },
+      "a549_test_chrs": {
+        "n_loci": 3768,
+        "n_repro_ge2": 3353,
+        "pct_repro_ge2": 88.99,
+        "pct_cohort_specific": 11.01
+      },
+      "k562_test_chrs": {
+        "n_loci": 1180,
+        "n_repro_ge2": 1065,
+        "pct_repro_ge2": 90.25,
+        "pct_cohort_specific": 9.75
+      },
+      "hepg2_full": {
+        "n_loci": 9646,
+        "n_repro_ge2": 9068,
+        "pct_repro_ge2": 94.01,
+        "pct_cohort_specific": 5.99
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 102998,
+        "n_repro_ge2": 99888,
+        "pct_repro_ge2": 96.98,
+        "pct_cohort_specific": 3.02
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 102710,
+        "n_repro_ge2": 101322,
+        "pct_repro_ge2": 98.65,
+        "pct_cohort_specific": 1.35
+      },
+      "testis_test_chrs": {
+        "n_loci": 78196,
+        "n_repro_ge2": 47883,
+        "pct_repro_ge2": 61.23,
+        "pct_cohort_specific": 38.77
+      },
+      "hetero_panel_n12": {
+        "n_loci": 3778,
+        "n_repro_ge2": 3655,
+        "pct_repro_ge2": 96.74,
+        "pct_cohort_specific": 3.26
+      },
+      "heart_test_chrs": {
+        "n_loci": 27699,
+        "n_repro_ge2": 24728,
+        "pct_repro_ge2": 89.27,
+        "pct_cohort_specific": 10.73
+      },
+      "liver_test_chrs": {
+        "n_loci": 41922,
+        "n_repro_ge2": 32908,
+        "pct_repro_ge2": 78.5,
+        "pct_cohort_specific": 21.5
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 5420,
+        "n_repro_ge2": 4845,
+        "pct_repro_ge2": 89.39,
+        "pct_cohort_specific": 10.61
+      }
+    }
+  },
+  "all_12_chr1_10_X__aletsch__ME": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "aletsch",
+      "stratum": "ME",
+      "total_locus_instances": 26005,
+      "unique_merged_loci": 13647,
+      "merged_ge2_cohorts_n": 6618,
+      "merged_ge2_cohorts_pct": 48.49,
+      "merged_ge3_cohorts_n": 1899,
+      "merged_ge3_cohorts_pct": 13.92,
+      "merged_ge5_cohorts_n": 263,
+      "merged_ge5_cohorts_pct": 1.93,
+      "instance_repro_ge2_pct": 72.97,
+      "instance_repro_ge3_pct": 34.91,
+      "repro_ge2_ev_ge1_pct": 25.02,
+      "spec_1coh_ev_ge1_pct": 12.95,
+      "testis_n_loci": 0,
+      "testis_specific_pct": null,
+      "brain_n_loci": 0,
+      "brain_specific_pct": null
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 3039,
+        "n_repro_ge2": 2942,
+        "pct_repro_ge2": 96.81,
+        "pct_cohort_specific": 3.19
+      },
+      "hct116_test_chrs": {
+        "n_loci": 5183,
+        "n_repro_ge2": 3076,
+        "pct_repro_ge2": 59.35,
+        "pct_cohort_specific": 40.65
+      },
+      "a549_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "k562_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "hepg2_full": {
+        "n_loci": 442,
+        "n_repro_ge2": 420,
+        "pct_repro_ge2": 95.02,
+        "pct_cohort_specific": 4.98
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 3914,
+        "n_repro_ge2": 2064,
+        "pct_repro_ge2": 52.73,
+        "pct_cohort_specific": 47.27
+      },
+      "testis_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "hetero_panel_n12": {
+        "n_loci": 10121,
+        "n_repro_ge2": 7304,
+        "pct_repro_ge2": 72.17,
+        "pct_cohort_specific": 27.83
+      },
+      "heart_test_chrs": {
+        "n_loci": 6,
+        "n_repro_ge2": 6,
+        "pct_repro_ge2": 100.0,
+        "pct_cohort_specific": 0.0
+      },
+      "liver_test_chrs": {
+        "n_loci": 0,
+        "n_repro_ge2": 0,
+        "pct_repro_ge2": null,
+        "pct_cohort_specific": null
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 3300,
+        "n_repro_ge2": 3164,
+        "pct_repro_ge2": 95.88,
+        "pct_cohort_specific": 4.12
+      }
+    }
+  },
+  "all_12_chr1_10_X__aletsch__SE": {
+    "summary": {
+      "panel": "all_12_chr1_10_X",
+      "n_cohorts_evaluated": 12,
+      "tool": "aletsch",
+      "stratum": "SE",
+      "total_locus_instances": 1812325,
+      "unique_merged_loci": 754610,
+      "merged_ge2_cohorts_n": 290376,
+      "merged_ge2_cohorts_pct": 38.48,
+      "merged_ge3_cohorts_n": 109883,
+      "merged_ge3_cohorts_pct": 14.56,
+      "merged_ge5_cohorts_n": 17339,
+      "merged_ge5_cohorts_pct": 2.3,
+      "instance_repro_ge2_pct": 74.38,
+      "instance_repro_ge3_pct": 52.08,
+      "repro_ge2_ev_ge1_pct": 5.86,
+      "spec_1coh_ev_ge1_pct": 3.79,
+      "testis_n_loci": 390567,
+      "testis_specific_pct": 43.98,
+      "brain_n_loci": 202731,
+      "brain_specific_pct": 15.4
+    },
+    "per_cohort": {
+      "gm12878_test_chrs": {
+        "n_loci": 125741,
+        "n_repro_ge2": 122660,
+        "pct_repro_ge2": 97.55,
+        "pct_cohort_specific": 2.45
+      },
+      "hct116_test_chrs": {
+        "n_loci": 98057,
+        "n_repro_ge2": 49813,
+        "pct_repro_ge2": 50.8,
+        "pct_cohort_specific": 49.2
+      },
+      "a549_test_chrs": {
+        "n_loci": 95747,
+        "n_repro_ge2": 82564,
+        "pct_repro_ge2": 86.23,
+        "pct_cohort_specific": 13.77
+      },
+      "k562_test_chrs": {
+        "n_loci": 54021,
+        "n_repro_ge2": 46471,
+        "pct_repro_ge2": 86.02,
+        "pct_cohort_specific": 13.98
+      },
+      "hepg2_full": {
+        "n_loci": 7091,
+        "n_repro_ge2": 6607,
+        "pct_repro_ge2": 93.17,
+        "pct_cohort_specific": 6.83
+      },
+      "brain_cortex_test_chrs": {
+        "n_loci": 202731,
+        "n_repro_ge2": 171515,
+        "pct_repro_ge2": 84.6,
+        "pct_cohort_specific": 15.4
+      },
+      "pure_total_rna_test_chrs": {
+        "n_loci": 143881,
+        "n_repro_ge2": 73397,
+        "pct_repro_ge2": 51.01,
+        "pct_cohort_specific": 48.99
+      },
+      "testis_test_chrs": {
+        "n_loci": 390567,
+        "n_repro_ge2": 218806,
+        "pct_repro_ge2": 56.02,
+        "pct_cohort_specific": 43.98
+      },
+      "hetero_panel_n12": {
+        "n_loci": 243882,
+        "n_repro_ge2": 186981,
+        "pct_repro_ge2": 76.67,
+        "pct_cohort_specific": 23.33
+      },
+      "heart_test_chrs": {
+        "n_loci": 173464,
+        "n_repro_ge2": 147768,
+        "pct_repro_ge2": 85.19,
+        "pct_cohort_specific": 14.81
+      },
+      "liver_test_chrs": {
+        "n_loci": 187697,
+        "n_repro_ge2": 154288,
+        "pct_repro_ge2": 82.2,
+        "pct_cohort_specific": 17.8
+      },
+      "h1_hesc_test_chrs": {
+        "n_loci": 89446,
+        "n_repro_ge2": 87221,
+        "pct_repro_ge2": 97.51,
+        "pct_cohort_specific": 2.49
+      }
+    }
+  }
+}
