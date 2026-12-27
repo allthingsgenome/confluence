@@ -156,7 +156,7 @@ Confluence leads de novo lncRNA F1 on **11 of 11** annotated human and mouse coh
 
 ### Pure Cargo (Linux, macOS, x86_64 & ARM64)
 
-Confluence requires **Rust `>= 1.91`** and builds with zero external runtime dependencies (runtime AVX-512F/AVX2 acceleration on `x86_64` with automatic scalar fallback on ARM64 / Apple Silicon):
+Confluence requires **Rust `>= 1.99`** and builds with zero external runtime dependencies (runtime AVX-512F/AVX2 acceleration on `x86_64` with automatic scalar fallback on ARM64 / Apple Silicon):
 
 ```bash
 git clone https://github.com/allthingsgenome/confluence.git

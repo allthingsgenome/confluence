@@ -2,7 +2,7 @@
 name = "confluence"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.99"
 authors = ["Carlos Guzman <cguzman@allthingsgenome.com>"]
 description = "Parameter-free, scalable, multi-sample and nascent-native transcriptome assembler in pure Rust"
 license = "MIT"
