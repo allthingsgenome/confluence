@@ -8,8 +8,10 @@ and src/score/features.rs for real ENCODE RNA-seq + PRO-seq / GRO-seq cohorts.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
+import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -19,6 +21,7 @@ from training.features import (
     COARSE_BIN_SIZE,
     FINE_HALF_WINDOW,
     FINE_WINDOW_LEN,
+    PATH_DEPTH_NORM_DIM,
     PATH_GLOBAL_BASE_DIM,
     PATH_GLOBAL_DIM,
     PATH_GLOBAL_LOCUS_DIM,
@@ -28,6 +31,7 @@ from training.features import (
     assert_allowed_cell_line as _features_assert_allowed_cell_line,
     assert_not_test_chrom as _features_assert_not_test_chrom,
     classify_chrom_split,
+    compute_depth_normalized_features,
     extract_boundary_coarse_features,
     extract_boundary_fine_features,
     extract_path_scorer_features,
@@ -40,6 +44,8 @@ COARSE_TSS_TES_SIGMA_BINS = 0.85
 FINE_TSS_TES_SIGMA_BP = 3.0
 BOUNDARY_FINE_WINDOWS_CAP = 6
 TOTAL_RNA_PRE_MRNA_MIN = 0.08
+DOWNSAMPLE_FRACS: Tuple[float, ...] = (0.01, 0.02, 0.05, 0.10, 0.25)
+DEFAULT_DOWNSAMPLE_SEED = 42
 
 _EXTRA_HELDOUT_TOKENS = frozenset(
     {
@@ -76,11 +82,262 @@ def assert_allowed_cell_line(cell_line: Optional[str], context: str = "train/val
     except AssertionError as exc:
         raise ValueError(str(exc)) from exc
     low = cell_line.strip().lower()
+    norm_path = low.replace("\\", "/")
+    if "bench/data/depth_downsampling" in norm_path:
+        raise ValueError(
+            f"ANTI-LEAKAGE VIOLATION: refused held-out benchmark path '{cell_line}' in {context}"
+        )
     for tok in _EXTRA_HELDOUT_TOKENS:
         if tok in low:
             raise ValueError(
                 f"ANTI-LEAKAGE VIOLATION: excluded cell line/tissue '{tok}' ('{cell_line}') in {context}"
             )
+
+
+def deterministic_keep_qname(
+    qname: Optional[str],
+    frac: float,
+    seed: int = DEFAULT_DOWNSAMPLE_SEED,
+) -> bool:
+    """Deterministic, paired-end-safe, strictly nested read-name subsampling filter.
+
+    R1 and R2 mates share the same QNAME so pairs are always kept or dropped together,
+    and for any `0 < f1 < f2 <= 1` the kept read sets satisfy `S(f1) ⊆ S(f2)`.
+    """
+    if frac >= 1.0:
+        return True
+    if frac <= 0.0 or not qname:
+        return False
+    digest = hashlib.blake2b(f"{int(seed)}:{qname}".encode("utf-8"), digest_size=8).digest()
+    u = int.from_bytes(digest, "little") / float(1 << 64)
+    return u < float(frac)
+
+
+def format_downsample_tag(frac: float) -> str:
+    """Format a downsampling fraction like `0.05 -> '5pct'` or `0.025 -> '2p5pct'`."""
+    pct = float(frac) * 100.0
+    if abs(pct - round(pct)) < 1e-6:
+        return f"{int(round(pct))}pct"
+    s = f"{pct:.4f}".rstrip("0").rstrip(".")
+    return f"{s.replace('.', 'p')}pct"
+
+
+def parse_downsample_fracs(raw: Optional[Sequence[float] | str]) -> List[float]:
+    """Parse and validate a list/CSV of read-downsampling fractions in `(0.0, 1.0)`."""
+    if raw is None:
+        return []
+    items: List[str | float]
+    if isinstance(raw, str):
+        items = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    else:
+        items = list(raw)
+    out: List[float] = []
+    seen: set[int] = set()
+    for item in items:
+        val = float(item)
+        if not math.isfinite(val) or val <= 0.0 or val >= 1.0:
+            raise ValueError(
+                f"Downsample fraction must be strictly in (0, 1), got {item!r}"
+            )
+        key = int(round(val * 1_000_000))
+        if key not in seen:
+            seen.add(key)
+            out.append(val)
+    out.sort()
+    return out
+
+
+def scale_rna_calib_for_downsample(calib: Dict[str, Any], frac: float) -> Dict[str, Any]:
+    """Scale Pass-1 RNA calibration linearly for an in-memory downsampling fraction `frac`."""
+    f = max(1e-4, min(1.0, float(frac)))
+    scaled = dict(calib)
+    scaled["norm_factor"] = max(1.0, float(calib.get("norm_factor", 10.0)) * f)
+    scaled["mu_bg"] = max(1e-5, float(calib.get("mu_bg", 0.05)) * f)
+    if "mapped_bp" in calib:
+        scaled["mapped_bp"] = max(0.0, float(calib.get("mapped_bp", 0.0)) * f)
+    # active_chrom_bp is a genomic reference span invariant to read downsampling.
+    if "active_chrom_bp" in calib:
+        scaled["active_chrom_bp"] = max(0.0, float(calib.get("active_chrom_bp", 0.0)))
+    return scaled
+
+
+def downsample_bam_train_val(
+    src_bam: str | Path,
+    dst_bam: str | Path,
+    frac: float,
+    *,
+    seed: int = DEFAULT_DOWNSAMPLE_SEED,
+    allowed_chroms: Optional[Iterable[str]] = None,
+    force: bool = False,
+) -> Path:
+    """Create a deterministic, paired-end-safe, anti-leakage downsampled BAM (+ `.bai`).
+
+    Strictly refuses held-out cell lines/paths and strips all contigs outside
+    `allowed_chroms` (defaults to `TRAIN_CHROMS | VAL_CHROMS`, asserting zero `TEST_CHROMS`).
+    """
+    import pysam
+
+    src = Path(src_bam)
+    dst = Path(dst_bam)
+    assert_allowed_cell_line(str(src), "downsample_bam_train_val:src")
+    if not math.isfinite(frac) or frac <= 0.0 or frac > 1.0:
+        raise ValueError(f"downsample_bam_train_val frac must be in (0, 1], got {frac!r}")
+
+    chrom_pool = (
+        TRAIN_CHROMS | VAL_CHROMS
+        if allowed_chroms is None
+        else frozenset(normalize_chrom_name(str(c)) for c in allowed_chroms)
+    )
+    for ch in chrom_pool:
+        assert_not_test_chrom(ch, "downsample_bam_train_val:allowed_chroms")
+
+    bai = Path(f"{dst}.bai")
+    if dst.exists() and bai.exists() and not force:
+        with pysam.AlignmentFile(str(dst), "rb") as chk:
+            for st in chk.get_index_statistics():
+                if st.mapped > 0:
+                    assert_not_test_chrom(st.contig, "downsample_bam_train_val:cached")
+        return dst
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_bam = dst.with_suffix(".tmp.bam")
+    with pysam.AlignmentFile(str(src), "rb") as fin:
+        selected_refs: List[str] = []
+        for ref in fin.references:
+            norm_ref = normalize_chrom_name(ref)
+            if norm_ref in chrom_pool:
+                assert_not_test_chrom(norm_ref, "downsample_bam_train_val:ref")
+                selected_refs.append(ref)
+        with pysam.AlignmentFile(str(tmp_bam), "wb", header=fin.header) as fout:
+            for ref in selected_refs:
+                for read in fin.fetch(ref):
+                    if deterministic_keep_qname(read.query_name, frac, seed):
+                        fout.write(read)
+    tmp_bam.replace(dst)
+    pysam.index(str(dst))
+    return dst
+
+
+def expand_downsampled_cohorts(
+    cohorts: Sequence[Dict[str, Any]],
+    *,
+    downsample_fracs: Optional[Sequence[float] | str] = None,
+    downsample_seed: int = DEFAULT_DOWNSAMPLE_SEED,
+    downsample_cache_dir: Optional[Path | str] = None,
+    confluence_bin: Optional[Path | str] = None,
+    threads: int = 4,
+) -> List[Dict[str, Any]]:
+    """Expand train/val cohorts with deterministic 1%-25% read-downsampled copies.
+
+    Enforces strict anti-leakage on all input cohorts and generated BAMs/GTFs.
+    Supports:
+      1. Pre-generated `downsampled_candidates_gtf` / `downsampled_rust_calib_json` dicts
+         keyed by tag (`'5pct'`) or float string (`'0.05'`).
+      2. On-demand materialization via `downsample_bam_train_val` + `confluence --dump-calib
+         --write-candidates` when both `downsample_cache_dir` and `confluence_bin` are set.
+      3. Zero-disk in-memory read-level downsampling inside `extract_real_boundary_samples`
+         and `extract_real_scorer_samples` when no downsampled BAM/GTF is materialized.
+    """
+    global_fracs = parse_downsample_fracs(downsample_fracs)
+    cache_root = Path(downsample_cache_dir) if downsample_cache_dir is not None else None
+    conf_bin = Path(confluence_bin) if confluence_bin is not None else None
+
+    expanded: List[Dict[str, Any]] = []
+    for raw_cohort in cohorts:
+        _validate_cohort_anti_leakage(raw_cohort, context="expand_downsampled_cohorts")
+        expanded.append(dict(raw_cohort))
+
+        cohort_fracs = (
+            parse_downsample_fracs(raw_cohort.get("downsample_fracs"))
+            if raw_cohort.get("downsample_fracs") is not None
+            else global_fracs
+        )
+        if not cohort_fracs:
+            continue
+
+        rna_bams = [Path(p) for p in raw_cohort.get("rna_bams") or []]
+        if not rna_bams:
+            continue
+
+        seed = int(raw_cohort.get("downsample_seed", downsample_seed))
+        base_group = str(raw_cohort.get("group") or raw_cohort.get("cell_line") or "cohort")
+        ds_cands_map = dict(raw_cohort.get("downsampled_candidates_gtf") or {})
+        ds_calib_map = dict(raw_cohort.get("downsampled_rust_calib_json") or {})
+        c_cache_dir = (
+            Path(raw_cohort["downsample_cache_dir"])
+            if raw_cohort.get("downsample_cache_dir")
+            else cache_root
+        )
+        c_conf_bin = (
+            Path(raw_cohort["confluence_bin"])
+            if raw_cohort.get("confluence_bin")
+            else conf_bin
+        )
+
+        for frac in cohort_fracs:
+            tag = format_downsample_tag(frac)
+            ds_cohort = dict(raw_cohort)
+            ds_cohort["group"] = f"{base_group}_ds{tag}"
+            ds_cohort["downsample_frac"] = float(frac)
+            ds_cohort["downsample_seed"] = seed
+            ds_cohort["downsample_fracs"] = None
+            ds_cohort["expand_total_rna"] = False
+
+            pre_cand = ds_cands_map.get(tag) or ds_cands_map.get(str(frac))
+            pre_calib = ds_calib_map.get(tag) or ds_calib_map.get(str(frac))
+
+            if pre_cand:
+                assert_allowed_cell_line(str(pre_cand), f"expand_downsampled_cohorts:{tag}")
+                ds_cohort["candidates_gtf"] = str(pre_cand)
+                ds_cohort["already_downsampled_bams"] = True
+                if pre_calib:
+                    assert_allowed_cell_line(str(pre_calib), f"expand_downsampled_cohorts:{tag}")
+                    ds_cohort["rust_calib_json"] = str(pre_calib)
+            elif c_cache_dir is not None and c_conf_bin is not None:
+                ds_dir = c_cache_dir / f"{base_group}_seed{seed}_{tag}"
+                ds_dir.mkdir(parents=True, exist_ok=True)
+                ds_bams: List[Path] = []
+                for bi, bpath in enumerate(rna_bams):
+                    out_bam = ds_dir / f"rna_{bi:02d}_{bpath.stem}_{tag}.bam"
+                    ds_bams.append(
+                        downsample_bam_train_val(bpath, out_bam, frac, seed=seed)
+                    )
+                ds_cohort["rna_bams"] = [str(p) for p in ds_bams]
+                ds_cohort["already_downsampled_bams"] = True
+                ds_cohort.pop("rna_calibs", None)
+
+                cands_out = ds_dir / f"candidates_{tag}.gtf"
+                calib_out = ds_dir / f"calib_{tag}.json"
+                out_prefix = ds_dir / f"assembled_{tag}"
+                base_cmd: List[str] = [str(c_conf_bin)]
+                for db in ds_bams:
+                    base_cmd.extend(["--rna", str(db)])
+                for nb in raw_cohort.get("nascent_bams") or []:
+                    nb_p = nb["path"] if isinstance(nb, dict) else nb
+                    if nb_p:
+                        base_cmd.extend(["--nascent", str(nb_p)])
+                if raw_cohort.get("fasta"):
+                    base_cmd.extend(["-f", str(raw_cohort["fasta"])])
+                base_cmd.extend(["-t", str(max(1, int(threads)))])
+                if not calib_out.exists():
+                    subprocess.run(
+                        base_cmd + ["--dump-calib", str(calib_out), "-o", str(out_prefix)],
+                        check=True,
+                    )
+                if not cands_out.exists():
+                    subprocess.run(
+                        base_cmd
+                        + ["--write-candidates", str(cands_out), "-o", str(out_prefix)],
+                        check=True,
+                    )
+                ds_cohort["candidates_gtf"] = str(cands_out)
+                ds_cohort["rust_calib_json"] = str(calib_out)
+            else:
+                ds_cohort["already_downsampled_bams"] = False
+
+            expanded.append(ds_cohort)
+
+    return expanded
 
 
 def _validate_cohort_anti_leakage(
@@ -165,6 +422,7 @@ def load_rust_calibration_json(json_path: str | Path) -> Dict[str, Any]:
                 "insert_mad": float(rc.get("insert_mad", 50.0)),
                 "insert_p99": float(rc.get("insert_p99", 400.0)),
                 "mapped_bp": float(rc.get("mapped_bp", 0.0)),
+                "active_chrom_bp": float(rc.get("active_chrom_bp", 0.0)),
             }
         )
 
@@ -633,6 +891,9 @@ def extract_rna_bam_window(
     strand_modes: Sequence[str],
     bin_size: int,
     cache: Optional[HandleCache] = None,
+    *,
+    downsample_frac: float = 1.0,
+    downsample_seed: int = DEFAULT_DOWNSAMPLE_SEED,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Extract `[N, n_bins]` sense_cov, anti_cov, 5p, 3p, donor, acceptor via pysam."""
     n_rna = len(bam_paths)
@@ -670,6 +931,10 @@ def extract_rna_bam_window(
                     or read.is_qcfail
                     or read.is_duplicate
                     or read.mapping_quality < 1
+                ):
+                    continue
+                if downsample_frac < 1.0 and not deterministic_keep_qname(
+                    read.query_name, downsample_frac, downsample_seed
                 ):
                     continue
                 nh = read.get_tag("NH") if read.has_tag("NH") else 1
@@ -883,8 +1148,11 @@ def calibrate_rna_bam(
     bam_path: Path,
     loci: Sequence[Dict[str, Any]],
     cache: Optional[HandleCache] = None,
+    *,
+    downsample_frac: float = 1.0,
+    downsample_seed: int = DEFAULT_DOWNSAMPLE_SEED,
 ) -> Dict[str, Any]:
-    """Infer strand_mode, norm_factor, mu_bg, and pre_mrna_ratio matching src/calibrate/rna.rs."""
+    """Infer strand_mode, norm_factor, mu_bg, pre_mrna_ratio, mapped_bp, and active_chrom_bp."""
     rf_agree = 0.0
     fr_agree = 0.0
     total_xs = 0.0
@@ -892,12 +1160,16 @@ def calibrate_rna_bam(
     exon_cov_vals: List[float] = []
     bg_vals: List[float] = []
     pre_ratios: List[float] = []
+    mapped_bp_est = 0.0
+    active_chrom_bp_est = 0.0
 
     local_cache = HandleCache() if cache is None else None
     hc = cache if cache is not None else local_cache
     assert hc is not None
     try:
         sam = hc.get_bam(bam_path)
+        read_len_sum = 0.0
+        read_len_cnt = 0
         for loc in loci:
             ref = _resolve_sam_ref(sam, loc["chrom"])
             if ref is None:
@@ -920,14 +1192,23 @@ def calibrate_rna_bam(
                     or read.mapping_quality < 1
                 ):
                     continue
+                if downsample_frac < 1.0 and not deterministic_keep_qname(
+                    read.query_name, downsample_frac, downsample_seed
+                ):
+                    continue
                 nh = read.get_tag("NH") if read.has_tag("NH") else 1
                 w = 1.0 / max(1, int(nh))
                 ro = _read_raw_orient(read)
+                blk_bp = 0
                 for bs, be in read.get_blocks():
+                    blk_bp += max(0, be - bs)
                     cs = max(ls, bs) - ls
                     ce = min(le, be) - ls
                     if cs < ce:
                         cov[cs:ce] += w
+                if blk_bp > 0:
+                    read_len_sum += float(blk_bp)
+                    read_len_cnt += 1
 
                 if len(read.blocks) >= 2:
                     xs: Optional[str] = None
@@ -979,11 +1260,28 @@ def calibrate_rna_bam(
                 fc = 0.0
                 for read in sam.fetch(ref, fl_s, fl_e):
                     if not (read.is_unmapped or read.is_secondary or read.is_supplementary):
+                        if downsample_frac < 1.0 and not deterministic_keep_qname(
+                            read.query_name, downsample_frac, downsample_seed
+                        ):
+                            continue
                         fc += float(
                             min(fl_e, read.reference_end or fl_e)
                             - max(fl_s, read.reference_start or fl_s)
                         )
                 bg_vals.append(fc / float(fl_e - fl_s))
+
+        mean_rl = (read_len_sum / float(read_len_cnt)) if read_len_cnt > 0 else 100.0
+        try:
+            idx_stats = sam.get_index_statistics()
+            total_mapped = sum(int(st.mapped) for st in idx_stats)
+            if total_mapped > 0:
+                min_active = max(1.0, 1e-4 * float(total_mapped))
+                mapped_bp_est = float(total_mapped) * mean_rl * float(max(0.0, min(1.0, downsample_frac)))
+                for st in idx_stats:
+                    if float(st.mapped) >= min_active:
+                        active_chrom_bp_est += float(sam.get_reference_length(st.contig))
+        except Exception:
+            pass
     finally:
         if local_cache is not None:
             local_cache.close()
@@ -1007,6 +1305,8 @@ def calibrate_rna_bam(
         "norm_factor": norm_factor,
         "mu_bg": mu_bg,
         "pre_mrna_ratio": pre_mrna_ratio,
+        "mapped_bp": mapped_bp_est,
+        "active_chrom_bp": active_chrom_bp_est,
     }
 
 
@@ -1614,22 +1914,52 @@ def extract_real_boundary_samples(
 
             processed += 1
 
-            # Apply depth dropout to input features ONLY (after expression gating),
-            # scaling sub_norms / sub_nnorms proportionally so signal / norm stays calibrated.
+            # Apply read-level downsampling (when cohort specifies downsample_frac < 1.0 on
+            # full-depth BAMs) OR Poisson depth dropout to input features ONLY after full-depth
+            # truth expression gating so ground-truth labels remain clean and unbiased.
+            ds_frac = float(cohort.get("downsample_frac", 1.0))
+            ds_seed = int(cohort.get("downsample_seed", DEFAULT_DOWNSAMPLE_SEED))
+            already_ds_bams = bool(cohort.get("already_downsampled_bams", False))
+            use_read_ds = use_rna and (ds_frac < 1.0) and (not already_ds_bams)
+
             if use_rna:
-                df_r = float(rng.uniform(0.1, 1.0))
-                sc = depth_dropout_fn(sc_raw, rng, df_r)
-                ac = depth_dropout_fn(ac_raw, rng, df_r)
-                s5p = depth_dropout_fn(s5p_raw, rng, df_r)
-                e3p = depth_dropout_fn(e3p_raw, rng, df_r)
-                don = depth_dropout_fn(don_raw, rng, df_r)
-                acc = depth_dropout_fn(acc_raw, rng, df_r)
-                df_r_scale = max(0.1, df_r)
-                sub_norms_eff = [float(n) * df_r_scale for n in sub_norms]
+                if use_read_ds:
+                    df_r = ds_frac
+                    sc, ac, s5p, e3p, don, acc = extract_rna_bam_window(
+                        sub_bams,
+                        norm_c,
+                        ws,
+                        we,
+                        strand,
+                        sub_modes,
+                        COARSE_BIN_SIZE,
+                        cache=hc,
+                        downsample_frac=ds_frac,
+                        downsample_seed=ds_seed,
+                    )
+                    sub_norms_eff = [max(1.0, float(n) * ds_frac) for n in sub_norms]
+                    sub_bgs_eff = [max(1e-5, float(b) * ds_frac) for b in sub_bgs]
+                elif already_ds_bams and ds_frac < 1.0:
+                    df_r = 1.0
+                    sc, ac, s5p, e3p, don, acc = sc_raw, ac_raw, s5p_raw, e3p_raw, don_raw, acc_raw
+                    sub_norms_eff = [max(1.0, float(n)) for n in sub_norms]
+                    sub_bgs_eff = list(sub_bgs)
+                else:
+                    df_r = float(rng.uniform(0.1, 1.0))
+                    sc = depth_dropout_fn(sc_raw, rng, df_r)
+                    ac = depth_dropout_fn(ac_raw, rng, df_r)
+                    s5p = depth_dropout_fn(s5p_raw, rng, df_r)
+                    e3p = depth_dropout_fn(e3p_raw, rng, df_r)
+                    don = depth_dropout_fn(don_raw, rng, df_r)
+                    acc = depth_dropout_fn(acc_raw, rng, df_r)
+                    df_r_scale = max(0.1, df_r)
+                    sub_norms_eff = [float(n) * df_r_scale for n in sub_norms]
+                    sub_bgs_eff = list(sub_bgs)
             else:
                 sc = ac = s5p = e3p = don = acc = None
                 df_r = 1.0
                 sub_norms_eff = None
+                sub_bgs_eff = None
 
             if use_nasc:
                 df_n = float(rng.uniform(0.1, 1.0))
@@ -1652,7 +1982,7 @@ def extract_real_boundary_samples(
                 rna_donors_bins=don,
                 rna_acceptors_bins=acc,
                 rna_norms=sub_norms_eff,
-                rna_mu_bgs=sub_bgs,
+                rna_mu_bgs=sub_bgs_eff,
                 rna_pre_mrna_ratios=sub_pre_mrna,
                 nasc_sense_ext_bins=ns_ext,
                 nasc_anti_bins=na,
@@ -1967,15 +2297,33 @@ def extract_real_boundary_samples(
                 fws = center_bp - FINE_HALF_WINDOW
                 fwe = fws + FINE_WINDOW_LEN
                 if use_rna:
-                    fsc, fac, fs5p, fe3p, fdon, facc = extract_rna_bam_window(
-                        sub_bams, norm_c, fws, fwe, strand, sub_modes, 1, cache=hc
-                    )
-                    fsc = depth_dropout_fn(fsc, rng, df_r)
-                    fac = depth_dropout_fn(fac, rng, df_r)
-                    fs5p = depth_dropout_fn(fs5p, rng, df_r)
-                    fe3p = depth_dropout_fn(fe3p, rng, df_r)
-                    fdon = depth_dropout_fn(fdon, rng, df_r)
-                    facc = depth_dropout_fn(facc, rng, df_r)
+                    if use_read_ds:
+                        fsc, fac, fs5p, fe3p, fdon, facc = extract_rna_bam_window(
+                            sub_bams,
+                            norm_c,
+                            fws,
+                            fwe,
+                            strand,
+                            sub_modes,
+                            1,
+                            cache=hc,
+                            downsample_frac=ds_frac,
+                            downsample_seed=ds_seed,
+                        )
+                    elif already_ds_bams and ds_frac < 1.0:
+                        fsc, fac, fs5p, fe3p, fdon, facc = extract_rna_bam_window(
+                            sub_bams, norm_c, fws, fwe, strand, sub_modes, 1, cache=hc
+                        )
+                    else:
+                        fsc, fac, fs5p, fe3p, fdon, facc = extract_rna_bam_window(
+                            sub_bams, norm_c, fws, fwe, strand, sub_modes, 1, cache=hc
+                        )
+                        fsc = depth_dropout_fn(fsc, rng, df_r)
+                        fac = depth_dropout_fn(fac, rng, df_r)
+                        fs5p = depth_dropout_fn(fs5p, rng, df_r)
+                        fe3p = depth_dropout_fn(fe3p, rng, df_r)
+                        fdon = depth_dropout_fn(fdon, rng, df_r)
+                        facc = depth_dropout_fn(facc, rng, df_r)
                 else:
                     fsc = fac = fs5p = fe3p = fdon = facc = None
 
@@ -2005,7 +2353,7 @@ def extract_real_boundary_samples(
                     rna_donors_1bp=fdon,
                     rna_acceptors_1bp=facc,
                     rna_norms=sub_norms_eff,
-                    rna_mu_bgs=sub_bgs,
+                    rna_mu_bgs=sub_bgs_eff,
                     rna_pre_mrna_ratios=sub_pre_mrna,
                     nasc_sense_ext_1bp=fns_ext,
                     nasc_anti_1bp=fna,
@@ -2253,6 +2601,9 @@ def _measure_candidate_bam_stats(
     rna_bams: Sequence[Path],
     rna_calibs: Sequence[Dict[str, Any]],
     cache: Optional[HandleCache] = None,
+    *,
+    downsample_frac: float = 1.0,
+    downsample_seed: int = DEFAULT_DOWNSAMPLE_SEED,
 ) -> Tuple[
     np.ndarray,
     np.ndarray,
@@ -2327,6 +2678,10 @@ def _measure_candidate_bam_stats(
                     or read.is_qcfail
                     or read.is_duplicate
                     or read.mapping_quality < 1
+                ):
+                    continue
+                if downsample_frac < 1.0 and not deterministic_keep_qname(
+                    read.query_name, downsample_frac, downsample_seed
                 ):
                     continue
                 ro = _read_raw_orient(read)
@@ -2695,9 +3050,18 @@ def extract_real_scorer_samples(
                 if len(pt["introns"]) >= 1:
                     pacbio_intron_chains.add((ch, pt["strand"], tuple(pt["introns"])))
 
+    ds_frac = float(cohort.get("downsample_frac", 1.0))
+    ds_seed = int(cohort.get("downsample_seed", DEFAULT_DOWNSAMPLE_SEED))
+    already_ds_bams = bool(cohort.get("already_downsampled_bams", False))
+    use_in_memory_ds = (ds_frac < 1.0) and (not already_ds_bams) and (len(rna_bams) > 0)
+    if use_in_memory_ds:
+        rna_calibs = [scale_rna_calib_for_downsample(c, ds_frac) for c in rna_calibs]
+
     out: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": []}
     rna_norms = [float(c["norm_factor"]) for c in rna_calibs]
     rna_mu_bgs = [float(c["mu_bg"]) for c in rna_calibs]
+    rna_mapped_bps = [float(c.get("mapped_bp", 0.0)) for c in rna_calibs]
+    rna_active_chrom_bps = [float(c.get("active_chrom_bp", 0.0)) for c in rna_calibs]
     rna_pre_mrna_ratios = [
         float(
             c.get(
@@ -2772,9 +3136,13 @@ def extract_real_scorer_samples(
         selected_groups = raw_groups
 
     selected_tids = (all_cands[i][1]["transcript_id"] for g in selected_groups for i in g)
-    feat_map = parse_gtf_feat_comments(
-        candidates_gtf,
-        allowed_tids=selected_tids,
+    feat_map = (
+        {}
+        if use_in_memory_ds
+        else parse_gtf_feat_comments(
+            candidates_gtf,
+            allowed_tids=selected_tids,
+        )
     )
 
     local_cache: Optional[HandleCache] = None
@@ -2826,10 +3194,38 @@ def extract_real_scorer_samples(
                         tokens[:, 9] = 0.0
 
                     exon_coords = np.asarray(exons, dtype=np.int32).reshape(len(exons), 2)
+                    j_sup_feat = [
+                        max(0.0, math.expm1(float(tokens[ei, 7])))
+                        for ei in range(max(0, len(exons) - 1))
+                    ]
+                    if rna_calibs:
+                        cov_proxy_s = [
+                            max(0.0, math.expm1(float(gfeats[4]))) * max(1.0, float(n))
+                            for n in rna_norms
+                        ]
+                        probs_proxy_s = [1.0] * len(rna_calibs)
+                        loc_bg_proxy = [
+                            max(0.05, float(b)) * max(1.0, float(bg_ratio))
+                            for b in rna_mu_bgs
+                        ]
+                        dn_feats = compute_depth_normalized_features(
+                            num_exons=len(exons),
+                            junc_supports=j_sup_feat,
+                            weights_per_sample=cov_proxy_s,
+                            present_prob_per_sample=probs_proxy_s,
+                            rna_norms=rna_norms,
+                            locus_bg_per_sample=loc_bg_proxy,
+                            rna_mu_bgs=rna_mu_bgs,
+                            rna_mapped_bps=rna_mapped_bps,
+                            rna_active_chrom_bps=rna_active_chrom_bps,
+                        )
+                    else:
+                        dn_feats = np.zeros(PATH_DEPTH_NORM_DIM, dtype=np.float32)
                     locus_recs.append(
                         {
                             "tokens": tokens,
                             "global_feats": gfeats,
+                            "depth_norm_feats": dn_feats,
                             "locus_bg_ratio": np.float32(bg_ratio),
                             "label": np.float32(y_lbl),
                             "sample_weight": np.float32(sample_w),
@@ -2859,7 +3255,18 @@ def extract_real_scorer_samples(
                     locus_bg,
                     left_snr,
                     right_snr,
-                ) = _measure_candidate_bam_stats(cand, rna_bams, rna_calibs, cache=hc)
+                ) = (
+                    _measure_candidate_bam_stats(
+                        cand,
+                        rna_bams,
+                        rna_calibs,
+                        cache=hc,
+                        downsample_frac=ds_frac,
+                        downsample_seed=ds_seed,
+                    )
+                    if use_in_memory_ds
+                    else _measure_candidate_bam_stats(cand, rna_bams, rna_calibs, cache=hc)
+                )
 
                 use_nasc = (regime != "rna_only") and len(nasc_sources) > 0
                 use_fasta = (fasta_provider is not None) and use_fasta_locus
@@ -2931,11 +3338,23 @@ def extract_real_scorer_samples(
                     probs=probs,
                     junc_supports=j_sup,
                 )
+                dn_feats = compute_depth_normalized_features(
+                    num_exons=len(exons),
+                    junc_supports=j_sup,
+                    weights_per_sample=weights,
+                    present_prob_per_sample=probs,
+                    rna_norms=rna_norms,
+                    locus_bg_per_sample=locus_bg.tolist(),
+                    rna_mu_bgs=rna_mu_bgs,
+                    rna_mapped_bps=rna_mapped_bps,
+                    rna_active_chrom_bps=rna_active_chrom_bps,
+                )
                 exon_coords = np.asarray(exons, dtype=np.int32).reshape(len(exons), 2)
                 locus_recs.append(
                     {
                         "tokens": tokens,
                         "global_feats": gfeats,
+                        "depth_norm_feats": dn_feats,
                         "locus_bg_ratio": np.float32(bg_ratio),
                         "label": np.float32(y_lbl),
                         "sample_weight": np.float32(sample_w),
@@ -2987,7 +3406,20 @@ def extract_real_scorer_samples(
                         nlb,
                         n_lsnr,
                         n_rsnr,
-                    ) = _measure_candidate_bam_stats(neg_cand, rna_bams, rna_calibs, cache=hc)
+                    ) = (
+                        _measure_candidate_bam_stats(
+                            neg_cand,
+                            rna_bams,
+                            rna_calibs,
+                            cache=hc,
+                            downsample_frac=ds_frac,
+                            downsample_seed=ds_seed,
+                        )
+                        if use_in_memory_ds
+                        else _measure_candidate_bam_stats(
+                            neg_cand, rna_bams, rna_calibs, cache=hc
+                        )
+                    )
                     n_red = _is_redundant_with_higher_cov_sibling(
                         neg_cand, cands_by_chrom.get(chrom, ()), nw
                     )
@@ -3047,11 +3479,23 @@ def extract_real_scorer_samples(
                         probs=np_p,
                         junc_supports=nj_sup,
                     )
+                    n_dn_feats = compute_depth_normalized_features(
+                        num_exons=len(neg_exons),
+                        junc_supports=nj_sup,
+                        weights_per_sample=nw,
+                        present_prob_per_sample=np_p,
+                        rna_norms=rna_norms,
+                        locus_bg_per_sample=nlb.tolist(),
+                        rna_mu_bgs=rna_mu_bgs,
+                        rna_mapped_bps=rna_mapped_bps,
+                        rna_active_chrom_bps=rna_active_chrom_bps,
+                    )
                     neg_exon_coords = np.asarray(neg_exons, dtype=np.int32).reshape(len(neg_exons), 2)
                     locus_recs.append(
                         {
                             "tokens": ntok,
                             "global_feats": ngf,
+                            "depth_norm_feats": n_dn_feats,
                             "locus_bg_ratio": np.float32(n_bg_ratio),
                             "label": np.float32(neg_y),
                             "sample_weight": np.float32(neg_w),
