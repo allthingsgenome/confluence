@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/aletsch/assembly.gtf",
     "base_sn": 53.9,
     "base_pr": 24.6,
     "base_f1": 33.78,
@@ -85,7 +85,7 @@
   },
   {
     "method": "confluence_long",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/confluence_long/confluence.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/confluence_long/confluence.gtf",
     "base_sn": 37.5,
     "base_pr": 71.7,
     "base_f1": 49.24,
@@ -169,7 +169,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/confluence_rna/confluence.gtf",
     "base_sn": 37.2,
     "base_pr": 72.5,
     "base_f1": 49.17,
@@ -253,7 +253,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/psiclass/assembly.gtf",
     "base_sn": 29.8,
     "base_pr": 58.9,
     "base_f1": 39.58,
@@ -337,7 +337,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/scallop2/assembly.gtf",
     "base_sn": 44.9,
     "base_pr": 52.0,
     "base_f1": 48.19,
@@ -421,7 +421,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/stringtie_default/assembly.gtf",
     "base_sn": 38.9,
     "base_pr": 69.4,
     "base_f1": 49.86,
@@ -505,7 +505,7 @@
   },
   {
     "method": "stringtie_long",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/stringtie_long/assembly.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/stringtie_long/assembly.gtf",
     "base_sn": 19.6,
     "base_pr": 94.1,
     "base_f1": 32.44,
@@ -589,7 +589,7 @@
   },
   {
     "method": "stringtie_mix",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/stringtie_mix/assembly.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/stringtie_mix/assembly.gtf",
     "base_sn": 36.2,
     "base_pr": 77.5,
     "base_f1": 49.35,
@@ -673,7 +673,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/h1_hesc_test_chrs/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/h1_hesc_test_chrs/stringtie_total/assembly.gtf",
     "base_sn": 38.4,
     "base_pr": 71.1,
     "base_f1": 49.87,

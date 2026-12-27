@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_fr_dc/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_fr_dc/aletsch/assembly.gtf",
     "base_sn": 22.8,
     "base_pr": 50.5,
     "base_f1": 31.42,
@@ -55,7 +55,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_fr_dc/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_fr_dc/confluence_rna/confluence.gtf",
     "base_sn": 17.2,
     "base_pr": 92.9,
     "base_f1": 29.03,
@@ -115,7 +115,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_fr_dc/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_fr_dc/psiclass/assembly.gtf",
     "base_sn": 21.9,
     "base_pr": 73.3,
     "base_f1": 33.72,
@@ -175,7 +175,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_fr_dc/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_fr_dc/scallop2/assembly.gtf",
     "base_sn": 18.0,
     "base_pr": 91.0,
     "base_f1": 30.06,
@@ -235,7 +235,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_fr_dc/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_fr_dc/stringtie_default/assembly.gtf",
     "base_sn": 20.3,
     "base_pr": 93.7,
     "base_f1": 33.37,
@@ -295,7 +295,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_fr_dc/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_fr_dc/stringtie_total/assembly.gtf",
     "base_sn": 20.2,
     "base_pr": 94.2,
     "base_f1": 33.27,

@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/aletsch/assembly.gtf",
     "base_sn": 40.3,
     "base_pr": 16.6,
     "base_f1": 23.51,
@@ -73,7 +73,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/confluence_rna/confluence.gtf",
     "base_sn": 18.2,
     "base_pr": 72.6,
     "base_f1": 29.1,
@@ -157,7 +157,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/psiclass/assembly.gtf",
     "base_sn": 24.2,
     "base_pr": 34.5,
     "base_f1": 28.45,
@@ -241,7 +241,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/scallop2/assembly.gtf",
     "base_sn": 27.1,
     "base_pr": 45.7,
     "base_f1": 34.02,
@@ -325,7 +325,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/stringtie_default/assembly.gtf",
     "base_sn": 25.8,
     "base_pr": 49.6,
     "base_f1": 33.94,
@@ -409,7 +409,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_nuclear_total_pe_rf_hepg2/stringtie_total/assembly.gtf",
     "base_sn": 25.4,
     "base_pr": 55.1,
     "base_f1": 34.77,

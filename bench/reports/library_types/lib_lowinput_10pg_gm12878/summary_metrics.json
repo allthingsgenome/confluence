@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_lowinput_10pg_gm12878/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_lowinput_10pg_gm12878/aletsch/assembly.gtf",
     "base_sn": 0.1,
     "base_pr": 26.1,
     "base_f1": 0.2,
@@ -85,7 +85,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_lowinput_10pg_gm12878/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/lib_lowinput_10pg_gm12878/confluence_rna/confluence.gtf",
     "base_sn": 21.4,
     "base_pr": 86.2,
     "base_f1": 34.29,
@@ -169,7 +169,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_lowinput_10pg_gm12878/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_lowinput_10pg_gm12878/psiclass/assembly.gtf",
     "base_sn": 27.6,
     "base_pr": 57.9,
     "base_f1": 37.38,
@@ -253,7 +253,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_lowinput_10pg_gm12878/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_lowinput_10pg_gm12878/scallop2/assembly.gtf",
     "base_sn": 0.0,
     "base_pr": 0.0,
     "base_f1": 0.0,
@@ -314,7 +314,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_lowinput_10pg_gm12878/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_lowinput_10pg_gm12878/stringtie_default/assembly.gtf",
     "base_sn": 24.9,
     "base_pr": 86.5,
     "base_f1": 38.67,
@@ -398,7 +398,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_lowinput_10pg_gm12878/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_lowinput_10pg_gm12878/stringtie_total/assembly.gtf",
     "base_sn": 24.7,
     "base_pr": 88.9,
     "base_f1": 38.66,

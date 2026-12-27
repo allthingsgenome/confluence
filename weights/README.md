@@ -2,8 +2,8 @@
 
 This directory contains the compile-time embedded fp16 weight archives compiled into the `confluence` binary:
 
-- `boundary_net.bin` — `BoundaryNet v4` (83 fp16 tensors, 97,101 bytes): 1D multi-scale dilated depthwise-separable ResNet with a coarse 10-bp encoder and fine 1-bp refiner.
-- `path_scorer_net.bin` — `PathScorerNet v8` (72 fp16 tensors, 578,871 bytes): Pre-LN Transformer exon-chain encoder, attention pooling, residual MLP, locus-level Set-Transformer, dual multi-exon / single-exon heads, and calibrated temperature scalars (`temperature`, `se_temperature`).
+- `boundary_net.bin` — `BoundaryNet v5` (120 fp16 tensors, 143,398 bytes): 24-channel pointwise-LayerNorm 1D multi-scale dilated depthwise-separable ResNet with a 10.27 kb coarse 10-bp encoder (`d in [1..128]`) and coarse-to-fine FiLM 1-bp refiner (`d in [1..32]`). Mode-specific fp16 calibration patches are applied at load time via `src/nn/calib_patch.rs`.
+- `path_scorer_net.bin` — `PathScorerNet v9` (73 fp16 tensors, 580,735 bytes): Pre-LN Transformer exon-chain encoder, attention pooling, 36-dim mechanistic global features, residual MLP, locus-level Set-Transformer with 4-dim pairwise structural relation attention bias, dual multi-exon / single-exon heads, and calibrated temperature scalars (`temperature`, `se_temperature`). Weight-souped fp16 calibration patches are applied at load time via `src/nn/calib_patch.rs`, followed by the bounded residual calibration MLP ensemble in `src/score/residual_cal.rs`.
 
 ## Binary Format (`CFLW` v1, Little-Endian)
 

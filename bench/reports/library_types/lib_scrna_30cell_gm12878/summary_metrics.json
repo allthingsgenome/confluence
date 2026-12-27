@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_scrna_30cell_gm12878/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_scrna_30cell_gm12878/aletsch/assembly.gtf",
     "base_sn": 0.1,
     "base_pr": 24.5,
     "base_f1": 0.2,
@@ -85,7 +85,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_scrna_30cell_gm12878/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/lib_scrna_30cell_gm12878/confluence_rna/confluence.gtf",
     "base_sn": 14.9,
     "base_pr": 80.3,
     "base_f1": 25.14,
@@ -169,7 +169,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_scrna_30cell_gm12878/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_scrna_30cell_gm12878/psiclass/assembly.gtf",
     "base_sn": 21.8,
     "base_pr": 39.0,
     "base_f1": 27.97,
@@ -253,7 +253,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_scrna_30cell_gm12878/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_scrna_30cell_gm12878/scallop2/assembly.gtf",
     "base_sn": 0.0,
     "base_pr": 0.0,
     "base_f1": 0.0,
@@ -314,7 +314,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_scrna_30cell_gm12878/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_scrna_30cell_gm12878/stringtie_default/assembly.gtf",
     "base_sn": 19.8,
     "base_pr": 65.0,
     "base_f1": 30.35,
@@ -398,7 +398,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_scrna_30cell_gm12878/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_scrna_30cell_gm12878/stringtie_total/assembly.gtf",
     "base_sn": 19.6,
     "base_pr": 67.4,
     "base_f1": 30.37,

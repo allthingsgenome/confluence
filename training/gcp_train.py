@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Non-interactive GCP Compute Engine GPU training runner for Confluence Track B.
+"""Non-interactive GCP Compute Engine GPU training runner for Confluence.
 
 Provisions an ephemeral GPU VM (default: NVIDIA L4 on `g2-standard-8`), uploads a
 compact tarball of `training/` + prepared train/val shards, streams `train_boundary.py`
@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-DEFAULT_PROJECT = "cs-project-j0yhcnp4"
+DEFAULT_PROJECT = os.environ.get("CONFLUENCE_GCP_PROJECT", "")
 DEFAULT_ZONE = "us-central1-a"
 DEFAULT_FALLBACK_ZONES = (
     "us-central1-b,us-central1-c,"
@@ -41,7 +41,7 @@ DEFAULT_BOOT_DISK_TYPE = "pd-balanced"
 DEFAULT_MAX_RUN_DURATION = "90m"
 DEFAULT_INSTANCE_TERMINATION_ACTION = "DELETE"
 DEFAULT_MAINTENANCE_POLICY = "TERMINATE"
-DEFAULT_LABELS = "purpose=confluence-track-b"
+DEFAULT_LABELS = "purpose=confluence-train"
 
 REMOTE_TARBALL = "confluence_job.tar.gz"
 REMOTE_WORK_DIR = "$HOME/confluence_work"
@@ -78,7 +78,7 @@ CAPACITY_ERROR_PATTERNS = (
 def default_vm_name(task: str, now: Optional[dt.datetime] = None) -> str:
     ts = (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y%m%d-%H%M%S")
     clean_task = re.sub(r"[^a-z0-9-]", "-", task.lower()).strip("-") or "job"
-    return f"confluence-tb-{clean_task}-{ts}"[:63].rstrip("-")
+    return f"confluence-train-{clean_task}-{ts}"[:63].rstrip("-")
 
 
 def parse_zone_candidates(primary_zone: str, fallback_zones: str) -> List[str]:
@@ -540,8 +540,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--task", choices=("boundary", "scorer"), required=True, help="Training task")
     parser.add_argument("--shard-dir", type=Path, required=True, help="Local directory containing prepared shards")
     parser.add_argument("--out-dir", type=Path, required=True, help="Local output directory for downloaded checkpoints & logs")
-    parser.add_argument("--vm-name", type=str, default=None, help="VM name (default: confluence-tb-<task>-<timestamp>)")
-    parser.add_argument("--project", type=str, default=DEFAULT_PROJECT, help=f"GCP project (default: {DEFAULT_PROJECT})")
+    parser.add_argument("--vm-name", type=str, default=None, help="VM name (default: confluence-train-<task>-<timestamp>)")
+    parser.add_argument(
+        "--project",
+        type=str,
+        default=None,
+        help="GCP project ID (or set CONFLUENCE_GCP_PROJECT environment variable)",
+    )
     parser.add_argument("--zone", type=str, default=DEFAULT_ZONE, help=f"Primary GCP zone (default: {DEFAULT_ZONE})")
     parser.add_argument(
         "--fallback-zones",
@@ -668,7 +673,18 @@ def build_dry_run_plan(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+def _resolve_project(args: argparse.Namespace) -> str:
+    proj = (args.project or os.environ.get("CONFLUENCE_GCP_PROJECT") or "").strip()
+    if not proj:
+        raise ValueError(
+            "GCP project ID is required: pass --project <GCP_PROJECT_ID> or set CONFLUENCE_GCP_PROJECT"
+        )
+    args.project = proj
+    return proj
+
+
 def run_gcp_training(args: argparse.Namespace) -> int:
+    _resolve_project(args)
     if args.dry_run:
         plan = build_dry_run_plan(args)
         print(f"[dry-run] task={plan['task']} vm={plan['vm_name']} zones={','.join(plan['zones'])}")

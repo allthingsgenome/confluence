@@ -14,8 +14,8 @@ Cohorts:
   3. gm12878_polya_single     — N=1 single-sample held-out GM12878 polyA+ (ENCFF709IUX),
                                 plus fixed full GRO-cap ENCFF131IAM for single-sample nascent rescue.
 
-All timed assembly runs are serialized with `flock /tmp/confluence_bench_cpu.lock` wrapping
-GNU `/usr/bin/time -v` so wall-clock timings are 100% uncontended.
+All timed assembly runs are serialized with `flock` wrapping GNU `time -v`
+so wall-clock timings are 100% uncontended.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -41,8 +42,9 @@ sys.path.insert(0, str(BENCH_DIR))
 import eval_suite as es  # noqa: E402
 import run_baselines as rb  # noqa: E402
 
-SAMTOOLS_SIF = Path("/home/carlos/containers/apptainer/samtools_1.25.sif")
-CPU_LOCK = Path("/tmp/confluence_bench_cpu.lock")
+APPTAINER_DIR = Path(os.environ["CONFLUENCE_APPTAINER_DIR"]) if os.environ.get("CONFLUENCE_APPTAINER_DIR") else None
+SAMTOOLS_SIF = APPTAINER_DIR / "samtools_1.25.sif" if APPTAINER_DIR else None
+CPU_LOCK = Path(os.environ.get("CONFLUENCE_BENCH_LOCK", str(Path(tempfile.gettempdir()) / "confluence_bench_cpu.lock")))
 DEFAULT_CONFLUENCE_BIN = REPO_ROOT / "target" / "release" / "confluence"
 
 DATA_DIR = BENCH_DIR / "data" / "depth_downsampling"
@@ -174,9 +176,19 @@ COHORTS: dict[str, dict[str, Any]] = {
 }
 
 
+def _rel_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(REPO_ROOT.resolve()))
+    except ValueError:
+        return str(path)
+
+
 def run_samtools(args: list[str], capture: bool = False) -> str:
-    """Run samtools strictly via /home/carlos/containers/apptainer/samtools_1.25.sif."""
-    cmd = ["apptainer", "exec", str(SAMTOOLS_SIF), "samtools", *args]
+    """Run samtools from $PATH or $CONFLUENCE_APPTAINER_DIR/samtools_1.25.sif."""
+    if SAMTOOLS_SIF is not None and SAMTOOLS_SIF.exists() and shutil.which("apptainer"):
+        cmd = ["apptainer", "exec", str(SAMTOOLS_SIF), "samtools", *args]
+    else:
+        cmd = ["samtools", *args]
     if capture:
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
         return proc.stdout.strip()
@@ -417,10 +429,11 @@ def run_locked_timed(
     meta_path: Path,
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run cmd wrapped in `flock /tmp/confluence_bench_cpu.lock /usr/bin/time -v <cmd>`."""
+    """Run cmd serialized under flock and timed with GNU `time -v` (when available)."""
     meta_path.parent.mkdir(parents=True, exist_ok=True)
-    gnu_time = rb._GNU_TIME_BIN or "/usr/bin/time"
-    locked_cmd = ["flock", str(CPU_LOCK), gnu_time, "-v", *cmd]
+    gnu_time = rb._GNU_TIME_BIN
+    timed_cmd = [gnu_time, "-v", *cmd] if gnu_time else list(cmd)
+    locked_cmd = ["flock", str(CPU_LOCK), *timed_cmd] if shutil.which("flock") else timed_cmd
     print(f"[locked-run] {' '.join(cmd)}", flush=True)
     proc = subprocess.run(locked_cmd, capture_output=True, text=True)
     metrics = rb.parse_time_v(proc.stderr)
@@ -825,7 +838,7 @@ def stage_eval(cohorts_filter: list[str] | None = None) -> pd.DataFrame:
                     "genome_equiv_primary_reads": d_entry["genome_equiv_primary_reads"],
                     "genome_equiv_reads_m": d_entry["genome_equiv_reads_m"],
                     "method": m,
-                    "gtf": str(gtf_path),
+                    "gtf": _rel_path(gtf_path),
                     "exit_code": rc,
                     "wall_sec": meta.get("wall_sec"),
                     "max_rss_mb": meta.get("max_rss_mb"),

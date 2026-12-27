@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_se36_unstranded_heart/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_se36_unstranded_heart/aletsch/assembly.gtf",
     "base_sn": 0.1,
     "base_pr": 39.3,
     "base_f1": 0.2,
@@ -61,7 +61,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_se36_unstranded_heart/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/lib_polya_se36_unstranded_heart/confluence_rna/confluence.gtf",
     "base_sn": 21.7,
     "base_pr": 90.8,
     "base_f1": 35.03,
@@ -121,7 +121,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_se36_unstranded_heart/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_se36_unstranded_heart/psiclass/assembly.gtf",
     "base_sn": 29.2,
     "base_pr": 81.8,
     "base_f1": 43.04,
@@ -181,7 +181,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_se36_unstranded_heart/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_se36_unstranded_heart/scallop2/assembly.gtf",
     "base_sn": 0.0,
     "base_pr": 0.0,
     "base_f1": 0.0,
@@ -229,7 +229,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_se36_unstranded_heart/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_se36_unstranded_heart/stringtie_default/assembly.gtf",
     "base_sn": 28.4,
     "base_pr": 91.3,
     "base_f1": 43.32,
@@ -289,7 +289,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_se36_unstranded_heart/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_se36_unstranded_heart/stringtie_total/assembly.gtf",
     "base_sn": 28.3,
     "base_pr": 92.1,
     "base_f1": 43.3,

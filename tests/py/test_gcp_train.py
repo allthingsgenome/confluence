@@ -53,7 +53,9 @@ def test_dry_run_exits_zero_without_invoking_gcloud(
                 "--out-dir",
                 str(out_dir),
                 "--vm-name",
-                f"confluence-tb-{task}-test",
+                f"confluence-train-{task}-test",
+                "--project",
+                "example-gcp-project",
                 "--epochs",
                 "15",
                 "--batch-size",
@@ -69,7 +71,7 @@ def test_dry_run_exits_zero_without_invoking_gcloud(
     m_run.assert_not_called()
     stdout = capsys.readouterr().out
     assert f"[dry-run] task={task}" in stdout
-    assert "--project=cs-project-j0yhcnp4" in stdout
+    assert "--project=example-gcp-project" in stdout
     assert "--zone=us-central1-a" in stdout
     assert "--zone=us-central1-b" in stdout
     assert "--zone=us-central1-c" in stdout
@@ -83,7 +85,7 @@ def test_dry_run_exits_zero_without_invoking_gcloud(
     assert "--maintenance-policy=TERMINATE" in stdout
     assert "--no-restart-on-failure" in stdout
     assert "--provisioning-model=STANDARD" in stdout
-    assert "--labels=purpose=confluence-track-b" in stdout
+    assert "--labels=purpose=confluence-train" in stdout
     assert "--quiet" in stdout
     assert "PYTHONUNBUFFERED=1" in stdout
     assert f"training/train_{task}.py" in stdout
@@ -104,20 +106,22 @@ def test_command_construction_defaults_spot_and_cleanup_delete(tmp_path: Path) -
             "--out-dir",
             str(tmp_path / "out"),
             "--vm-name",
-            "confluence-tb-boundary-unit",
+            "confluence-train-boundary-unit",
+            "--project",
+            "example-gcp-project",
         ]
     )
-    create_std = gcp_train.build_create_instance_cmd(args_std, vm_name="confluence-tb-boundary-unit", zone="us-central1-a")
+    create_std = gcp_train.build_create_instance_cmd(args_std, vm_name="confluence-train-boundary-unit", zone="us-central1-a")
     assert "--provisioning-model=STANDARD" in create_std
     assert "--no-address" in create_std
     assert "--quiet" in create_std
 
     ssh_std = gcp_train.build_ssh_cmd(
-        args_std, vm_name="confluence-tb-boundary-unit", zone="us-central1-a", remote_cmd="echo ok"
+        args_std, vm_name="confluence-train-boundary-unit", zone="us-central1-a", remote_cmd="echo ok"
     )
     assert "--tunnel-through-iap" in ssh_std
 
-    stop_cmd = gcp_train.build_cleanup_cmd(args_std, vm_name="confluence-tb-boundary-unit", zone="us-central1-a")
+    stop_cmd = gcp_train.build_cleanup_cmd(args_std, vm_name="confluence-train-boundary-unit", zone="us-central1-a")
     assert stop_cmd[:4] == ["gcloud", "compute", "instances", "stop"]
     assert "--quiet" in stop_cmd
 
@@ -130,7 +134,9 @@ def test_command_construction_defaults_spot_and_cleanup_delete(tmp_path: Path) -
             "--out-dir",
             str(tmp_path / "out"),
             "--vm-name",
-            "confluence-tb-scorer-unit",
+            "confluence-train-scorer-unit",
+            "--project",
+            "example-gcp-project",
             "--spot",
             "--cleanup",
             "delete",
@@ -144,19 +150,19 @@ def test_command_construction_defaults_spot_and_cleanup_delete(tmp_path: Path) -
             "--focal-gamma 1.5 --rank-weight 0.4",
         ]
     )
-    create_spot = gcp_train.build_create_instance_cmd(args_del, vm_name="confluence-tb-scorer-unit", zone="us-central1-b")
+    create_spot = gcp_train.build_create_instance_cmd(args_del, vm_name="confluence-train-scorer-unit", zone="us-central1-b")
     assert "--provisioning-model=SPOT" in create_spot
     assert "--zone=us-central1-b" in create_spot
     assert "--quiet" in create_spot
 
-    del_cmd = gcp_train.build_cleanup_cmd(args_del, vm_name="confluence-tb-scorer-unit", zone="us-central1-b")
+    del_cmd = gcp_train.build_cleanup_cmd(args_del, vm_name="confluence-train-scorer-unit", zone="us-central1-b")
     assert del_cmd == [
         "gcloud",
         "compute",
         "instances",
         "delete",
-        "confluence-tb-scorer-unit",
-        "--project=cs-project-j0yhcnp4",
+        "confluence-train-scorer-unit",
+        "--project=example-gcp-project",
         "--zone=us-central1-b",
         "--delete-disks=all",
         "--quiet",
@@ -198,6 +204,22 @@ def test_command_construction_defaults_spot_and_cleanup_delete(tmp_path: Path) -
 def test_no_forbidden_metrics_attribution_env_in_source() -> None:
     src = Path(gcp_train.__file__).read_text(encoding="utf-8")
     assert "CLOUDSDK_METRICS_REQUEST_ATTRIBUTION" not in src
+
+
+def test_missing_project_raises_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CONFLUENCE_GCP_PROJECT", raising=False)
+    with pytest.raises(ValueError, match="GCP project ID is required"):
+        gcp_train.main(
+            [
+                "--task",
+                "boundary",
+                "--shard-dir",
+                str(tmp_path / "shards"),
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--dry-run",
+            ]
+        )
 
 
 def test_pack_job_tarball_and_anti_leakage_rejection(tmp_path: Path) -> None:
@@ -261,7 +283,9 @@ def test_fallback_zone_and_finally_delete_on_mocked_execution(tmp_path: Path) ->
                 "--out-dir",
                 str(out_dir),
                 "--vm-name",
-                "confluence-tb-boundary-mock",
+                "confluence-train-boundary-mock",
+                "--project",
+                "example-gcp-project",
                 "--cleanup",
                 "delete",
                 "--epochs",
@@ -324,7 +348,9 @@ def test_finally_downloads_logs_and_stops_vm_on_training_failure(tmp_path: Path)
                 "--out-dir",
                 str(out_dir),
                 "--vm-name",
-                "confluence-tb-scorer-fail",
+                "confluence-train-scorer-fail",
+                "--project",
+                "example-gcp-project",
                 "--init-weights",
                 str(init_pt),
             ]

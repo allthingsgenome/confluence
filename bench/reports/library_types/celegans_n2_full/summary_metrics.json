@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/celegans_n2_full/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/celegans_n2_full/aletsch/assembly.gtf",
     "base_sn": 68.8,
     "base_pr": 78.8,
     "base_f1": 73.46,
@@ -56,7 +56,7 @@
   },
   {
     "method": "confluence_joint",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/celegans_n2_full/confluence_joint/confluence.gtf",
+    "gtf": "bench/results/library_types/celegans_n2_full/confluence_joint/confluence.gtf",
     "base_sn": 52.5,
     "base_pr": 97.4,
     "base_f1": 68.23,
@@ -111,7 +111,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/celegans_n2_full/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/celegans_n2_full/confluence_rna/confluence.gtf",
     "base_sn": 50.9,
     "base_pr": 97.7,
     "base_f1": 66.93,
@@ -166,7 +166,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/celegans_n2_full/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/celegans_n2_full/psiclass/assembly.gtf",
     "base_sn": 57.9,
     "base_pr": 95.2,
     "base_f1": 72.01,
@@ -221,7 +221,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/celegans_n2_full/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/celegans_n2_full/scallop2/assembly.gtf",
     "base_sn": 58.2,
     "base_pr": 95.3,
     "base_f1": 72.27,
@@ -276,7 +276,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/celegans_n2_full/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/celegans_n2_full/stringtie_default/assembly.gtf",
     "base_sn": 54.4,
     "base_pr": 97.2,
     "base_f1": 69.76,
@@ -331,7 +331,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/celegans_n2_full/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/celegans_n2_full/stringtie_total/assembly.gtf",
     "base_sn": 53.7,
     "base_pr": 97.2,
     "base_f1": 69.18,
@@ -385,6 +385,6 @@
   },
   {
     "method": "confluence_joint_nascent_tus",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/celegans_n2_full/confluence_joint/confluence.nascent.gtf"
+    "gtf": "bench/results/library_types/celegans_n2_full/confluence_joint/confluence.nascent.gtf"
   }
 ]

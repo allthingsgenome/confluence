@@ -1,5 +1,5 @@
-"""Unit tests for PathScorerNet v8 data extraction, training, and calibration,
-plus prepare_shards.py BoundaryNet v4 shard wiring.
+"""Unit tests for PathScorerNet v8/v9 data extraction, training, and calibration,
+plus prepare_shards.py BoundaryNet v4/v5 shard wiring.
 """
 
 from __future__ import annotations

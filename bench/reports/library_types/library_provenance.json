@@ -11,7 +11,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_rf_gm12878_ENCFF709IUX.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/polya_pe_rf_gm12878_ENCFF709IUX.chr1_chr10_chrX.bam",
         "size_mb": 2421.0,
         "mapped_primary_reads": 35658908,
         "sampled_reads": 100000,
@@ -34,7 +34,7 @@
             "Fraction of reads failed to determine: 0.0096",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0095",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9809",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -119,7 +119,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_se_rf_gm12878_ENCFF800HIP.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/total_se_rf_gm12878_ENCFF800HIP.chr1_chr10_chrX.bam",
         "size_mb": 209.35,
         "mapped_primary_reads": 5566894,
         "sampled_reads": 100000,
@@ -142,7 +142,7 @@
             "Fraction of reads failed to determine: 0.0128",
             "Fraction of reads explained by \"++,--\": 0.0092",
             "Fraction of reads explained by \"+-,-+\": 0.9780",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -227,7 +227,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_rf_liver_ENCFF131MIC.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/polya_pe_rf_liver_ENCFF131MIC.chr1_chr10_chrX.bam",
         "size_mb": 2836.02,
         "mapped_primary_reads": 34779366,
         "sampled_reads": 100000,
@@ -250,7 +250,7 @@
             "Fraction of reads failed to determine: 0.0076",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0413",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9511",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -335,7 +335,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_rf_liver_ENCFF584FBF.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/total_pe_rf_liver_ENCFF584FBF.chr1_chr10_chrX.bam",
         "size_mb": 3589.13,
         "mapped_primary_reads": 46208128,
         "sampled_reads": 100000,
@@ -358,7 +358,7 @@
             "Fraction of reads failed to determine: 0.0033",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0240",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9727",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -443,7 +443,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_rf_heart_ENCFF331CGL.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/total_pe_rf_heart_ENCFF331CGL.chr1_chr10_chrX.bam",
         "size_mb": 3576.04,
         "mapped_primary_reads": 47085880,
         "sampled_reads": 100000,
@@ -466,7 +466,7 @@
             "Fraction of reads failed to determine: 0.0127",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0303",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9570",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -551,7 +551,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_se36_unstranded_heart_ENCFF043IQL.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/polya_se36_unstranded_heart_ENCFF043IQL.chr1_chr10_chrX.bam",
         "size_mb": 710.67,
         "mapped_primary_reads": 12988053,
         "sampled_reads": 100000,
@@ -574,7 +574,7 @@
             "Fraction of reads failed to determine: 0.0348",
             "Fraction of reads explained by \"++,--\": 0.4831",
             "Fraction of reads explained by \"+-,-+\": 0.4822",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -659,7 +659,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_unstranded_gm12878_ENCFF277QKF.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/polya_pe_unstranded_gm12878_ENCFF277QKF.chr1_chr10_chrX.bam",
         "size_mb": 691.0,
         "mapped_primary_reads": 7414458,
         "sampled_reads": 100000,
@@ -682,7 +682,7 @@
             "Fraction of reads failed to determine: 0.0103",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.5019",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.4879",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -767,7 +767,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_fr_dc_ENCFF199OVO.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/total_pe_fr_dc_ENCFF199OVO.chr1_chr10_chrX.bam",
         "size_mb": 315.74,
         "mapped_primary_reads": 4385624,
         "sampled_reads": 100000,
@@ -790,7 +790,7 @@
             "Fraction of reads failed to determine: 0.0294",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.9596",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.0110",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -875,7 +875,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_se_fr_gm12878_ENCFF494VHA.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/polya_se_fr_gm12878_ENCFF494VHA.chr1_chr10_chrX.bam",
         "size_mb": 356.81,
         "mapped_primary_reads": 4334956,
         "sampled_reads": 100000,
@@ -898,7 +898,7 @@
             "Fraction of reads failed to determine: 0.0053",
             "Fraction of reads explained by \"++,--\": 0.9909",
             "Fraction of reads explained by \"+-,-+\": 0.0038",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -983,7 +983,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/nuclear_total_pe_rf_hepg2_ENCFF552ETT.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/nuclear_total_pe_rf_hepg2_ENCFF552ETT.chr1_chr10_chrX.bam",
         "size_mb": 451.85,
         "mapped_primary_reads": 10310632,
         "sampled_reads": 100000,
@@ -1006,7 +1006,7 @@
             "Fraction of reads failed to determine: 0.0109",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0213",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9678",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -1091,7 +1091,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/cytosolic_total_pe_rf_hepg2_ENCFF376ALQ.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/cytosolic_total_pe_rf_hepg2_ENCFF376ALQ.chr1_chr10_chrX.bam",
         "size_mb": 145.67,
         "mapped_primary_reads": 3054758,
         "sampled_reads": 100000,
@@ -1114,7 +1114,7 @@
             "Fraction of reads failed to determine: 0.0351",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0323",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9326",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -1199,7 +1199,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/scrna_30cell_gm12878_ENCFF315HXX.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/scrna_30cell_gm12878_ENCFF315HXX.chr1_chr10_chrX.bam",
         "size_mb": 689.02,
         "mapped_primary_reads": 8088743,
         "sampled_reads": 100000,
@@ -1222,7 +1222,7 @@
             "Fraction of reads failed to determine: 0.0455",
             "Fraction of reads explained by \"++,--\": 0.4990",
             "Fraction of reads explained by \"+-,-+\": 0.4555",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -1307,7 +1307,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/lowinput_10pg_gm12878_ENCFF053HTJ.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/lowinput_10pg_gm12878_ENCFF053HTJ.chr1_chr10_chrX.bam",
         "size_mb": 426.15,
         "mapped_primary_reads": 9794202,
         "sampled_reads": 100000,
@@ -1330,7 +1330,7 @@
             "Fraction of reads failed to determine: 0.0233",
             "Fraction of reads explained by \"++,--\": 0.4889",
             "Fraction of reads explained by \"+-,-+\": 0.4878",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -1417,7 +1417,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_se36_unstranded_heart_ENCFF043IQL.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/polya_se36_unstranded_heart_ENCFF043IQL.chr1_chr10_chrX.bam",
         "size_mb": 710.67,
         "mapped_primary_reads": 12988053,
         "sampled_reads": 100000,
@@ -1440,7 +1440,7 @@
             "Fraction of reads failed to determine: 0.0348",
             "Fraction of reads explained by \"++,--\": 0.4831",
             "Fraction of reads explained by \"+-,-+\": 0.4822",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -1451,7 +1451,7 @@
         "strand_mode": "unstranded"
       },
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_rf_heart_ENCFF331CGL.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/total_pe_rf_heart_ENCFF331CGL.chr1_chr10_chrX.bam",
         "size_mb": 3576.04,
         "mapped_primary_reads": 47085880,
         "sampled_reads": 100000,
@@ -1474,7 +1474,7 @@
             "Fraction of reads failed to determine: 0.0127",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0303",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9570",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -1488,7 +1488,7 @@
     "nascent_bams": [],
     "long_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/heart_pacbio_ENCFF158WQN.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/heart_pacbio_ENCFF158WQN.chr1_chr10_chrX.bam",
         "size_mb": 23.44,
         "mapped_primary_reads": 109662,
         "sampled_reads": 50000,
@@ -1511,7 +1511,7 @@
             "Fraction of reads failed to determine: 0.0881",
             "Fraction of reads explained by \"++,--\": 0.3401",
             "Fraction of reads explained by \"+-,-+\": 0.5718",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Finished",
             "Total 90310 usable reads were sampled"
           ],
@@ -1638,7 +1638,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_rf_liver_ENCFF131MIC.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/polya_pe_rf_liver_ENCFF131MIC.chr1_chr10_chrX.bam",
         "size_mb": 2836.02,
         "mapped_primary_reads": 34779366,
         "sampled_reads": 100000,
@@ -1661,7 +1661,7 @@
             "Fraction of reads failed to determine: 0.0076",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0413",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9511",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -1672,7 +1672,7 @@
         "strand_mode": "rf"
       },
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/total_pe_rf_liver_ENCFF584FBF.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/total_pe_rf_liver_ENCFF584FBF.chr1_chr10_chrX.bam",
         "size_mb": 3589.13,
         "mapped_primary_reads": 46208128,
         "sampled_reads": 100000,
@@ -1695,7 +1695,7 @@
             "Fraction of reads failed to determine: 0.0033",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0240",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9727",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -1824,7 +1824,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/h1_hesc_polya_ENCFF365DFR.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/h1_hesc_polya_ENCFF365DFR.chr1_chr10_chrX.bam",
         "size_mb": 3641.36,
         "mapped_primary_reads": 51792830,
         "sampled_reads": 100000,
@@ -1847,7 +1847,7 @@
             "Fraction of reads failed to determine: 0.0247",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0053",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9701",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -1858,7 +1858,7 @@
         "strand_mode": "rf"
       },
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/h1_hesc_total_ENCFF729LDK.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/h1_hesc_total_ENCFF729LDK.chr1_chr10_chrX.bam",
         "size_mb": 275.35,
         "mapped_primary_reads": 4766964,
         "sampled_reads": 100000,
@@ -1881,7 +1881,7 @@
             "Fraction of reads failed to determine: 0.0301",
             "Fraction of reads explained by \"++,--\": 0.0131",
             "Fraction of reads explained by \"+-,-+\": 0.9568",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -1895,7 +1895,7 @@
     "nascent_bams": [],
     "long_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/h1_hesc_pacbio_ENCFF627FKX.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/h1_hesc_pacbio_ENCFF627FKX.chr1_chr10_chrX.bam",
         "size_mb": 34.78,
         "mapped_primary_reads": 171918,
         "sampled_reads": 50000,
@@ -1918,7 +1918,7 @@
             "Fraction of reads failed to determine: 0.0959",
             "Fraction of reads explained by \"++,--\": 0.8936",
             "Fraction of reads explained by \"+-,-+\": 0.0105",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Finished",
             "Total 142248 usable reads were sampled"
           ],
@@ -2047,7 +2047,7 @@
     "chrs": "full_genome",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/bams/GSM4633950_rna.bam",
+        "bam": "bench/data/library_types/celegans/bams/GSM4633950_rna.bam",
         "size_mb": 1411.85,
         "mapped_primary_reads": 38789968,
         "sampled_reads": 100000,
@@ -2070,7 +2070,7 @@
             "Fraction of reads failed to determine: 0.0099",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0254",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9647",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -2081,7 +2081,7 @@
         "strand_mode": "rf"
       },
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/bams/GSM4633951_rna.bam",
+        "bam": "bench/data/library_types/celegans/bams/GSM4633951_rna.bam",
         "size_mb": 1960.34,
         "mapped_primary_reads": 60532214,
         "sampled_reads": 100000,
@@ -2104,7 +2104,7 @@
             "Fraction of reads failed to determine: 0.0045",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.0198",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.9757",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",
@@ -2117,7 +2117,7 @@
     ],
     "nascent_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/bams/GSM4694757_groseq.bam",
+        "bam": "bench/data/library_types/celegans/bams/GSM4694757_groseq.bam",
         "size_mb": 249.81,
         "mapped_primary_reads": 4359664,
         "sampled_reads": 100000,
@@ -2140,7 +2140,7 @@
             "Fraction of reads failed to determine: 0.0385",
             "Fraction of reads explained by \"++,--\": 0.8454",
             "Fraction of reads explained by \"+-,-+\": 0.1161",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -2151,7 +2151,7 @@
         "strand_mode": "fr"
       },
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/bams/GSM4694758_groseq.bam",
+        "bam": "bench/data/library_types/celegans/bams/GSM4694758_groseq.bam",
         "size_mb": 252.82,
         "mapped_primary_reads": 4420714,
         "sampled_reads": 100000,
@@ -2174,7 +2174,7 @@
             "Fraction of reads failed to determine: 0.0361",
             "Fraction of reads explained by \"++,--\": 0.8441",
             "Fraction of reads explained by \"+-,-+\": 0.1198",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/celegans_wbcel235.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "SE",
@@ -2300,7 +2300,7 @@
     "chrs": "chr1,chr10,chrX",
     "rna_bams": [
       {
-        "bam": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/bams_test_chrs/polya_pe_unstranded_xs_gm12878_ENCFF277QKF.chr1_chr10_chrX.bam",
+        "bam": "bench/data/library_types/bams_test_chrs/polya_pe_unstranded_xs_gm12878_ENCFF277QKF.chr1_chr10_chrX.bam",
         "size_mb": 692.07,
         "mapped_primary_reads": 7414458,
         "sampled_reads": 100000,
@@ -2323,7 +2323,7 @@
             "Fraction of reads failed to determine: 0.0103",
             "Fraction of reads explained by \"1++,1--,2+-,2-+\": 0.5019",
             "Fraction of reads explained by \"1+-,1-+,2++,2--\": 0.4879",
-            "Reading reference gene model /home/carlos/dev/transcriptome_assembly/bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
+            "Reading reference gene model bench/data/library_types/truth/gencode_v46.chr1_chr10_chrX.bed12 ... Done",
             "Loading SAM/BAM file ...  Total 200000 usable reads were sampled"
           ],
           "rseqc_layout": "PE",

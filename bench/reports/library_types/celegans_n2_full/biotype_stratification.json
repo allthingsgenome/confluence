@@ -1,5 +1,5 @@
 {
-  "ref_gtf": "/home/carlos/dev/transcriptome_assembly/bench/data/library_types/celegans/ref/Caenorhabditis_elegans.WBcel235.113.gtf",
+  "ref_gtf": "bench/data/library_types/celegans/ref/Caenorhabditis_elegans.WBcel235.113.gtf",
   "chrs": null,
   "biotype_stratification_available": true,
   "ref_counts": {

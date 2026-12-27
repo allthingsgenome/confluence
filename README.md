@@ -28,7 +28,7 @@
 
 Short-read transcriptome assemblers typically force an awkward trade-off. Single-sample tools miss shared splice junctions and transcript ends across replicates, while naive multi-sample pooling washes out cell-type-specific isoforms and merges adjacent genes through 3′ transcriptional readthrough. Worse, almost every assembler relies on hand-tuned coverage and intron thresholds calibrated to poly(A)-selected mRNA—degrading sharply on total RNA, long non-coding RNAs (lncRNAs), nascent transcription assays, or non-human genomes.
 
-**Confluence v1.0** resolves these tensions in a single self-calibrating Rust binary with zero tuning knobs. Before assembling a single locus, it streams the cohort to infer library strandedness, fragment geometry, intronic background, optional long-read polarity/poly(A) characteristics, and resolution-matched nascent RNA polymerase II dynamics directly from the data. It then combines 24-channel pointwise-LayerNorm + FiLM neural boundary detection (`BoundaryNet v5`), coupled two-strand 5-state NDR nascent segmentation, tri-modal long-read fusion (`--long`) with nascent-physics artifact filtering, provably safe multi-sample flow decomposition (`Safe-NMF-Flow`) with mathematical identifiability certificates and two-compartment kinetics, and 36-dim Track-C-aware pairwise-biased isoform scoring (`PathScorerNet v9` + bounded residual calibration)—shipping all compact fp16 weights directly inside the executable:
+**Confluence v1.0** resolves these tensions in a single self-calibrating Rust binary with zero tuning knobs. Before assembling a single locus, it streams the cohort to infer library strandedness, fragment geometry, intronic background, optional long-read polarity/poly(A) characteristics, and resolution-matched nascent RNA polymerase II dynamics directly from the data. It then combines 24-channel pointwise-LayerNorm + FiLM neural boundary detection (`BoundaryNet v5`), coupled two-strand 5-state NDR nascent segmentation, tri-modal long-read fusion (`--long`) with nascent-physics artifact filtering, provably safe multi-sample flow decomposition (`Safe-NMF-Flow`) with mathematical identifiability certificates and two-compartment kinetics, and 36-dim mechanistic pairwise-biased isoform scoring (`PathScorerNet v9` + bounded residual calibration)—shipping all compact fp16 weights directly inside the executable:
 
 | Conventional Assemblers | Confluence v1.0 |
 | :--- | :--- |
@@ -56,7 +56,7 @@ Confluence integrates five deterministic pure-Rust subsystems with zero Python, 
 
 - **Hybrid Splice Graphs, Safe-NMF-Flow & Coupled Kinetics (`src/graph`, `src/flow`)** — Splice-site denoising, lncRNA integrity guards, tri-modal `--long` fusion (`±12 bp` junction snapping + nascent-physics 5′-truncation and internal-priming rejection), exact small/medium-locus FDSC solving (`|V| <= 24`) with mathematical bubble-identifiability certificates (`src/flow/safe_fdsc.rs`), affinity Graph-Laplacian replicate regularization, and coupled two-compartment nascent–mature kinetic deconvolution (`src/flow/kinetics.rs`, `<PREFIX>.kinetics.tsv`) with post-cutoff effective-length quantification refitting.
 
-- **Neural Path Scoring & Bounded Residual Calibration (`src/score`, `src/nn/path_scorer_net.rs`, `src/score/residual_cal.rs`)** — `PathScorerNet v9` (73 fp16 tensors, 580.7 KiB embedded, weight-souped across `v9+v13+v15`) combines 36 Track-C-aware global features, a Locus Set-Transformer with **4-dim pairwise structural relation attention bias**, and separate multi-exon / single-exon heads, refined by a pure-Rust 99/115-dim bounded residual calibration MLP ensemble and stratum-decoupled Bayes Expected-F1 gating.
+- **Neural Path Scoring & Bounded Residual Calibration (`src/score`, `src/nn/path_scorer_net.rs`, `src/score/residual_cal.rs`)** — `PathScorerNet v9` (73 fp16 tensors, 580.7 KiB embedded, weight-souped) combines 36 mechanistic global features, a Locus Set-Transformer with **4-dim pairwise structural relation attention bias**, and separate multi-exon / single-exon heads, refined by a pure-Rust 99/115-dim bounded residual calibration MLP ensemble and stratum-decoupled Bayes Expected-F1 gating.
 
 ---
 
@@ -72,7 +72,7 @@ Evaluated across **12 core cohorts** (10 human cell lines/tissues including full
 | **5′ TSS, 3′ TES & Chimeric Fusions** | CAGE/PRO-cap & PolyASite 2.0 | Up to `70.5%` TSS, `70.5%` TES; `0.52%–1.10%` human fusions | 10/10 TES & 3′ drag wins (`1.6×–4.3×` lower drag), 7/8 TSS wins, 11/12 lowest fusions |
 | **Rare 1-of-5 Cell-Type Isoforms** | 12-sample heterogeneous panel (63,296 chains) | `2,611` Joint (`4.13%`) / `2,696` RNA (`4.26%`) recalled | `1.87×–1.97×` higher recall than `StringTie3` (`1,366–1,398`) at `21.3%` Tx-F1 |
 | **De novo lncRNA Assembly** | 11 / 11 GENCODE cohorts won | `9.95%` mean human lncRNA F1; `5.30%` SE F1 (`17.3%` pr.) | `1.72×` lncRNA F1 and `1.48×` SE precision vs. `StringTie3` (`5.79%`, `11.7%`) |
-| **Mechanistic Track C Outputs** | Certificates, `.kinetics.tsv`, 5-state NDR & `.ep_links.tsv` | `36.0% → 67.5%` certified multi-bubble (`N=2→12`); `3.2×–4.8×` PC vs. lncRNA half-life | `2.5×–4.1×` candidate precision enrichment; top E–P link `r = +0.77–0.79` (`97% > 0`); **4/4** nascent TU F1 wins (`46.9%–71.5%` vs. `35.3%–45.1%` HOMER) |
+| **Mechanistic & Regulatory Outputs** | Certificates, `.kinetics.tsv`, 5-state NDR & `.ep_links.tsv` | `36.0% → 67.5%` certified multi-bubble (`N=2→12`); `3.2×–4.8×` PC vs. lncRNA half-life | `2.5×–4.1×` candidate precision enrichment; top E–P link `r = +0.77–0.79` (`97% > 0`); **4/4** nascent TU F1 wins (`46.9%–71.5%` vs. `35.3%–45.1%` HOMER) |
 | **Sequencing Depth (`100% → 1%`)** | 140 runs across 3 held-out cohorts | **4× read efficiency** (`25%` Confluence > `100%` StringTie3); `21/21` ME TES wins | Fixed GRO-cap rescues ME 5′ TSS by `+6.5 to +8.4` pp down to `1%` depth (`2.8M` reads); honest sensitivity crossover below ~10–15M reads |
 | **14 Library Chemistries & 4th Phylum** | PolyA+/Total, RF/FR/Unstr., PE/SE, 10 pg SMART-seq, Heart/Liver/H1-hESC, *C. elegans* | **100% (21/21)** zero-flag Pass-1 calibration; `44.7%` IC-F1 / `0.1886` AUC-PR on *C. elegans* | Beats `StringTie3` on `12/13` library protocols & `3/3` unseen tissues; #1 AUC-PR & `2.8×–22.3×` faster than every baseline on *C. elegans* (`25.2 s`) |
 | **Runtime, Memory & Determinism** | 16 threads, 256 MiB Zstd spill | `26.8–150.2 s` (chr/panel), `25.2–181.1 s` (full genome); **`≤ 4.88 GiB` RSS** (`3.16×` lower) | `4.84×` scaling (`-t 1` vs. `-t 16`) with **100% SHA-256 bit-identical** `.gtf` & `.quant.tsv` |
@@ -95,14 +95,14 @@ Confluence `--long` sweeps **5 of 5** core hybrid/tri-modal benchmarks (plus uns
 </details>
 
 <details>
-<summary><strong>Mechanistic Track C Validation (Identifiability Certificates, Kinetics, 5-State NDR &amp; Determinism)</strong></summary>
+<summary><strong>Mechanistic &amp; Engineering Validation (Identifiability Certificates, Kinetics, 5-State NDR &amp; Determinism)</strong></summary>
 
 <br />
 
 Empirical validation of `Safe-NMF-Flow` identifiability certificates (`2.5×–4.1×` candidate precision enrichment; positive in 9/9 emitted exon-count strata), two-compartment mRNA half-life (`3.2×–4.8×` longer in protein-coding vs. lncRNAs), 5-state NDR widths & E–P co-variation (`r = +0.77–0.79`), and SHA-256 thread-count bit-determinism:
 
 <p align="center">
-  <img src="bench/reports/fig_track_c_mechanistic.png" alt="Confluence Track C Mechanistic Validation" width="100%" />
+  <img src="bench/reports/fig_track_c_mechanistic.png" alt="Confluence Mechanistic and Engineering Validation" width="100%" />
 </p>
 
 </details>

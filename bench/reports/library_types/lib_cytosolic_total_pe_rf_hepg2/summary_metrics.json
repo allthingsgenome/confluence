@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/aletsch/assembly.gtf",
     "base_sn": 19.1,
     "base_pr": 51.6,
     "base_f1": 27.88,
@@ -73,7 +73,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/confluence_rna/confluence.gtf",
     "base_sn": 8.6,
     "base_pr": 81.7,
     "base_f1": 15.56,
@@ -157,7 +157,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/psiclass/assembly.gtf",
     "base_sn": 13.1,
     "base_pr": 70.3,
     "base_f1": 22.08,
@@ -241,7 +241,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/scallop2/assembly.gtf",
     "base_sn": 11.2,
     "base_pr": 86.7,
     "base_f1": 19.84,
@@ -325,7 +325,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/stringtie_default/assembly.gtf",
     "base_sn": 14.4,
     "base_pr": 81.0,
     "base_f1": 24.45,
@@ -409,7 +409,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_cytosolic_total_pe_rf_hepg2/stringtie_total/assembly.gtf",
     "base_sn": 14.2,
     "base_pr": 82.7,
     "base_f1": 24.24,

@@ -10,7 +10,7 @@ Orchestrates:
   3. align-celegans: Build WBcel235 STAR index and align wild-type N2 RNA-seq + GRO-seq under flock.
   4. run-assemblers: Run Confluence (zero flags!) and SOTA baselines (StringTie3 default & -N,
      Scallop2, PsiCLASS, Aletsch; plus Confluence --long vs StringTie3 --mix/-L on hybrid cohorts)
-     with every timed run wrapped individually in `flock /tmp/confluence_bench_cpu.lock /usr/bin/time -v`.
+     with every timed run serialized under `flock` and GNU `time -v`.
   5. evaluate: Evaluate all cohorts with bench/eval_suite.py and aggregate library_summary.csv,
      new_datasets_summary.csv, and nuclear-vs-cytosolic landmark metrics.
   6. plot: Generate publication-grade figures bench/reports/fig_library_benchmark.{png,pdf}
@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -37,7 +38,7 @@ import numpy as np
 import pandas as pd
 import pysam
 
-REPO = Path("/home/carlos/dev/transcriptome_assembly")
+REPO = Path(__file__).resolve().parent.parent
 BENCH_DIR = REPO / "bench"
 DATA_DIR = BENCH_DIR / "data" / "library_types"
 RAW_ENCODE_DIR = DATA_DIR / "encode_raw"
@@ -50,12 +51,12 @@ TOP_REPORTS_DIR = BENCH_DIR / "reports"
 
 CONFLUENCE_BIN = REPO / "target" / "release" / "confluence"
 EVAL_SUITE_PY = BENCH_DIR / "eval_suite.py"
-LOCK_FILE = Path("/tmp/confluence_bench_cpu.lock")
+LOCK_FILE = Path(os.environ.get("CONFLUENCE_BENCH_LOCK", str(Path(tempfile.gettempdir()) / "confluence_bench_cpu.lock")))
 
-APPTAINER_DIR = Path("/home/carlos/containers/apptainer")
-SAMTOOLS_SIF = APPTAINER_DIR / "samtools_1.25.sif"
-STAR_SIF = APPTAINER_DIR / "star_2.7.11b.sif"
-RSEQC_SIF = APPTAINER_DIR / "rseqc_5.0.6.sif"
+APPTAINER_DIR = Path(os.environ["CONFLUENCE_APPTAINER_DIR"]) if os.environ.get("CONFLUENCE_APPTAINER_DIR") else None
+SAMTOOLS_SIF = APPTAINER_DIR / "samtools_1.25.sif" if APPTAINER_DIR else None
+STAR_SIF = APPTAINER_DIR / "star_2.7.11b.sif" if APPTAINER_DIR else None
+RSEQC_SIF = APPTAINER_DIR / "rseqc_5.0.6.sif" if APPTAINER_DIR else None
 
 GRCH38_FA = BENCH_DIR / "data" / "references" / "grch38" / "GRCh38.primary_assembly.genome.fa"
 GRCH38_GTF = BENCH_DIR / "data" / "references" / "grch38" / "gencode.v46.annotation.gtf"
@@ -457,7 +458,32 @@ def get_dataset_specs() -> dict[str, dict[str, Any]]:
     }
 
 
-def apptainer_exec(sif: Path, inner: list[str], binds: list[Path] | None = None) -> list[str]:
+def _rel_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(REPO.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def _find_gnu_time() -> str | None:
+    for cand in (shutil.which("gtime"), "/usr/bin/time", shutil.which("time")):
+        if not cand or not Path(cand).exists():
+            continue
+        try:
+            chk = subprocess.run([cand, "--version"], capture_output=True, text=True, timeout=5)
+            if "GNU" in (chk.stdout + chk.stderr):
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+_GNU_TIME_BIN: str | None = _find_gnu_time()
+
+
+def apptainer_exec(sif: Path | None, inner: list[str], binds: list[Path] | None = None) -> list[str]:
+    if sif is None or not sif.exists() or not shutil.which("apptainer"):
+        return list(inner)
     cmd = ["apptainer", "exec"]
     seen: set[str] = set()
     for p in binds or []:
@@ -508,9 +534,10 @@ def run_locked_timed(
     meta_path: Path,
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run cmd wrapped as `flock /tmp/confluence_bench_cpu.lock /usr/bin/time -v <cmd>`."""
+    """Run cmd serialized under `flock` and timed with GNU `time -v` (when available)."""
     meta_path.parent.mkdir(parents=True, exist_ok=True)
-    full_cmd = ["flock", str(LOCK_FILE), "/usr/bin/time", "-v", *cmd]
+    timed_cmd = [_GNU_TIME_BIN, "-v", *cmd] if _GNU_TIME_BIN else list(cmd)
+    full_cmd = ["flock", str(LOCK_FILE), *timed_cmd] if shutil.which("flock") else timed_cmd
     print(f"[locked-run] {' '.join(cmd)}", flush=True)
     proc = subprocess.run(full_cmd, capture_output=True, text=True)
     metrics = parse_time_v(proc.stderr)
@@ -768,7 +795,10 @@ def run_rseqc_infer_experiment(bam: Path, bed12: Path, sample_size: int = 200000
     )
     proc = subprocess.run(cmd, capture_output=True, text=True)
     txt = proc.stdout + "\n" + proc.stderr
-    out: dict[str, Any] = {"raw_lines": [l.strip() for l in txt.splitlines() if l.strip()][:8]}
+    repo_prefix = str(REPO.resolve()) + "/"
+    out: dict[str, Any] = {
+        "raw_lines": [l.strip().replace(repo_prefix, "") for l in txt.splitlines() if l.strip()][:8]
+    }
     for line in txt.splitlines():
         ls = line.strip()
         if "PairEnd Data" in ls:
@@ -900,7 +930,7 @@ def audit_single_bam(
     med_len = lengths[len(lengths) // 2] if lengths else 0
     genic_total = in_exon + in_intron_only
     return {
-        "bam": str(bam),
+        "bam": _rel_path(bam),
         "size_mb": round(bam.stat().st_size / 1e6, 2),
         "mapped_primary_reads": mapped_primary,
         "sampled_reads": n_sampled,

@@ -1,7 +1,7 @@
 [workspace]
 name = "confluence"
 version = "1.0.0"
-description = "Parameter-free, scalable, multi-sample and nascent-native transcriptome assembler in pure Rust"
+description = "Parameter-free, multi-sample, tri-modal transcriptome assembler in pure Rust"
 channels = ["conda-forge", "bioconda"]
 platforms = ["linux-64"]
 

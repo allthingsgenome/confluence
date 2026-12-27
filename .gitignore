@@ -2,6 +2,8 @@
 /target/
 .worktrees/
 **/*.rs.bk
+*.profraw
+*.profdata
 
 # Pixi / Python / test caches
 .pixi/
@@ -86,14 +88,20 @@ training/logs/
 training/runs/
 training/shards/
 
-# Logs, backups, and editor / OS metadata
+# Logs, backups, Typst build temps, and editor / OS / local agent metadata
 *.log
 *.tmp
 *.bak
 *.swp
 *.swo
 *~
+*.typ
+.typst_build_*/
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+.claude/
+.gemini/
+.cursor/
+scratch/

@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_rf_liver/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_rf_liver/aletsch/assembly.gtf",
     "base_sn": 58.3,
     "base_pr": 9.9,
     "base_f1": 16.93,
@@ -55,7 +55,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_rf_liver/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_rf_liver/confluence_rna/confluence.gtf",
     "base_sn": 31.9,
     "base_pr": 58.9,
     "base_f1": 41.39,
@@ -115,7 +115,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_rf_liver/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_rf_liver/psiclass/assembly.gtf",
     "base_sn": 51.5,
     "base_pr": 11.8,
     "base_f1": 19.2,
@@ -175,7 +175,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_rf_liver/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_rf_liver/scallop2/assembly.gtf",
     "base_sn": 46.1,
     "base_pr": 18.0,
     "base_f1": 25.89,
@@ -235,7 +235,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_rf_liver/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_rf_liver/stringtie_default/assembly.gtf",
     "base_sn": 40.7,
     "base_pr": 23.9,
     "base_f1": 30.12,
@@ -295,7 +295,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_total_pe_rf_liver/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_total_pe_rf_liver/stringtie_total/assembly.gtf",
     "base_sn": 39.6,
     "base_pr": 28.8,
     "base_f1": 33.35,

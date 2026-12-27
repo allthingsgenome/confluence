@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/aletsch/assembly.gtf",
     "base_sn": 38.6,
     "base_pr": 21.4,
     "base_f1": 27.53,
@@ -85,7 +85,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/confluence_rna/confluence.gtf",
     "base_sn": 19.7,
     "base_pr": 89.1,
     "base_f1": 32.27,
@@ -169,7 +169,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/psiclass/assembly.gtf",
     "base_sn": 24.4,
     "base_pr": 69.5,
     "base_f1": 36.12,
@@ -253,7 +253,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/scallop2/assembly.gtf",
     "base_sn": 27.8,
     "base_pr": 54.2,
     "base_f1": 36.75,
@@ -337,7 +337,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/stringtie_default/assembly.gtf",
     "base_sn": 24.1,
     "base_pr": 85.8,
     "base_f1": 37.63,
@@ -421,7 +421,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/lib_polya_pe_unstranded_xs_gm12878/stringtie_total/assembly.gtf",
     "base_sn": 24.0,
     "base_pr": 86.7,
     "base_f1": 37.59,

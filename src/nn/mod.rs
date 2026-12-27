@@ -25,7 +25,6 @@ pub use path_scorer_net::{
 };
 
 mod calib_patch;
-mod slim_patch;
 
 pub static EMBEDDED_BOUNDARY_NET_BYTES: &[u8] = include_bytes!("../../weights/boundary_net.bin");
 pub static EMBEDDED_PATH_SCORER_NET_BYTES: &[u8] =
@@ -84,11 +83,6 @@ pub fn load_calibrated_boundary_net_for_nascent_frag() -> Result<BoundaryNet, Nn
     }
     let mut w = CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)?;
     apply_f16_patches(&mut w, calib_patch::BOUNDARY_NASC_FRAG_PATCHES)?;
-    BoundaryNet::from_cflw(&w)
-}
-
-pub fn load_slim_c48_boundary_net() -> Result<BoundaryNet, NnError> {
-    let w = CflwWeights::from_bytes(slim_patch::SLIM_C48_CFLW_BYTES)?;
     BoundaryNet::from_cflw(&w)
 }
 
@@ -201,47 +195,6 @@ mod tests {
                 assert!((0.0..=1.0).contains(&fine_out.split_probs[t]));
             }
         }
-    }
-
-    #[test]
-    fn slim_c48_boundary_net_loads_and_matches_buffer() {
-        let net = load_slim_c48_boundary_net().expect("load slim C=48 BoundaryNet");
-        assert_eq!(net.coarse_channels, 48);
-
-        let len = 64;
-        let mut feats = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * len];
-        for c in 0..NUM_BOUNDARY_CHANNELS {
-            for t in 0..len {
-                feats[c * len + t] = ((c as f32) * 0.13 + (t as f32) * 0.05).sin();
-            }
-        }
-        let out = net.forward_coarse(&feats, len);
-        assert_eq!(out.fused_lc.len(), len * 48);
-
-        let mut c_buf = CoarseInferBuf::default();
-        net.forward_coarse_infer_into(&feats, len, &mut c_buf);
-        for t in 0..len {
-            assert!((c_buf.tss_probs[t] - out.tss_probs[t]).abs() < 1e-6);
-            assert!((c_buf.tes_probs[t] - out.tes_probs[t]).abs() < 1e-6);
-            assert!((c_buf.ttz_probs[t] - out.ttz_probs[t]).abs() < 1e-6);
-            assert!((c_buf.split_probs[t] - out.split_probs[t]).abs() < 1e-6);
-            for s in 0..4 {
-                assert!((c_buf.state_probs[t][s] - out.state_probs[t][s]).abs() < 1e-5);
-            }
-        }
-        assert_eq!(c_buf.fused_lc, out.fused_lc);
-
-        let ctx = &out.fused_lc[32 * 48..33 * 48];
-        let mut fine_feats = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * FINE_WINDOW_LEN];
-        for (i, v) in fine_feats.iter_mut().enumerate() {
-            *v = ((i as f32) * 0.07).cos();
-        }
-        let mut f_buf = FineInferBuf::default();
-        net.forward_fine_infer_into(&fine_feats, Some(ctx), &mut f_buf);
-        let fine_ref = net.forward_fine(&fine_feats, Some(ctx));
-        assert_eq!(f_buf.tss_probs, fine_ref.tss_probs);
-        assert_eq!(f_buf.tes_probs, fine_ref.tes_probs);
-        assert_eq!(f_buf.split_probs, fine_ref.split_probs);
     }
 
     #[test]

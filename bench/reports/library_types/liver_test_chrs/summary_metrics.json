@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/liver_test_chrs/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/liver_test_chrs/aletsch/assembly.gtf",
     "base_sn": 64.2,
     "base_pr": 10.7,
     "base_f1": 18.34,
@@ -55,7 +55,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/liver_test_chrs/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/liver_test_chrs/confluence_rna/confluence.gtf",
     "base_sn": 37.3,
     "base_pr": 59.6,
     "base_f1": 45.88,
@@ -115,7 +115,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/liver_test_chrs/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/liver_test_chrs/psiclass/assembly.gtf",
     "base_sn": 44.4,
     "base_pr": 12.7,
     "base_f1": 19.75,
@@ -175,7 +175,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/liver_test_chrs/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/liver_test_chrs/scallop2/assembly.gtf",
     "base_sn": 43.4,
     "base_pr": 28.3,
     "base_f1": 34.26,
@@ -235,7 +235,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/liver_test_chrs/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/liver_test_chrs/stringtie_default/assembly.gtf",
     "base_sn": 41.7,
     "base_pr": 29.5,
     "base_f1": 34.55,
@@ -295,7 +295,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/liver_test_chrs/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/liver_test_chrs/stringtie_total/assembly.gtf",
     "base_sn": 40.9,
     "base_pr": 33.4,
     "base_f1": 36.77,

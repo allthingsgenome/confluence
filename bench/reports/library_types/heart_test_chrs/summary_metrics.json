@@ -1,7 +1,7 @@
 [
   {
     "method": "aletsch",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/aletsch/assembly.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/aletsch/assembly.gtf",
     "base_sn": 58.5,
     "base_pr": 10.3,
     "base_f1": 17.52,
@@ -61,7 +61,7 @@
   },
   {
     "method": "confluence_long",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/confluence_long/confluence.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/confluence_long/confluence.gtf",
     "base_sn": 35.9,
     "base_pr": 62.7,
     "base_f1": 45.66,
@@ -121,7 +121,7 @@
   },
   {
     "method": "confluence_rna",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/confluence_rna/confluence.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/confluence_rna/confluence.gtf",
     "base_sn": 35.2,
     "base_pr": 63.7,
     "base_f1": 45.34,
@@ -181,7 +181,7 @@
   },
   {
     "method": "psiclass",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/psiclass/assembly.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/psiclass/assembly.gtf",
     "base_sn": 40.8,
     "base_pr": 14.3,
     "base_f1": 21.18,
@@ -241,7 +241,7 @@
   },
   {
     "method": "scallop2",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/scallop2/assembly.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/scallop2/assembly.gtf",
     "base_sn": 45.2,
     "base_pr": 20.5,
     "base_f1": 28.21,
@@ -301,7 +301,7 @@
   },
   {
     "method": "stringtie_default",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/stringtie_default/assembly.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/stringtie_default/assembly.gtf",
     "base_sn": 39.1,
     "base_pr": 35.7,
     "base_f1": 37.32,
@@ -361,7 +361,7 @@
   },
   {
     "method": "stringtie_long",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/stringtie_long/assembly.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/stringtie_long/assembly.gtf",
     "base_sn": 14.2,
     "base_pr": 88.5,
     "base_f1": 24.47,
@@ -421,7 +421,7 @@
   },
   {
     "method": "stringtie_mix",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/stringtie_mix/assembly.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/stringtie_mix/assembly.gtf",
     "base_sn": 35.6,
     "base_pr": 53.9,
     "base_f1": 42.88,
@@ -481,7 +481,7 @@
   },
   {
     "method": "stringtie_total",
-    "gtf": "/home/carlos/dev/transcriptome_assembly/bench/results/library_types/heart_test_chrs/stringtie_total/assembly.gtf",
+    "gtf": "bench/results/library_types/heart_test_chrs/stringtie_total/assembly.gtf",
     "base_sn": 38.3,
     "base_pr": 41.5,
     "base_f1": 39.84,
