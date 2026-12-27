@@ -1101,13 +1101,16 @@ def test_v5_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
 
     (tmp_path / "golden_v5.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # Locate cargo binary (pixi default env fallback)
+    # Locate cargo binary (pixi default env fallback for both main checkout and worktrees)
     cargo_bin = shutil.which("cargo")
     env = dict(os.environ)
-    pixi_bin = REPO_ROOT.parent.parent / ".pixi" / "envs" / "default" / "bin"
-    if cargo_bin is None and (pixi_bin / "cargo").is_file():
-        cargo_bin = str(pixi_bin / "cargo")
-        env["PATH"] = f"{pixi_bin}:{env.get('PATH', '')}"
+    if cargo_bin is None:
+        for base in (REPO_ROOT, REPO_ROOT.parent.parent):
+            pixi_bin = base / ".pixi" / "envs" / "default" / "bin"
+            if (pixi_bin / "cargo").is_file():
+                cargo_bin = str(pixi_bin / "cargo")
+                env["PATH"] = f"{pixi_bin}:{env.get('PATH', '')}"
+                break
     assert cargo_bin is not None, "cargo executable not found for Rust parity verification"
     env["CONFLUENCE_V5_PARITY_DIR"] = str(tmp_path)
 
