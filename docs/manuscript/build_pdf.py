@@ -19,8 +19,8 @@ MANUSCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_MD = MANUSCRIPT_DIR / "confluence_manuscript.md"
 DEFAULT_PDF = MANUSCRIPT_DIR / "confluence_manuscript.pdf"
 
-# Usable text width on US Letter (8.5in) with 0.74in left/right margins
-TEXT_WIDTH_IN = 8.5 - 2.0 * 0.74
+# Usable text width on US Letter (8.5in) with 0.85in left/right margins
+TEXT_WIDTH_IN = 8.5 - 2.0 * 0.85
 
 
 def _png_dimensions(path: Path) -> tuple[int, int]:
@@ -147,6 +147,10 @@ def _latex_to_typst_math(tex: str, *, display: bool = False) -> str:
     s = _brace_group(s, "_")
     s = _brace_group(s, "^")
 
+    # Preserve inline `/` as compact slashed division rather than tall stacked fractions
+    if not display:
+        s = s.replace("/", r"\/")
+
     while r"\frac{" in s:
         idx = s.index(r"\frac{")
         # Parse numerator {...}
@@ -197,7 +201,8 @@ def _latex_to_typst_math(tex: str, *, display: bool = False) -> str:
     # Prevent Typst from attaching `(...)` arguments inside subscripts/superscripts like `NLL_("NB")(Y)` -> `NLL_("NB") (Y)`
     s = re.sub(r'([_^]\([^)]*\))\(', r'\1 (', s)
 
-    if "\\" in s:
+    # Check for any unconverted LaTeX command macros (ignoring Typst escaped inline slash `\/`)
+    if re.search(r"\\[A-Za-z]+", s):
         raise ValueError(f"Unconverted LaTeX macro left in math: {s!r} (from {tex!r})")
     return s
 
@@ -298,27 +303,27 @@ def _render_typst_table(
 ) -> str:
     ncols = len(headers)
     if "**Table 1" in caption_md or ncols == 13:
-        font_sz = "6.2pt"
-        col_widths = "(1.08fr, 1.40fr, 0.72fr, 0.85fr, 0.92fr, 0.92fr, 0.85fr, 0.92fr, 0.82fr, 0.82fr, 0.85fr, 0.85fr, 1.35fr)"
-        inset = "(x: 2.4pt, y: 3.3pt)"
+        font_sz = "6.1pt"
+        col_widths = "(1.04fr, 1.72fr, 0.72fr, 0.84fr, 0.90fr, 0.90fr, 0.82fr, 0.90fr, 0.80fr, 0.80fr, 0.82fr, 0.82fr, 1.32fr)"
+        inset = "(x: 2.3pt, y: 3.4pt)"
     elif "**Table 2" in caption_md or ncols == 8:
-        font_sz = "7.0pt"
-        col_widths = "(1.04fr, 0.85fr, 1.25fr, 1.15fr, 1.05fr, 0.65fr, 1.34fr, 1.08fr)"
-        inset = "(x: 3.2pt, y: 3.6pt)"
+        font_sz = "6.9pt"
+        col_widths = "(1.06fr, 0.86fr, 1.24fr, 1.14fr, 1.05fr, 0.66fr, 1.34fr, 1.08fr)"
+        inset = "(x: 3.0pt, y: 3.6pt)"
     elif "**Table 3" in caption_md:
-        font_sz = "6.4pt"
+        font_sz = "6.3pt"
         col_widths = "(1.00fr, 1.66fr, 0.68fr, 1.00fr, 0.68fr, 0.62fr, 1.04fr, 1.40fr, 1.04fr, 0.96fr)"
-        inset = "(x: 2.5pt, y: 3.4pt)"
+        inset = "(x: 2.4pt, y: 3.4pt)"
     elif "**Table 4" in caption_md or ncols == 9:
-        font_sz = "6.4pt"
-        col_widths = "(1.42fr, 1.10fr, 0.70fr, 1.15fr, 1.00fr, 1.05fr, 1.24fr, 1.14fr, 0.88fr)"
-        inset = "(x: 2.5pt, y: 3.3pt)"
+        font_sz = "6.3pt"
+        col_widths = "(1.46fr, 1.10fr, 0.68fr, 1.14fr, 1.00fr, 1.04fr, 1.24fr, 1.14fr, 0.88fr)"
+        inset = "(x: 2.4pt, y: 3.4pt)"
     elif "**Table 5" in caption_md or ncols == 10:
-        font_sz = "6.4pt"
-        col_widths = "(1.28fr, 0.96fr, 1.16fr, 1.05fr, 0.90fr, 1.14fr, 0.88fr, 0.92fr, 0.94fr, 1.28fr)"
-        inset = "(x: 2.5pt, y: 3.3pt)"
+        font_sz = "6.3pt"
+        col_widths = "(1.32fr, 0.96fr, 1.16fr, 1.04fr, 0.88fr, 1.14fr, 0.88fr, 0.92fr, 0.94fr, 1.28fr)"
+        inset = "(x: 2.4pt, y: 3.4pt)"
     else:
-        font_sz = "7.0pt"
+        font_sz = "6.9pt"
         col_widths = f"({', '.join(['1fr'] * ncols)})"
         inset = "(x: 3pt, y: 3.5pt)"
 
@@ -331,11 +336,12 @@ def _render_typst_table(
 #place(
   auto,
   float: true,
-  clearance: 11pt,
+  clearance: 15pt,
 )[
   #block(width: 100%)[
-    #set text(size: {font_sz}, fill: rgb("#162330"))
-    #set par(leading: 0.45em, justify: false)
+    #set align(left)
+    #set text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: {font_sz}, fill: rgb("#162330"))
+    #set par(leading: 0.45em, spacing: 0.5em, first-line-indent: 0pt, justify: false)
     #table(
       columns: {col_widths},
       align: {align_expr},
@@ -350,10 +356,11 @@ def _render_typst_table(
         {body_cells},
       table.hline(stroke: 1.1pt + rgb("#05294E")),
     )
-    #v(4pt)
-    #block(inset: (x: 1pt))[
-      #set text(size: 7.9pt, fill: rgb("#2B3B4B"))
-      #set par(leading: 0.52em, justify: true)
+    #v(5pt)
+    #block(width: 100%, inset: (x: 1pt))[
+      #set align(left)
+      #set text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 8.1pt, fill: rgb("#2B3B4B"))
+      #set par(leading: 0.56em, spacing: 0.7em, first-line-indent: 0pt, justify: true)
       {cap_typ}
     ]
   ]
@@ -371,22 +378,22 @@ def _render_typst_figure(img_rel: str, caption_md: str) -> str:
     aspect = w_px / max(1, h_px)
 
     if "fig_summary_cross_cohort" in img_rel:
-        max_h_in = 6.45
+        max_h_in = 6.25
         max_w_frac = 1.00
     elif "fig_lncrna_benchmark" in img_rel:
-        max_h_in = 6.15
+        max_h_in = 5.95
         max_w_frac = 1.00
     elif any(k in img_rel for k in ("fig_trimodal_benchmark", "fig_track_c_mechanistic", "fig_depth_downsampling", "fig_library_benchmark", "fig_new_datasets")):
-        max_h_in = 6.05
+        max_h_in = 5.85
         max_w_frac = 1.00
     elif "fig2_auc_pr_curves" in img_rel:
-        max_h_in = 4.35
+        max_h_in = 4.25
         max_w_frac = 0.88
     elif "fig_illus" in img_rel:
-        max_h_in = 5.45
+        max_h_in = 5.30
         max_w_frac = 0.99
     else:
-        max_h_in = 4.75
+        max_h_in = 4.65
         max_w_frac = 0.97
 
     target_w_in = min(TEXT_WIDTH_IN * max_w_frac, max_h_in * aspect)
@@ -396,7 +403,7 @@ def _render_typst_figure(img_rel: str, caption_md: str) -> str:
 #place(
   auto,
   float: true,
-  clearance: 11pt,
+  clearance: 15pt,
 )[
   #block(width: 100%)[
     #align(center)[
@@ -409,10 +416,11 @@ def _render_typst_figure(img_rel: str, caption_md: str) -> str:
         #image("{root_path}", width: {width_pct:.1f}%)
       ]
     ]
-    #v(4pt)
-    #block(inset: (x: 2pt))[
-      #set text(size: 7.95pt, fill: rgb("#263646"))
-      #set par(leading: 0.53em, justify: true)
+    #v(5pt)
+    #block(width: 100%, inset: (x: 2pt))[
+      #set align(left)
+      #set text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 8.1pt, fill: rgb("#263646"))
+      #set par(leading: 0.56em, spacing: 0.7em, first-line-indent: 0pt, justify: true)
       {cap_typ}
     ]
   ]
@@ -449,95 +457,105 @@ def markdown_to_typst(md_text: str) -> str:
 
 #set page(
   paper: "us-letter",
-  margin: (top: 0.76in, bottom: 0.72in, left: 0.74in, right: 0.74in),
+  margin: (top: 0.86in, bottom: 0.82in, left: 0.85in, right: 0.85in),
   header: context {{
     if counter(page).get().first() > 1 [
-      #set text(size: 7.7pt, fill: rgb("#5A6E82"), font: "Nimbus Sans")
+      #set text(size: 7.8pt, fill: rgb("#5A6E82"), font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"))
+      #set par(first-line-indent: 0pt, justify: false)
       #grid(
         columns: (1fr, auto),
         align: (left, right),
-        [#emph[Confluence: Self-Calibrating, Nascent-Native Transcriptome Assembly]],
+        [#emph[Confluence: Unified, Parameter-Free Multi-Modal Transcriptome Assembly]],
         [Guzman · Preprint],
       )
-      #v(-5pt)
+      #v(-4pt)
       #line(length: 100%, stroke: 0.5pt + rgb("#D2DFEC"))
     ]
   }},
   footer: context {{
     set align(center)
-    set text(size: 7.8pt, fill: rgb("#637689"), font: "Nimbus Sans")
+    set text(size: 8.0pt, fill: rgb("#637689"), font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"))
     [Page #counter(page).display("1 of 1", both: true)]
   }},
 )
 
 #set text(
-  font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"),
-  size: 9.2pt,
-  fill: rgb("#1A2634"),
+  font: ("Libertinus Serif", "Liberation Serif", "DejaVu Serif"),
+  size: 10pt,
+  fill: rgb("#18222C"),
   lang: "en",
 )
 
+#show math.equation: set text(font: ("New Computer Modern Math", "Libertinus Serif"))
+
 #set par(
   justify: true,
-  leading: 0.61em,
-  spacing: 0.80em,
+  leading: 0.68em,
+  spacing: 1.50em,
+  first-line-indent: (amount: 1.5em, all: true),
 )
+
+#set list(indent: 1.1em, body-indent: 0.55em, spacing: 0.90em)
+#set enum(indent: 1.1em, body-indent: 0.55em, spacing: 0.90em)
+#show list: set par(first-line-indent: 0pt)
+#show enum: set par(first-line-indent: 0pt)
 
 #show link: set text(fill: rgb("#0D4F8B"))
 
 #let codepill(body) = box(
-  fill: rgb("#EFF4F9"),
-  inset: (x: 2.0pt, y: 0.6pt),
-  outset: (y: 1.0pt),
-  radius: 2pt,
-)[#text(font: ("Liberation Mono", "DejaVu Sans Mono"), size: 7.9pt, fill: rgb("#0B3B66"), raw(body))]
+  fill: rgb("#F2F5F8"),
+  inset: (x: 1.8pt, y: 0.45pt),
+  outset: (y: 0.8pt),
+  radius: 1.8pt,
+)[#text(font: ("Liberation Mono", "DejaVu Sans Mono"), size: 0.84em, fill: rgb("#103A60"), raw(body))]
 
 #show heading.where(level: 1): it => {{
-  v(11pt, weak: true)
-  block(sticky: true, width: 100%)[
-    #set text(size: 12.2pt, weight: "bold", fill: rgb("#05294E"))
+  block(sticky: true, above: 18pt, below: 11pt, width: 100%)[
+    #set par(first-line-indent: 0pt, justify: false)
+    #set text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 12.6pt, weight: "bold", fill: rgb("#05294E"))
     #it.body
-    #v(-4pt)
-    #line(length: 100%, stroke: 0.7pt + rgb("#C7D9EB"))
+    #v(-3.5pt)
+    #line(length: 100%, stroke: 0.75pt + rgb("#C7D9EB"))
   ]
-  v(3.5pt)
 }}
 
 #show heading.where(level: 2): it => {{
-  v(8.5pt, weak: true)
-  block(sticky: true)[
-    #set text(size: 10.0pt, weight: "bold", fill: rgb("#0D4F8B"))
+  block(sticky: true, above: 16pt, below: 11pt, width: 100%)[
+    #set par(first-line-indent: 0pt, justify: false)
+    #set text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 10.5pt, weight: "bold", fill: rgb("#0D4F8B"))
     #it.body
   ]
-  v(2pt)
 }}
 
 // ---- Preprint Title Banner ----
 #grid(
   columns: (42%, 34%, 24%),
   gutter: 0pt,
-  rect(width: 100%, height: 3.2pt, fill: rgb("#05294E"), stroke: none),
-  rect(width: 100%, height: 3.2pt, fill: rgb("#2078C8"), stroke: none),
-  rect(width: 100%, height: 3.2pt, fill: rgb("#169873"), stroke: none),
+  rect(width: 100%, height: 2.8pt, fill: rgb("#05294E"), stroke: none),
+  rect(width: 100%, height: 2.8pt, fill: rgb("#2078C8"), stroke: none),
+  rect(width: 100%, height: 2.8pt, fill: rgb("#169873"), stroke: none),
 )
-#v(8pt)
-#text(size: 7.8pt, weight: "bold", tracking: 0.08em, fill: rgb("#169873"))[PREPRINT · COMPUTATIONAL TRANSCRIPTOMICS · CONFLUENCE v1.0]
-#v(4pt)
-#par(justify: false, leading: 0.40em)[
-  #text(size: 16.5pt, weight: "bold", fill: rgb("#05294E"))[{_escape_typst_text(title)}]
+#v(10pt)
+#par(first-line-indent: 0pt, justify: false, spacing: 0.4em)[
+  #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 7.9pt, weight: "bold", tracking: 0.09em, fill: rgb("#169873"))[PREPRINT · COMPUTATIONAL TRANSCRIPTOMICS · CONFLUENCE v1.0]
 ]
-#v(4pt)
-#par(justify: false, leading: 0.58em)[
-  #text(size: 10.1pt, weight: "bold", fill: rgb("#162330"))[{_escape_typst_text(author)}] #h(8pt) #text(size: 8.5pt, fill: rgb("#4A5D70"))[· {_inline_md_to_typst(correspondence)}] #linebreak()
-  #text(size: 8.4pt, fill: rgb("#4A5D70"))[Source code & benchmarks: #link("https://github.com/allthingsgenome/confluence")[https://github.com/allthingsgenome/confluence]]
+#v(3pt)
+#par(first-line-indent: 0pt, justify: false, leading: 0.50em, spacing: 0.6em)[
+  #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 15.2pt, weight: "bold", fill: rgb("#05294E"))[{_escape_typst_text(title)}]
 ]
 #v(5pt)
+#par(first-line-indent: 0pt, justify: false, leading: 0.62em, spacing: 0.4em)[
+  #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 10.2pt, weight: "bold", fill: rgb("#162330"))[{_escape_typst_text(author)}] #h(8pt) #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 8.6pt, fill: rgb("#4A5D70"))[· {_inline_md_to_typst(correspondence)}] #linebreak()
+  #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 8.5pt, fill: rgb("#4A5D70"))[Source code & benchmarks: #link("https://github.com/allthingsgenome/confluence")[https://github.com/allthingsgenome/confluence]]
+]
+#v(10pt)
 """
 
     body_parts: list[str] = [preamble]
     in_summary = False
     summary_paras: list[str] = []
     in_references = False
+    after_display_math = False
 
     def flush_summary() -> None:
         nonlocal in_summary, summary_paras
@@ -547,18 +565,20 @@ def markdown_to_typst(md_text: str) -> str:
         body_parts.append(
             f"""#block(
   width: 100%,
-  fill: rgb("#F3F8FC"),
+  fill: rgb("#F4F8FC"),
   stroke: (left: 2.8pt + rgb("#0D4F8B"), rest: 0.45pt + rgb("#D7E5F2")),
   radius: (right: 3pt),
-  inset: (x: 11pt, y: 9pt),
+  inset: (x: 13pt, y: 11pt),
 )[
-  #text(size: 10.0pt, weight: "bold", fill: rgb("#05294E"))[Summary]
-  #v(3pt)
-  #set text(size: 8.9pt, fill: rgb("#1D2B38"))
-  #set par(leading: 0.57em, spacing: 0.70em, justify: true)
+  #par(first-line-indent: 0pt, justify: false, spacing: 0.5em)[
+    #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 10.2pt, weight: "bold", fill: rgb("#05294E"))[Summary]
+  ]
+  #v(2pt)
+  #set text(font: ("Libertinus Serif", "Liberation Serif", "DejaVu Serif"), size: 9.4pt, fill: rgb("#1D2B38"))
+  #set par(leading: 0.64em, spacing: 1.35em, first-line-indent: (amount: 1.5em, all: true), justify: true)
   {joined}
 ]
-#v(5pt)
+#v(6pt)
 """
         )
         in_summary = False
@@ -591,8 +611,8 @@ def markdown_to_typst(md_text: str) -> str:
             body_parts.append(f"\n= {_inline_md_to_typst(heading)}\n")
             if in_references:
                 body_parts.append(
-                    "#set text(size: 8.2pt)\n"
-                    "#set par(leading: 0.50em, spacing: 0.46em, hanging-indent: 1.6em, justify: true)\n"
+                    "#set text(font: (\"Libertinus Serif\", \"Liberation Serif\", \"DejaVu Serif\"), size: 8.6pt)\n"
+                    "#set par(leading: 0.55em, spacing: 0.84em, first-line-indent: 0pt, hanging-indent: 1.8em, justify: true)\n"
                 )
             idx += 1
             continue
@@ -619,18 +639,22 @@ def markdown_to_typst(md_text: str) -> str:
             tmath = _latex_to_typst_math(raw_tex, display=True)
             body_parts.append(
                 f"""
+#v(4pt)
 #block(
   width: 100%,
   fill: rgb("#F8FBFD"),
-  stroke: 0.4pt + rgb("#DDE8F2"),
+  stroke: 0.45pt + rgb("#DDE8F2"),
   radius: 2.5pt,
-  inset: (x: 8pt, y: 7pt),
+  inset: (x: 10pt, y: 9pt),
 )[
-  #set text(size: 8.6pt)
+  #set par(first-line-indent: 0pt, justify: false)
+  #set text(size: 9.0pt)
   $ {tmath} $
 ]
+#v(4pt)
 """
             )
+            after_display_math = True
             idx += 1
             continue
 
@@ -708,8 +732,11 @@ def markdown_to_typst(md_text: str) -> str:
         para_typ = _inline_md_to_typst(" ".join(para_lines))
         if in_summary:
             summary_paras.append(para_typ)
+        elif after_display_math and para_lines[0] and para_lines[0][0].islower():
+            body_parts.append(f"#par(first-line-indent: 0pt)[{para_typ}]\n\n")
         else:
             body_parts.append(para_typ + "\n\n")
+        after_display_math = False
 
     if in_summary:
         flush_summary()

@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: "Confluence: Self-Calibrating, Nascent-Native Transcriptome Assembly Across Heterogeneous Cohorts and Species"
+title: "Unified, parameter-free transcriptome assembly across short-read, long-read, and nascent RNA sequencing with Confluence"
 message: "If you use Confluence in your research, please cite it using the metadata below."
 type: software
 authors:

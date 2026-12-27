@@ -1150,7 +1150,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
 
     ax_b.text(
         50.0, 3.6,
-        "36-dim Track-C features + 4-dim pairwise structural attention bias & bounded residual MLPs feed Expected-F1 gating",
+        "36-dim mechanistic features + 4-dim pairwise structural attention bias & bounded residual MLPs feed Expected-F1 gating",
         fontsize=6.7, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
