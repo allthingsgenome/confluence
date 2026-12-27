@@ -204,6 +204,46 @@ pub fn score_candidates(
         populate_locus_relative_features_group(&mut candidates, grp);
     }
 
+    // For legacy 36-dim PathScorerNet + residual_cal weights (which lack explicit depth-normalized
+    // global features g[36..40] and were trained only at 100% depth), project raw canonical junction
+    // read counts (tok[7]) and low-count overhang entropy (tok[8]) to reference depth ONLY during
+    // inference, restoring exact raw token_features immediately afterward so #!feat stays bit-exact.
+    // Strictly a no-op at normal/deep cohorts (low_depth_deficit == 0.0) and on v2.0 48-dim weights.
+    let depth_deficit = calib.low_depth_deficit();
+    let shallow_alpha = calib.low_depth_alpha();
+    let apply_legacy_low_depth_proj =
+        depth_deficit > 0.0 && net.global_dim() <= PATH_GLOBAL_DIM_FULL;
+    let saved_raw_tokens: Vec<Option<Vec<[f32; PATH_TOKEN_DIM]>>> = if apply_legacy_low_depth_proj {
+        let junc_scale = (depth_deficit * 0.85).exp().clamp(1.0, 25.0);
+        candidates
+            .iter_mut()
+            .map(|c| {
+                let k = c.token_features.len();
+                if k < 2 {
+                    return None;
+                }
+                let has_fasta = c.global_features[18] >= 0.5;
+                let orig = c.token_features.clone();
+                for tok in c.token_features.iter_mut().take(k - 1) {
+                    let canon_ok = !has_fasta || tok[9] >= 0.5;
+                    if canon_ok && tok[7].is_finite() && tok[7] > 0.0 {
+                        let j_raw = tok[7].exp_m1().max(0.0);
+                        tok[7] = (j_raw * junc_scale).ln_1p();
+                        if j_raw >= 1.0 && tok[8].is_finite() {
+                            let ent_floor = ((0.30 + 0.08 * (j_raw - 1.0).clamp(0.0, 3.0))
+                                * shallow_alpha)
+                                .min(0.55);
+                            tok[8] = tok[8].max(ent_floor);
+                        }
+                    }
+                }
+                Some(orig)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let logits_per_group: Vec<Vec<(f32, f32)>> = if groups.len() >= 4 {
         groups
             .par_iter()
@@ -292,6 +332,14 @@ pub fn score_candidates(
         crate::score::residual_cal::apply_residual_calibration_pre(&mut pre);
     }
 
+    if !saved_raw_tokens.is_empty() {
+        for ((c, _, _, _, _), raw_opt) in pre.iter_mut().zip(saved_raw_tokens) {
+            if let Some(raw) = raw_opt {
+                c.token_features = raw;
+            }
+        }
+    }
+
     let mut non_guide_probs: Vec<f32> = Vec::new();
     let mut probs_1ex: Vec<f32> = Vec::new();
     let mut probs_2ex: Vec<f32> = Vec::new();
@@ -338,34 +386,41 @@ pub fn score_candidates(
         && pre
             .iter()
             .any(|(c, _, _, _, _)| !c.token_features.is_empty());
-    let tau_multi = if use_residual_cal {
-        (tau_global * 0.67).clamp(0.15, 0.30)
+    let tau_shallow_scale = if apply_legacy_low_depth_proj {
+        (1.0 - 0.35 * shallow_alpha).clamp(0.60, 1.0)
     } else {
-        tau_global
+        1.0
+    };
+    let tau_multi = if use_residual_cal {
+        (tau_global * 0.67 * tau_shallow_scale)
+            .clamp(0.15 * tau_shallow_scale, 0.30 * tau_shallow_scale)
+    } else {
+        tau_global * tau_shallow_scale
     };
     let two_ex_min_tau = if use_residual_cal {
-        0.22
+        0.22 * tau_shallow_scale
     } else if net.has_se_head() {
-        DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU
+        DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU * tau_shallow_scale
     } else {
-        TWO_EXON_STRATUM_MIN_TAU
+        TWO_EXON_STRATUM_MIN_TAU * tau_shallow_scale
     };
     let two_ex_spliced_max_tau = if net.has_se_head() {
-        DUAL_HEAD_TWO_EXON_SPLICED_MAX_TAU
+        DUAL_HEAD_TWO_EXON_SPLICED_MAX_TAU * tau_shallow_scale
     } else {
-        TWO_EXON_SPLICED_MAX_TAU
+        TWO_EXON_SPLICED_MAX_TAU * tau_shallow_scale
     };
     let tau_2ex = if probs_2ex.len() >= MIN_STRATUM_SIZE && stratum_sum(&probs_2ex) >= 1.0 {
-        let base_2ex = calc_tau(&probs_2ex).max(two_ex_min_tau);
+        let base_2ex = (calc_tau(&probs_2ex) * tau_shallow_scale).max(two_ex_min_tau);
         if net.has_se_head() {
             base_2ex
         } else {
             base_2ex.min(tau_global)
         }
     } else {
-        tau_global
+        tau_global * tau_shallow_scale
     };
 
+    let two_ex_guard_min_cov = TWO_EXON_GUARD_MIN_COV * (1.0 - 0.80 * shallow_alpha);
     let mut scored: Vec<ScoredTranscript> = pre
         .into_iter()
         .map(
@@ -375,7 +430,7 @@ pub fn score_candidates(
                     2 => {
                         if candidate.delta_mdl_on_removal < TWO_EXON_MDL_GUARD
                             && candidate.samples_active >= 1
-                            && candidate.cov_mean >= TWO_EXON_GUARD_MIN_COV
+                            && candidate.cov_mean >= two_ex_guard_min_cov
                         {
                             tau_2ex.min(two_ex_spliced_max_tau)
                         } else {

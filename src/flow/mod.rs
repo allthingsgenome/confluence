@@ -627,8 +627,9 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                 let mut dropped_any = false;
                 let mut next_paths = trial_paths[..orig_k].to_vec();
                 let mut next_w = trial_w[..orig_k].to_vec();
+                let rescue_min_w = 0.25 * (1.0 - 0.8 * calib.low_depth_alpha() as f64);
                 for idx in orig_k..trial_paths.len() {
-                    if trial_w[idx].iter().any(|&v| v >= 0.25) {
+                    if trial_w[idx].iter().any(|&v| v >= rescue_min_w) {
                         next_paths.push(trial_paths[idx].clone());
                         next_w.push(trial_w[idx].clone());
                         kept_any = true;

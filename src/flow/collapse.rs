@@ -1095,11 +1095,13 @@ pub fn prune_and_collapse_with_certs_ws(
         let mut zero_drop: Vec<usize> = Vec::new();
         let mut deferred_loo: Vec<usize> = Vec::new();
 
+        let shallow_alpha = calib.low_depth_alpha() as f64;
+        let unique_splice_min_w = 0.25 * (1.0 - 0.8 * shallow_alpha);
         for i in 0..k {
             let protect_guide = is_protected_guide(&paths[i], &w[i], graph);
             let max_w = w[i].iter().copied().fold(0.0f64, f64::max);
             let protect_unique_splice = !protect_guide
-                && max_w >= 0.25
+                && max_w >= unique_splice_min_w
                 && paths[i].edges.iter().any(|&eid| {
                     graph.edges[eid].kind == EdgeKind::Splice
                         && splice_cover_count[eid] == 1
@@ -2141,7 +2143,12 @@ fn finalize_candidate(
         let alpha = rc.alpha_bg.clamp(0.05, 20.0) as f64;
         let y = mu0 + ws;
         let llr = omega_tx * (nb_loglik_core(y, y, alpha) - nb_loglik_core(y, mu0, alpha)).max(0.0);
-        let prob = sigmoid((llr - 1.5) as f32);
+        let present_offset = if !introns.is_empty() {
+            1.5 * (1.0 - 0.6 * calib.low_depth_alpha() as f64)
+        } else {
+            1.5
+        };
+        let prob = sigmoid((llr - present_offset) as f32);
         present_prob_per_sample.push(prob);
     }
 

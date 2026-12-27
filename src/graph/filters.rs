@@ -221,6 +221,8 @@ pub fn filter_junctions_with_context(
     let locus_len = locus_end.saturating_sub(locus_start).max(64) as f32;
     let mdl_bit_cost = (2.0 * locus_len.log2()).max(4.0);
     let mdl_thresh = mdl_bit_cost.ln();
+    let depth_deficit = calib.low_depth_deficit();
+    let shallow_alpha = calib.low_depth_alpha();
 
     let default_calib = RnaCalibration::default();
     let mut out = Vec::with_capacity(guide_vec.len() + flat.len().min(64));
@@ -345,18 +347,45 @@ pub fn filter_junctions_with_context(
 
         // Sequencing/mapping error null prior before read/dinucleotide evidence.
         // Single-read junctions in multi-sample cohorts or spanning >10 kb are overwhelmingly
-        // readthrough/chimeric mapping artifacts unless corroborated by >=2 reads or a guide.
-        // Canonical high-overhang junctions (<= 50 kb) scale singleton penalty by locus-active
-        // sample count rather than total cohort N.
+        // readthrough/chimeric mapping artifacts at standard depth (>= 1.5 bp/bp). At low depth
+        // (< 1.5 bp/bp), Poisson-Bayes prior log-odds of clean canonical junctions rise smoothly
+        // as ~0.85 * ln(D_ref / d) while non-canonical and short-overhang artifacts keep strict filtering.
         const NULL_PRIOR_LOGODDS: f32 = -3.5;
+        let ilen = jk.acceptor.saturating_sub(jk.donor);
+        let is_clean_canon_shallow = shallow_alpha > 0.0
+            && ((canonical_logodds >= 0.5 && max_overhang >= 8)
+                || (fasta.is_none() && max_overhang >= 10));
+        let null_prior = if is_clean_canon_shallow {
+            if canonical_logodds >= 0.5 {
+                (NULL_PRIOR_LOGODDS + (0.85 * depth_deficit).min(3.5)).min(0.0)
+            } else {
+                (NULL_PRIOR_LOGODDS + (0.50 * depth_deficit).min(2.0)).min(-1.5)
+            }
+        } else {
+            NULL_PRIOR_LOGODDS
+        };
         let singleton_penalty = if total_reads < 2 {
-            if canonical_logodds >= 2.0 && max_overhang >= 12 && jk.acceptor - jk.donor <= 50_000 {
+            if is_clean_canon_shallow
+                && canonical_logodds >= 0.5
+                && ilen
+                    <= if shallow_alpha >= 0.5 && canonical_logodds >= 2.0 && max_overhang >= 12 {
+                        100_000
+                    } else {
+                        50_000
+                    }
+            {
+                if locus_active_samples >= 2 {
+                    -4.5 * (1.0 - shallow_alpha)
+                } else {
+                    0.0
+                }
+            } else if canonical_logodds >= 2.0 && max_overhang >= 12 && ilen <= 50_000 {
                 if locus_active_samples >= 2 {
                     -4.5
                 } else {
                     0.0
                 }
-            } else if n_samples >= 2 || jk.acceptor - jk.donor > 10_000 {
+            } else if n_samples >= 2 || ilen > 10_000 {
                 -4.5
             } else {
                 0.0
@@ -364,11 +393,7 @@ pub fn filter_junctions_with_context(
         } else {
             0.0
         };
-        let llr = sample_llr_sum
-            + repro_bonus
-            + canonical_logodds
-            + NULL_PRIOR_LOGODDS
-            + singleton_penalty;
+        let llr = sample_llr_sum + repro_bonus + canonical_logodds + null_prior + singleton_penalty;
 
         if is_guide || llr >= mdl_thresh {
             let overhang_entropy = compute_overhang_entropy(&hist_sum);
@@ -824,5 +849,145 @@ mod tests {
             "expected only genuine 40% retained intron (1700, 2200), got {retained:?}"
         );
         assert_eq!((retained[0].donor, retained[0].acceptor), (1700, 2200));
+    }
+
+    #[test]
+    fn adaptive_low_depth_junction_filter_recovers_clean_canonical_singleton_and_rejects_noise() {
+        use crate::types::{ChromRegistry, JunctionErrorModel, JunctionKey, JunctionStats};
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let mut seq = vec![b'C'; 5_000];
+        // Clean canonical GT-AG intron [1000, 1500)
+        seq[1000..1002].copy_from_slice(b"GT");
+        seq[1498..1500].copy_from_slice(b"AG");
+        // Non-canonical CC-CC intron [2000, 2500)
+        // Canonical GT-AG intron [3000, 3500) with tiny overhang (3 bp)
+        seq[3000..3002].copy_from_slice(b"GT");
+        seq[3498..3500].copy_from_slice(b"AG");
+
+        let dir = TempDir::new().unwrap();
+        let fa_path = dir.path().join("t.fa");
+        let fai_path = dir.path().join("t.fa.fai");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr2").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(
+                f,
+                "chr2\t{}\t6\t{}\t{}",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            )
+            .unwrap();
+        }
+        let mut reg = ChromRegistry::new();
+        reg.get_or_insert("chr2", seq.len() as u32);
+        let fasta = FastaStore::open_with_registry(&fa_path, &reg).unwrap();
+
+        let mk_single = |ov: u16| -> JunctionStats {
+            JunctionStats {
+                unique_cnt: 1.0,
+                max_left_overhang: ov,
+                max_right_overhang: ov,
+                overhang_hist: [0, 0, 0, 0, 0, 1, 0, 0],
+                read_count: 1,
+                ..Default::default()
+            }
+        };
+
+        let sample0 = vec![
+            (
+                JunctionKey {
+                    donor: 1000,
+                    acceptor: 1500,
+                    strand: Strand::Plus,
+                },
+                mk_single(15),
+            ),
+            (
+                JunctionKey {
+                    donor: 2000,
+                    acceptor: 2500,
+                    strand: Strand::Plus,
+                },
+                mk_single(15),
+            ),
+            (
+                JunctionKey {
+                    donor: 3000,
+                    acceptor: 3500,
+                    strand: Strand::Plus,
+                },
+                mk_single(3),
+            ),
+        ];
+        let sample1: Vec<(JunctionKey, JunctionStats)> = Vec::new();
+        let juncs_per_sample = [sample0, sample1];
+
+        let jem = JunctionErrorModel {
+            fpr_by_overhang: [
+                0.40, 0.30, 0.25, 0.20, 0.12, 0.08, 0.05, 0.03, 0.02, 0.015, 0.01, 0.008, 0.006,
+                0.004, 0.003, 0.002,
+            ],
+            ..Default::default()
+        };
+
+        // Deep 2-sample cohort (d = 5.0 >= 1.50): 1-read canonical singleton in 2-active-sample locus rejected
+        let mut deep_cal = CohortCalibration::default();
+        for s in 0..2 {
+            deep_cal.rna.push(RnaCalibration {
+                sample_name: format!("s{s}"),
+                junction_error_model: jem.clone(),
+                mapped_bp: 250_000_000.0,
+                active_chrom_bp: 100_000_000.0,
+                ..Default::default()
+            });
+        }
+        let deep_kept = filter_junctions_with_context(
+            &juncs_per_sample,
+            &deep_cal,
+            Some(&fasta),
+            0,
+            0,
+            5_000,
+            &[],
+            2,
+            None,
+        );
+        assert!(
+            deep_kept.is_empty(),
+            "deep 2-sample cohort must reject 1-read singletons, got {deep_kept:?}"
+        );
+
+        // Shallow 2-sample cohort (d = 0.05): clean canonical ov=15 survives; non-canonical & ov=3 rejected!
+        let mut shallow_cal = deep_cal;
+        shallow_cal.rna[0].mapped_bp = 2_500_000.0;
+        shallow_cal.rna[1].mapped_bp = 2_500_000.0;
+        let shallow_kept = filter_junctions_with_context(
+            &juncs_per_sample,
+            &shallow_cal,
+            Some(&fasta),
+            0,
+            0,
+            5_000,
+            &[],
+            2,
+            None,
+        );
+        assert_eq!(
+            shallow_kept.len(),
+            1,
+            "expected only clean canonical ov=15 singleton, got {shallow_kept:?}"
+        );
+        assert_eq!(
+            (shallow_kept[0].key.donor, shallow_kept[0].key.acceptor),
+            (1000, 1500)
+        );
     }
 }

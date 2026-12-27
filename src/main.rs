@@ -2179,8 +2179,13 @@ fn write_rna_calib_json(out: &mut String, rc: &RnaCalibration, indent: &str) {
     );
     let _ = writeln!(
         out,
-        "{indent}  \"mapped_bp\": {}",
+        "{indent}  \"mapped_bp\": {},",
         fmt_json_f64(rc.mapped_bp)
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"active_chrom_bp\": {}",
+        fmt_json_f64(rc.active_chrom_bp)
     );
     let _ = write!(out, "{indent}}}");
 }
