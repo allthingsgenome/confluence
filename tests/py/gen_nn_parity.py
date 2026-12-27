@@ -183,8 +183,8 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         lines.append(f"GLOBAL {fmt_floats(batch_glob[ci])}")
         lines.append(f"OUT {float(raw_loc[ci]):.9g} {float(scaled_loc[ci]):.9g}")
 
-    # Explicit PathScorerNet v8 dual-head parity case (joint K=1 and K>=2 candidates with distinct temperatures)
-    pnet_v8 = PathScorerNet(use_se_head=True, use_pair_bias=False, global_dim=p_gdim)
+    # Explicit PathScorerNet dual-head parity case (joint K=1 and K>=2 candidates with distinct temperatures)
+    pnet_dual = PathScorerNet(use_se_head=True, use_pair_bias=False, global_dim=p_gdim)
     base_state = {
         k: v.clone()
         for k, v in p_tensors.items()
@@ -193,8 +193,8 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         and k != "locus_enc.0.pair_bias.weight"
     }
     se_rng = np.random.default_rng(20261219)
-    v8_temp = 1.35
-    v8_se_temp = 0.45
+    dual_temp = 1.35
+    dual_se_temp = 0.45
     se_tensors = {
         "se_head.ln.weight": torch.from_numpy(
             se_rng.uniform(0.7, 1.3, size=(128,)).astype(np.float32)
@@ -212,15 +212,15 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
             se_rng.normal(0.0, 0.2, size=(1, 64)).astype(np.float32)
         ),
         "se_head.out.bias": torch.tensor([0.35], dtype=torch.float32),
-        "se_temperature": torch.tensor([v8_se_temp], dtype=torch.float32),
+        "se_temperature": torch.tensor([dual_se_temp], dtype=torch.float32),
     }
-    base_state["temperature"] = torch.tensor([v8_temp], dtype=torch.float32)
+    base_state["temperature"] = torch.tensor([dual_temp], dtype=torch.float32)
     base_state.update(se_tensors)
-    load_into_module(pnet_v8, base_state)
-    pnet_v8 = eval_fp16_parity_mode(pnet_v8)
+    load_into_module(pnet_dual, base_state)
+    pnet_dual = eval_fp16_parity_mode(pnet_dual)
 
     lines.append(
-        f"V8_SE_PATCH {float(pnet_v8.temperature.item()):.9g} {float(pnet_v8.se_temperature.item()):.9g}"
+        f"SE_HEAD_PATCH {float(pnet_dual.temperature.item()):.9g} {float(pnet_dual.se_temperature.item()):.9g}"
     )
     for tname in [
         "se_head.ln.weight",
@@ -230,104 +230,104 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         "se_head.out.weight",
         "se_head.out.bias",
     ]:
-        tval = pnet_v8.state_dict()[tname].cpu().numpy()
-        lines.append(f"V8_SE_TENSOR {tname} {fmt_floats(tval)}")
+        tval = pnet_dual.state_dict()[tname].cpu().numpy()
+        lines.append(f"SE_HEAD_TENSOR {tname} {fmt_floats(tval)}")
 
-    v8_lens = [1, 3, 1, 2]
-    v8_max_t = max(v8_lens)
-    v8_tok = np.zeros((len(v8_lens), v8_max_t, 12), dtype=np.float32)
-    v8_mask = np.zeros((len(v8_lens), v8_max_t), dtype=bool)
-    v8_glob = se_rng.uniform(-0.5, 2.5, size=(len(v8_lens), p_gdim)).astype(np.float32)
-    v8_cand_toks = []
-    for ci, k_ex in enumerate(v8_lens):
+    dual_lens = [1, 3, 1, 2]
+    dual_max_t = max(dual_lens)
+    dual_tok = np.zeros((len(dual_lens), dual_max_t, 12), dtype=np.float32)
+    dual_mask = np.zeros((len(dual_lens), dual_max_t), dtype=bool)
+    dual_glob = se_rng.uniform(-0.5, 2.5, size=(len(dual_lens), p_gdim)).astype(np.float32)
+    dual_cand_toks = []
+    for ci, k_ex in enumerate(dual_lens):
         t_ci = se_rng.uniform(-1.0, 3.0, size=(k_ex, 12)).astype(np.float32)
-        v8_cand_toks.append(t_ci)
-        v8_tok[ci, :k_ex, :] = t_ci
-        v8_mask[ci, :k_ex] = True
-        v8_glob[ci, 19] = 1.0 if k_ex <= 1 else 0.0
+        dual_cand_toks.append(t_ci)
+        dual_tok[ci, :k_ex, :] = t_ci
+        dual_mask[ci, :k_ex] = True
+        dual_glob[ci, 19] = 1.0 if k_ex <= 1 else 0.0
 
-    v8_raw, v8_scaled = pnet_v8(
-        torch.from_numpy(v8_tok),
-        torch.from_numpy(v8_glob),
-        token_mask=torch.from_numpy(v8_mask),
+    dual_raw, dual_scaled = pnet_dual(
+        torch.from_numpy(dual_tok),
+        torch.from_numpy(dual_glob),
+        token_mask=torch.from_numpy(dual_mask),
         joint_locus=True,
     )
-    lines.append(f"PATH_LOCUS_V8 locus_v8_dual_head {len(v8_lens)}")
-    for ci, k_ex in enumerate(v8_lens):
+    lines.append(f"PATH_LOCUS_DUAL_HEAD locus_dual_head {len(dual_lens)}")
+    for ci, k_ex in enumerate(dual_lens):
         lines.append(f"CAND {k_ex}")
-        lines.append(f"TOKENS {fmt_floats(v8_cand_toks[ci])}")
-        lines.append(f"GLOBAL {fmt_floats(v8_glob[ci])}")
-        lines.append(f"OUT {float(v8_raw[ci]):.9g} {float(v8_scaled[ci]):.9g}")
+        lines.append(f"TOKENS {fmt_floats(dual_cand_toks[ci])}")
+        lines.append(f"GLOBAL {fmt_floats(dual_glob[ci])}")
+        lines.append(f"OUT {float(dual_raw[ci]):.9g} {float(dual_scaled[ci]):.9g}")
 
-    # Explicit PathScorerNet v9 parity case (36-dim global + dual head + locus_enc.0.pair_bias + pair_rel)
-    pnet_v9 = PathScorerNet(use_se_head=True, use_pair_bias=True, global_dim=PATH_GLOBAL_DIM)
-    v9_rng = np.random.default_rng(20261223)
-    v9_state = {k: v.clone() for k, v in pnet_v8.state_dict().items()}
-    old_mlp_w = v9_state["mlp_in.weight"]  # [128, 64 + p_gdim]
+    # Explicit PathScorerNet pair-bias parity case (36-dim global + dual head + locus_enc.0.pair_bias + pair_rel)
+    pnet_pair = PathScorerNet(use_se_head=True, use_pair_bias=True, global_dim=PATH_GLOBAL_DIM)
+    pair_rng = np.random.default_rng(20261223)
+    pair_state = {k: v.clone() for k, v in pnet_dual.state_dict().items()}
+    old_mlp_w = pair_state["mlp_in.weight"]  # [128, 64 + p_gdim]
     if old_mlp_w.shape[1] == SCORER_D_MODEL + PATH_GLOBAL_DIM:
-        v9_mlp_w = old_mlp_w.clone()
+        pair_mlp_w = old_mlp_w.clone()
     else:
         extra_cols = SCORER_D_MODEL + PATH_GLOBAL_DIM - old_mlp_w.shape[1]
-        v9_extra_w = torch.from_numpy(
-            v9_rng.normal(0.0, 0.12, size=(128, extra_cols)).astype(np.float32)
+        pair_extra_w = torch.from_numpy(
+            pair_rng.normal(0.0, 0.12, size=(128, extra_cols)).astype(np.float32)
         )
-        v9_mlp_w = torch.cat([old_mlp_w, v9_extra_w], dim=1)
-    v9_pair_bias_w = torch.from_numpy(
-        v9_rng.normal(0.0, 0.45, size=(4, PAIR_REL_DIM)).astype(np.float32)
+        pair_mlp_w = torch.cat([old_mlp_w, pair_extra_w], dim=1)
+    pair_bias_w = torch.from_numpy(
+        pair_rng.normal(0.0, 0.45, size=(4, PAIR_REL_DIM)).astype(np.float32)
     )
-    v9_state["mlp_in.weight"] = v9_mlp_w
-    v9_state["locus_enc.0.pair_bias.weight"] = v9_pair_bias_w
-    load_into_module(pnet_v9, v9_state)
-    pnet_v9 = eval_fp16_parity_mode(pnet_v9)
+    pair_state["mlp_in.weight"] = pair_mlp_w
+    pair_state["locus_enc.0.pair_bias.weight"] = pair_bias_w
+    load_into_module(pnet_pair, pair_state)
+    pnet_pair = eval_fp16_parity_mode(pnet_pair)
 
-    v9_sd = pnet_v9.state_dict()
-    lines.append(f"V9_PAIR_PATCH {PATH_GLOBAL_DIM}")
-    lines.append(f"V9_TENSOR mlp_in.weight {fmt_floats(v9_sd['mlp_in.weight'].cpu().numpy())}")
+    pair_sd = pnet_pair.state_dict()
+    lines.append(f"PAIR_BIAS_PATCH {PATH_GLOBAL_DIM}")
+    lines.append(f"PAIR_BIAS_TENSOR mlp_in.weight {fmt_floats(pair_sd['mlp_in.weight'].cpu().numpy())}")
     lines.append(
-        f"V9_TENSOR locus_enc.0.pair_bias.weight "
-        f"{fmt_floats(v9_sd['locus_enc.0.pair_bias.weight'].cpu().numpy())}"
+        f"PAIR_BIAS_TENSOR locus_enc.0.pair_bias.weight "
+        f"{fmt_floats(pair_sd['locus_enc.0.pair_bias.weight'].cpu().numpy())}"
     )
 
-    v9_lens = [3, 2, 1, 4]
-    v9_m = len(v9_lens)
-    v9_max_t = max(v9_lens)
-    v9_tok = np.zeros((v9_m, v9_max_t, 12), dtype=np.float32)
-    v9_mask = np.zeros((v9_m, v9_max_t), dtype=bool)
-    v9_glob = v9_rng.uniform(-0.5, 2.5, size=(v9_m, PATH_GLOBAL_DIM)).astype(np.float32)
-    v9_cand_toks = []
-    for ci, k_ex in enumerate(v9_lens):
-        t_ci = v9_rng.uniform(-1.0, 3.0, size=(k_ex, 12)).astype(np.float32)
-        v9_cand_toks.append(t_ci)
-        v9_tok[ci, :k_ex, :] = t_ci
-        v9_mask[ci, :k_ex] = True
-        v9_glob[ci, 19] = 1.0 if k_ex <= 1 else 0.0
-    v9_pair_rel = np.zeros((v9_m, v9_m, PAIR_REL_DIM), dtype=np.float32)
-    for ii in range(v9_m):
-        for jj in range(v9_m):
+    pair_lens = [3, 2, 1, 4]
+    pair_m = len(pair_lens)
+    pair_max_t = max(pair_lens)
+    pair_tok = np.zeros((pair_m, pair_max_t, 12), dtype=np.float32)
+    pair_mask = np.zeros((pair_m, pair_max_t), dtype=bool)
+    pair_glob = pair_rng.uniform(-0.5, 2.5, size=(pair_m, PATH_GLOBAL_DIM)).astype(np.float32)
+    pair_cand_toks = []
+    for ci, k_ex in enumerate(pair_lens):
+        t_ci = pair_rng.uniform(-1.0, 3.0, size=(k_ex, 12)).astype(np.float32)
+        pair_cand_toks.append(t_ci)
+        pair_tok[ci, :k_ex, :] = t_ci
+        pair_mask[ci, :k_ex] = True
+        pair_glob[ci, 19] = 1.0 if k_ex <= 1 else 0.0
+    pair_rel = np.zeros((pair_m, pair_m, PAIR_REL_DIM), dtype=np.float32)
+    for ii in range(pair_m):
+        for jj in range(pair_m):
             if ii == jj:
-                v9_pair_rel[ii, jj] = [1.0, 0.0, 0.0, 0.0]
+                pair_rel[ii, jj] = [1.0, 0.0, 0.0, 0.0]
             else:
-                v9_pair_rel[ii, jj] = [
-                    float(v9_rng.uniform(0.0, 1.0)),
+                pair_rel[ii, jj] = [
+                    float(pair_rng.uniform(0.0, 1.0)),
                     1.0 if (ii == 1 and jj == 0) or (ii == 2 and jj in (0, 1)) else 0.0,
                     1.0 if (ii == 0 and jj == 1) or (ii in (0, 1) and jj == 2) else 0.0,
-                    float(np.clip((v9_glob[ii, 4] - v9_glob[jj, 4]) / 5.0, -1.0, 1.0)),
+                    float(np.clip((pair_glob[ii, 4] - pair_glob[jj, 4]) / 5.0, -1.0, 1.0)),
                 ]
 
-    v9_raw, v9_scaled = pnet_v9(
-        torch.from_numpy(v9_tok),
-        torch.from_numpy(v9_glob),
-        token_mask=torch.from_numpy(v9_mask),
+    pair_raw, pair_scaled = pnet_pair(
+        torch.from_numpy(pair_tok),
+        torch.from_numpy(pair_glob),
+        token_mask=torch.from_numpy(pair_mask),
         joint_locus=True,
-        pair_rel=torch.from_numpy(v9_pair_rel),
+        pair_rel=torch.from_numpy(pair_rel),
     )
-    lines.append(f"PATH_LOCUS_V9 locus_v9_pair_bias {v9_m}")
-    lines.append(f"PAIR_REL {fmt_floats(v9_pair_rel)}")
-    for ci, k_ex in enumerate(v9_lens):
+    lines.append(f"PATH_LOCUS_PAIR_BIAS locus_pair_bias {pair_m}")
+    lines.append(f"PAIR_REL {fmt_floats(pair_rel)}")
+    for ci, k_ex in enumerate(pair_lens):
         lines.append(f"CAND {k_ex}")
-        lines.append(f"TOKENS {fmt_floats(v9_cand_toks[ci])}")
-        lines.append(f"GLOBAL {fmt_floats(v9_glob[ci])}")
-        lines.append(f"OUT {float(v9_raw[ci]):.9g} {float(v9_scaled[ci]):.9g}")
+        lines.append(f"TOKENS {fmt_floats(pair_cand_toks[ci])}")
+        lines.append(f"GLOBAL {fmt_floats(pair_glob[ci])}")
+        lines.append(f"OUT {float(pair_raw[ci]):.9g} {float(pair_scaled[ci]):.9g}")
 
     return lines
 

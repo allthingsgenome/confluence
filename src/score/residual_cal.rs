@@ -1,4 +1,4 @@
-//! Ensemble of 99-dim (v19) + 115-dim (v22) bounded residual MLPs on PathScorerNet v9+.
+//! Ensemble of 99-dim + 115-dim bounded residual MLPs on PathScorerNet.
 //! Weights are stored in `weights/residual_cal.bin` (`CFRC` v1) and materialized once into
 //! a `OnceLock<ResidualCalWeights>` for zero heap allocations per candidate in steady state.
 
@@ -6,16 +6,16 @@ use std::sync::OnceLock;
 
 use crate::types::{CandidateTranscript, PATH_GLOBAL_DIM, PATH_TOKEN_DIM};
 
-const FEAT19: usize = 99;
-const FEAT22: usize = 115;
-const H_V19_ME: usize = 128;
-const H_V19_SE: usize = 64;
-const H_V22_ME: usize = 144;
-const H_V22_SE: usize = 80;
-const N_V19_ME: usize = 4;
-const N_V19_SE: usize = 3;
-const N_V22_ME: usize = 4;
-const N_V22_SE: usize = 4;
+const FEAT_99: usize = 99;
+const FEAT_115: usize = 115;
+const H_ME_99: usize = 128;
+const H_SE_99: usize = 64;
+const H_ME_115: usize = 144;
+const H_SE_115: usize = 80;
+const N_ME_99: usize = 4;
+const N_SE_99: usize = 3;
+const N_ME_115: usize = 4;
+const N_SE_115: usize = 4;
 
 const RESIDUAL_SCALE: f32 = 0.9000;
 const ME_LOGIT_OFFSET: f32 = 0.6500;
@@ -29,10 +29,10 @@ const fn ensemble_f32_count(d: usize, h: usize, n: usize) -> usize {
     2 * d + n * (h * d + h + h * h + h + h + 1)
 }
 
-const TOTAL_RESIDUAL_F32: usize = ensemble_f32_count(FEAT19, H_V19_ME, N_V19_ME)
-    + ensemble_f32_count(FEAT19, H_V19_SE, N_V19_SE)
-    + ensemble_f32_count(FEAT22, H_V22_ME, N_V22_ME)
-    + ensemble_f32_count(FEAT22, H_V22_SE, N_V22_SE);
+const TOTAL_RESIDUAL_F32: usize = ensemble_f32_count(FEAT_99, H_ME_99, N_ME_99)
+    + ensemble_f32_count(FEAT_99, H_SE_99, N_SE_99)
+    + ensemble_f32_count(FEAT_115, H_ME_115, N_ME_115)
+    + ensemble_f32_count(FEAT_115, H_SE_115, N_SE_115);
 
 static EMBEDDED_RESIDUAL_CAL_BYTES: &[u8] = include_bytes!("../../weights/residual_cal.bin");
 
@@ -54,10 +54,10 @@ struct ResMlpEnsemble<const D: usize, const H: usize, const N: usize> {
 }
 
 struct ResidualCalWeights {
-    v19_me: ResMlpEnsemble<FEAT19, H_V19_ME, N_V19_ME>,
-    v19_se: ResMlpEnsemble<FEAT19, H_V19_SE, N_V19_SE>,
-    v22_me: ResMlpEnsemble<FEAT22, H_V22_ME, N_V22_ME>,
-    v22_se: ResMlpEnsemble<FEAT22, H_V22_SE, N_V22_SE>,
+    me_99: ResMlpEnsemble<FEAT_99, H_ME_99, N_ME_99>,
+    se_99: ResMlpEnsemble<FEAT_99, H_SE_99, N_SE_99>,
+    me_115: ResMlpEnsemble<FEAT_115, H_ME_115, N_ME_115>,
+    se_115: ResMlpEnsemble<FEAT_115, H_SE_115, N_SE_115>,
 }
 
 struct F32Cursor<'a> {
@@ -190,10 +190,10 @@ impl ResidualCalWeights {
         debug_assert!(rem.is_empty());
         let mut cur = F32Cursor { chunks, pos: 0 };
 
-        let v19_me = ResMlpEnsemble::read(&mut cur, 4.5_f32, true)?;
-        let v19_se = ResMlpEnsemble::read(&mut cur, 3.5_f32, false)?;
-        let v22_me = ResMlpEnsemble::read(&mut cur, 4.5_f32, true)?;
-        let v22_se = ResMlpEnsemble::read(&mut cur, 3.5_f32, false)?;
+        let me_99 = ResMlpEnsemble::read(&mut cur, 4.5_f32, true)?;
+        let se_99 = ResMlpEnsemble::read(&mut cur, 3.5_f32, false)?;
+        let me_115 = ResMlpEnsemble::read(&mut cur, 4.5_f32, true)?;
+        let se_115 = ResMlpEnsemble::read(&mut cur, 3.5_f32, false)?;
         if cur.pos != TOTAL_RESIDUAL_F32 {
             return Err(format!(
                 "CFRC trailing f32s: consumed {}, expected {TOTAL_RESIDUAL_F32}",
@@ -201,10 +201,10 @@ impl ResidualCalWeights {
             ));
         }
         Ok(Self {
-            v19_me,
-            v19_se,
-            v22_me,
-            v22_se,
+            me_99,
+            se_99,
+            me_115,
+            se_115,
         })
     }
 }
@@ -374,7 +374,7 @@ pub fn apply_residual_calibration_pre(pre: &mut [(CandidateTranscript, f32, f32,
             } else {
                 1.0_f32
             };
-            let mut feat = [0.0_f32; FEAT22];
+            let mut feat = [0.0_f32; FEAT_115];
             feat[0] = a;
             feat[1] = bgr.ln();
             feat[2] = a - max1;
@@ -475,18 +475,18 @@ pub fn apply_residual_calibration_pre(pre: &mut [(CandidateTranscript, f32, f32,
             feat[113] = feat[84] / feat[47].max(0.05_f32);
             feat[114] = feat[87] - feat[50];
 
-            let mut feat19 = [0.0_f32; FEAT19];
-            feat19.copy_from_slice(&feat[..FEAT19]);
+            let mut feat99 = [0.0_f32; FEAT_99];
+            feat99.copy_from_slice(&feat[..FEAT_99]);
 
             let is_se = c.exons.len() <= 1;
             let mut delta = if is_se {
-                let s19 = weights.v19_se.eval_mean(&feat19);
-                let s22 = weights.v22_se.eval_mean(&feat);
-                0.7500_f32 * s19 + 0.2500_f32 * s22
+                let s99 = weights.se_99.eval_mean(&feat99);
+                let s115 = weights.se_115.eval_mean(&feat);
+                0.7500_f32 * s99 + 0.2500_f32 * s115
             } else {
-                let s19 = weights.v19_me.eval_mean(&feat19);
-                let s22 = weights.v22_me.eval_mean(&feat);
-                0.7500_f32 * s19 + 0.2500_f32 * s22
+                let s99 = weights.me_99.eval_mean(&feat99);
+                let s115 = weights.me_115.eval_mean(&feat);
+                0.7500_f32 * s99 + 0.2500_f32 * s115
             };
             let n_rna = c.weights_per_sample.len() as f32;
             let dil_scale = ((n_rna - 5.0_f32) / 7.0_f32).clamp(0.0_f32, 1.0_f32);
@@ -544,21 +544,21 @@ mod tests {
             assert!(mu.iter().all(|v| v.is_finite()));
             assert!(inv_sd.iter().all(|v| v.is_finite()));
         };
-        check_ensemble(&w.v19_me.mu, &w.v19_me.inv_sd);
-        check_ensemble(&w.v19_se.mu, &w.v19_se.inv_sd);
-        check_ensemble(&w.v22_me.mu, &w.v22_me.inv_sd);
-        check_ensemble(&w.v22_se.mu, &w.v22_se.inv_sd);
+        check_ensemble(&w.me_99.mu, &w.me_99.inv_sd);
+        check_ensemble(&w.se_99.mu, &w.se_99.inv_sd);
+        check_ensemble(&w.me_115.mu, &w.me_115.inv_sd);
+        check_ensemble(&w.se_115.mu, &w.se_115.inv_sd);
 
-        let x19 = [0.1_f32; FEAT19];
-        let x22 = [0.1_f32; FEAT22];
-        let y19_me = w.v19_me.eval_mean(&x19);
-        let y19_se = w.v19_se.eval_mean(&x19);
-        let y22_me = w.v22_me.eval_mean(&x22);
-        let y22_se = w.v22_se.eval_mean(&x22);
-        assert!(y19_me.is_finite() && y19_me.abs() <= 4.5);
-        assert!(y19_se.is_finite() && y19_se.abs() <= 3.5);
-        assert!(y22_me.is_finite() && y22_me.abs() <= 4.5);
-        assert!(y22_se.is_finite() && y22_se.abs() <= 3.5);
+        let x99 = [0.1_f32; FEAT_99];
+        let x115 = [0.1_f32; FEAT_115];
+        let y99_me = w.me_99.eval_mean(&x99);
+        let y99_se = w.se_99.eval_mean(&x99);
+        let y115_me = w.me_115.eval_mean(&x115);
+        let y115_se = w.se_115.eval_mean(&x115);
+        assert!(y99_me.is_finite() && y99_me.abs() <= 4.5);
+        assert!(y99_se.is_finite() && y99_se.abs() <= 3.5);
+        assert!(y115_me.is_finite() && y115_me.abs() <= 4.5);
+        assert!(y115_se.is_finite() && y115_se.abs() <= 3.5);
     }
 
     #[test]

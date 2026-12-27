@@ -21,7 +21,7 @@ from training.features import (
     FINE_WINDOW_LEN,
     PATH_GLOBAL_BASE_DIM,
     PATH_GLOBAL_DIM,
-    PATH_GLOBAL_V7_DIM,
+    PATH_GLOBAL_LOCUS_DIM,
     PATH_TOKEN_DIM,
     TRAIN_CHROMS,
     VAL_CHROMS,
@@ -434,8 +434,8 @@ def parse_gtf_feat_comments(
 ) -> Dict[str, Tuple[float, np.ndarray, np.ndarray]]:
     """Parse Rust `#!feat\\t<transcript_id>\\t<bg_ratio>\\t<g0,...,g35>\\t<t0_0,...,tK_11>` comments.
 
-    Supports 36-dim (v9) directly and pads legacy 22-dim (v6) or 29-dim (v7/v8) vectors
-    with default Track C identifiability slots (`g[29:32] = 1.0`, `g[32:36] = 0.0`).
+    Supports 36-dim vectors directly and pads narrower 22-dim or 29-dim vectors
+    with default mechanistic identifiability slots (`g[29:32] = 1.0`, `g[32:36] = 0.0`).
     """
     allowed_set = set(allowed_tids) if allowed_tids is not None else None
     feats: Dict[str, Tuple[float, np.ndarray, np.ndarray]] = {}
@@ -453,18 +453,18 @@ def parse_gtf_feat_comments(
             if not math.isfinite(bg_ratio):
                 raise ValueError(f"Non-finite bg_ratio in #!feat for {tid}: {parts[2]!r}")
             g_raw = np.fromstring(parts[3], sep=",", dtype=np.float32)
-            valid_shapes = ((PATH_GLOBAL_BASE_DIM,), (PATH_GLOBAL_V7_DIM,), (PATH_GLOBAL_DIM,))
+            valid_shapes = ((PATH_GLOBAL_BASE_DIM,), (PATH_GLOBAL_LOCUS_DIM,), (PATH_GLOBAL_DIM,))
             if g_raw.shape not in valid_shapes or not np.all(np.isfinite(g_raw)):
                 raise ValueError(
                     f"Malformed #!feat global vector for {tid}: expected finite len "
-                    f"{PATH_GLOBAL_BASE_DIM}, {PATH_GLOBAL_V7_DIM}, or {PATH_GLOBAL_DIM}, got {g_raw.shape}"
+                    f"{PATH_GLOBAL_BASE_DIM}, {PATH_GLOBAL_LOCUS_DIM}, or {PATH_GLOBAL_DIM}, got {g_raw.shape}"
                 )
             if g_raw.shape == (PATH_GLOBAL_DIM,):
                 g = g_raw
             else:
                 g = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
                 g[: g_raw.shape[0]] = g_raw
-                g[PATH_GLOBAL_V7_DIM : PATH_GLOBAL_V7_DIM + 3] = 1.0
+                g[PATH_GLOBAL_LOCUS_DIM : PATH_GLOBAL_LOCUS_DIM + 3] = 1.0
             t_flat = np.fromstring(parts[4], sep=",", dtype=np.float32)
             if t_flat.size < PATH_TOKEN_DIM or (t_flat.size % PATH_TOKEN_DIM) != 0 or not np.all(np.isfinite(t_flat)):
                 raise ValueError(
@@ -2667,7 +2667,7 @@ def extract_real_scorer_samples(
             continue
         for t in txs:
             biotype = _classify_biotype_dict(t)
-            # v9: remove 1/sqrt(n_iso) high-isoform downweighting; uniform 1.0 weight for valid TPs/FPs
+            # Uniform 1.0 weight for valid TPs/FPs (no 1/sqrt(n_iso) high-isoform downweighting),
             # (preserving 0.0 masking for PacBio novel chains & partial/giant SE overlaps).
             cand_w = 1.0
             if len(t["introns"]) >= 1:

@@ -1053,7 +1053,7 @@ mod tests {
         let chr1 = chrom_reg.get_or_insert("chr1", 20_000);
         let fasta = FastaStore::open_with_registry(&fa_path, &chrom_reg).unwrap();
         let net = load_embedded_boundary_net()
-            .unwrap_or_else(|_| crate::nn::boundary_net::synthetic_v5_boundary_net());
+            .unwrap_or_else(|_| crate::nn::boundary_net::synthetic_boundary_net());
 
         let mut store = SketchStore::new(1, 0).unwrap();
         store.register_chrom_lengths(&chrom_reg);

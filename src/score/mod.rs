@@ -15,7 +15,7 @@ pub use features::{
 pub use scorer::{
     bayes_expected_f1_threshold, bayes_expected_f1_threshold_with_alpha,
     refresh_cohort_tpm_features, renormalize_passed_tpm, score_candidates, score_nascent_tus,
-    ScoredNascentTu, SE_MIN_TAU, V9_BAYES_EF1_ALPHA,
+    ScoredNascentTu, BAYES_EF1_ALPHA, SE_MIN_TAU,
 };
 
 #[cfg(test)]
@@ -270,13 +270,13 @@ mod tests {
 
     fn make_bias_scorer_net(bias: f32, temp: f32) -> crate::nn::PathScorerNet {
         use crate::nn::{
-            CflwWeights, PATH_GLOBAL_DIM_V7, SCORER_D_FF, SCORER_D_MODEL, SCORER_MLP_DIM,
+            CflwWeights, PATH_GLOBAL_DIM_LOCUS, SCORER_D_FF, SCORER_D_MODEL, SCORER_MLP_DIM,
         };
         use half::f16;
         let d = SCORER_D_MODEL;
         let ff = SCORER_D_FF;
         let mlp = SCORER_MLP_DIM;
-        let fusion = d + PATH_GLOBAL_DIM_V7;
+        let fusion = d + PATH_GLOBAL_DIM_LOCUS;
 
         let mut tensors: Vec<(&str, Vec<u32>, Vec<f32>)> = vec![
             (
@@ -1576,13 +1576,13 @@ mod tests {
         se_temp: f32,
     ) -> crate::nn::PathScorerNet {
         use crate::nn::{
-            CflwWeights, PATH_GLOBAL_DIM_V7, SCORER_D_FF, SCORER_D_MODEL, SCORER_MLP_DIM,
+            CflwWeights, PATH_GLOBAL_DIM_LOCUS, SCORER_D_FF, SCORER_D_MODEL, SCORER_MLP_DIM,
         };
         use half::f16;
         let d = SCORER_D_MODEL;
         let ff = SCORER_D_FF;
         let mlp = SCORER_MLP_DIM;
-        let fusion = d + PATH_GLOBAL_DIM_V7;
+        let fusion = d + PATH_GLOBAL_DIM_LOCUS;
 
         let mut tensors: Vec<(&str, Vec<u32>, Vec<f32>)> = vec![
             (
@@ -1822,10 +1822,10 @@ mod tests {
     fn score_candidates_decoupled_tau_1ex_with_se_head_and_legacy_fallback() {
         let calib = make_base_calib(1);
         let bias = 4.0_f32;
-        let net_v8 = make_dual_head_bias_scorer_net(bias, 1.0, bias, 1.0);
-        let net_v7 = make_bias_scorer_net(bias, 1.0);
-        assert!(net_v8.has_se_head());
-        assert!(!net_v7.has_se_head());
+        let net_dual = make_dual_head_bias_scorer_net(bias, 1.0, bias, 1.0);
+        let net_single = make_bias_scorer_net(bias, 1.0);
+        assert!(net_dual.has_se_head());
+        assert!(!net_single.has_se_head());
 
         let make_cand_with_target_p =
             |idx: u32, n_exons: usize, target_p: f32| -> CandidateTranscript {
@@ -1864,27 +1864,27 @@ mod tests {
         batch.push(make_cand_with_target_p(160, 1, p_pass)); // >= SE_MIN_TAU, < tau_global (~0.36)
         batch.push(make_cand_with_target_p(161, 1, p_fail)); // < SE_MIN_TAU
 
-        let out_v8 = score_candidates(batch.clone(), &net_v8, &calib);
-        let pass_v8 = out_v8
+        let out_dual = score_candidates(batch.clone(), &net_dual, &calib);
+        let pass_dual = out_dual
             .iter()
             .find(|s| s.candidate.start == 160 * 10_000)
             .unwrap();
-        let fail_v8 = out_v8
+        let fail_dual = out_dual
             .iter()
             .find(|s| s.candidate.start == 161 * 10_000)
             .unwrap();
-        assert!(pass_v8.passed_cutoff, "v8 dual-head should decouple tau_1ex down to SE_MIN_TAU={SE_MIN_TAU}, passing p={p_pass:.2}");
+        assert!(pass_dual.passed_cutoff, "dual-head scorer should decouple tau_1ex down to SE_MIN_TAU={SE_MIN_TAU}, passing p={p_pass:.2}");
         assert!(
-            !fail_v8.passed_cutoff,
-            "v8 dual-head must still reject p={p_fail:.2} < SE_MIN_TAU={SE_MIN_TAU}"
+            !fail_dual.passed_cutoff,
+            "dual-head scorer must still reject p={p_fail:.2} < SE_MIN_TAU={SE_MIN_TAU}"
         );
 
-        let out_v7 = score_candidates(batch, &net_v7, &calib);
-        let pass_v7 = out_v7
+        let out_single = score_candidates(batch, &net_single, &calib);
+        let pass_single = out_single
             .iter()
             .find(|s| s.candidate.start == 160 * 10_000)
             .unwrap();
-        assert!(!pass_v7.passed_cutoff, "legacy v7 without se_head anchors tau_1ex at tau_global (~0.36), rejecting p={p_pass:.2}");
+        assert!(!pass_single.passed_cutoff, "single-head scorer without se_head anchors tau_1ex at tau_global (~0.36), rejecting p={p_pass:.2}");
     }
 
     #[test]
@@ -1894,12 +1894,12 @@ mod tests {
         let tau_low_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 0.50);
         let tau_mid_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 0.75);
         let tau_hi_alpha = bayes_expected_f1_threshold_with_alpha(&probs, 1.00);
-        let tau_v9_alpha = bayes_expected_f1_threshold_with_alpha(&probs, V9_BAYES_EF1_ALPHA);
+        let tau_default_alpha = bayes_expected_f1_threshold_with_alpha(&probs, BAYES_EF1_ALPHA);
         assert!(tau_low_alpha < tau_mid_alpha && tau_mid_alpha < tau_hi_alpha);
-        assert!((0.50..=1.00).contains(&V9_BAYES_EF1_ALPHA));
+        assert!((0.50..=1.00).contains(&BAYES_EF1_ALPHA));
         assert!((0.15..=0.50).contains(&tau_low_alpha));
         assert!((0.15..=0.50).contains(&tau_mid_alpha));
         assert!((0.15..=0.50).contains(&tau_hi_alpha));
-        assert!((0.15..=0.50).contains(&tau_v9_alpha));
+        assert!((0.15..=0.50).contains(&tau_default_alpha));
     }
 }

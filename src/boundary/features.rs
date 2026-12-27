@@ -1,4 +1,4 @@
-//! 24-channel coarse (10-bp) and fine (1-bp) BoundaryNet v5 feature extraction.
+//! 24-channel coarse (10-bp) and fine (1-bp) BoundaryNet feature extraction.
 
 use crate::io::FastaStore;
 use crate::types::{
@@ -2755,7 +2755,7 @@ mod tests {
     }
 
     #[test]
-    fn v5_24ch_new_channels_and_cluster_cache_exact_parity() {
+    fn boundary_24ch_new_channels_and_cluster_cache_exact_parity() {
         let mut reg = ChromRegistry::new();
         let chr1 = reg.get_or_insert("chr1", 40_000);
         let mut store = SketchStore::new(2, 0).unwrap();

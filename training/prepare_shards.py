@@ -496,7 +496,7 @@ def _simulate_locus_boundary_and_paths(
                     ttz_end=gene["ttz"],
                 )
             )
-            # Minor alternative isoform positive (teaches v7/v8 not to suppress valid lower-TPM isoforms)
+            # Minor alternative isoform positive (teaches locus attention not to suppress valid lower-TPM isoforms)
             if k >= 3 and rng.random() < 0.45:
                 alt_exons = [exons[0]] + list(exons[2:])
                 alt_expr = scaled_expr * float(rng.uniform(0.12, 0.55))
@@ -1505,8 +1505,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "test_chroms_excluded": ["chr1", "chr10", "chrX"],
             "excluded_cell_lines": sorted(EXCLUDED_CELL_LINES),
         },
-        "v7_global_dim": PATH_GLOBAL_DIM,
-        "v9_global_dim": PATH_GLOBAL_DIM,
+        "global_dim": PATH_GLOBAL_DIM,
         "total_bytes": total_bytes,
         "max_bytes": args.max_bytes,
         "shards": shard_metas,

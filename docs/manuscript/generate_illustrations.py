@@ -722,11 +722,11 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     p2_w = 17.6
     p2_y, p2_h = 5.4, 38.6
     p2_titles = [
-        ("1. BoundaryNet v5", COBALT_DARK),
+        ("1. BoundaryNet", COBALT_DARK),
         ("2. Split & 5-State NDR", COBALT_DARKEST),
         ("3. Hybrid Splice Graph", COBALT_MID),
         ("4. Safe-NMF & Kinetics", COBALT_MID_DARK),
-        ("5. v9 Gate & Outputs", COBALT_DARK),
+        ("5. Scorer Gate & Outputs", COBALT_DARK),
     ]
     for x0, (ttl, col) in zip(p2_xs, p2_titles):
         draw_card(ax, x0, p2_y, p2_w, p2_h, facecolor="white", edgecolor=CARD_BORDER, lw=0.95, rounding=1.0, zorder=2)
@@ -858,7 +858,7 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
 
     # --- Vignette b5: Locus Gate & Final Outputs ---
     x0 = p2_xs[4]
-    ax.text(x0 + 1.2, 37.8, "v9 + res-cal sibling gate", fontsize=6.7, fontweight="semibold", color=COBALT_DARK, ha="left", va="center", zorder=4)
+    ax.text(x0 + 1.2, 37.8, "PathScorerNet + res-cal gate", fontsize=6.5, fontweight="semibold", color=COBALT_DARK, ha="left", va="center", zorder=4)
     bar_x0 = x0 + 2.0
     bar_max = 12.6
     gate_x = bar_x0 + 0.45 * bar_max
@@ -1019,13 +1019,13 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
     ax_b.text(-0.02, 1.015, "b", transform=ax_b.transAxes, fontsize=13.0, fontweight="bold", color=TEXT_PRIMARY)
     ax_b.text(
         50.0, 99.0,
-        "BoundaryNet v5, PathScorerNet v9 & Residual Calibration",
+        "BoundaryNet, PathScorerNet & Residual Calibration",
         fontsize=10.2, fontweight="bold", color=TEXT_PRIMARY, ha="center", va="top",
     )
 
-    # ---- Top Card: Coarse-to-Fine Zoom Loupe (BoundaryNet v5) ----
+    # ---- Top Card: Coarse-to-Fine Zoom Loupe (BoundaryNet) ----
     draw_card(ax_b, 1.2, 51.2, 97.6, 44.4, facecolor="white", edgecolor=COBALT_BAR_LIGHT, lw=1.1, rounding=1.3, zorder=1)
-    ax_b.text(3.6, 93.5, "1. Coarse-to-Fine FiLM Boundary Localization (BoundaryNet v5)", fontsize=8.2, fontweight="bold", color=COBALT_DARK, ha="left", va="top", zorder=4)
+    ax_b.text(3.6, 93.5, "1. Coarse-to-Fine FiLM Boundary Localization (BoundaryNet)", fontsize=8.2, fontweight="bold", color=COBALT_DARK, ha="left", va="top", zorder=4)
 
     draw_card(ax_b, 3.6, 58.2, 40.8, 31.2, facecolor=CARD_BG, edgecolor=CARD_BORDER, lw=0.85, rounding=0.9, zorder=2)
     ax_b.text(24.0, 88.2, "Coarse 10-bp Scan (24-ch LN, 10.3 kb RF)", fontsize=7.1, fontweight="bold", color=COBALT_DARK, ha="center", va="top", zorder=4)
@@ -1090,9 +1090,9 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
         fontsize=6.8, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
-    # ---- Bottom Card: Sibling Competition Inside Each Locus (PathScorerNet v9) ----
+    # ---- Bottom Card: Sibling Competition Inside Each Locus (PathScorerNet) ----
     draw_card(ax_b, 1.2, 1.8, 97.6, 46.6, facecolor=COBALT_SOFT_BG, edgecolor=COBALT_MID, lw=1.1, rounding=1.3, alpha=0.72, zorder=1)
-    ax_b.text(3.6, 46.4, "2. Pairwise-Biased Competition & Residual Gate (PathScorerNet v9)", fontsize=8.2, fontweight="bold", color=COBALT_DARKEST, ha="left", va="top", zorder=4)
+    ax_b.text(3.6, 46.4, "2. Pairwise-Biased Competition & Residual Gate (PathScorerNet)", fontsize=8.2, fontweight="bold", color=COBALT_DARKEST, ha="left", va="top", zorder=4)
 
     draw_card(ax_b, 3.6, 9.2, 50.6, 33.4, facecolor="white", edgecolor=CARD_BORDER, lw=0.9, rounding=0.9, zorder=2)
     ax_b.text(28.9, 41.3, "Competing Candidate Transcripts in One Locus", fontsize=7.4, fontweight="bold", color=COBALT_DARK, ha="center", va="top", zorder=4)
@@ -1124,7 +1124,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
     draw_arrow(ax_b, (54.4, 23.0), (64.4, 23.0), color=COBALT_DARKEST, lw=1.4, mutation_scale=9.5, zorder=5)
 
     draw_card(ax_b, 64.6, 9.2, 31.6, 33.4, facecolor="white", edgecolor=COBALT_DARKEST, lw=0.95, rounding=0.9, zorder=2)
-    ax_b.text(80.4, 41.5, "v9 + Res-Cal & Expected-F1", fontsize=6.8, fontweight="bold", color=COBALT_DARKEST, ha="center", va="top", zorder=4)
+    ax_b.text(80.4, 41.5, "Scorer + Res-Cal & EF1", fontsize=6.8, fontweight="bold", color=COBALT_DARKEST, ha="center", va="top", zorder=4)
 
     px0 = 66.0
     pmax = 19.6
@@ -1155,7 +1155,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
     )
 
     fig.suptitle(
-        "Core Algorithmic Innovations in Confluence v1.0: Safe-NMF-Flow, BoundaryNet v5 & PathScorerNet v9",
+        "Core Algorithmic Innovations in Confluence v1.0: Safe-NMF-Flow, BoundaryNet & PathScorerNet",
         fontsize=12.0,
         fontweight="bold",
         y=1.01,

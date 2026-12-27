@@ -528,7 +528,7 @@ pub fn populate_path_features(
     g[27] = 0.0;
     g[28] = 2.0_f32.ln();
 
-    // 29..=35: Track C identifiability, long-read support, and coupled kinetic features (v9)
+    // 29..=35: Identifiability, long-read support, and coupled kinetic features
     g[29] = if candidate.identifiability.identifiability_score.is_finite() {
         candidate
             .identifiability
@@ -2330,7 +2330,7 @@ mod tests {
     }
 
     #[test]
-    fn v9_signed_asinh_g6_track_c_features_g29_to_g35_and_pair_relations() {
+    fn signed_asinh_g6_mechanistic_features_g29_to_g35_and_pair_relations() {
         use crate::types::{IdentifiabilityCert, IsoformKineticMetrics, LongReadCalibration};
 
         // 1. Signed asinh g[6] preserves positive AND negative delta_mdl_on_removal and clamps [-15, 15]

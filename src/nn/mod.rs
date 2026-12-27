@@ -20,7 +20,7 @@ pub use layers::{
 };
 pub use path_scorer_net::{
     PathScorerNet, LOCUS_D_FF, LOCUS_MAX_KEYS, LOCUS_N_HEADS, MIN_TEMPERATURE, PAIR_REL_DIM,
-    PATH_GLOBAL_DIM_V6, PATH_GLOBAL_DIM_V7, PATH_GLOBAL_DIM_V9, SCORER_D_FF, SCORER_D_HEAD,
+    PATH_GLOBAL_DIM_BASE, PATH_GLOBAL_DIM_FULL, PATH_GLOBAL_DIM_LOCUS, SCORER_D_FF, SCORER_D_HEAD,
     SCORER_D_MODEL, SCORER_MLP_DIM, SCORER_N_HEADS, SCORER_PE_BASE, SCORER_SE_HEAD_HIDDEN,
 };
 
@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn embedded_boundary_net_loads_and_runs() {
-        let synthetic_bytes = boundary_net::build_synthetic_v5_cflw_bytes(0);
+        let synthetic_bytes = boundary_net::build_synthetic_boundary_cflw_bytes(0);
         let bytes: &[u8] = if CflwWeights::from_bytes(EMBEDDED_BOUNDARY_NET_BYTES)
             .ok()
             .and_then(|c| BoundaryNet::from_cflw(&c).ok())
@@ -111,10 +111,10 @@ mod tests {
         } else {
             &synthetic_bytes
         };
-        let cflw = CflwWeights::from_bytes(bytes).expect("parse boundary_net v5");
+        let cflw = CflwWeights::from_bytes(bytes).expect("parse boundary_net");
         assert_eq!(cflw.num_tensors(), 120);
 
-        let net = BoundaryNet::from_bytes(bytes).expect("load BoundaryNet v5");
+        let net = BoundaryNet::from_bytes(bytes).expect("load BoundaryNet");
 
         // Empty length
         let empty = net.forward_coarse(&[], 0);
@@ -202,7 +202,7 @@ mod tests {
         assert!(matches!(cflw.num_tensors(), 65 | 72 | 73));
 
         let net = load_embedded_path_scorer_net().expect("load embedded PathScorerNet");
-        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_V9);
+        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_FULL);
         assert!(net.has_locus_encoder());
         assert_eq!(net.has_se_head(), cflw.num_tensors() >= 72);
         assert_eq!(net.has_pair_bias(), cflw.num_tensors() == 73);
@@ -756,9 +756,9 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(max_gna < 1e-5, "gn+add+silu max_diff={max_gna}");
 
-        // 6. Full BoundaryNet v5 (coarse len=1024 + fine len=513 with FiLM ctx) SIMD vs full scalar replay
-        let v5_bytes = boundary_net::build_synthetic_v5_cflw_bytes(3);
-        let net = BoundaryNet::from_bytes(&v5_bytes).expect("load synthetic BoundaryNet v5");
+        // 6. Full BoundaryNet (coarse len=1024 + fine len=513 with FiLM ctx) SIMD vs full scalar replay
+        let bnet_bytes = boundary_net::build_synthetic_boundary_cflw_bytes(3);
+        let net = BoundaryNet::from_bytes(&bnet_bytes).expect("load synthetic BoundaryNet");
         let len = 1024;
         let feats: Vec<f32> = (0..NUM_BOUNDARY_CHANNELS * len)
             .map(|i| ((i as f32) * 0.017).sin() + 0.5)
@@ -798,7 +798,7 @@ mod tests {
         };
 
         // Scalar reference using raw weights from CFLW
-        let cflw = CflwWeights::from_bytes(&v5_bytes).unwrap();
+        let cflw = CflwWeights::from_bytes(&bnet_bytes).unwrap();
         let (scalar_coarse_tss, scalar_fused_cl) = {
             let mut x = vec![0.0_f32; 64 * len];
             let mut y = vec![0.0_f32; 64 * len];
@@ -877,7 +877,7 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(
             max_bnet < 1e-4,
-            "BoundaryNet v5 coarse SIMD vs scalar max_diff={max_bnet}"
+            "BoundaryNet coarse SIMD vs scalar max_diff={max_bnet}"
         );
 
         let ctx_bin = 512usize;
@@ -968,7 +968,7 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(
             max_fine < 1e-4,
-            "BoundaryNet v5 fine SIMD vs scalar max_diff={max_fine}"
+            "BoundaryNet fine SIMD vs scalar max_diff={max_fine}"
         );
 
         // 7. Direct [L, C] lc_kernels vs scalar_lc checks (C=64 & C=32)
@@ -1038,8 +1038,8 @@ mod tests {
     #[ignore]
     fn bench_boundary_net_micro() {
         use std::time::Instant;
-        let net = load_embedded_boundary_net()
-            .unwrap_or_else(|_| boundary_net::synthetic_v5_boundary_net());
+        let net =
+            load_embedded_boundary_net().unwrap_or_else(|_| boundary_net::synthetic_boundary_net());
         let len_c = 1024;
         let feats_c: Vec<f32> = (0..NUM_BOUNDARY_CHANNELS * len_c)
             .map(|i| ((i as f32) * 0.017).sin() + 0.5)

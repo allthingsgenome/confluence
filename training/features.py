@@ -64,7 +64,7 @@ SAMPLE_DISSIM_MIN_NORM = 1e-3
 
 PATH_TOKEN_DIM = 12
 PATH_GLOBAL_BASE_DIM = 22
-PATH_GLOBAL_V7_DIM = 29
+PATH_GLOBAL_LOCUS_DIM = 29
 PATH_GLOBAL_DIM = 36
 PAIR_REL_DIM = 4
 INTRON_CONTRAST_EPS = 0.05
@@ -298,7 +298,7 @@ def extract_boundary_coarse_features(
     is_single_nt_proseq: bool = False,
     canonical_5p_to_3p: bool = False,
 ) -> np.ndarray:
-    """Compute exact 24-channel coarse 10-bp BoundaryNet v5 features `[24, n_bins]`.
+    """Compute exact 24-channel coarse 10-bp BoundaryNet features `[24, n_bins]`.
 
     If `canonical_5p_to_3p=True` and `strand == '-'`, reverses the time axis at the end
     to match the canonical 5'->3' orientation fed into `BoundaryNet`.
@@ -432,7 +432,7 @@ def extract_boundary_fine_features(
     is_single_nt_proseq: bool = False,
     canonical_5p_to_3p: bool = False,
 ) -> np.ndarray:
-    """Compute exact 24-channel fine 1-bp BoundaryNet v5 features `[24, 513]`."""
+    """Compute exact 24-channel fine 1-bp BoundaryNet features `[24, 513]`."""
     feats = np.zeros((NUM_BOUNDARY_CHANNELS, win_len), dtype=np.float32)
 
     n_rna = 0 if rna_sense_cov_1bp is None else int(rna_sense_cov_1bp.shape[0])
@@ -1032,7 +1032,7 @@ def extract_path_scorer_features(
     g[27] = 0.0
     g[28] = math.log1p(1.0)
 
-    # 29..35: Track C identifiability, long-read support, and coupled kinetic features (v9)
+    # 29..35: Identifiability, long-read support, and coupled kinetic features
     g[29] = (
         max(0.0, min(1.0, float(identifiability_score)))
         if math.isfinite(identifiability_score)
@@ -1205,8 +1205,8 @@ def populate_locus_relative_features(
 
     for i in range(m):
         gf = locus_items[i]["global_feats"]
-        if gf.shape[0] < PATH_GLOBAL_V7_DIM:
-            raise ValueError(f"Expected global_feats dim >= {PATH_GLOBAL_V7_DIM}, got {gf.shape}")
+        if gf.shape[0] < PATH_GLOBAL_LOCUS_DIM:
+            raise ValueError(f"Expected global_feats dim >= {PATH_GLOBAL_LOCUS_DIM}, got {gf.shape}")
         cov_i = cov_vals[i]
         introns_i = introns_list[i]
         exons_i = exons_list[i]

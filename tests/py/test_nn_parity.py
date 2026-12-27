@@ -16,12 +16,12 @@ def test_pytorch_models_match_golden_fixture():
 def test_cflw_weights_all_f16_and_finite():
     repo_root = Path(__file__).resolve().parent.parent.parent
     b_tensors = gen_nn_parity.load_cflw_v1(repo_root / "weights" / "boundary_net.bin")
-    assert len(b_tensors) in (83, 120), f"Expected 83 (v4) or 120 (v5) tensors, got {len(b_tensors)}"
+    assert len(b_tensors) in (83, 120), f"Expected 83 or 120 BoundaryNet tensors, got {len(b_tensors)}"
     for name, t in b_tensors.items():
         assert torch_is_finite(t), f"Non-finite values in boundary_net.bin:{name}"
 
     p_tensors = gen_nn_parity.load_cflw_v1(repo_root / "weights" / "path_scorer_net.bin")
-    assert len(p_tensors) in (65, 72, 73), f"Expected 65 (v7), 72 (v8), or 73 (v9) tensors, got {len(p_tensors)}"
+    assert len(p_tensors) in (65, 72, 73), f"Expected 65, 72, or 73 PathScorerNet tensors, got {len(p_tensors)}"
     for name, t in p_tensors.items():
         assert torch_is_finite(t), f"Non-finite values in path_scorer_net.bin:{name}"
 
@@ -32,7 +32,7 @@ def torch_is_finite(t):
     return bool(torch.isfinite(t).all().item())
 
 
-def test_path_scorer_net_v8_dual_head_routing_and_t_scaling():
+def test_path_scorer_net_dual_head_routing_and_t_scaling():
     import torch
 
     net = gen_nn_parity.PathScorerNet(use_se_head=True, use_pair_bias=True)
@@ -87,9 +87,9 @@ def test_path_scorer_net_v8_dual_head_routing_and_t_scaling():
     assert torch.allclose(raw_se, torch.tensor([-0.8, -0.8]), atol=1e-5)
     assert torch.allclose(scaled_se, torch.tensor([-1.6, -1.6]), atol=1e-5)
 
-    # 4. Tensor counts: v7=65, v8=72, v9=73
-    net_v7 = gen_nn_parity.PathScorerNet(use_se_head=False, use_pair_bias=False)
-    net_v8 = gen_nn_parity.PathScorerNet(use_se_head=True, use_pair_bias=False)
-    assert len(net_v7.state_dict()) == 65
-    assert len(net_v8.state_dict()) == 72
+    # 4. Tensor counts: single-head=65, dual-head=72, dual-head+pair-bias=73
+    net_single = gen_nn_parity.PathScorerNet(use_se_head=False, use_pair_bias=False)
+    net_dual = gen_nn_parity.PathScorerNet(use_se_head=True, use_pair_bias=False)
+    assert len(net_single.state_dict()) == 65
+    assert len(net_dual.state_dict()) == 72
     assert len(net.state_dict()) == 73

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyTorch training script for BoundaryNet v5 (24-ch coarse 10bp + fine 1bp with FiLM).
+"""PyTorch training script for BoundaryNet (24-ch coarse 10bp + fine 1bp with FiLM).
 
 Strict anti-leakage: trains strictly on TRAIN_CHROMS and early-stops strictly on VAL_CHROMS (chr8, chr12).
 Emits newline-delimited flushed logs (flush=True) after step 1, every 30s, and every epoch.
@@ -322,7 +322,7 @@ def apply_joint_rna_dropout(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Randomly drop RNA channels on active joint (RNA+nascent) coarse windows during training.
 
-    Prevents `BoundaryNet v5` from over-relying on the 16 RNA channels for nascent `head_state`
+    Prevents `BoundaryNet` from over-relying on the 16 RNA channels for nascent `head_state`
     and `head_tss`, restoring strong standalone nascent (`has_rna == 0`) recall and precision.
     Returns `(bx_aug, dropped_mask)` where `dropped_mask` is `[B]` bool.
     """
@@ -557,7 +557,7 @@ def evaluate_boundary(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Train BoundaryNet v5 on prepared shards (AMP + Val chr8,12 early stopping).")
+    parser = argparse.ArgumentParser(description="Train BoundaryNet on prepared shards (AMP + Val chr8,12 early stopping).")
     parser.add_argument("--shard-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=20)

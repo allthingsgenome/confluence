@@ -31,7 +31,7 @@ from training.features import (
     PAIR_REL_DIM,
     PATH_GLOBAL_BASE_DIM,
     PATH_GLOBAL_DIM,
-    PATH_GLOBAL_V7_DIM,
+    PATH_GLOBAL_LOCUS_DIM,
     TRAIN_CHROMS,
     VAL_CHROMS,
     assert_not_test_chrom,
@@ -63,10 +63,10 @@ class ScorerShardDataset(Dataset):
                 gfeats_raw = d["global_feats"].astype(np.float32)
                 if gfeats_raw.shape[1] == PATH_GLOBAL_DIM:
                     gfeats = gfeats_raw
-                elif gfeats_raw.shape[1] in (PATH_GLOBAL_BASE_DIM, PATH_GLOBAL_V7_DIM):
+                elif gfeats_raw.shape[1] in (PATH_GLOBAL_BASE_DIM, PATH_GLOBAL_LOCUS_DIM):
                     gfeats = np.zeros((gfeats_raw.shape[0], PATH_GLOBAL_DIM), dtype=np.float32)
                     gfeats[:, : gfeats_raw.shape[1]] = gfeats_raw
-                    gfeats[:, PATH_GLOBAL_V7_DIM : PATH_GLOBAL_V7_DIM + 3] = 1.0
+                    gfeats[:, PATH_GLOBAL_LOCUS_DIM : PATH_GLOBAL_LOCUS_DIM + 3] = 1.0
                 else:
                     raise ValueError(
                         f"Unexpected global_feats dim {gfeats_raw.shape[1]} in {p.name} (expected {PATH_GLOBAL_DIM})"
@@ -931,7 +931,7 @@ def evaluate_scorer(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Train PathScorerNet v9 (36-dim Dual-Head Pair-Biased Locus Set-Transformer) + optimize T*/se_T* on Val (chr8, chr12).")
+    parser = argparse.ArgumentParser(description="Train PathScorerNet (36-dim Dual-Head Pair-Biased Locus Set-Transformer) + optimize T*/se_T* on Val (chr8, chr12).")
     parser.add_argument("--shard-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=30)
@@ -956,7 +956,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--soft-f1-weight", type=float, default=0.5, help="Differentiable Soft-F1 loss weight (default: 0.5)")
     parser.add_argument("--rank-weight", type=float, default=0.4, help="Intra-locus ranking margin loss weight (default: 0.4)")
     parser.add_argument("--rank-margin", type=float, default=1.5, help="Intra-locus ranking logit margin (default: 1.5)")
-    parser.add_argument("--no-se-head", action="store_true", help="Disable dedicated SE head (v7 compatibility mode)")
+    parser.add_argument("--no-se-head", action="store_true", help="Disable dedicated SE head (single-head compatibility mode)")
     parser.add_argument("--no-pair-bias", action="store_true", help="Disable pairwise structural attention bias in locus_enc.0 (ablation/compat)")
     parser.add_argument("--patience", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=2)
@@ -1085,7 +1085,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"[train_scorer] v9 use_se_head={model.use_se_head} use_pair_bias={model.use_pair_bias} "
+        f"[train_scorer] use_se_head={model.use_se_head} use_pair_bias={model.use_pair_bias} "
         f"global_dim={model.global_dim} device={device} amp={use_amp}({amp_dtype if use_amp else 'fp32'}) params={n_params} "
         f"pos_weight={args.pos_weight} se_pos_weight={args.se_pos_weight} se_loss_w={args.se_loss_weight} "
         f"gamma={args.focal_gamma} soft_f1_w={args.soft_f1_weight} rank_w={args.rank_weight} "

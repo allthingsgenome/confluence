@@ -326,7 +326,7 @@ fn heads_c_to_8_lc(
     }
 }
 
-/// Pure-Rust BoundaryNet v5: 1D multi-scale dilated depthwise-separable ResNet with pointwise
+/// Pure-Rust BoundaryNet: 1D multi-scale dilated depthwise-separable ResNet with pointwise
 /// LayerNorm and coarse-to-fine FiLM conditioning.
 ///
 /// Architecture contract (must match `training/models.py` bit-for-bit):
@@ -1172,7 +1172,7 @@ impl BoundaryNet {
 }
 
 #[cfg(test)]
-pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
+pub(crate) fn build_synthetic_boundary_cflw_bytes(seed_offset: usize) -> Vec<u8> {
     use half::f16;
 
     let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
@@ -1602,9 +1602,9 @@ pub(crate) fn build_synthetic_v5_cflw_bytes(seed_offset: usize) -> Vec<u8> {
 }
 
 #[cfg(test)]
-pub(crate) fn synthetic_v5_boundary_net() -> BoundaryNet {
-    let bytes = build_synthetic_v5_cflw_bytes(0);
-    BoundaryNet::from_bytes(&bytes).expect("load synthetic BoundaryNet v5")
+pub(crate) fn synthetic_boundary_net() -> BoundaryNet {
+    let bytes = build_synthetic_boundary_cflw_bytes(0);
+    BoundaryNet::from_bytes(&bytes).expect("load synthetic BoundaryNet")
 }
 
 #[cfg(test)]
@@ -1612,8 +1612,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v5_loads_synthetic_cflw_and_film_modulates_fine_output() {
-        let bytes = build_synthetic_v5_cflw_bytes(7);
+    fn loads_synthetic_cflw_and_film_modulates_fine_output() {
+        let bytes = build_synthetic_boundary_cflw_bytes(7);
         let cflw = CflwWeights::from_bytes(&bytes).unwrap();
         assert_eq!(cflw.num_tensors(), 120);
 
@@ -1656,12 +1656,12 @@ mod tests {
     }
 
     #[test]
-    fn v5_pointwise_layernorm_is_length_invariant_beyond_receptive_field() {
-        // Because BoundaryNet v5 uses pointwise LayerNorm (no global spatial pooling across L),
+    fn pointwise_layernorm_is_length_invariant_beyond_receptive_field() {
+        // Because BoundaryNet uses pointwise LayerNorm (no global spatial pooling across L),
         // an identical signal inside the interior of a shorter vs longer sequence (far from padding)
         // must produce identical coarse logits & fused_lc!
         // Fine RF is 257 bp (±128 bp), so compare len=400 vs len=700 at interior position t=200.
-        let net = synthetic_v5_boundary_net();
+        let net = synthetic_boundary_net();
         let len_short = 400;
         let len_long = 700;
         let mut f_short = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * len_short];
@@ -1691,13 +1691,13 @@ mod tests {
     }
 
     #[test]
-    fn v5_cflw_pytorch_parity_check() {
-        // Always runs synthetic roundtrip; if CONFLUENCE_V5_PARITY_DIR is set by pytest,
-        // also loads PyTorch-exported v5 CFLW binary + golden outputs and verifies < 1e-4 parity.
-        let dir_env = match std::env::var("CONFLUENCE_V5_PARITY_DIR") {
+    fn boundary_cflw_pytorch_parity_check() {
+        // Always runs synthetic roundtrip; if CONFLUENCE_BOUNDARY_PARITY_DIR is set by pytest,
+        // also loads PyTorch-exported BoundaryNet CFLW binary + golden outputs and verifies < 1e-4 parity.
+        let dir_env = match std::env::var("CONFLUENCE_BOUNDARY_PARITY_DIR") {
             Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
             _ => {
-                let net = synthetic_v5_boundary_net();
+                let net = synthetic_boundary_net();
                 let x = vec![0.1_f32; NUM_BOUNDARY_CHANNELS * 32];
                 let out = net.forward_coarse(&x, 32);
                 assert_eq!(out.fused_lc.len(), 32 * BOUNDARY_COARSE_CHANNELS);
@@ -1705,9 +1705,12 @@ mod tests {
             }
         };
 
-        let bin_bytes = std::fs::read(dir_env.join("bnet_v5.bin")).expect("read bnet_v5.bin");
-        let net = BoundaryNet::from_bytes(&bin_bytes).expect("load PyTorch-exported v5 CFLW");
-        let txt = std::fs::read_to_string(dir_env.join("golden_v5.txt")).expect("read golden");
+        let bin_bytes =
+            std::fs::read(dir_env.join("bnet_parity.bin")).expect("read bnet_parity.bin");
+        let net =
+            BoundaryNet::from_bytes(&bin_bytes).expect("load PyTorch-exported BoundaryNet CFLW");
+        let txt =
+            std::fs::read_to_string(dir_env.join("golden_boundary.txt")).expect("read golden");
         let lines: Vec<&str> = txt
             .lines()
             .map(|l| l.trim())

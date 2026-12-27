@@ -1,5 +1,5 @@
-//! Embedded `CFLW` v1 fp16 calibration patch archives for `BoundaryNet` v5
-//! (RNA/Joint, nascent, and nascent-fragment modes) and `PathScorerNet` v9.
+//! Embedded `CFLW` v1 fp16 calibration patch archives for `BoundaryNet`
+//! (RNA/Joint, nascent, and nascent-fragment modes) and `PathScorerNet`.
 
 pub(crate) static BOUNDARY_PATCH_MAIN_BYTES: &[u8] =
     include_bytes!("../../weights/boundary_patch_main.bin");

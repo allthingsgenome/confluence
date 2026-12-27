@@ -313,7 +313,7 @@ def test_finally_downloads_logs_and_stops_vm_on_training_failure(tmp_path: Path)
     shard_dir = tmp_path / "shards"
     out_dir = tmp_path / "out_fail"
     _make_dummy_shards(shard_dir, "scorer")
-    init_pt = tmp_path / "seed_v8.pt"
+    init_pt = tmp_path / "seed_scorer.pt"
     init_pt.write_bytes(b"weights")
 
     calls: List[List[str]] = []
@@ -360,7 +360,7 @@ def test_finally_downloads_logs_and_stops_vm_on_training_failure(tmp_path: Path)
     assert (out_dir / "train.log").is_file()
     train_calls = [c for c in calls if c[:3] == ["gcloud", "compute", "ssh"] and any("train_scorer.py" in x for x in c)]
     assert len(train_calls) == 1
-    assert any("--init-from init_weights/seed_v8.pt" in x for x in train_calls[0])
+    assert any("--init-from init_weights/seed_scorer.pt" in x for x in train_calls[0])
     stop_calls = [c for c in calls if c[:4] == ["gcloud", "compute", "instances", "stop"]]
     assert len(stop_calls) == 1
     assert "--quiet" in stop_calls[0]

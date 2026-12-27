@@ -1,4 +1,4 @@
-"""Unit tests for BoundaryNet v5 data extraction, 24-ch features, FiLM training,
+"""Unit tests for BoundaryNet data extraction, 24-ch features, FiLM training,
 tolerance-aware NMS calibration, and PyTorch<->Rust numerical parity (< 1e-4)."""
 
 from __future__ import annotations
@@ -288,7 +288,7 @@ def test_is_transcript_expressed_uses_max_s_and_preserves_1d():
 # ---------------------------------------------------------------------------
 
 
-def test_real_boundary_v4_gaussian_state_mask_fine_cap6_and_total_rna_mix(tmp_path: Path):
+def test_real_boundary_gaussian_state_mask_fine_cap6_and_total_rna_mix(tmp_path: Path):
     chrom = "chr2"
     chrom_len = 30_000
     # Annotated transcript at [2000, 3000) and unannotated expressed region at [4200, 4800)
@@ -448,7 +448,7 @@ def test_real_boundary_v4_gaussian_state_mask_fine_cap6_and_total_rna_mix(tmp_pa
     assert any(g.get("pure_total_rna") is True and len(g["rna_bams"]) == 1 for g in groups)
 
 
-def test_real_boundary_v4_minus_strand_and_total_rna_fraction(tmp_path: Path):
+def test_real_boundary_minus_strand_and_total_rna_fraction(tmp_path: Path):
     chrom = "chr3"
     chrom_len = 75_000
     reads_polya: List[Tuple[int, int, bool, bool]] = []
@@ -667,11 +667,11 @@ def test_calibrate_and_export_standalone_boundary_and_f1_min_prec_040(tmp_path: 
 
 
 # ---------------------------------------------------------------------------
-# 8. BoundaryNet v5: 24-ch features, depth-dropout norm scaling & nascent mask
+# 8. BoundaryNet: 24-ch features, depth-dropout norm scaling & nascent mask
 # ---------------------------------------------------------------------------
 
 
-def test_v5_24ch_features_new_channels_and_nascent_state_mask(tmp_path: Path):
+def test_boundary_24ch_features_new_channels_and_nascent_state_mask(tmp_path: Path):
     # Direct 24-ch formula verification (coarse + fine, Plus + Minus, N=0/1/2/15)
     n_bins = 280
     cov = np.zeros((2, n_bins), dtype=np.float64)
@@ -813,11 +813,11 @@ def test_v5_24ch_features_new_channels_and_nascent_state_mask(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# 9. BoundaryNet v5: Multi-Shard parent_coarse_idx, Live FiLM Gradient Flow & Train Step
+# 9. BoundaryNet: Multi-Shard parent_coarse_idx, Live FiLM Gradient Flow & Train Step
 # ---------------------------------------------------------------------------
 
 
-def test_v5_multishard_parent_idx_film_gradients_and_train_loop(tmp_path: Path):
+def test_boundary_multishard_parent_idx_film_gradients_and_train_loop(tmp_path: Path):
     rng = np.random.default_rng(20261223)
     c_train, f_train = [], []
     for i in range(5):
@@ -839,7 +839,7 @@ def test_v5_multishard_parent_idx_film_gradients_and_train_loop(tmp_path: Path):
             fr["parent_coarse_idx"] = np.int32(pidx)
         f_val.extend(fl)
 
-    shard_dir = tmp_path / "shards_v5"
+    shard_dir = tmp_path / "shards_boundary"
     shard_dir.mkdir()
     # Force multiple train shards (shard_max_records=2 -> 3 shards!) to verify shard-local remapping
     prepare_shards.write_boundary_shards(shard_dir, "train", c_train, f_train, shard_max_records=2)
@@ -980,11 +980,11 @@ def test_v5_multishard_parent_idx_film_gradients_and_train_loop(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# 10. BoundaryNet v5: Tolerance-Aware NMS Peak-F1 Calibration
+# 10. BoundaryNet: Tolerance-Aware NMS Peak-F1 Calibration
 # ---------------------------------------------------------------------------
 
 
-def test_v5_tolerance_aware_nms_peak_calibration():
+def test_boundary_tolerance_aware_nms_peak_calibration():
     # Coarse head: gold peaks at positions 20 and 60; predicted peaks shifted by +1 bin (21, 61)
     # with logits -0.35 (missed at db=0, recovered at db=+0.4 within bound=0.8), plus 1 FP at 100 (-0.6).
     logits_c = np.full((1, 128), -4.0, dtype=np.float32)
@@ -1036,11 +1036,11 @@ def test_v5_tolerance_aware_nms_peak_calibration():
 
 
 # ---------------------------------------------------------------------------
-# 11. BoundaryNet v5: PyTorch <-> Rust Numerical Parity (< 1e-4) via Temp CFLW
+# 11. BoundaryNet: PyTorch <-> Rust Numerical Parity (< 1e-4) via Temp CFLW
 # ---------------------------------------------------------------------------
 
 
-def test_v5_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
+def test_boundary_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
     torch.manual_seed(20261223)
     bnet = BoundaryNet()
     # Initialize with non-trivial weights/biases across all 120 tensors (including FiLM ctx_proj)
@@ -1055,7 +1055,7 @@ def test_v5_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
             else:
                 p.normal_(0.0, 0.12)
 
-    bin_path = tmp_path / "bnet_v5.bin"
+    bin_path = tmp_path / "bnet_parity.bin"
     n_t, _ = weight_io.save_cflw_fp16(bnet.state_dict(), bin_path)
     assert n_t == 120
 
@@ -1065,7 +1065,7 @@ def test_v5_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
     def fmt(arr: np.ndarray) -> str:
         return " ".join(f"{float(v):.9g}" for v in arr.reshape(-1).astype(np.float32))
 
-    lines: List[str] = ["# BoundaryNet v5 PyTorch <-> Rust parity"]
+    lines: List[str] = ["# BoundaryNet PyTorch <-> Rust parity"]
     with torch.no_grad():
         for name, length in [("coarse_64", 64), ("coarse_137", 137)]:
             x_np = rng.normal(0.0, 1.2, size=(1, 24, length)).astype(np.float32)
@@ -1099,7 +1099,7 @@ def test_v5_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
                 lines.append(f"TES {fmt(ftes_c[0].numpy())}")
                 lines.append(f"SPLIT {fmt(fspl_c[0].numpy())}")
 
-    (tmp_path / "golden_v5.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (tmp_path / "golden_boundary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # Locate cargo binary (pixi default env fallback for both main checkout and worktrees)
     cargo_bin = shutil.which("cargo")
@@ -1112,7 +1112,7 @@ def test_v5_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
                 env["PATH"] = f"{pixi_bin}:{env.get('PATH', '')}"
                 break
     assert cargo_bin is not None, "cargo executable not found for Rust parity verification"
-    env["CONFLUENCE_V5_PARITY_DIR"] = str(tmp_path)
+    env["CONFLUENCE_BOUNDARY_PARITY_DIR"] = str(tmp_path)
 
     proc = subprocess.run(
         [
@@ -1120,7 +1120,7 @@ def test_v5_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
             "test",
             "--locked",
             "--lib",
-            "nn::boundary_net::tests::v5_cflw_pytorch_parity_check",
+            "nn::boundary_net::tests::boundary_cflw_pytorch_parity_check",
             "--",
             "--exact",
             "--nocapture",
@@ -1132,5 +1132,5 @@ def test_v5_pytorch_vs_rust_cflw_numerical_parity_under_1e_4(tmp_path: Path):
         check=False,
     )
     assert proc.returncode == 0, (
-        f"Rust v5 parity test failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        f"Rust BoundaryNet parity test failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )

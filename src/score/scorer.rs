@@ -2,7 +2,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::nn::{sigmoid, PathScorerNet, LOCUS_MAX_KEYS, PATH_GLOBAL_DIM_V9};
+use crate::nn::{sigmoid, PathScorerNet, LOCUS_MAX_KEYS, PATH_GLOBAL_DIM_FULL};
 use crate::score::features::{
     compute_locus_pair_relations, compute_locus_pair_relations_subset, partition_candidates_loci,
     populate_locus_relative_features_group,
@@ -21,11 +21,11 @@ const HIGH_COV_MIN_ABS_COV: f32 = 20.0;
 const MAX_HIGH_COV_BG_LOGIT_PENALTY: f32 = 2.5;
 const MIN_STRATUM_SIZE: usize = 50;
 pub const SE_MIN_TAU: f32 = 0.32;
-pub const V9_BAYES_EF1_ALPHA: f64 = 0.50;
+pub const BAYES_EF1_ALPHA: f64 = 0.50;
 const TWO_EXON_STRATUM_MIN_TAU: f32 = 0.19;
 const TWO_EXON_SPLICED_MAX_TAU: f32 = 0.18;
-const V8_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
-const V8_TWO_EXON_SPLICED_MAX_TAU: f32 = 0.23;
+const DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
+const DUAL_HEAD_TWO_EXON_SPLICED_MAX_TAU: f32 = 0.23;
 const TWO_EXON_MDL_GUARD: f32 = -25.0;
 const TWO_EXON_GUARD_MIN_COV: f32 = 1.0;
 
@@ -174,7 +174,7 @@ pub fn bayes_expected_f1_threshold_with_alpha(probs: &[f32], alpha: f64) -> f32 
 }
 
 /// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities
-/// using legacy prevalence scaling (for v6/v7/v8 weights).
+/// using adaptive prevalence scaling (for narrower single/dual-head checkpoints).
 pub fn bayes_expected_f1_threshold(probs: &[f32]) -> f32 {
     let sum_p: f64 = probs
         .iter()
@@ -288,7 +288,7 @@ pub fn score_candidates(
         pre.push((c, raw_logit, adj_logit, p_present, is_expressed_guide));
     }
 
-    if net.global_dim() >= PATH_GLOBAL_DIM_V9 && net.has_se_head() && net.has_pair_bias() {
+    if net.global_dim() >= PATH_GLOBAL_DIM_FULL && net.has_se_head() && net.has_pair_bias() {
         crate::score::residual_cal::apply_residual_calibration_pre(&mut pre);
     }
 
@@ -307,8 +307,8 @@ pub fn score_candidates(
         }
     }
     let calc_tau = |ps: &[f32]| -> f32 {
-        if net.global_dim() >= PATH_GLOBAL_DIM_V9 {
-            bayes_expected_f1_threshold_with_alpha(ps, V9_BAYES_EF1_ALPHA)
+        if net.global_dim() >= PATH_GLOBAL_DIM_FULL {
+            bayes_expected_f1_threshold_with_alpha(ps, BAYES_EF1_ALPHA)
         } else {
             bayes_expected_f1_threshold(ps)
         }
@@ -321,8 +321,8 @@ pub fn score_candidates(
             .map(|p| p.clamp(0.0, 1.0) as f64)
             .sum()
     };
-    // When PathScorerNet has a dedicated single-exon head (v8+), decouple tau_1ex via
-    // Lipton Expected-F1 clamped to [SE_MIN_TAU, 0.75]. Legacy v6/v7 weights keep tau_1ex = tau_global
+    // When PathScorerNet has a dedicated single-exon head, decouple tau_1ex via
+    // Lipton Expected-F1 clamped to [SE_MIN_TAU, 0.75]. Single-head checkpoints keep tau_1ex = tau_global
     // so noisy single-head 1ex pools never lower the SE bar.
     let tau_1ex = if net.has_se_head()
         && probs_1ex.len() >= MIN_STRATUM_SIZE
@@ -332,7 +332,7 @@ pub fn score_candidates(
     } else {
         tau_global
     };
-    let use_residual_cal = net.global_dim() >= PATH_GLOBAL_DIM_V9
+    let use_residual_cal = net.global_dim() >= PATH_GLOBAL_DIM_FULL
         && net.has_se_head()
         && net.has_pair_bias()
         && pre
@@ -346,12 +346,12 @@ pub fn score_candidates(
     let two_ex_min_tau = if use_residual_cal {
         0.22
     } else if net.has_se_head() {
-        V8_TWO_EXON_STRATUM_MIN_TAU
+        DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU
     } else {
         TWO_EXON_STRATUM_MIN_TAU
     };
     let two_ex_spliced_max_tau = if net.has_se_head() {
-        V8_TWO_EXON_SPLICED_MAX_TAU
+        DUAL_HEAD_TWO_EXON_SPLICED_MAX_TAU
     } else {
         TWO_EXON_SPLICED_MAX_TAU
     };
@@ -652,7 +652,7 @@ fn eval_locus_group(
     if grp.len() <= LOCUS_MAX_KEYS {
         let pair_rel = compute_locus_pair_relations(candidates, grp);
         net.forward_locus_batch_with_relations(&batch, Some(&pair_rel))
-            .expect("PathScorerNet v9 locus batch inference failed")
+            .expect("PathScorerNet pair-biased locus batch inference failed")
     } else {
         let g0: Vec<f32> = grp
             .iter()
@@ -661,7 +661,7 @@ fn eval_locus_group(
         let key_indices = PathScorerNet::select_locus_key_indices(&g0);
         let pair_rel = compute_locus_pair_relations_subset(candidates, grp, &key_indices);
         net.forward_locus_batch_with_key_relations(&batch, &key_indices, Some(&pair_rel))
-            .expect("PathScorerNet v9 mega-locus batch inference failed")
+            .expect("PathScorerNet pair-biased mega-locus batch inference failed")
     }
 }
 

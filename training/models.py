@@ -96,7 +96,7 @@ class DilatedDWResBlockLN(nn.Module):
 
 
 class BoundaryNet(nn.Module):
-    """BoundaryNet v5: 24-ch coarse (10 bp) + fine (1 bp) predictor with pointwise LayerNorm
+    """BoundaryNet: 24-ch coarse (10 bp) + fine (1 bp) predictor with pointwise LayerNorm
     and coarse-to-fine FiLM conditioning.
     """
 
@@ -285,7 +285,7 @@ class ResMlpBlock(nn.Module):
 
 
 class PathScorerNet(nn.Module):
-    """Calibrated exon-chain & locus-level cross-candidate transcript scorer (v7, v8, v9)."""
+    """Calibrated exon-chain & locus-level cross-candidate transcript scorer."""
 
     def __init__(
         self,

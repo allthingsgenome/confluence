@@ -1,5 +1,5 @@
-"""Unit tests for PathScorerNet v8/v9 data extraction, training, and calibration,
-plus prepare_shards.py BoundaryNet v4/v5 shard wiring.
+"""Unit tests for PathScorerNet data extraction, training, and calibration,
+plus prepare_shards.py BoundaryNet shard wiring.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from training import calibrate_and_export, prepare_shards, real_data, train_scor
 from training.features import (  # noqa: E402
     PAIR_REL_DIM,
     PATH_GLOBAL_DIM,
-    PATH_GLOBAL_V7_DIM,
+    PATH_GLOBAL_LOCUS_DIM,
     PATH_TOKEN_DIM,
     compute_locus_pair_relations,
     extract_path_scorer_features,
@@ -283,7 +283,7 @@ def test_gtf_biotype_weighting_inverse_isoform_and_lifted_se_cap(tmp_path: Path)
 
     r_pc = by_exons[((5000, 5200), (5400, 5600))]
     assert float(r_pc["label"]) == pytest.approx(1.0)
-    # v9 removes 1/sqrt(n_iso) high-isoform downweighting -> uniform 1.0
+    # Uniform 1.0 weight (no 1/sqrt(n_iso) high-isoform downweighting)
     assert float(r_pc["sample_weight"]) == pytest.approx(1.0)
     assert r_pc["exon_coords"].tolist() == [[5000, 5200], [5400, 5600]]
 
@@ -1017,12 +1017,12 @@ def test_freeze_backbone_for_se_preserves_me_weights_and_updates_se_head(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 9. PathScorerNet v9: tok[8] in [0,1], signed asinh g[6], g[29..36],
+# 9. PathScorerNet: tok[8] in [0,1], signed asinh g[6], g[29..36],
 #    exon_coords shards, pair_rel collation, ME dropout aug, Val alpha sweep
 # ---------------------------------------------------------------------------
 
 
-def test_v9_tok8_normalized_scale_in_synthetic_and_real_bam(tmp_path: Path):
+def test_scorer_tok8_normalized_scale_in_synthetic_and_real_bam(tmp_path: Path):
     # 1. Synthetic generator tok[8] strictly in [0.0, 1.0]
     rng = np.random.default_rng(20261223)
     pos_ent: List[float] = []
@@ -1080,7 +1080,7 @@ def test_v9_tok8_normalized_scale_in_synthetic_and_real_bam(tmp_path: Path):
     assert j_ent[0] == pytest.approx(1.0, abs=1e-5)
 
 
-def test_v9_signed_asinh_g6_track_c_features_and_legacy_feat_padding(tmp_path: Path):
+def test_scorer_signed_asinh_g6_mechanistic_features_and_legacy_feat_padding(tmp_path: Path):
     toks, gf = extract_path_scorer_features(
         chrom="chr2",
         strand="+",
@@ -1121,20 +1121,20 @@ def test_v9_signed_asinh_g6_track_c_features_and_legacy_feat_padding(tmp_path: P
     assert gf[34] == pytest.approx(0.82, abs=1e-6)
     assert gf[35] == pytest.approx(math.log1p(3.5), abs=1e-6)
 
-    # Legacy 29-dim #!feat pads Track C identifiability defaults (g[29:32]=1.0, g[32:36]=0.0)
+    # Legacy 29-dim #!feat pads mechanistic identifiability defaults (g[29:32]=1.0, g[32:36]=0.0)
     gtf_leg = tmp_path / "leg29.gtf"
-    g29 = ",".join(["0.5"] * PATH_GLOBAL_V7_DIM)
+    g29 = ",".join(["0.5"] * PATH_GLOBAL_LOCUS_DIM)
     t1 = ",".join(["0.1"] * PATH_TOKEN_DIM)
     gtf_leg.write_text(f"#!feat\tT_LEG\t1.0\t{g29}\t{t1}\n", encoding="utf-8")
     fmap = real_data.parse_gtf_feat_comments(gtf_leg)
     _, g_padded, _ = fmap["T_LEG"]
     assert g_padded.shape == (PATH_GLOBAL_DIM,)
-    assert np.allclose(g_padded[:PATH_GLOBAL_V7_DIM], 0.5)
+    assert np.allclose(g_padded[:PATH_GLOBAL_LOCUS_DIM], 0.5)
     assert np.allclose(g_padded[29:32], 1.0)
     assert np.allclose(g_padded[32:36], 0.0)
 
 
-def test_v9_exon_coords_shard_pair_rel_collation_me_augment_and_val_alpha_sweep(tmp_path: Path):
+def test_scorer_exon_coords_shard_pair_rel_collation_me_augment_and_val_alpha_sweep(tmp_path: Path):
     # 1. write_scorer_shards persists exon_coords + 36-dim global_feats; collate_locus_batch matches compute_locus_pair_relations
     ex0 = [(1000, 1200), (1500, 1700), (2000, 2200)]
     ex1 = [(1500, 1700), (2000, 2200)]
@@ -1281,18 +1281,18 @@ def test_v9_exon_coords_shard_pair_rel_collation_me_augment_and_val_alpha_sweep(
 
     # 3. Signed asinh g[6] monotonicity loss works with negative g[6] and pair_rel
     with torch.enable_grad():
-        m_v9 = PathScorerNet(use_se_head=True, use_pair_bias=True)
+        m_pair = PathScorerNet(use_se_head=True, use_pair_bias=True)
         gf_neg = gf_me.clone()
         gf_neg[0, 2, 6] = -4.0
         pr_m = torch.zeros((1, 3, 3, PAIR_REL_DIM), dtype=torch.float32)
         pr_m[0, 0, 0, 0] = pr_m[0, 1, 1, 0] = pr_m[0, 2, 2, 0] = 1.0
-        raw_m, _ = m_v9(tok_me, gf_neg, token_mask=tmask_me, locus_mask=lmask_me, pair_rel=pr_m)
+        raw_m, _ = m_pair(tok_me, gf_neg, token_mask=tmask_me, locus_mask=lmask_me, pair_rel=pr_m)
         mloss = train_scorer.se_delta_mdl_monotonicity_loss(
-            m_v9, tok_me, tmask_me, gf_neg, lmask_me, sw_me, raw_m, pair_rel=pr_m
+            m_pair, tok_me, tmask_me, gf_neg, lmask_me, sw_me, raw_m, pair_rel=pr_m
         )
         assert torch.isfinite(mloss) and float(mloss.item()) >= 0.0
         mloss.backward()
-        assert m_v9.se_head.out.weight.grad is not None
+        assert m_pair.se_head.out.weight.grad is not None
 
     # 4. Val Bayes Expected-F1 alpha sweep across [0.50 .. 1.00]
     probs_v = np.array([0.95, 0.90, 0.85, 0.72, 0.61, 0.42, 0.36, 0.28, 0.18, 0.08, 0.05], dtype=np.float64)

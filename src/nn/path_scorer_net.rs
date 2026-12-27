@@ -13,9 +13,9 @@ pub const SCORER_SE_HEAD_HIDDEN: usize = 64;
 pub const LOCUS_N_HEADS: usize = 4;
 pub const LOCUS_D_FF: usize = 256;
 pub const LOCUS_MAX_KEYS: usize = 128;
-pub const PATH_GLOBAL_DIM_V6: usize = 22;
-pub const PATH_GLOBAL_DIM_V7: usize = 29;
-pub const PATH_GLOBAL_DIM_V9: usize = 36;
+pub const PATH_GLOBAL_DIM_BASE: usize = 22;
+pub const PATH_GLOBAL_DIM_LOCUS: usize = 29;
+pub const PATH_GLOBAL_DIM_FULL: usize = 36;
 pub const PAIR_REL_DIM: usize = 4;
 pub const SCORER_PE_BASE: f64 = 10000.0;
 pub const MIN_TEMPERATURE: f32 = 1e-3;
@@ -444,19 +444,19 @@ impl SeHead {
     }
 }
 
-/// Pure-Rust calibrated exon-chain & locus-level cross-candidate transcript scorer (`v6`, `v7`, `v8`, `v9`).
+/// Pure-Rust calibrated exon-chain & locus-level cross-candidate transcript scorer.
 ///
 /// Architecture contract (must match `training/models.py` bit-for-bit):
 /// - Token stem: `tok_proj(12 -> 64)` -> `tok_ln(64)` -> `SiLU` + sinusoidal PE (`base=10000.0`,
 ///   interleaved `pe[2*i] = sin(pos / 10000^(2*i/64))`, `pe[2*i+1] = cos(...)`)
 /// - 2-layer Pre-LN Transformer encoder (`d_model=64, n_heads=4, d_head=16, d_ff=128`, `SiLU`)
 /// - Attention pooling (`pool.attn(64 -> 1)` -> `softmax` over tokens -> weighted sum)
-/// - Fusion: `concat[path_embed(64), global(22, 29, or 36)]` (`86` for `v6`, `93` for `v7`/`v8`, `100` for `v9`) -> `mlp_in` -> `mlp_in_ln(128)` -> `SiLU`
+/// - Fusion: `concat[path_embed(64), global(22, 29, or 36)]` (`86`, `93`, or `100`) -> `mlp_in` -> `mlp_in_ln(128)` -> `SiLU`
 /// - 2x `ResMlpBlock`: `x + fc2(silu(ln2(fc1(silu(ln1(x))))))`
-/// - Optional `v7+` locus Set-Transformer `locus_enc.0` (`d_model=128, n_heads=4, d_ff=256`, no PE, unmasked),
-///   with optional `v9` pairwise structural attention bias `locus_enc.0.pair_bias.weight [4, 4]`
+/// - Optional locus Set-Transformer `locus_enc.0` (`d_model=128, n_heads=4, d_ff=256`, no PE, unmasked),
+///   with optional pairwise structural attention bias `locus_enc.0.pair_bias.weight [4, 4]`
 /// - Multi-exon head: `head(128 -> 1)` -> `(raw_logit, raw_logit / temperature.max(1e-3))`
-/// - Optional `v8+` single-exon head (`K <= 1`): `se_head.{ln(128) -> fc1(128->64) -> SiLU -> out(64->1)}` -> `(raw_logit, raw_logit / se_temperature.max(1e-3))`
+/// - Optional single-exon head (`K <= 1`): `se_head.{ln(128) -> fc1(128->64) -> SiLU -> out(64->1)}` -> `(raw_logit, raw_logit / se_temperature.max(1e-3))`
 #[derive(Clone, Debug)]
 pub struct PathScorerNet {
     tok_proj: Linear,
@@ -488,16 +488,16 @@ impl PathScorerNet {
             .tensors
             .get("mlp_in.weight")
             .ok_or_else(|| NnError::MissingTensor("mlp_in.weight".to_owned()))?;
-        let fusion_in = if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_V9] {
-            d + PATH_GLOBAL_DIM_V9
-        } else if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_V7] {
-            d + PATH_GLOBAL_DIM_V7
-        } else if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_V6] {
-            d + PATH_GLOBAL_DIM_V6
+        let fusion_in = if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_FULL] {
+            d + PATH_GLOBAL_DIM_FULL
+        } else if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_LOCUS] {
+            d + PATH_GLOBAL_DIM_LOCUS
+        } else if mlp_in_t.shape == [mlp_d, d + PATH_GLOBAL_DIM_BASE] {
+            d + PATH_GLOBAL_DIM_BASE
         } else {
             return Err(NnError::ShapeMismatch {
                 name: "mlp_in.weight".to_owned(),
-                expected: vec![mlp_d, d + PATH_GLOBAL_DIM_V9],
+                expected: vec![mlp_d, d + PATH_GLOBAL_DIM_FULL],
                 actual: mlp_in_t.shape.clone(),
             });
         };
@@ -685,8 +685,8 @@ impl PathScorerNet {
             });
         }
 
-        // Fusion + ResMLP (uses &[..self.global_dim] so legacy v6/v7/v8 weights work cleanly with 36-dim inputs)
-        let mut fused_buf = [0.0_f32; SCORER_D_MODEL + PATH_GLOBAL_DIM_V9];
+        // Fusion + ResMLP (uses &[..self.global_dim] so narrower 22/29-dim checkpoints work cleanly with 36-dim inputs)
+        let mut fused_buf = [0.0_f32; SCORER_D_MODEL + PATH_GLOBAL_DIM_FULL];
         let fused = &mut fused_buf[..d + self.global_dim];
         fused[..d].copy_from_slice(&path_embed);
         fused[d..].copy_from_slice(&global[..self.global_dim]);
@@ -1217,7 +1217,7 @@ mod tests {
         }
     }
 
-    fn build_synthetic_v7_cflw_bytes(temp: f32) -> Vec<u8> {
+    fn build_synthetic_locus_cflw_bytes(temp: f32) -> Vec<u8> {
         let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
         let det_weights = |n: usize, seed: usize| -> Vec<f32> {
             (0..n)
@@ -1344,18 +1344,18 @@ mod tests {
     }
 
     #[test]
-    fn v7_locus_enc_equivalences_and_mega_locus_cap() {
-        let blob = build_synthetic_v7_cflw_bytes(0.75);
-        let net = PathScorerNet::from_bytes(&blob).expect("load synthetic v7 PathScorerNet");
-        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_V7);
+    fn locus_enc_equivalences_and_mega_locus_cap() {
+        let blob = build_synthetic_locus_cflw_bytes(0.75);
+        let net = PathScorerNet::from_bytes(&blob).expect("load synthetic locus PathScorerNet");
+        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_LOCUS);
         assert!(net.has_locus_encoder());
 
         let tok_a = vec![0.2_f32; 2 * PATH_TOKEN_DIM];
         let tok_b = vec![0.8_f32; 3 * PATH_TOKEN_DIM];
         let tok_c = vec![-0.4_f32; PATH_TOKEN_DIM];
-        let mut g_a = [0.1_f32; PATH_GLOBAL_DIM_V7];
-        let mut g_b = [0.5_f32; PATH_GLOBAL_DIM_V7];
-        let mut g_c = [-0.2_f32; PATH_GLOBAL_DIM_V7];
+        let mut g_a = [0.1_f32; PATH_GLOBAL_DIM_LOCUS];
+        let mut g_b = [0.5_f32; PATH_GLOBAL_DIM_LOCUS];
+        let mut g_c = [-0.2_f32; PATH_GLOBAL_DIM_LOCUS];
         g_a[0] = 3.0;
         g_b[0] = 1.0;
         g_c[0] = 5.0;
@@ -1406,7 +1406,7 @@ mod tests {
         let mut mega_globs = Vec::with_capacity(140);
         for i in 0..140 {
             mega_toks.push(vec![((i as f32) * 0.01).sin(); PATH_TOKEN_DIM]);
-            let mut g = [0.2_f32; PATH_GLOBAL_DIM_V7];
+            let mut g = [0.2_f32; PATH_GLOBAL_DIM_LOCUS];
             g[0] = (140 - i) as f32;
             mega_globs.push(g);
         }
@@ -1419,12 +1419,12 @@ mod tests {
         assert_eq!(mega_out.len(), 140);
         assert!(mega_out.iter().all(|v| v.is_finite()));
 
-        // 6. Embedded PathScorerNet v9 weights accept 36-dim global slices seamlessly
+        // 6. Embedded PathScorerNet weights accept 36-dim global slices seamlessly
         let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
-        let mut g_a_emb = [0.0_f32; PATH_GLOBAL_DIM_V9];
-        g_a_emb[..PATH_GLOBAL_DIM_V7].copy_from_slice(&g_a);
-        let mut g_b_emb = [0.0_f32; PATH_GLOBAL_DIM_V9];
-        g_b_emb[..PATH_GLOBAL_DIM_V7].copy_from_slice(&g_b);
+        let mut g_a_emb = [0.0_f32; PATH_GLOBAL_DIM_FULL];
+        g_a_emb[..PATH_GLOBAL_DIM_LOCUS].copy_from_slice(&g_a);
+        let mut g_b_emb = [0.0_f32; PATH_GLOBAL_DIM_FULL];
+        g_b_emb[..PATH_GLOBAL_DIM_LOCUS].copy_from_slice(&g_b);
         let emb_out = embedded
             .predict_locus_batch(&[(&tok_a, &g_a_emb), (&tok_b, &g_b_emb)])
             .unwrap();
@@ -1432,8 +1432,8 @@ mod tests {
         assert!(emb_out.iter().all(|v| v.is_finite()));
     }
 
-    fn build_synthetic_v8_cflw_bytes(temp: f32, se_temp: f32, se_seed: usize) -> Vec<u8> {
-        let base_bytes = build_synthetic_v7_cflw_bytes(temp);
+    fn build_synthetic_dual_head_cflw_bytes(temp: f32, se_temp: f32, se_seed: usize) -> Vec<u8> {
+        let base_bytes = build_synthetic_locus_cflw_bytes(temp);
         let orig = CflwWeights::from_bytes(&base_bytes).unwrap();
         let det_weights = |n: usize, seed: usize| -> Vec<f32> {
             (0..n)
@@ -1490,11 +1490,11 @@ mod tests {
     }
 
     #[test]
-    fn v8_dual_head_routes_k1_to_se_head_and_k2_to_main_head_including_mega_locus() {
-        let blob_a = build_synthetic_v8_cflw_bytes(2.0, 0.5, 101);
-        let blob_b = build_synthetic_v8_cflw_bytes(2.0, 0.25, 202);
-        let net_a = PathScorerNet::from_bytes(&blob_a).expect("load synthetic v8 net_a");
-        let net_b = PathScorerNet::from_bytes(&blob_b).expect("load synthetic v8 net_b");
+    fn dual_head_routes_k1_to_se_head_and_k2_to_main_head_including_mega_locus() {
+        let blob_a = build_synthetic_dual_head_cflw_bytes(2.0, 0.5, 101);
+        let blob_b = build_synthetic_dual_head_cflw_bytes(2.0, 0.25, 202);
+        let net_a = PathScorerNet::from_bytes(&blob_a).expect("load synthetic dual-head net_a");
+        let net_b = PathScorerNet::from_bytes(&blob_b).expect("load synthetic dual-head net_b");
 
         assert!(net_a.has_se_head());
         assert!(net_b.has_se_head());
@@ -1504,7 +1504,7 @@ mod tests {
 
         // M = 140 (> LOCUS_MAX_KEYS = 128) mixed K=0, K=1, K=2, K=3 locus
         let mut toks_flat: Vec<Vec<f32>> = Vec::with_capacity(140);
-        let mut globs: Vec<[f32; PATH_GLOBAL_DIM_V7]> = Vec::with_capacity(140);
+        let mut globs: Vec<[f32; PATH_GLOBAL_DIM_LOCUS]> = Vec::with_capacity(140);
         let mut is_se_expected: Vec<bool> = Vec::with_capacity(140);
         for i in 0..140 {
             let k = match i % 4 {
@@ -1524,7 +1524,7 @@ mod tests {
                 .map(|j| (((i * 7 + j) as f32) * 0.05).sin())
                 .collect();
             toks_flat.push(t);
-            let mut g = [0.25_f32; PATH_GLOBAL_DIM_V7];
+            let mut g = [0.25_f32; PATH_GLOBAL_DIM_LOCUS];
             // Reverse TPM ordering so candidates 128..140 are outside top-128 keys
             g[0] = (140 - i) as f32;
             g[19] = if k <= 1 { 1.0 } else { 0.0 };
@@ -1587,27 +1587,27 @@ mod tests {
     }
 
     #[test]
-    fn v7_legacy_cflw_without_se_head_falls_back_cleanly() {
-        let synth_v7 = build_synthetic_v7_cflw_bytes(0.75);
-        let net_v7 = PathScorerNet::from_bytes(&synth_v7).unwrap();
-        assert!(!net_v7.has_se_head());
-        assert!((net_v7.se_temperature() - net_v7.temperature()).abs() < 1e-6);
+    fn single_head_cflw_without_se_head_falls_back_cleanly() {
+        let synth_single = build_synthetic_locus_cflw_bytes(0.75);
+        let net_single = PathScorerNet::from_bytes(&synth_single).unwrap();
+        assert!(!net_single.has_se_head());
+        assert!((net_single.se_temperature() - net_single.temperature()).abs() < 1e-6);
 
         let tok_se = vec![0.3_f32; PATH_TOKEN_DIM];
         let tok_me = vec![0.3_f32; 3 * PATH_TOKEN_DIM];
-        let g = [0.2_f32; PATH_GLOBAL_DIM_V7];
-        let out_v7 = net_v7
+        let g = [0.2_f32; PATH_GLOBAL_DIM_LOCUS];
+        let out_single = net_single
             .predict_locus_batch_with_raw(&[(&tok_se, &g), (&tok_me, &g)])
             .unwrap();
-        for (raw, scaled) in out_v7 {
-            assert!((scaled - raw / net_v7.temperature()).abs() < 1e-5);
+        for (raw, scaled) in out_single {
+            assert!((scaled - raw / net_single.temperature()).abs() < 1e-5);
         }
 
-        // Embedded PathScorerNet v9 carries se_head + distinct se_temperature + 36-dim globals
+        // Embedded PathScorerNet carries se_head + distinct se_temperature + 36-dim globals
         let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
         assert!(embedded.has_se_head());
         assert!((embedded.se_temperature() - embedded.temperature()).abs() > 1e-3);
-        let g_emb = [0.2_f32; PATH_GLOBAL_DIM_V9];
+        let g_emb = [0.2_f32; PATH_GLOBAL_DIM_FULL];
         let out_emb = embedded
             .predict_locus_batch_with_raw(&[(&tok_se, &g_emb), (&tok_me, &g_emb)])
             .unwrap();
@@ -1615,8 +1615,12 @@ mod tests {
         assert!((out_emb[1].1 - out_emb[1].0 / embedded.temperature()).abs() < 1e-5);
     }
 
-    fn build_synthetic_v9_cflw_bytes(temp: f32, se_temp: f32, with_pair_bias: bool) -> Vec<u8> {
-        let base_bytes = build_synthetic_v8_cflw_bytes(temp, se_temp, 303);
+    fn build_synthetic_pair_bias_cflw_bytes(
+        temp: f32,
+        se_temp: f32,
+        with_pair_bias: bool,
+    ) -> Vec<u8> {
+        let base_bytes = build_synthetic_dual_head_cflw_bytes(temp, se_temp, 303);
         let orig = CflwWeights::from_bytes(&base_bytes).unwrap();
         let det_weights = |n: usize, seed: usize| -> Vec<f32> {
             (0..n)
@@ -1629,8 +1633,8 @@ mod tests {
             if name == "mlp_in.weight" {
                 tensors.push((
                     "mlp_in.weight".into(),
-                    vec![SCORER_MLP_DIM, SCORER_D_MODEL + PATH_GLOBAL_DIM_V9],
-                    det_weights(SCORER_MLP_DIM * (SCORER_D_MODEL + PATH_GLOBAL_DIM_V9), 91),
+                    vec![SCORER_MLP_DIM, SCORER_D_MODEL + PATH_GLOBAL_DIM_FULL],
+                    det_weights(SCORER_MLP_DIM * (SCORER_D_MODEL + PATH_GLOBAL_DIM_FULL), 91),
                 ));
             } else {
                 let t = &orig.tensors[name];
@@ -1659,10 +1663,10 @@ mod tests {
     }
 
     #[test]
-    fn v9_36dim_pair_bias_equivariance_and_mega_locus_key_relations() {
-        let blob = build_synthetic_v9_cflw_bytes(1.25, 0.5, true);
-        let net = PathScorerNet::from_bytes(&blob).expect("load synthetic v9 PathScorerNet");
-        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_V9);
+    fn full_36dim_pair_bias_equivariance_and_mega_locus_key_relations() {
+        let blob = build_synthetic_pair_bias_cflw_bytes(1.25, 0.5, true);
+        let net = PathScorerNet::from_bytes(&blob).expect("load synthetic pair-bias PathScorerNet");
+        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_FULL);
         assert!(net.has_locus_encoder());
         assert!(net.has_se_head());
         assert!(net.has_pair_bias());
@@ -1675,9 +1679,9 @@ mod tests {
         ];
         let tok_c = [[-0.4_f32; PATH_TOKEN_DIM]];
 
-        let mut g_a = [0.1_f32; PATH_GLOBAL_DIM_V9];
-        let mut g_b = [0.5_f32; PATH_GLOBAL_DIM_V9];
-        let mut g_c = [-0.2_f32; PATH_GLOBAL_DIM_V9];
+        let mut g_a = [0.1_f32; PATH_GLOBAL_DIM_FULL];
+        let mut g_b = [0.5_f32; PATH_GLOBAL_DIM_FULL];
+        let mut g_c = [-0.2_f32; PATH_GLOBAL_DIM_FULL];
         g_a[0] = 3.0;
         g_b[0] = 1.0;
         g_c[0] = 5.0;
@@ -1746,12 +1750,12 @@ mod tests {
 
         // Mega-locus M=140 > LOCUS_MAX_KEYS matches between full pair_rel slice and explicit key_relations
         let mut mega_toks: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(140);
-        let mut mega_globs: Vec<[f32; PATH_GLOBAL_DIM_V9]> = Vec::with_capacity(140);
+        let mut mega_globs: Vec<[f32; PATH_GLOBAL_DIM_FULL]> = Vec::with_capacity(140);
         let mut g0_vals: Vec<f32> = Vec::with_capacity(140);
         for i in 0..140 {
             let k = if i % 3 == 0 { 1 } else { 2 };
             mega_toks.push(vec![[((i as f32) * 0.02).sin(); PATH_TOKEN_DIM]; k]);
-            let mut g = [0.2_f32; PATH_GLOBAL_DIM_V9];
+            let mut g = [0.2_f32; PATH_GLOBAL_DIM_FULL];
             g[0] = ((i * 37) % 140) as f32;
             g[4] = (i as f32) * 0.05;
             g0_vals.push(g[0]);
@@ -1788,8 +1792,8 @@ mod tests {
             assert!((a.1 - b.1).abs() < 1e-6);
         }
 
-        // v9 without pair_bias ignores pair_rel cleanly
-        let blob_no_pb = build_synthetic_v9_cflw_bytes(1.25, 0.5, false);
+        // 36-dim PathScorerNet without pair_bias ignores pair_rel cleanly
+        let blob_no_pb = build_synthetic_pair_bias_cflw_bytes(1.25, 0.5, false);
         let net_no_pb = PathScorerNet::from_bytes(&blob_no_pb).unwrap();
         assert!(!net_no_pb.has_pair_bias());
         let out_a = net_no_pb

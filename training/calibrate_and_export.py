@@ -536,7 +536,7 @@ def calibrate_boundary_biases_val(
     val_f_loader: Optional[DataLoader],
     device: torch.device,
 ) -> Dict[str, Dict[str, float]]:
-    """Fit and fold Val (chr8, chr12) tolerance-aware NMS peak-F1 biases into BoundaryNet v5 heads."""
+    """Fit and fold Val (chr8, chr12) tolerance-aware NMS peak-F1 biases into BoundaryNet heads."""
     bnet.eval()
     c_tss_l, c_tes_l, c_ttz_l, c_spl_l = [], [], [], []
     c_tss_t, c_tes_t, c_ttz_t, c_spl_t = [], [], [], []
