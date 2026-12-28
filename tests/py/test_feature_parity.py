@@ -25,9 +25,12 @@ from features import (  # noqa: E402
     PATH_GLOBAL_DIM,
     TOP_POLYA_VARIANTS,
     compute_locus_pair_relations,
+    compute_se_host_intron_readthrough_frac,
+    compute_se_specificity_features,
     extract_boundary_coarse_features,
     extract_boundary_fine_features,
     extract_path_scorer_features,
+    fasta_pas_vs_atract_contrast,
     populate_locus_relative_features,
 )
 
@@ -912,6 +915,62 @@ def test_g7_two_exon_is_0_5():
     assert abs(float(g1[7]) - 1.0) < 1e-6
     assert abs(float(g2[7]) - 0.5) < 1e-6
     assert abs(float(g3[7]) - 0.5) < 1e-6
+
+
+def test_stage2_se_specificity_features_g42_to_g45_rust_parity():
+    """Exact <1e-6 parity with Rust `src/score/features.rs::stage2_se_specificity_features_g42_to_g45_exact_values`."""
+    seq = ["C"] * 3000
+    seq[1470:1476] = list("AATAAA")
+    seq[1502] = "A"
+    seq[1505] = "A"
+    seq[1509] = "A"
+    seq[1985:1994] = ["T"] * 9
+    full_seq = "".join(seq)
+
+    def seq_prov(_chrom: str, start: int, end: int) -> str:
+        return full_seq[max(0, start) : min(len(full_seq), end)]
+
+    c_plus = fasta_pas_vs_atract_contrast(seq_prov, "chr1", 1000, 1500, "+")
+    assert abs(c_plus - (2.2 / 2.5 - 3.0 / 12.0)) < 1e-6
+    c_minus = fasta_pas_vs_atract_contrast(seq_prov, "chr1", 2000, 2500, "-")
+    assert abs(c_minus - (-9.0 / 12.0)) < 1e-6
+    assert fasta_pas_vs_atract_contrast(seq_prov, "chr1", 1000, 1500, ".") == 0.0
+
+    g_host = np.zeros(36, dtype=np.float32)
+    g_host[4] = np.log1p(100.0)
+    g_low = np.zeros(36, dtype=np.float32)
+    g_low[4] = np.log1p(2.0)
+    g_high = np.zeros(36, dtype=np.float32)
+    g_high[4] = np.log1p(500.0)
+    items = [
+        {"exons": [(500, 800), (1800, 2500)], "strand": "+", "global_feats": g_host},
+        {"exons": [(1000, 1500)], "strand": "+", "global_feats": g_low},
+        {"exons": [(1000, 1500)], "strand": "+", "global_feats": g_high},
+    ]
+    h_frac = compute_se_host_intron_readthrough_frac(items)
+    assert float(h_frac[0]) == 0.0
+    assert abs(float(h_frac[1]) - (100.0 / 102.0)) < 1e-4
+    assert abs(float(h_frac[2]) - (100.0 / 600.0)) < 1e-4
+
+    feats = compute_se_specificity_features(
+        chrom="chr1",
+        start=1000,
+        end=1500,
+        strand="+",
+        num_exons=1,
+        weights_per_sample=[2.0, 2.0],
+        present_prob_per_sample=[0.9, 0.9],
+        rna_norms=[10.0, 20.0],
+        polya_clip_3p_per_sample=[6.0, 4.0],
+        upstream_5p_cov_per_sample=[1.0, 2.0],
+        first100_5p_cov_per_sample=[20.0, 40.0],
+        seq_provider=seq_prov,
+        host_intron_readthrough_frac=float(h_frac[1]),
+    )
+    assert abs(float(feats[0]) - np.log1p(10.0 / 4.0)) < 1e-6
+    assert abs(float(feats[1]) - c_plus) < 1e-6
+    assert abs(float(feats[2]) - np.log((2.0 + 0.05) / (0.1 + 0.05))) < 1e-6
+    assert abs(float(feats[3]) - float(h_frac[1])) < 1e-6
 
 
 def main() -> None:

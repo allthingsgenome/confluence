@@ -1109,6 +1109,238 @@ pub fn fasta_atract_penalty_gated(
     0.0
 }
 
+/// Pure-FASTA ungated contrast `pas_norm - down_a_frac` in `[-1.0, 1.0]` for Stage 2 `g[43]`
+/// (`pas_vs_atract_contrast`; `0.0` if `strand == Strand::Unstranded` or sequence unavailable):
+/// - `pas_norm = (fasta_polya_logodds(...) / 2.5).clamp(0.0, 1.0)`
+/// - `down_a_frac = max_{12-bp window in sense[0..+25] downstream of TES}(A_count / win_len)`
+///   (full-slice fallback if `< 12 bp`).
+pub fn fasta_pas_vs_atract_contrast(
+    fasta: &FastaStore,
+    chrom_id: usize,
+    start: u32,
+    end: u32,
+    strand: Strand,
+) -> f32 {
+    if strand == Strand::Unstranded {
+        return 0.0;
+    }
+    let pas_norm = (fasta_polya_logodds(fasta, chrom_id, start, end, strand) / 2.5).clamp(0.0, 1.0);
+    let sense_seq = match strand {
+        Strand::Plus => {
+            let ws = end;
+            let we = end.saturating_add(25);
+            fasta.get_seq(chrom_id, ws, we).unwrap_or_default()
+        }
+        Strand::Minus => {
+            let ws = start.saturating_sub(25);
+            let we = start;
+            if we <= ws {
+                Vec::new()
+            } else {
+                fasta
+                    .get_seq(chrom_id, ws, we)
+                    .map(|s| revcomp(&s))
+                    .unwrap_or_default()
+            }
+        }
+        Strand::Unstranded => Vec::new(),
+    };
+    let down_a_frac = if sense_seq.is_empty() {
+        0.0_f32
+    } else if sense_seq.len() < 12 {
+        let a_cnt = sense_seq
+            .iter()
+            .filter(|&&b| matches!(b, b'A' | b'a'))
+            .count();
+        (a_cnt as f32) / (sense_seq.len() as f32)
+    } else {
+        let mut max_a = 0usize;
+        for win in sense_seq.windows(12) {
+            let a_cnt = win.iter().filter(|&&b| matches!(b, b'A' | b'a')).count();
+            if a_cnt > max_a {
+                max_a = a_cnt;
+            }
+        }
+        (max_a as f32) / 12.0
+    };
+    (pas_norm - down_a_frac).clamp(-1.0, 1.0)
+}
+
+/// Computes Stage 2 `g[45]` (`host_intron_readthrough_frac`) for every candidate in a
+/// pre-partitioned locus group `group_indices`:
+/// - `0.0` for multi-exon candidates (`k >= 2`);
+/// - for single-exon candidates (`k == 1`, `[cs, ce)`), finds `max_host_cov = max expm1(g[4])`
+///   over same-strand multi-exon siblings in `group_indices` having an intron `(d, a)` covering
+///   `>= 80%` of `[cs, ce)`. If `max_host_cov > 0`, returns
+///   `max_host_cov / (max_host_cov + expm1(c.g[4]) + 1e-6)` in `[0.0, 1.0]`, else `0.0`.
+pub fn compute_se_host_intron_readthrough_frac(
+    candidates: &[CandidateTranscript],
+    group_indices: &[usize],
+) -> Vec<f32> {
+    let m = group_indices.len();
+    let mut out = vec![0.0_f32; m];
+    if m == 0 {
+        return out;
+    }
+
+    let mut introns_list: Vec<Vec<(u32, u32)>> = Vec::with_capacity(m);
+    let mut cov_vals: Vec<f64> = Vec::with_capacity(m);
+    for &ci in group_indices {
+        let c = &candidates[ci];
+        let intr = if !c.introns.is_empty() || c.exons.len() < 2 {
+            c.introns.clone()
+        } else {
+            c.exons.windows(2).map(|w| (w[0].1, w[1].0)).collect()
+        };
+        introns_list.push(intr);
+        let g4 = if c.global_features[4].is_finite() {
+            c.global_features[4].max(0.0)
+        } else {
+            0.0
+        };
+        cov_vals.push((g4 as f64).exp_m1());
+    }
+
+    for i in 0..m {
+        let c = &candidates[group_indices[i]];
+        if c.exons.len() != 1 {
+            continue;
+        }
+        let (cs, ce) = c.exons[0];
+        let clen = ce.saturating_sub(cs).max(1) as u64;
+        let mut max_host_cov = 0.0_f64;
+        for j in 0..m {
+            if j == i || introns_list[j].is_empty() {
+                continue;
+            }
+            if candidates[group_indices[j]].strand != c.strand {
+                continue;
+            }
+            let covered_80pct = introns_list[j].iter().any(|&(d, a)| {
+                let ov = a.min(ce).saturating_sub(d.max(cs)) as u64;
+                ov.saturating_mul(5) >= clen.saturating_mul(4)
+            });
+            if covered_80pct && cov_vals[j] > max_host_cov {
+                max_host_cov = cov_vals[j];
+            }
+        }
+        if max_host_cov > 0.0 {
+            out[i] = (max_host_cov / (max_host_cov + cov_vals[i] + 1e-6)).clamp(0.0, 1.0) as f32;
+        }
+    }
+    out
+}
+
+/// Computes the 4 Stage 2 single-exon biological specificity features (`g[42..46]` in
+/// `PATH_GLOBAL_DIM_EXTENDED = 48`):
+/// - `[0]` (`g[42]` `polya_clip_density_3p`): `ln(1 + clip_sum / max(cov_sum, 1)).clamp(0, 4)`
+/// - `[1]` (`g[43]` `pas_vs_atract_contrast`): `fasta_pas_vs_atract_contrast(...)` in `[-1, 1]`
+/// - `[2]` (`g[44]` `cov_rise_steepness_5p`): `ln((in_cov + 0.05) / (up_cov + 0.05)).clamp(-6, 6)`
+/// - `[3]` (`g[45]` `host_intron_readthrough_frac`): passed in from
+///   `compute_se_host_intron_readthrough_frac` (clamped `[0, 1]`; `0.0` for `k >= 2`).
+///
+/// Pure function leaving `PATH_GLOBAL_DIM = 36` unchanged for Stage 1 compatibility;
+/// degrades gracefully to `0.0` when optional per-node or FASTA inputs are absent.
+pub fn compute_se_specificity_features(
+    graph: &SpliceGraph,
+    candidate: &CandidateTranscript,
+    calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
+    host_intron_readthrough_frac: f32,
+) -> [f32; 4] {
+    let n_rna = calib.num_rna();
+    let active_samples = select_active_samples(candidate, n_rna);
+
+    // g[42]: polya_clip_density_3p
+    let g42 = if candidate.strand == Strand::Unstranded
+        || active_samples.is_empty()
+        || graph.exon_polya_clip_3p.len() != graph.exons.len()
+    {
+        0.0_f32
+    } else if let Some(tes_idx) = find_isoform_tes_node_idx(graph, candidate) {
+        let mut clip_sum = 0.0_f32;
+        let mut cov_sum = 0.0_f32;
+        for &s in &active_samples {
+            let clip_s = graph.exon_polya_clip_3p[tes_idx]
+                .get(s)
+                .copied()
+                .unwrap_or(0.0);
+            if clip_s.is_finite() && clip_s > 0.0 {
+                clip_sum += clip_s;
+            }
+            let w_s = candidate.weights_per_sample.get(s).copied().unwrap_or(0.0);
+            if w_s.is_finite() && w_s > 0.0 {
+                cov_sum += w_s;
+            }
+        }
+        (clip_sum / cov_sum.max(1.0)).ln_1p().clamp(0.0, 4.0)
+    } else {
+        0.0_f32
+    };
+
+    // g[43]: pas_vs_atract_contrast
+    let g43 = match fasta {
+        Some(fa) => fasta_pas_vs_atract_contrast(
+            fa,
+            candidate.chrom_id,
+            candidate.start,
+            candidate.end,
+            candidate.strand,
+        ),
+        None => 0.0_f32,
+    };
+
+    // g[44]: cov_rise_steepness_5p
+    let g44 = if active_samples.is_empty() || graph.exon_upstream_5p_cov.len() != graph.exons.len()
+    {
+        0.0_f32
+    } else if let Some(tss_idx) = find_isoform_tss_node_idx(graph, candidate) {
+        let m = active_samples.len() as f32;
+        let mut up_sum = 0.0_f32;
+        let mut in_sum = 0.0_f32;
+        let has_first100 = graph.exon_first100_5p_cov.len() == graph.exons.len();
+        for &s in &active_samples {
+            let norm_s = sample_norm(calib, s);
+            let up_raw = graph.exon_upstream_5p_cov[tss_idx]
+                .get(s)
+                .copied()
+                .unwrap_or(0.0);
+            let in_raw = if has_first100 {
+                graph.exon_first100_5p_cov[tss_idx]
+                    .get(s)
+                    .copied()
+                    .unwrap_or(0.0)
+            } else {
+                graph.exons[tss_idx]
+                    .cov_per_sample
+                    .get(s)
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+            if up_raw.is_finite() && up_raw > 0.0 {
+                up_sum += up_raw / norm_s;
+            }
+            if in_raw.is_finite() && in_raw > 0.0 {
+                in_sum += in_raw / norm_s;
+            }
+        }
+        let up_cov = up_sum / m;
+        let in_cov = in_sum / m;
+        ((in_cov + 0.05) / (up_cov + 0.05)).ln().clamp(-6.0, 6.0)
+    } else {
+        0.0_f32
+    };
+
+    // g[45]: host_intron_readthrough_frac
+    let g45 = if candidate.exons.len() == 1 && host_intron_readthrough_frac.is_finite() {
+        host_intron_readthrough_frac.clamp(0.0, 1.0)
+    } else {
+        0.0_f32
+    };
+
+    [g42, g43, g44, g45]
+}
+
 #[inline]
 fn score_dinuc_pair(donor_di: [u8; 2], acceptor_di: [u8; 2]) -> f32 {
     match (&donor_di, &acceptor_di) {
@@ -2462,5 +2694,131 @@ mod tests {
             assert_eq!(pr_sub[i * 2], pr[i * 4 + 3]);
             assert_eq!(pr_sub[i * 2 + 1], pr[i * 4]);
         }
+    }
+
+    #[test]
+    fn stage2_se_specificity_features_g42_to_g45_exact_values() {
+        let mut chrom_reg = ChromRegistry::new();
+        let chr1 = chrom_reg.get_or_insert("chr1", 3_000);
+        let mut seq = vec![b'C'; 3_000];
+        // Plus TES at 1500: upstream [-40, -10) = [1460, 1490) has AATAAA (+2.2 -> 0.88);
+        // downstream [1500, 1525) has 3 A's in best 12-bp window (3/12 = 0.25) -> contrast = 0.63.
+        seq[1470..1476].copy_from_slice(b"AATAAA");
+        seq[1502] = b'A';
+        seq[1505] = b'A';
+        seq[1509] = b'A';
+        // Minus TES at 2000: revcomp([1975, 2000)) has 9 A's in 12-bp window (9 T's on fwd) -> -0.75.
+        for b in &mut seq[1985..1994] {
+            *b = b'T';
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("se.fa");
+        let fai_path = dir.path().join("se.fa.fai");
+        std::fs::write(
+            &fa_path,
+            format!(">chr1\n{}\n", String::from_utf8(seq).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(&fai_path, "chr1\t3000\t6\t3000\t3001\n").unwrap();
+        let fasta = FastaStore::open(&fa_path).unwrap();
+        fasta.bind_registry(&chrom_reg);
+
+        // Verify g[43] pas_vs_atract_contrast on Plus, Minus, and Unstranded
+        let c_plus = fasta_pas_vs_atract_contrast(&fasta, chr1, 1000, 1500, Strand::Plus);
+        assert!(
+            (c_plus - (2.2 / 2.5 - 3.0 / 12.0)).abs() < 1e-6,
+            "got {c_plus}"
+        );
+        let c_minus = fasta_pas_vs_atract_contrast(&fasta, chr1, 2000, 2500, Strand::Minus);
+        assert!((c_minus - (-9.0 / 12.0)).abs() < 1e-6, "got {c_minus}");
+        assert_eq!(
+            fasta_pas_vs_atract_contrast(&fasta, chr1, 1000, 1500, Strand::Unstranded),
+            0.0
+        );
+
+        // Verify g[45] host_intron_readthrough_frac
+        let mut host = CandidateTranscript {
+            chrom_id: chr1,
+            start: 500,
+            end: 2500,
+            strand: Strand::Plus,
+            exons: vec![(500, 800), (1800, 2500)],
+            introns: vec![(800, 1800)],
+            ..Default::default()
+        };
+        host.global_features[4] = 100.0_f32.ln_1p();
+
+        let mut se_nested_low = CandidateTranscript {
+            chrom_id: chr1,
+            start: 1000,
+            end: 1500,
+            strand: Strand::Plus,
+            exons: vec![(1000, 1500)],
+            weights_per_sample: vec![2.0, 2.0],
+            present_prob_per_sample: vec![0.9, 0.9],
+            ..Default::default()
+        };
+        se_nested_low.global_features[4] = 2.0_f32.ln_1p();
+
+        let mut se_nested_high = se_nested_low.clone();
+        se_nested_high.global_features[4] = 500.0_f32.ln_1p();
+
+        let cands = vec![host, se_nested_low.clone(), se_nested_high];
+        let h_frac = compute_se_host_intron_readthrough_frac(&cands, &[0, 1, 2]);
+        assert_eq!(h_frac[0], 0.0, "multi-exon host must get 0.0");
+        assert!(
+            (h_frac[1] - (100.0 / 102.0) as f32).abs() < 1e-4,
+            "low-cov host-intron SE should have high readthrough frac, got {}",
+            h_frac[1]
+        );
+        assert!(
+            (h_frac[2] - (100.0 / 600.0) as f32).abs() < 1e-4,
+            "high-cov independent nested SE should have low readthrough frac, got {}",
+            h_frac[2]
+        );
+
+        // Verify full 4-dim compute_se_specificity_features (g[42..46])
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            norm_factor: 10.0,
+            ..Default::default()
+        });
+        calib.rna.push(RnaCalibration {
+            norm_factor: 20.0,
+            ..Default::default()
+        });
+        let graph = SpliceGraph {
+            chrom_id: chr1,
+            start: 1000,
+            end: 1500,
+            strand: Strand::Plus,
+            exons: vec![ExonNode {
+                id: 0,
+                start: 1000,
+                end: 1500,
+                is_tss_candidate: true,
+                is_tes_candidate: true,
+                p_tss: 0.9,
+                p_tes: 0.9,
+                cov_per_sample: vec![20.0, 40.0],
+                cov_cv_per_sample: vec![0.1, 0.1],
+                adj_intron_cov_per_sample: vec![0.0, 0.0],
+            }],
+            exon_upstream_5p_cov: vec![vec![1.0, 2.0]], // norm_up = (0.1 + 0.1)/2 = 0.1
+            exon_first100_5p_cov: vec![vec![20.0, 40.0]], // norm_in = (2.0 + 2.0)/2 = 2.0
+            exon_polya_clip_3p: vec![vec![6.0, 4.0]],   // clip_sum = 10, cov_sum = 4 -> ln(1 + 2.5)
+            ..Default::default()
+        };
+        let feats = compute_se_specificity_features(
+            &graph,
+            &se_nested_low,
+            &calib,
+            Some(&fasta),
+            h_frac[1],
+        );
+        assert!((feats[0] - (10.0_f32 / 4.0).ln_1p()).abs() < 1e-6);
+        assert!((feats[1] - c_plus).abs() < 1e-6);
+        assert!((feats[2] - ((2.0_f32 + 0.05) / (0.1 + 0.05)).ln()).abs() < 1e-6);
+        assert!((feats[3] - h_frac[1]).abs() < 1e-6);
     }
 }

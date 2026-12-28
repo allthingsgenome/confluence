@@ -1361,3 +1361,195 @@ def compute_locus_pair_relations(
             out[i, j, 3] = np.float32(rel3)
 
     return out
+
+
+# ---------------------------------------------------------------------------
+# Track 4 Stage 2 SE-Specificity Features (`g[42..46]` in extended 48-dim schema)
+# Exact mirrors of `src/score/features.rs`:
+#   - `fasta_pas_vs_atract_contrast`
+#   - `compute_se_host_intron_readthrough_frac`
+#   - `compute_se_specificity_features`
+# ---------------------------------------------------------------------------
+
+
+def fasta_pas_vs_atract_contrast(
+    seq_provider: Optional[Any],
+    chrom: str,
+    start: int,
+    end: int,
+    strand: str,
+) -> float:
+    """Exact mirror of `src/score/features.rs::fasta_pas_vs_atract_contrast` (`g[43]`)."""
+    if seq_provider is None or strand not in ("+", "-", "Plus", "Minus"):
+        return 0.0
+    pas_lo = fasta_polya_logodds(seq_provider, chrom, int(start), int(end), strand)
+    pas_norm = max(0.0, min(1.0, float(pas_lo) / 2.5))
+
+    is_plus = strand in ("+", "Plus")
+    if is_plus:
+        ws = int(end)
+        we = int(end) + 25
+        raw = seq_provider(chrom, ws, we)
+        sense_seq = raw.upper() if raw else ""
+    else:
+        ws = max(0, int(start) - 25)
+        we = int(start)
+        if we <= ws:
+            sense_seq = ""
+        else:
+            raw = seq_provider(chrom, ws, we)
+            sense_seq = raw.upper().translate(_COMPLEMENT)[::-1] if raw else ""
+
+    if not sense_seq:
+        down_a_frac = 0.0
+    elif len(sense_seq) < 12:
+        down_a_frac = float(sense_seq.count("A")) / float(len(sense_seq))
+    else:
+        max_a = 0
+        for off in range(len(sense_seq) - 11):
+            a_cnt = sense_seq[off : off + 12].count("A")
+            if a_cnt > max_a:
+                max_a = a_cnt
+        down_a_frac = float(max_a) / 12.0
+
+    return float(np.float32(max(-1.0, min(1.0, pas_norm - down_a_frac))))
+
+
+def compute_se_host_intron_readthrough_frac(
+    locus_items: Sequence[Dict[str, Any]],
+) -> np.ndarray:
+    """Exact mirror of `src/score/features.rs::compute_se_host_intron_readthrough_frac` (`g[45]`).
+
+    Each item in `locus_items` must contain `"exons"` and `"global_feats"` (len >= 5),
+    and optionally `"introns"` and `"strand"`.
+    """
+    m = len(locus_items)
+    out = np.zeros(m, dtype=np.float32)
+    if m == 0:
+        return out
+
+    exons_list: List[List[Tuple[int, int]]] = []
+    introns_list: List[List[Tuple[int, int]]] = []
+    cov_vals: List[float] = []
+    strands: List[str] = []
+
+    for item in locus_items:
+        ex = [(int(s), int(e)) for s, e in item["exons"]]
+        exons_list.append(ex)
+        intr = item.get("introns")
+        if intr is None or (len(intr) == 0 and len(ex) >= 2):
+            intr_clean = [(ex[t][1], ex[t + 1][0]) for t in range(max(0, len(ex) - 1))]
+        else:
+            intr_clean = [(int(s), int(e)) for s, e in intr]
+        introns_list.append(intr_clean)
+
+        g4 = float(item["global_feats"][4])
+        g4_clean = max(0.0, g4) if math.isfinite(g4) else 0.0
+        cov_vals.append(math.expm1(g4_clean))
+        strands.append(str(item.get("strand", "+")))
+
+    for i in range(m):
+        if len(exons_list[i]) != 1:
+            continue
+        cs, ce = exons_list[i][0]
+        clen = max(1, ce - cs)
+        max_host_cov = 0.0
+        for j in range(m):
+            if j == i or not introns_list[j]:
+                continue
+            if strands[j] != strands[i]:
+                continue
+            covered_80pct = any(
+                max(0, min(a, ce) - max(d, cs)) * 5 >= clen * 4
+                for d, a in introns_list[j]
+            )
+            if covered_80pct and cov_vals[j] > max_host_cov:
+                max_host_cov = cov_vals[j]
+        if max_host_cov > 0.0:
+            val = max_host_cov / (max_host_cov + cov_vals[i] + 1e-6)
+            out[i] = np.float32(max(0.0, min(1.0, val)))
+
+    return out
+
+
+def compute_se_specificity_features(
+    *,
+    chrom: str,
+    start: int,
+    end: int,
+    strand: str,
+    num_exons: int,
+    weights_per_sample: Sequence[float],
+    present_prob_per_sample: Sequence[float],
+    rna_norms: Sequence[float],
+    polya_clip_3p_per_sample: Optional[Sequence[float]] = None,
+    upstream_5p_cov_per_sample: Optional[Sequence[float]] = None,
+    first100_5p_cov_per_sample: Optional[Sequence[float]] = None,
+    seq_provider: Optional[Any] = None,
+    host_intron_readthrough_frac: float = 0.0,
+) -> np.ndarray:
+    """Exact mirror of `src/score/features.rs::compute_se_specificity_features` (`g[42..46]`).
+
+    Returns float32 `[4]`:
+      `[polya_clip_density_3p, pas_vs_atract_contrast, cov_rise_steepness_5p, host_intron_readthrough_frac]`.
+    """
+    n_rna = len(rna_norms)
+    prob_active = [
+        s for s in range(n_rna) if s < len(present_prob_per_sample) and float(present_prob_per_sample[s]) >= 0.5
+    ]
+    if prob_active:
+        active = prob_active
+    else:
+        pos_w = [
+            s for s in range(n_rna) if s < len(weights_per_sample) and float(weights_per_sample[s]) > 0.0
+        ]
+        active = pos_w if pos_w else list(range(n_rna))
+
+    # g[42]: polya_clip_density_3p
+    if strand not in ("+", "-", "Plus", "Minus") or not active or polya_clip_3p_per_sample is None:
+        g42 = 0.0
+    else:
+        clip_sum = 0.0
+        cov_sum = 0.0
+        for s in active:
+            if s < len(polya_clip_3p_per_sample):
+                cs = float(polya_clip_3p_per_sample[s])
+                if math.isfinite(cs) and cs > 0.0:
+                    clip_sum += cs
+            if s < len(weights_per_sample):
+                ws = float(weights_per_sample[s])
+                if math.isfinite(ws) and ws > 0.0:
+                    cov_sum += ws
+        g42 = max(0.0, min(4.0, math.log1p(clip_sum / max(cov_sum, 1.0))))
+
+    # g[43]: pas_vs_atract_contrast
+    g43 = fasta_pas_vs_atract_contrast(seq_provider, chrom, start, end, strand)
+
+    # g[44]: cov_rise_steepness_5p
+    if not active or upstream_5p_cov_per_sample is None or first100_5p_cov_per_sample is None:
+        g44 = 0.0
+    else:
+        m = float(len(active))
+        up_sum = 0.0
+        in_sum = 0.0
+        for s in active:
+            norm_s = max(1.0, float(rna_norms[s]))
+            if s < len(upstream_5p_cov_per_sample):
+                u = float(upstream_5p_cov_per_sample[s])
+                if math.isfinite(u) and u > 0.0:
+                    up_sum += u / norm_s
+            if s < len(first100_5p_cov_per_sample):
+                v = float(first100_5p_cov_per_sample[s])
+                if math.isfinite(v) and v > 0.0:
+                    in_sum += v / norm_s
+        up_cov = up_sum / m
+        in_cov = in_sum / m
+        g44 = max(-6.0, min(6.0, math.log((in_cov + CONTRAST_EPS) / (up_cov + CONTRAST_EPS))))
+
+    # g[45]: host_intron_readthrough_frac
+    if num_exons == 1 and math.isfinite(float(host_intron_readthrough_frac)):
+        g45 = max(0.0, min(1.0, float(host_intron_readthrough_frac)))
+    else:
+        g45 = 0.0
+
+    return np.array([g42, g43, g44, g45], dtype=np.float32)
