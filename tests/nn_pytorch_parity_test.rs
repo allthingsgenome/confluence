@@ -1,7 +1,9 @@
 use confluence::nn::{
     load_embedded_boundary_net, load_embedded_path_scorer_net, CflwWeights, PathScorerNet,
-    EMBEDDED_PATH_SCORER_NET_BYTES, LOCUS_N_HEADS, PAIR_REL_DIM, PATH_GLOBAL_DIM_FULL,
-    PATH_GLOBAL_DIM_LOCUS, SCORER_D_MODEL, SCORER_MLP_DIM,
+    EMBEDDED_PATH_SCORER_NET_BYTES, LOCUS_COMP_IN_DIM, LOCUS_COMP_ME_HIDDEN, LOCUS_COMP_SE_HIDDEN,
+    LOCUS_N_HEADS, PAIR_REL_DIM, PATH_GLOBAL_DIM_EXTENDED, PATH_GLOBAL_DIM_FULL,
+    PATH_GLOBAL_DIM_LOCUS, SCORER_D_MODEL, SCORER_MLP_DIM, SCORER_MULTIVIEW_POOL_DIM,
+    SCORER_MV_PROJ_DIM,
 };
 use confluence::types::{FINE_WINDOW_LEN, NUM_BOUNDARY_CHANNELS, PATH_GLOBAL_DIM, PATH_TOKEN_DIM};
 use half::f16;
@@ -80,6 +82,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
     let mut locus_cases = 0usize;
     let mut dual_head_locus_cases = 0usize;
     let mut pair_bias_locus_cases = 0usize;
+    let mut unified_locus_cases = 0usize;
     let mut pnet_dual_blob: Option<Vec<u8>> = None;
     let mut pnet_dual: Option<PathScorerNet> = None;
     let mut pnet_pair: Option<PathScorerNet> = None;
@@ -478,6 +481,106 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                 pair_bias_locus_cases += 1;
                 i = cursor;
             }
+            "PATH_LOCUS_UNIFIED" => {
+                let name = parts[1];
+                let gdim: usize = parts[2].parse().unwrap();
+                let m: usize = parts[3].parse().unwrap();
+                assert_eq!(gdim, PATH_GLOBAL_DIM_EXTENDED);
+
+                let uni_blob =
+                    build_deterministic_unified_cflw_blob(gdim, 1.25, 0.625, 0.125, -0.1875);
+                let net_uni =
+                    PathScorerNet::from_bytes(&uni_blob).expect("build unified PathScorerNet");
+                assert_eq!(net_uni.global_dim(), PATH_GLOBAL_DIM_EXTENDED);
+                assert!(net_uni.has_multiview_pool());
+                assert_eq!(net_uni.num_locus_layers(), 2);
+                assert!(net_uni.has_pair_bias());
+                assert!(net_uni.has_se_head());
+                assert!(net_uni.has_locus_comp());
+                assert!(net_uni.is_unified());
+
+                let pr_flat = parse_floats(lines[i + 1], "PAIR_REL ");
+                assert_eq!(pr_flat.len(), m * m * PAIR_REL_DIM);
+                let pair_rel: Vec<[f32; PAIR_REL_DIM]> =
+                    pr_flat.as_chunks::<PAIR_REL_DIM>().0.to_vec();
+
+                let mut cand_tokens: Vec<Vec<[f32; PATH_TOKEN_DIM]>> = Vec::with_capacity(m);
+                let mut cand_globals: Vec<Vec<f32>> = Vec::with_capacity(m);
+                let mut exp_outs: Vec<Vec<f32>> = Vec::with_capacity(m);
+
+                let mut cursor = i + 2;
+                for _ in 0..m {
+                    let c_parts: Vec<&str> = lines[cursor].split_whitespace().collect();
+                    assert_eq!(c_parts[0], "CAND");
+                    let seq_len: usize = c_parts[1].parse().unwrap();
+                    let tok_flat = parse_floats(lines[cursor + 1], "TOKENS ");
+                    let glob_flat = parse_floats(lines[cursor + 2], "GLOBAL ");
+                    let exp_out = parse_floats(lines[cursor + 3], "OUT ");
+                    assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
+                    assert_eq!(glob_flat.len(), gdim);
+                    assert_eq!(exp_out.len(), 2);
+
+                    let tokens: Vec<[f32; PATH_TOKEN_DIM]> =
+                        tok_flat.as_chunks::<PATH_TOKEN_DIM>().0.to_vec();
+                    cand_tokens.push(tokens);
+                    cand_globals.push(glob_flat);
+                    exp_outs.push(exp_out);
+                    cursor += 4;
+                }
+                let exp_s1 = parse_floats(lines[cursor], "OUT_SINGLETON2 ");
+                assert_eq!(exp_s1.len(), 2);
+                cursor += 1;
+
+                let refs: Vec<(&[[f32; PATH_TOKEN_DIM]], &[f32])> = cand_tokens
+                    .iter()
+                    .zip(cand_globals.iter())
+                    .map(|(t, g)| (t.as_slice(), g.as_slice()))
+                    .collect();
+                let got_locus = net_uni
+                    .forward_locus_batch_with_relations(&refs, Some(&pair_rel))
+                    .expect("unified forward_locus_batch_with_relations");
+                assert_eq!(got_locus.len(), m);
+
+                // Strictly verify unified PyTorch<->Rust fp16 parity < 1e-4 across all new layers
+                for (ci, (&(raw, scaled), exp_out)) in
+                    got_locus.iter().zip(exp_outs.iter()).enumerate()
+                {
+                    assert!(
+                        (raw - exp_out[0]).abs() < 1e-4 && (scaled - exp_out[1]).abs() < 1e-4,
+                        "{name}[{ci}]: unified parity > 1e-4: rust=({raw}, {scaled}) vs pytorch=({}, {})",
+                        exp_out[0],
+                        exp_out[1]
+                    );
+                }
+
+                // Also verify key_subset path with full keys == 0..m matches < 1e-4
+                let all_keys: Vec<usize> = (0..m).collect();
+                let got_key_sub = net_uni
+                    .forward_locus_batch_with_key_relations(&refs, &all_keys, Some(&pair_rel))
+                    .expect("unified key_subset");
+                for (ci, (&(raw, scaled), exp_out)) in
+                    got_key_sub.iter().zip(exp_outs.iter()).enumerate()
+                {
+                    assert!(
+                        (raw - exp_out[0]).abs() < 1e-4 && (scaled - exp_out[1]).abs() < 1e-4,
+                        "{name}[{ci}] key_subset parity > 1e-4: rust=({raw}, {scaled}) vs pytorch=({}, {})",
+                        exp_out[0],
+                        exp_out[1]
+                    );
+                }
+
+                // Verify M=1 singleton parity < 1e-4
+                let (s1_raw, s1_scaled) = net_uni.forward(&cand_tokens[2], &cand_globals[2]);
+                assert!(
+                    (s1_raw - exp_s1[0]).abs() < 1e-4 && (s1_scaled - exp_s1[1]).abs() < 1e-4,
+                    "{name}.singleton2 parity > 1e-4: rust=({s1_raw}, {s1_scaled}) vs pytorch=({}, {})",
+                    exp_s1[0],
+                    exp_s1[1]
+                );
+
+                unified_locus_cases += 1;
+                i = cursor;
+            }
             other => panic!("unexpected golden directive '{}'", other),
         }
     }
@@ -488,6 +591,244 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
     assert_eq!(locus_cases, 1);
     assert_eq!(dual_head_locus_cases, 1);
     assert_eq!(pair_bias_locus_cases, 1);
+    assert_eq!(unified_locus_cases, 1);
+}
+
+fn build_deterministic_unified_cflw_blob(
+    global_dim: usize,
+    temp: f32,
+    se_temp: f32,
+    me_post_bias: f32,
+    se_post_bias: f32,
+) -> Vec<u8> {
+    let lcg_vals = |n: usize, seed: u32, center: f32| -> Vec<f32> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let k = ((s >> 23) as i32) - 256;
+            out.push(center + (k as f32) / 1024.0);
+        }
+        out
+    };
+
+    let seed = std::cell::Cell::new(2026_u32);
+    let next_w = |n: usize| -> Vec<f32> {
+        let s = seed.get().wrapping_add(31);
+        seed.set(s);
+        lcg_vals(n, s, 0.0)
+    };
+    let next_ln = |n: usize| -> Vec<f32> {
+        let s = seed.get().wrapping_add(31);
+        seed.set(s);
+        lcg_vals(n, s, 1.0)
+    };
+
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+        ("tok_proj.weight".into(), vec![64, 12], next_w(64 * 12)),
+        ("tok_proj.bias".into(), vec![64], next_w(64)),
+        ("tok_ln.weight".into(), vec![64], next_ln(64)),
+        ("tok_ln.bias".into(), vec![64], next_w(64)),
+    ];
+
+    for i in 0..2 {
+        let p = format!("enc.{i}");
+        tensors.push((format!("{p}.ln1.weight"), vec![64], next_ln(64)));
+        tensors.push((format!("{p}.ln1.bias"), vec![64], next_w(64)));
+        tensors.push((format!("{p}.qkv.weight"), vec![192, 64], next_w(192 * 64)));
+        tensors.push((format!("{p}.qkv.bias"), vec![192], next_w(192)));
+        tensors.push((
+            format!("{p}.out_proj.weight"),
+            vec![64, 64],
+            next_w(64 * 64),
+        ));
+        tensors.push((format!("{p}.out_proj.bias"), vec![64], next_w(64)));
+        tensors.push((format!("{p}.ln2.weight"), vec![64], next_ln(64)));
+        tensors.push((format!("{p}.ln2.bias"), vec![64], next_w(64)));
+        tensors.push((format!("{p}.ff1.weight"), vec![128, 64], next_w(128 * 64)));
+        tensors.push((format!("{p}.ff1.bias"), vec![128], next_w(128)));
+        tensors.push((format!("{p}.ff2.weight"), vec![64, 128], next_w(64 * 128)));
+        tensors.push((format!("{p}.ff2.bias"), vec![64], next_w(64)));
+    }
+
+    tensors.push(("pool.attn.weight".into(), vec![1, 64], next_w(64)));
+    tensors.push(("pool.attn.bias".into(), vec![1], next_w(1)));
+    tensors.push((
+        "pool.junc_proj.weight".into(),
+        vec![SCORER_MV_PROJ_DIM, 64],
+        next_w(SCORER_MV_PROJ_DIM * 64),
+    ));
+    tensors.push((
+        "pool.junc_proj.bias".into(),
+        vec![SCORER_MV_PROJ_DIM],
+        next_w(SCORER_MV_PROJ_DIM),
+    ));
+    tensors.push((
+        "pool.first_proj.weight".into(),
+        vec![SCORER_MV_PROJ_DIM, 64],
+        next_w(SCORER_MV_PROJ_DIM * 64),
+    ));
+    tensors.push((
+        "pool.first_proj.bias".into(),
+        vec![SCORER_MV_PROJ_DIM],
+        next_w(SCORER_MV_PROJ_DIM),
+    ));
+    tensors.push((
+        "pool.last_proj.weight".into(),
+        vec![SCORER_MV_PROJ_DIM, 64],
+        next_w(SCORER_MV_PROJ_DIM * 64),
+    ));
+    tensors.push((
+        "pool.last_proj.bias".into(),
+        vec![SCORER_MV_PROJ_DIM],
+        next_w(SCORER_MV_PROJ_DIM),
+    ));
+
+    let fusion_in = SCORER_MULTIVIEW_POOL_DIM + global_dim;
+    tensors.push((
+        "mlp_in.weight".into(),
+        vec![128, fusion_in],
+        next_w(128 * fusion_in),
+    ));
+    tensors.push(("mlp_in.bias".into(), vec![128], next_w(128)));
+    tensors.push(("mlp_in_ln.weight".into(), vec![128], next_ln(128)));
+    tensors.push(("mlp_in_ln.bias".into(), vec![128], next_w(128)));
+
+    for i in 0..2 {
+        let p = format!("res.{i}");
+        tensors.push((format!("{p}.ln1.weight"), vec![128], next_ln(128)));
+        tensors.push((format!("{p}.ln1.bias"), vec![128], next_w(128)));
+        tensors.push((format!("{p}.fc1.weight"), vec![128, 128], next_w(128 * 128)));
+        tensors.push((format!("{p}.fc1.bias"), vec![128], next_w(128)));
+        tensors.push((format!("{p}.ln2.weight"), vec![128], next_ln(128)));
+        tensors.push((format!("{p}.ln2.bias"), vec![128], next_w(128)));
+        tensors.push((format!("{p}.fc2.weight"), vec![128, 128], next_w(128 * 128)));
+        tensors.push((format!("{p}.fc2.bias"), vec![128], next_w(128)));
+    }
+
+    for li in 0..2 {
+        let lp = format!("locus_enc.{li}");
+        tensors.push((format!("{lp}.ln1.weight"), vec![128], next_ln(128)));
+        tensors.push((format!("{lp}.ln1.bias"), vec![128], next_w(128)));
+        tensors.push((
+            format!("{lp}.qkv.weight"),
+            vec![384, 128],
+            next_w(384 * 128),
+        ));
+        tensors.push((format!("{lp}.qkv.bias"), vec![384], next_w(384)));
+        tensors.push((
+            format!("{lp}.pair_bias.weight"),
+            vec![LOCUS_N_HEADS, PAIR_REL_DIM],
+            next_w(LOCUS_N_HEADS * PAIR_REL_DIM),
+        ));
+        tensors.push((
+            format!("{lp}.out_proj.weight"),
+            vec![128, 128],
+            next_w(128 * 128),
+        ));
+        tensors.push((format!("{lp}.out_proj.bias"), vec![128], next_w(128)));
+        tensors.push((format!("{lp}.ln2.weight"), vec![128], next_ln(128)));
+        tensors.push((format!("{lp}.ln2.bias"), vec![128], next_w(128)));
+        tensors.push((
+            format!("{lp}.ff1.weight"),
+            vec![256, 128],
+            next_w(256 * 128),
+        ));
+        tensors.push((format!("{lp}.ff1.bias"), vec![256], next_w(256)));
+        tensors.push((
+            format!("{lp}.ff2.weight"),
+            vec![128, 256],
+            next_w(128 * 256),
+        ));
+        tensors.push((format!("{lp}.ff2.bias"), vec![128], next_w(128)));
+    }
+
+    tensors.push(("head.weight".into(), vec![1, 128], next_w(128)));
+    tensors.push(("head.bias".into(), vec![1], next_w(1)));
+    tensors.push(("temperature".into(), vec![1], vec![temp]));
+
+    tensors.push(("se_head.ln.weight".into(), vec![128], next_ln(128)));
+    tensors.push(("se_head.ln.bias".into(), vec![128], next_w(128)));
+    tensors.push(("se_head.fc1.weight".into(), vec![64, 128], next_w(64 * 128)));
+    tensors.push(("se_head.fc1.bias".into(), vec![64], next_w(64)));
+    tensors.push(("se_head.out.weight".into(), vec![1, 64], next_w(64)));
+    tensors.push(("se_head.out.bias".into(), vec![1], next_w(1)));
+    tensors.push(("se_temperature".into(), vec![1], vec![se_temp]));
+
+    tensors.push((
+        "comp_head.ln.weight".into(),
+        vec![LOCUS_COMP_IN_DIM],
+        next_ln(LOCUS_COMP_IN_DIM),
+    ));
+    tensors.push((
+        "comp_head.ln.bias".into(),
+        vec![LOCUS_COMP_IN_DIM],
+        next_w(LOCUS_COMP_IN_DIM),
+    ));
+    tensors.push((
+        "comp_head.fc1.weight".into(),
+        vec![LOCUS_COMP_ME_HIDDEN, LOCUS_COMP_IN_DIM],
+        next_w(LOCUS_COMP_ME_HIDDEN * LOCUS_COMP_IN_DIM),
+    ));
+    tensors.push((
+        "comp_head.fc1.bias".into(),
+        vec![LOCUS_COMP_ME_HIDDEN],
+        next_w(LOCUS_COMP_ME_HIDDEN),
+    ));
+    tensors.push((
+        "comp_head.out.weight".into(),
+        vec![1, LOCUS_COMP_ME_HIDDEN],
+        next_w(LOCUS_COMP_ME_HIDDEN),
+    ));
+    tensors.push(("comp_head.out.bias".into(), vec![1], next_w(1)));
+    tensors.push(("comp_head.post_bias".into(), vec![1], vec![me_post_bias]));
+
+    tensors.push((
+        "se_comp_head.ln.weight".into(),
+        vec![LOCUS_COMP_IN_DIM],
+        next_ln(LOCUS_COMP_IN_DIM),
+    ));
+    tensors.push((
+        "se_comp_head.ln.bias".into(),
+        vec![LOCUS_COMP_IN_DIM],
+        next_w(LOCUS_COMP_IN_DIM),
+    ));
+    tensors.push((
+        "se_comp_head.fc1.weight".into(),
+        vec![LOCUS_COMP_SE_HIDDEN, LOCUS_COMP_IN_DIM],
+        next_w(LOCUS_COMP_SE_HIDDEN * LOCUS_COMP_IN_DIM),
+    ));
+    tensors.push((
+        "se_comp_head.fc1.bias".into(),
+        vec![LOCUS_COMP_SE_HIDDEN],
+        next_w(LOCUS_COMP_SE_HIDDEN),
+    ));
+    tensors.push((
+        "se_comp_head.out.weight".into(),
+        vec![1, LOCUS_COMP_SE_HIDDEN],
+        next_w(LOCUS_COMP_SE_HIDDEN),
+    ));
+    tensors.push(("se_comp_head.out.bias".into(), vec![1], next_w(1)));
+    tensors.push(("se_comp_head.post_bias".into(), vec![1], vec![se_post_bias]));
+
+    let mut blob = Vec::new();
+    blob.extend_from_slice(b"CFLW");
+    blob.extend_from_slice(&1_u16.to_le_bytes());
+    blob.extend_from_slice(&(tensors.len() as u32).to_le_bytes());
+    for (name, shape, vals) in &tensors {
+        let nb = name.as_bytes();
+        blob.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        blob.extend_from_slice(nb);
+        blob.push(shape.len() as u8);
+        for &d in shape {
+            blob.extend_from_slice(&(d as u32).to_le_bytes());
+        }
+        blob.push(1);
+        for &v in vals {
+            blob.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+        }
+    }
+    blob
 }
 
 #[test]

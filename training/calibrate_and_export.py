@@ -678,14 +678,13 @@ def check_fp16_parity(
     if pnet is not None and scorer_bin is not None:
         p_fp16_ref = eval_fp16_parity_mode(pnet)
         p_sd = load_cflw_fp16(scorer_bin)
-        p_gdim = int(p_sd["mlp_in.weight"].shape[1]) - SCORER_D_MODEL
-        p_loaded = PathScorerNet(
-            use_se_head=("se_head.out.weight" in p_sd),
-            use_pair_bias=("locus_enc.0.pair_bias.weight" in p_sd),
-            global_dim=p_gdim,
-        )
+        p_loaded = PathScorerNet.from_state_dict_config(p_sd)
         p_loaded.load_state_dict(p_sd, strict=True)
         p_loaded.eval()
+
+        p_gdim = p_loaded.global_dim
+        gf = torch.from_numpy(rng.uniform(-0.5, 2.0, size=(2, p_gdim)).astype(np.float32))
+        gf_loc = torch.from_numpy(rng.uniform(-0.5, 2.0, size=(2, 4, p_gdim)).astype(np.float32))
 
         # Mixed K=1 (se_head) + K=5 (head) locus parity check with pairwise structural relations
         tmask_mix = torch.zeros((2, 4, 5), dtype=torch.bool)
@@ -805,14 +804,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.scorer_ckpt is not None:
         p_ckpt = torch.load(args.scorer_ckpt, map_location="cpu", weights_only=True)
         p_state = p_ckpt["model_state"] if isinstance(p_ckpt, dict) and "model_state" in p_ckpt else p_ckpt
-        use_se_head = "se_head.out.weight" in p_state
-        use_pair_bias = "locus_enc.0.pair_bias.weight" in p_state
-        p_global_dim = int(p_state["mlp_in.weight"].shape[1]) - SCORER_D_MODEL
-        pnet = PathScorerNet(
-            use_se_head=use_se_head,
-            use_pair_bias=use_pair_bias,
-            global_dim=p_global_dim,
-        )
+        pnet = PathScorerNet.from_state_dict_config(p_state)
         pnet.load_state_dict(p_state, strict=True)
         pnet.eval()
 
@@ -849,7 +841,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raw_v[fit_mask_multi], bgr_v[fit_mask_multi], y_v[fit_mask_multi]
             )
             with torch.no_grad():
-                pnet.head.bias[0] += float(delta_b_multi)
+                if pnet.comp_head is not None:
+                    pnet.comp_head.post_bias[0] += float(delta_b_multi)
+                else:
+                    pnet.head.bias[0] += float(delta_b_multi)
                 pnet.temperature.fill_(t_star)
         else:
             t_star, _ = fit_temperature_val(
@@ -869,7 +864,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 delta_b_multi = float(me_bias_info["delta_b"]) * float(t_star)
             with torch.no_grad():
                 if delta_b_multi != 0.0:
-                    pnet.head.bias[0] += float(delta_b_multi)
+                    if pnet.comp_head is not None:
+                        pnet.comp_head.post_bias[0] += float(delta_b_multi)
+                    else:
+                        pnet.head.bias[0] += float(delta_b_multi)
                 pnet.temperature.fill_(t_star)
 
         se_t_star = t_star
@@ -910,7 +908,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 with torch.no_grad():
                     if delta_b_se != 0.0:
-                        pnet.se_head.out.bias[0] += float(delta_b_se)
+                        if pnet.se_comp_head is not None:
+                            pnet.se_comp_head.post_bias[0] += float(delta_b_se)
+                        else:
+                            pnet.se_head.out.bias[0] += float(delta_b_se)
                     pnet.se_temperature.fill_(se_t_star)
             else:
                 with torch.no_grad():
@@ -921,11 +922,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verify_cflw_fp16(args.scorer_out, {k: tuple(v.shape) for k, v in pnet_cpu.state_dict().items()})
 
         p_sd = load_cflw_fp16(args.scorer_out)
-        p_fp16 = PathScorerNet(
-            use_se_head=("se_head.out.weight" in p_sd),
-            use_pair_bias=("locus_enc.0.pair_bias.weight" in p_sd),
-            global_dim=int(p_sd["mlp_in.weight"].shape[1]) - SCORER_D_MODEL,
-        )
+        p_fp16 = PathScorerNet.from_state_dict_config(p_sd)
         p_fp16.load_state_dict(p_sd, strict=True)
         p_fp16.to(device).eval()
 

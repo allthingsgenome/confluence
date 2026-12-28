@@ -344,6 +344,70 @@ def apply_joint_rna_dropout(
     return bx_aug, drop
 
 
+def apply_boundary_depth_dropout(
+    bx: torch.Tensor,
+    drop_prob: float,
+    *,
+    step_w: int = 20,
+) -> torch.Tensor:
+    """Physically consistent low-depth thinning augmentation on BoundaryNet 24-ch windows.
+
+    Thins active RNA channels (`0..6`, `16..19`) by log-uniform `f in [0.05, 0.50]` with
+    sparse endpoint dropout on weak 5'/3'/splice counts and exact recomputation of
+    `ch[20]` (`rna_cov_step_contrast`) in canonical 5'->3' orientation.
+    """
+    p = max(0.0, float(drop_prob))
+    bsz = int(bx.shape[0])
+    if p <= 0.0 or bsz == 0 or bx.shape[1] < NUM_BOUNDARY_CHANNELS:
+        return bx
+    has_rna = bx[:, 13, 0] > 0.5
+    drop = has_rna & (torch.rand((bsz,), device=bx.device) < p)
+    if not bool(drop.any().item()):
+        return bx
+
+    bx_aug = bx.clone()
+    sub = bx_aug[drop].float()  # [K, 24, L]
+    k_sel, _, length = sub.shape
+    log_f = math.log(0.05) + (math.log(0.50) - math.log(0.05)) * torch.rand(
+        (k_sel, 1, 1), device=bx.device, dtype=torch.float32
+    )
+    f = torch.exp(log_f)
+
+    # Coverage channels 0, 1, 2: thin + mild shallow Poisson noise
+    cov_raw = torch.expm1(sub[:, 0:3, :].clamp(min=0.0))
+    cov_jit = 0.75 + 0.50 * torch.rand_like(cov_raw)
+    cov_thin = (cov_raw * f * cov_jit).clamp(min=0.0)
+    sub[:, 0:3, :] = torch.log1p(cov_thin)
+
+    # Sparse 5'/3'/donor/acceptor channels (3..6 and 16..19): thin + stochastic zeroing of weak spikes
+    for sl in (slice(3, 7), slice(16, 20)):
+        ev_raw = torch.expm1(sub[:, sl, :].clamp(min=0.0))
+        ev_thin = ev_raw * f
+        # Keep probability ramps smoothly with expected count (1 - exp(-2 * ev_thin))
+        keep_p = 1.0 - torch.exp(-2.0 * ev_thin.clamp(min=0.0, max=20.0))
+        keep = (torch.rand_like(ev_thin) < keep_p).to(torch.float32)
+        sub[:, sl, :] = torch.log1p((ev_thin * keep).clamp(min=0.0))
+
+    # Active fraction ch[7] scales softly with coverage survival
+    sub[:, 7, :] = (sub[:, 7, :] * (0.40 + 0.60 * f.squeeze(1))).clamp(0.0, 1.0)
+
+    # Exact canonical 5'->3' recomputation of ch[20] (rna_cov_step_contrast)
+    max_norm = torch.expm1(sub[:, 1, :].clamp(min=0.0))  # [K, L]
+    pref = torch.zeros((k_sel, length + 1), device=bx.device, dtype=torch.float32)
+    torch.cumsum(max_norm, dim=1, out=pref[:, 1:])
+    idx = torch.arange(length, device=bx.device, dtype=torch.long)
+    w = max(1, int(step_w))
+    up_lo = (idx - w).clamp(0, length)
+    dn_hi = (idx + w).clamp(0, length)
+    up_mean = (pref[:, idx] - pref[:, up_lo]) / float(w)
+    dn_mean = (pref[:, dn_hi] - pref[:, idx]) / float(w)
+    step_val = torch.log((dn_mean + 0.05) / (up_mean + 0.05)).clamp(-6.0, 6.0)
+    sub[:, 20, :] = step_val
+
+    bx_aug[drop] = sub.to(dtype=bx.dtype)
+    return bx_aug
+
+
 def logit_bound_reg(*logits: torch.Tensor, bound: float = 9.0, weight: float = 0.02) -> torch.Tensor:
     """Zero penalty inside [-bound, +bound]; smooth quadratic + peak-amax clamp outside to prevent f32 sigmoid saturation."""
     reg = logits[0].new_tensor(0.0)
@@ -587,6 +651,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=0.35,
         help="Probability of dropping RNA channels on active joint windows during training to bolster standalone nascent recall (default: 0.35)",
     )
+    parser.add_argument(
+        "--depth-drop-prob",
+        "--depth-drop",
+        dest="depth_drop_prob",
+        type=float,
+        default=0.0,
+        help="Probability of low-depth RNA thinning augmentation on coarse/fine windows (default: 0.0)",
+    )
     parser.add_argument("--no-amp", action="store_true")
     args = parser.parse_args(argv)
 
@@ -700,6 +772,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             optimizer.zero_grad(set_to_none=True)
             bx_in, rna_dropped = apply_joint_rna_dropout(bx, bnasc, args.joint_rna_drop_prob)
+            if args.depth_drop_prob > 0.0:
+                bx_in = apply_boundary_depth_dropout(bx_in, args.depth_drop_prob, step_w=20)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 ltss, ltes, lttz, lspl, lstate = model.forward_coarse_logits(bx_in)
                 keep_tes = ~rna_dropped
@@ -725,6 +799,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         fine_iter = iter(train_f_loader)
                         fx, ftss, ftes, fspl, fpidx, fcbin = next(fine_iter)
                     fx = fx.to(device, non_blocking=pin)
+                    if args.depth_drop_prob > 0.0:
+                        fx = apply_boundary_depth_dropout(fx, args.depth_drop_prob, step_w=200)
                     ftss = ftss.to(device, non_blocking=pin)
                     ftes = ftes.to(device, non_blocking=pin)
                     fspl = fspl.to(device, non_blocking=pin)

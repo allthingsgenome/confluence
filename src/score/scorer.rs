@@ -21,11 +21,19 @@ const HIGH_COV_MIN_ABS_COV: f32 = 20.0;
 const MAX_HIGH_COV_BG_LOGIT_PENALTY: f32 = 2.5;
 const MIN_STRATUM_SIZE: usize = 50;
 pub const SE_MIN_TAU: f32 = 0.32;
+pub const SE_MIN_TAU_UNIFIED: f32 = 0.11;
 pub const BAYES_EF1_ALPHA: f64 = 0.50;
+/// Genome-wide prevalence scale for calibrated unified `PathScorerNet` probabilities
+/// (accounts for the ~15–20% candidate-pool fraction of all annotated reference isoforms
+/// under Lipton et al. (2014) Bayes Expected-F1 without post-hoc `residual_cal` offsets).
+pub const BAYES_EF1_ALPHA_UNIFIED: f64 = 0.16;
+const UNIFIED_MIN_TAU: f32 = 0.08;
 const TWO_EXON_STRATUM_MIN_TAU: f32 = 0.19;
 const TWO_EXON_SPLICED_MAX_TAU: f32 = 0.18;
 const DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
 const DUAL_HEAD_TWO_EXON_SPLICED_MAX_TAU: f32 = 0.23;
+const UNIFIED_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.12;
+const UNIFIED_TWO_EXON_SPLICED_MAX_TAU: f32 = 0.11;
 const TWO_EXON_MDL_GUARD: f32 = -25.0;
 const TWO_EXON_GUARD_MIN_COV: f32 = 1.0;
 
@@ -137,9 +145,12 @@ pub fn refresh_cohort_tpm_features(
     }
 }
 
-/// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities
-/// with explicit prevalence-scaling parameter `alpha`.
-pub fn bayes_expected_f1_threshold_with_alpha(probs: &[f32], alpha: f64) -> f32 {
+fn bayes_expected_f1_threshold_clamped(
+    probs: &[f32],
+    alpha: f64,
+    min_tau: f32,
+    max_tau: f32,
+) -> f32 {
     let mut clean: Vec<f32> = probs
         .iter()
         .copied()
@@ -147,12 +158,12 @@ pub fn bayes_expected_f1_threshold_with_alpha(probs: &[f32], alpha: f64) -> f32 
         .map(|p| p.clamp(0.0, 1.0))
         .collect();
     if clean.is_empty() {
-        return 0.50;
+        return max_tau;
     }
     clean.sort_by(|a, b| b.total_cmp(a));
     let sum_p: f64 = clean.iter().map(|&p| p as f64).sum();
     if sum_p < 1.0 {
-        return 0.50;
+        return max_tau;
     }
     let alpha_eff = if alpha.is_finite() {
         alpha.clamp(0.1, 2.0)
@@ -170,7 +181,13 @@ pub fn bayes_expected_f1_threshold_with_alpha(probs: &[f32], alpha: f64) -> f32 
             best_expected_f1 = ef1;
         }
     }
-    ((best_expected_f1 * 0.5) as f32).clamp(0.15, 0.50)
+    ((best_expected_f1 * 0.5) as f32).clamp(min_tau, max_tau)
+}
+
+/// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities
+/// with explicit prevalence-scaling parameter `alpha`.
+pub fn bayes_expected_f1_threshold_with_alpha(probs: &[f32], alpha: f64) -> f32 {
+    bayes_expected_f1_threshold_clamped(probs, alpha, 0.15, 0.50)
 }
 
 /// Lipton et al. (2014) Bayes Expected-F1 optimal threshold over non-guide probabilities
@@ -212,7 +229,7 @@ pub fn score_candidates(
     let depth_deficit = calib.low_depth_deficit();
     let shallow_alpha = calib.low_depth_alpha();
     let apply_legacy_low_depth_proj =
-        depth_deficit > 0.0 && net.global_dim() <= PATH_GLOBAL_DIM_FULL;
+        depth_deficit > 0.0 && !net.is_unified() && net.global_dim() <= PATH_GLOBAL_DIM_FULL;
     let saved_raw_tokens: Vec<Option<Vec<[f32; PATH_TOKEN_DIM]>>> = if apply_legacy_low_depth_proj {
         let junc_scale = (depth_deficit * 0.85).exp().clamp(1.0, 25.0);
         candidates
@@ -328,7 +345,11 @@ pub fn score_candidates(
         pre.push((c, raw_logit, adj_logit, p_present, is_expressed_guide));
     }
 
-    if net.global_dim() >= PATH_GLOBAL_DIM_FULL && net.has_se_head() && net.has_pair_bias() {
+    let is_legacy_rescal_net = !net.is_unified()
+        && net.global_dim() >= PATH_GLOBAL_DIM_FULL
+        && net.has_se_head()
+        && net.has_pair_bias();
+    if is_legacy_rescal_net {
         crate::score::residual_cal::apply_residual_calibration_pre(&mut pre);
     }
 
@@ -355,7 +376,9 @@ pub fn score_candidates(
         }
     }
     let calc_tau = |ps: &[f32]| -> f32 {
-        if net.global_dim() >= PATH_GLOBAL_DIM_FULL {
+        if net.is_unified() {
+            bayes_expected_f1_threshold_clamped(ps, BAYES_EF1_ALPHA_UNIFIED, UNIFIED_MIN_TAU, 0.50)
+        } else if net.global_dim() >= PATH_GLOBAL_DIM_FULL {
             bayes_expected_f1_threshold_with_alpha(ps, BAYES_EF1_ALPHA)
         } else {
             bayes_expected_f1_threshold(ps)
@@ -370,19 +393,22 @@ pub fn score_candidates(
             .sum()
     };
     // When PathScorerNet has a dedicated single-exon head, decouple tau_1ex via
-    // Lipton Expected-F1 clamped to [SE_MIN_TAU, 0.75]. Single-head checkpoints keep tau_1ex = tau_global
+    // Lipton Expected-F1 clamped to [se_min_tau, 0.75]. Single-head checkpoints keep tau_1ex = tau_global
     // so noisy single-head 1ex pools never lower the SE bar.
+    let se_min_tau = if net.is_unified() {
+        SE_MIN_TAU_UNIFIED
+    } else {
+        SE_MIN_TAU
+    };
     let tau_1ex = if net.has_se_head()
         && probs_1ex.len() >= MIN_STRATUM_SIZE
         && stratum_sum(&probs_1ex) >= 1.0
     {
-        calc_tau(&probs_1ex).clamp(SE_MIN_TAU, 0.75)
+        calc_tau(&probs_1ex).clamp(se_min_tau, 0.75)
     } else {
         tau_global
     };
-    let use_residual_cal = net.global_dim() >= PATH_GLOBAL_DIM_FULL
-        && net.has_se_head()
-        && net.has_pair_bias()
+    let use_residual_cal = is_legacy_rescal_net
         && pre
             .iter()
             .any(|(c, _, _, _, _)| !c.token_features.is_empty());
@@ -397,14 +423,18 @@ pub fn score_candidates(
     } else {
         tau_global * tau_shallow_scale
     };
-    let two_ex_min_tau = if use_residual_cal {
+    let two_ex_min_tau = if net.is_unified() {
+        UNIFIED_TWO_EXON_STRATUM_MIN_TAU
+    } else if use_residual_cal {
         0.22 * tau_shallow_scale
     } else if net.has_se_head() {
         DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU * tau_shallow_scale
     } else {
         TWO_EXON_STRATUM_MIN_TAU * tau_shallow_scale
     };
-    let two_ex_spliced_max_tau = if net.has_se_head() {
+    let two_ex_spliced_max_tau = if net.is_unified() {
+        UNIFIED_TWO_EXON_SPLICED_MAX_TAU
+    } else if net.has_se_head() {
         DUAL_HEAD_TWO_EXON_SPLICED_MAX_TAU * tau_shallow_scale
     } else {
         TWO_EXON_SPLICED_MAX_TAU * tau_shallow_scale
