@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use crate::graph::filters::{
@@ -45,7 +47,7 @@ struct IndexedPhasedSubpath {
 
 /// Pre-projected per-`(TileGroup, Strand)` RNA and nascent signals, computed ONCE per strand
 /// and queried in `O(log M + locus_items)` via binary search (`partition_point`).
-pub struct ProjectedStrandSignals {
+pub struct ProjectedStrandSignals<'a> {
     pub chrom_id: usize,
     pub strand: Strand,
     pub n_rna: usize,
@@ -57,8 +59,8 @@ pub struct ProjectedStrandSignals {
     /// Sorted by `JunctionKey` (`donor`, `acceptor`, `strand`) per sample.
     pub juncs_per_sample: Vec<Vec<(JunctionKey, JunctionStats)>>,
     pub nasc_10bp: Vec<Vec<(u32, f32)>>,
-    pub nasc_1bp: Vec<Vec<(u32, f32)>>,
-    pub nasc_rle: Vec<Vec<(u32, u32, f32)>>,
+    pub nasc_1bp: Vec<Cow<'a, [(u32, f32)]>>,
+    pub nasc_rle: Vec<Cow<'a, [(u32, u32, f32)]>>,
     /// Phased multi-junction chains sorted by `min_donor`.
     phased_indexed: Vec<IndexedPhasedSubpath>,
     /// Sorted 1-bp refined peaks from `BoundaryStrandPreds` (empty if absent).
@@ -66,10 +68,10 @@ pub struct ProjectedStrandSignals {
     sorted_refined_tes: Vec<(u32, f32)>,
 }
 
-impl ProjectedStrandSignals {
+impl<'a> ProjectedStrandSignals<'a> {
     /// Projects all RNA and nascent signals for `(tile_group, strand)` ONCE.
     pub fn build(
-        tile_group: &TileGroup,
+        tile_group: &'a TileGroup,
         strand: Strand,
         calib: &CohortCalibration,
         boundary_preds: Option<&BoundaryStrandPreds>,
@@ -154,31 +156,31 @@ impl ProjectedStrandSignals {
         phased_indexed.sort_unstable_by_key(|p| (p.min_donor, p.max_acceptor, p.sample_idx));
 
         let mut nasc_10bp = Vec::with_capacity(n_nasc);
-        let mut nasc_1bp = Vec::with_capacity(n_nasc);
-        let mut nasc_rle = Vec::with_capacity(n_nasc);
+        let mut nasc_1bp: Vec<Cow<'a, [(u32, f32)]>> = Vec::with_capacity(n_nasc);
+        let mut nasc_rle: Vec<Cow<'a, [(u32, u32, f32)]>> = Vec::with_capacity(n_nasc);
         for m in 0..n_nasc {
             if m < tile_group.nascent_samples.len() {
                 nasc_10bp.push(tile_group.nascent_active_10bp(m, strand, calib));
                 if let Some(sl) = tile_group.nascent_active_1bp_slice(m, strand, calib) {
                     if !sl.is_empty() {
-                        nasc_1bp.push(sl.to_vec());
-                        nasc_rle.push(Vec::new());
+                        nasc_1bp.push(Cow::Borrowed(sl));
+                        nasc_rle.push(Cow::Borrowed(&[]));
                     } else if let Some(rle) = tile_group.nascent_active_rle_slice(m, strand, calib)
                     {
-                        nasc_1bp.push(Vec::new());
-                        nasc_rle.push(rle.to_vec());
+                        nasc_1bp.push(Cow::Borrowed(&[]));
+                        nasc_rle.push(Cow::Borrowed(rle));
                     } else {
-                        nasc_1bp.push(Vec::new());
-                        nasc_rle.push(Vec::new());
+                        nasc_1bp.push(Cow::Borrowed(&[]));
+                        nasc_rle.push(Cow::Borrowed(&[]));
                     }
                 } else {
-                    nasc_1bp.push(tile_group.nascent_active_1bp(m, strand, calib));
-                    nasc_rle.push(Vec::new());
+                    nasc_1bp.push(Cow::Owned(tile_group.nascent_active_1bp(m, strand, calib)));
+                    nasc_rle.push(Cow::Borrowed(&[]));
                 }
             } else {
                 nasc_10bp.push(Vec::new());
-                nasc_1bp.push(Vec::new());
-                nasc_rle.push(Vec::new());
+                nasc_1bp.push(Cow::Borrowed(&[]));
+                nasc_rle.push(Cow::Borrowed(&[]));
             }
         }
 
@@ -1742,374 +1744,6 @@ pub fn build_tile_group_splice_graphs(
                 .unwrap_or(true)
         });
 
-    let mut proj_plus: Option<ProjectedStrandSignals> = None;
-    let mut proj_minus: Option<ProjectedStrandSignals> = None;
-    let mut proj_unstr: Option<ProjectedStrandSignals> = None;
-
-    let mut plus_spans: Vec<(u32, u32)> = Vec::new();
-    let mut minus_spans: Vec<(u32, u32)> = Vec::new();
-    let mut unstr_spans: Vec<(u32, u32)> = Vec::new();
-
-    if has_any_stranded_rna {
-        let pp = ProjectedStrandSignals::build(
-            tile_group,
-            Strand::Plus,
-            calib,
-            boundary_out.plus.as_ref(),
-        );
-        plus_spans = collect_locus_spans_from_proj(
-            &pp,
-            tile_group.start,
-            tile_group.end,
-            &chrom_guides,
-            calib,
-            true,
-        );
-        proj_plus = Some(pp);
-
-        let pm = ProjectedStrandSignals::build(
-            tile_group,
-            Strand::Minus,
-            calib,
-            boundary_out.minus.as_ref(),
-        );
-        minus_spans = collect_locus_spans_from_proj(
-            &pm,
-            tile_group.start,
-            tile_group.end,
-            &chrom_guides,
-            calib,
-            true,
-        );
-        proj_minus = Some(pm);
-
-        if has_any_unstranded_rna {
-            let pu = ProjectedStrandSignals::build(tile_group, Strand::Unstranded, calib, None);
-            let all_unstr = collect_locus_spans_from_proj(
-                &pu,
-                tile_group.start,
-                tile_group.end,
-                &chrom_guides,
-                calib,
-                false,
-            );
-
-            let mut plus_dirty = false;
-            let mut minus_dirty = false;
-            if let Some(fa) = fasta {
-                let mut unstr_junc_agg: BTreeMap<(u32, u32, u8), (u32, f32)> = BTreeMap::new();
-                for (s, sample_j) in pu.juncs_per_sample.iter().enumerate().take(pu.n_rna) {
-                    let mode = calib
-                        .rna
-                        .get(s)
-                        .map(|c| c.strand_mode)
-                        .unwrap_or(StrandMode::Unstranded);
-                    if mode != StrandMode::Unstranded {
-                        continue;
-                    }
-                    for (jk, st) in sample_j {
-                        if jk.donor >= jk.acceptor
-                            || jk.acceptor - jk.donor > 250_000
-                            || st.read_count == 0
-                            || st.total_weight() <= 0.0
-                        {
-                            continue;
-                        }
-                        let resolved = match jk.strand {
-                            Strand::Plus => Strand::Plus,
-                            Strand::Minus => Strand::Minus,
-                            Strand::Unstranded => {
-                                let p = crate::graph::filters::splice_dinucleotide_logodds(
-                                    Some(fa),
-                                    tile_group.chrom_id,
-                                    jk.donor,
-                                    jk.acceptor,
-                                    Strand::Plus,
-                                );
-                                let m = crate::graph::filters::splice_dinucleotide_logodds(
-                                    Some(fa),
-                                    tile_group.chrom_id,
-                                    jk.donor,
-                                    jk.acceptor,
-                                    Strand::Minus,
-                                );
-                                if p > m && p > 0.0 {
-                                    Strand::Plus
-                                } else if m > p && m > 0.0 {
-                                    Strand::Minus
-                                } else {
-                                    Strand::Unstranded
-                                }
-                            }
-                        };
-                        let st_code = match resolved {
-                            Strand::Plus => 1u8,
-                            Strand::Minus => 2u8,
-                            Strand::Unstranded => continue,
-                        };
-                        let entry = unstr_junc_agg
-                            .entry((jk.donor, jk.acceptor, st_code))
-                            .or_insert((0, 0.0));
-                        entry.0 = entry.0.saturating_add(st.read_count);
-                        entry.1 += st.total_weight();
-                    }
-                }
-                for ((donor, acceptor, st_code), (tot_reads, tot_w)) in unstr_junc_agg {
-                    let min_r = if acceptor.saturating_sub(donor) > 100_000 {
-                        3
-                    } else {
-                        2
-                    };
-                    if tot_reads < min_r || tot_w < (min_r as f32) {
-                        continue;
-                    }
-                    let ext_s = donor.saturating_sub(150).max(tile_group.start);
-                    let ext_e = acceptor.saturating_add(150).min(tile_group.end);
-                    match st_code {
-                        1 if !span_contains_both(&plus_spans, donor, acceptor) => {
-                            plus_spans.push((ext_s, ext_e));
-                            plus_dirty = true;
-                        }
-                        2 if !span_contains_both(&minus_spans, donor, acceptor) => {
-                            minus_spans.push((ext_s, ext_e));
-                            minus_dirty = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if plus_dirty {
-                coalesce_spans(&mut plus_spans);
-                plus_dirty = false;
-            }
-            if minus_dirty {
-                coalesce_spans(&mut minus_spans);
-                minus_dirty = false;
-            }
-
-            for (us, ue) in all_unstr {
-                let overlaps_plus = spans_overlap(&plus_spans, us, ue);
-                let overlaps_minus = spans_overlap(&minus_spans, us, ue);
-                if !overlaps_plus && !overlaps_minus {
-                    let inferred = if ue.saturating_sub(us) <= 250_000 {
-                        infer_unstranded_locus_strand(&pu, us, ue, &chrom_guides, fasta)
-                    } else {
-                        Strand::Unstranded
-                    };
-                    match inferred {
-                        Strand::Plus => {
-                            plus_spans.push((us, ue));
-                            plus_dirty = true;
-                        }
-                        Strand::Minus => {
-                            minus_spans.push((us, ue));
-                            minus_dirty = true;
-                        }
-                        Strand::Unstranded => unstr_spans.push((us, ue)),
-                    }
-                } else if overlaps_plus && !overlaps_minus {
-                    let mut hit_idx: Option<usize> = None;
-                    let mut multi = false;
-                    for (idx, &(ps, pe)) in plus_spans.iter().enumerate() {
-                        if ps < ue && us < pe {
-                            if hit_idx.is_some() {
-                                multi = true;
-                                break;
-                            }
-                            hit_idx = Some(idx);
-                        }
-                    }
-                    if !multi {
-                        if let Some(pi) = hit_idx {
-                            let (ps, pe) = plus_spans[pi];
-                            let ext_s = us.max(ps.saturating_sub(2_500));
-                            let ext_e = ue.min(pe.saturating_add(2_500));
-                            if (ext_s < ps || ext_e > pe)
-                                && !spans_overlap(&minus_spans, ext_s, ext_e)
-                            {
-                                plus_spans[pi] = (ps.min(ext_s), pe.max(ext_e));
-                                plus_dirty = true;
-                            }
-                        }
-                    }
-                } else if overlaps_minus && !overlaps_plus {
-                    let mut hit_idx: Option<usize> = None;
-                    let mut multi = false;
-                    for (idx, &(ms, me)) in minus_spans.iter().enumerate() {
-                        if ms < ue && us < me {
-                            if hit_idx.is_some() {
-                                multi = true;
-                                break;
-                            }
-                            hit_idx = Some(idx);
-                        }
-                    }
-                    if !multi {
-                        if let Some(mi) = hit_idx {
-                            let (ms, me) = minus_spans[mi];
-                            let ext_s = us.max(ms.saturating_sub(2_500));
-                            let ext_e = ue.min(me.saturating_add(2_500));
-                            if (ext_s < ms || ext_e > me)
-                                && !spans_overlap(&plus_spans, ext_s, ext_e)
-                            {
-                                minus_spans[mi] = (ms.min(ext_s), me.max(ext_e));
-                                minus_dirty = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if plus_dirty {
-                coalesce_spans(&mut plus_spans);
-            }
-            if minus_dirty {
-                coalesce_spans(&mut minus_spans);
-            }
-            // In mixed stranded+unstranded cohorts, shallow stranded libraries (e.g. polyA)
-            // can dip to zero coverage briefly inside an internal exon while deeper unstranded
-            // samples (e.g. total RNA) maintain continuous coverage across the gap. Bridge
-            // adjacent same-strand spans when unstranded coverage connects them and no
-            // opposite-strand span intervenes.
-            bridge_stranded_gaps_with_unstranded(&pu, calib, &mut plus_spans, &minus_spans);
-            bridge_stranded_gaps_with_unstranded(&pu, calib, &mut minus_spans, &plus_spans);
-            if !unstr_spans.is_empty() {
-                proj_unstr = Some(pu);
-            }
-        }
-    } else {
-        let pu = ProjectedStrandSignals::build(tile_group, Strand::Unstranded, calib, None);
-        let raw_spans = collect_locus_spans_from_proj(
-            &pu,
-            tile_group.start,
-            tile_group.end,
-            &chrom_guides,
-            calib,
-            false,
-        );
-        let mut plus_juncs: Vec<(u32, u32)> = Vec::new();
-        let mut minus_juncs: Vec<(u32, u32)> = Vec::new();
-        for (ls, le) in raw_spans {
-            if let Some(fa) = fasta {
-                plus_juncs.clear();
-                minus_juncs.clear();
-                let mut raw_junc_cnt: BTreeMap<(u32, u32, u8), u32> = BTreeMap::new();
-                for juncs in pu.juncs_per_sample.iter().take(pu.n_rna) {
-                    let start_idx = juncs.partition_point(|(jk, _)| jk.donor < ls);
-                    for (jk, st) in &juncs[start_idx..] {
-                        if jk.donor >= le {
-                            break;
-                        }
-                        if jk.acceptor <= le && jk.donor < jk.acceptor && st.read_count > 0 {
-                            let code = match jk.strand {
-                                Strand::Plus => 1u8,
-                                Strand::Minus => 2u8,
-                                Strand::Unstranded => {
-                                    let p = crate::graph::filters::splice_dinucleotide_logodds(
-                                        Some(fa),
-                                        tile_group.chrom_id,
-                                        jk.donor,
-                                        jk.acceptor,
-                                        Strand::Plus,
-                                    );
-                                    let m = crate::graph::filters::splice_dinucleotide_logodds(
-                                        Some(fa),
-                                        tile_group.chrom_id,
-                                        jk.donor,
-                                        jk.acceptor,
-                                        Strand::Minus,
-                                    );
-                                    if p > m && p > 0.0 {
-                                        1u8
-                                    } else if m > p && m > 0.0 {
-                                        2u8
-                                    } else {
-                                        0u8
-                                    }
-                                }
-                            };
-                            if code != 0 {
-                                let entry = raw_junc_cnt
-                                    .entry((jk.donor, jk.acceptor, code))
-                                    .or_insert(0);
-                                *entry = entry.saturating_add(st.read_count);
-                            }
-                        }
-                    }
-                }
-                for ((d, a, code), cnt) in raw_junc_cnt {
-                    if cnt >= 2 {
-                        if code == 1 {
-                            plus_juncs.push((d, a));
-                        } else if code == 2 {
-                            minus_juncs.push((d, a));
-                        }
-                    }
-                }
-                match (!plus_juncs.is_empty(), !minus_juncs.is_empty()) {
-                    (true, false) => plus_spans.push((ls, le)),
-                    (false, true) => minus_spans.push((ls, le)),
-                    (true, true) => {
-                        extend_unstranded_strand_spans(
-                            &pu,
-                            ls,
-                            le,
-                            Strand::Plus,
-                            &plus_juncs,
-                            &minus_juncs,
-                            &mut plus_spans,
-                        );
-                        extend_unstranded_strand_spans(
-                            &pu,
-                            ls,
-                            le,
-                            Strand::Minus,
-                            &minus_juncs,
-                            &plus_juncs,
-                            &mut minus_spans,
-                        );
-                    }
-                    (false, false) => {
-                        let inferred =
-                            infer_unstranded_locus_strand(&pu, ls, le, &chrom_guides, fasta);
-                        match inferred {
-                            Strand::Plus => plus_spans.push((ls, le)),
-                            Strand::Minus => minus_spans.push((ls, le)),
-                            Strand::Unstranded => unstr_spans.push((ls, le)),
-                        }
-                    }
-                }
-            } else {
-                let inferred = infer_unstranded_locus_strand(&pu, ls, le, &chrom_guides, fasta);
-                match inferred {
-                    Strand::Plus => plus_spans.push((ls, le)),
-                    Strand::Minus => minus_spans.push((ls, le)),
-                    Strand::Unstranded => unstr_spans.push((ls, le)),
-                }
-            }
-        }
-        coalesce_spans(&mut plus_spans);
-        coalesce_spans(&mut minus_spans);
-        if !plus_spans.is_empty() {
-            proj_plus = Some(ProjectedStrandSignals::build(
-                tile_group,
-                Strand::Plus,
-                calib,
-                boundary_out.plus.as_ref(),
-            ));
-        }
-        if !minus_spans.is_empty() {
-            proj_minus = Some(ProjectedStrandSignals::build(
-                tile_group,
-                Strand::Minus,
-                calib,
-                boundary_out.minus.as_ref(),
-            ));
-        }
-        if !unstr_spans.is_empty() {
-            proj_unstr = Some(pu);
-        }
-    }
-
     let mut lr_spans: Vec<(u32, u32)> = Vec::new();
     if !tile_group.long_read_samples.is_empty() {
         for lr in &tile_group.long_read_samples {
@@ -2124,32 +1758,13 @@ pub fn build_tile_group_splice_graphs(
 
     let mut graphs = Vec::new();
 
-    for (strand, opt_proj, mut raw_spans, split_pts, bpreds) in [
-        (
-            Strand::Plus,
-            proj_plus.as_ref(),
-            plus_spans,
-            boundary_out.split_points_plus.as_slice(),
-            boundary_out.plus.as_ref(),
-        ),
-        (
-            Strand::Minus,
-            proj_minus.as_ref(),
-            minus_spans,
-            boundary_out.split_points_minus.as_slice(),
-            boundary_out.minus.as_ref(),
-        ),
-        (
-            Strand::Unstranded,
-            proj_unstr.as_ref(),
-            unstr_spans,
-            &[][..],
-            None,
-        ),
-    ] {
-        let Some(proj) = opt_proj else { continue };
+    let mut process_strand = |strand: Strand,
+                              proj: &ProjectedStrandSignals<'_>,
+                              mut raw_spans: Vec<(u32, u32)>,
+                              split_pts: &[u32],
+                              bpreds: Option<&BoundaryStrandPreds>| {
         if raw_spans.is_empty() {
-            continue;
+            return;
         }
         if strand != Strand::Unstranded {
             bridge_mappability_dips(proj, bpreds, calib, &mut raw_spans);
@@ -2220,12 +1835,17 @@ pub fn build_tile_group_splice_graphs(
             Vec::new()
         };
 
-        // Two-pointer cursor over strand_guides (sorted by g.start) to scope guides in O(L + G)
-        let mut guide_start_cursor = 0usize;
-        let mut excluded_bg: Vec<(u32, u32)> = Vec::new();
-        for (idx, &(ss, se)) in all_sub_loci.iter().enumerate() {
+        // Monotone prefix max end over strand_guides enables O(log G) stateless parallel lookup.
+        let mut guide_prefix_max_end: Vec<u32> = Vec::with_capacity(strand_guides.len());
+        let mut run_max_end = 0u32;
+        for g in &strand_guides {
+            run_max_end = run_max_end.max(g.end);
+            guide_prefix_max_end.push(run_max_end);
+        }
+
+        let build_sub_locus = |idx: usize, (ss, se): (u32, u32)| -> Vec<SpliceGraph> {
             if ss >= se {
-                continue;
+                return Vec::new();
             }
             let prev_end = if idx > 0 {
                 all_sub_loci[idx - 1].1
@@ -2240,7 +1860,7 @@ pub fn build_tile_group_splice_graphs(
 
             let win_lo = ss.saturating_sub(2000);
             let win_hi = se.saturating_add(2000);
-            excluded_bg.clear();
+            let mut excluded_bg: Vec<(u32, u32)> = Vec::new();
             if !spliced_sub_loci.is_empty() {
                 let s_lo = spliced_sub_loci.partition_point(|&(_, ne)| ne <= win_lo);
                 for &(ns, ne) in &spliced_sub_loci[s_lo..] {
@@ -2253,37 +1873,38 @@ pub fn build_tile_group_splice_graphs(
                     excluded_bg.push((ns, ne));
                 }
             }
-            while guide_start_cursor < strand_guides.len()
-                && strand_guides[guide_start_cursor].end <= win_lo
-            {
-                guide_start_cursor += 1;
-            }
 
             let mut scoped_guides: Vec<GuideTranscript> = Vec::new();
-            for g in &strand_guides[guide_start_cursor..] {
-                if g.start >= win_hi {
-                    break;
-                }
-                let ov_cur = guide_exon_overlap(g, ss, se);
-                if ov_cur == 0 {
-                    continue;
-                }
-                if g.start < prev_end || g.end > next_start {
-                    let ov_prev = if idx > 0 {
-                        guide_exon_overlap(g, all_sub_loci[idx - 1].0, prev_end)
-                    } else {
-                        0
-                    };
-                    let ov_next = if idx + 1 < all_sub_loci.len() {
-                        guide_exon_overlap(g, next_start, all_sub_loci[idx + 1].1)
-                    } else {
-                        0
-                    };
-                    if ov_prev >= ov_cur || ov_next > ov_cur {
+            if !strand_guides.is_empty() {
+                let g_lo = guide_prefix_max_end.partition_point(|&me| me <= win_lo);
+                for g in &strand_guides[g_lo..] {
+                    if g.start >= win_hi {
+                        break;
+                    }
+                    if g.end <= win_lo {
                         continue;
                     }
+                    let ov_cur = guide_exon_overlap(g, ss, se);
+                    if ov_cur == 0 {
+                        continue;
+                    }
+                    if g.start < prev_end || g.end > next_start {
+                        let ov_prev = if idx > 0 {
+                            guide_exon_overlap(g, all_sub_loci[idx - 1].0, prev_end)
+                        } else {
+                            0
+                        };
+                        let ov_next = if idx + 1 < all_sub_loci.len() {
+                            guide_exon_overlap(g, next_start, all_sub_loci[idx + 1].1)
+                        } else {
+                            0
+                        };
+                        if ov_prev >= ov_cur || ov_next > ov_cur {
+                            continue;
+                        }
+                    }
+                    scoped_guides.push(g.clone());
                 }
-                scoped_guides.push(g.clone());
             }
 
             let g = build_splice_graph_from_projected_with_excluded_bg(
@@ -2304,26 +1925,472 @@ pub fn build_tile_group_splice_graphs(
                     || (g.edges.iter().any(|e| e.kind == EdgeKind::SourceToExon)
                         && g.edges.iter().any(|e| e.kind == EdgeKind::ExonToSink)))
             {
-                let start_idx = graphs.len();
-                graphs.extend(split_graph_into_components(g));
-                let mut write = start_idx;
-                for read in start_idx..graphs.len() {
-                    let keep = {
-                        let cg = &graphs[read];
-                        !cg.guide_transcripts.is_empty()
-                            || spans_overlap(&lr_spans, cg.start, cg.end)
-                            || (cg.edges.iter().any(|e| e.kind == EdgeKind::SourceToExon)
-                                && cg.edges.iter().any(|e| e.kind == EdgeKind::ExonToSink))
-                    };
-                    if keep {
-                        if write != read {
-                            graphs.swap(write, read);
+                let mut comps = split_graph_into_components(g);
+                comps.retain(|cg| {
+                    !cg.guide_transcripts.is_empty()
+                        || spans_overlap(&lr_spans, cg.start, cg.end)
+                        || (cg.edges.iter().any(|e| e.kind == EdgeKind::SourceToExon)
+                            && cg.edges.iter().any(|e| e.kind == EdgeKind::ExonToSink))
+                });
+                comps
+            } else {
+                Vec::new()
+            }
+        };
+
+        if all_sub_loci.len() >= 4 && rayon::current_num_threads() > 1 {
+            let built: Vec<Vec<SpliceGraph>> = all_sub_loci
+                .par_iter()
+                .enumerate()
+                .map(|(idx, &span)| build_sub_locus(idx, span))
+                .collect();
+            for comps in built {
+                graphs.extend(comps);
+            }
+        } else {
+            for (idx, &span) in all_sub_loci.iter().enumerate() {
+                graphs.extend(build_sub_locus(idx, span));
+            }
+        }
+    };
+
+    if has_any_stranded_rna && !has_any_unstranded_rna {
+        // Pure stranded cohort: project and drop Plus before projecting Minus to halve peak RSS.
+        {
+            let pp = ProjectedStrandSignals::build(
+                tile_group,
+                Strand::Plus,
+                calib,
+                boundary_out.plus.as_ref(),
+            );
+            let p_spans = collect_locus_spans_from_proj(
+                &pp,
+                tile_group.start,
+                tile_group.end,
+                &chrom_guides,
+                calib,
+                true,
+            );
+            process_strand(
+                Strand::Plus,
+                &pp,
+                p_spans,
+                boundary_out.split_points_plus.as_slice(),
+                boundary_out.plus.as_ref(),
+            );
+        }
+        {
+            let pm = ProjectedStrandSignals::build(
+                tile_group,
+                Strand::Minus,
+                calib,
+                boundary_out.minus.as_ref(),
+            );
+            let m_spans = collect_locus_spans_from_proj(
+                &pm,
+                tile_group.start,
+                tile_group.end,
+                &chrom_guides,
+                calib,
+                true,
+            );
+            process_strand(
+                Strand::Minus,
+                &pm,
+                m_spans,
+                boundary_out.split_points_minus.as_slice(),
+                boundary_out.minus.as_ref(),
+            );
+        }
+    } else {
+        let mut proj_plus: Option<ProjectedStrandSignals<'_>> = None;
+        let mut proj_minus: Option<ProjectedStrandSignals<'_>> = None;
+        let mut proj_unstr: Option<ProjectedStrandSignals<'_>> = None;
+
+        let mut plus_spans: Vec<(u32, u32)> = Vec::new();
+        let mut minus_spans: Vec<(u32, u32)> = Vec::new();
+        let mut unstr_spans: Vec<(u32, u32)> = Vec::new();
+
+        if has_any_stranded_rna {
+            let pp = ProjectedStrandSignals::build(
+                tile_group,
+                Strand::Plus,
+                calib,
+                boundary_out.plus.as_ref(),
+            );
+            plus_spans = collect_locus_spans_from_proj(
+                &pp,
+                tile_group.start,
+                tile_group.end,
+                &chrom_guides,
+                calib,
+                true,
+            );
+            proj_plus = Some(pp);
+
+            let pm = ProjectedStrandSignals::build(
+                tile_group,
+                Strand::Minus,
+                calib,
+                boundary_out.minus.as_ref(),
+            );
+            minus_spans = collect_locus_spans_from_proj(
+                &pm,
+                tile_group.start,
+                tile_group.end,
+                &chrom_guides,
+                calib,
+                true,
+            );
+            proj_minus = Some(pm);
+
+            if has_any_unstranded_rna {
+                let pu = ProjectedStrandSignals::build(tile_group, Strand::Unstranded, calib, None);
+                let all_unstr = collect_locus_spans_from_proj(
+                    &pu,
+                    tile_group.start,
+                    tile_group.end,
+                    &chrom_guides,
+                    calib,
+                    false,
+                );
+
+                let mut plus_dirty = false;
+                let mut minus_dirty = false;
+                if let Some(fa) = fasta {
+                    let mut unstr_junc_agg: BTreeMap<(u32, u32, u8), (u32, f32)> = BTreeMap::new();
+                    for (s, sample_j) in pu.juncs_per_sample.iter().enumerate().take(pu.n_rna) {
+                        let mode = calib
+                            .rna
+                            .get(s)
+                            .map(|c| c.strand_mode)
+                            .unwrap_or(StrandMode::Unstranded);
+                        if mode != StrandMode::Unstranded {
+                            continue;
                         }
-                        write += 1;
+                        for (jk, st) in sample_j {
+                            if jk.donor >= jk.acceptor
+                                || jk.acceptor - jk.donor > 250_000
+                                || st.read_count == 0
+                                || st.total_weight() <= 0.0
+                            {
+                                continue;
+                            }
+                            let resolved = match jk.strand {
+                                Strand::Plus => Strand::Plus,
+                                Strand::Minus => Strand::Minus,
+                                Strand::Unstranded => {
+                                    let p = crate::graph::filters::splice_dinucleotide_logodds(
+                                        Some(fa),
+                                        tile_group.chrom_id,
+                                        jk.donor,
+                                        jk.acceptor,
+                                        Strand::Plus,
+                                    );
+                                    let m = crate::graph::filters::splice_dinucleotide_logodds(
+                                        Some(fa),
+                                        tile_group.chrom_id,
+                                        jk.donor,
+                                        jk.acceptor,
+                                        Strand::Minus,
+                                    );
+                                    if p > m && p > 0.0 {
+                                        Strand::Plus
+                                    } else if m > p && m > 0.0 {
+                                        Strand::Minus
+                                    } else {
+                                        Strand::Unstranded
+                                    }
+                                }
+                            };
+                            let st_code = match resolved {
+                                Strand::Plus => 1u8,
+                                Strand::Minus => 2u8,
+                                Strand::Unstranded => continue,
+                            };
+                            let entry = unstr_junc_agg
+                                .entry((jk.donor, jk.acceptor, st_code))
+                                .or_insert((0, 0.0));
+                            entry.0 = entry.0.saturating_add(st.read_count);
+                            entry.1 += st.total_weight();
+                        }
+                    }
+                    for ((donor, acceptor, st_code), (tot_reads, tot_w)) in unstr_junc_agg {
+                        let min_r = if acceptor.saturating_sub(donor) > 100_000 {
+                            3
+                        } else {
+                            2
+                        };
+                        if tot_reads < min_r || tot_w < (min_r as f32) {
+                            continue;
+                        }
+                        let ext_s = donor.saturating_sub(150).max(tile_group.start);
+                        let ext_e = acceptor.saturating_add(150).min(tile_group.end);
+                        match st_code {
+                            1 if !span_contains_both(&plus_spans, donor, acceptor) => {
+                                plus_spans.push((ext_s, ext_e));
+                                plus_dirty = true;
+                            }
+                            2 if !span_contains_both(&minus_spans, donor, acceptor) => {
+                                minus_spans.push((ext_s, ext_e));
+                                minus_dirty = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                graphs.truncate(write);
+                if plus_dirty {
+                    coalesce_spans(&mut plus_spans);
+                    plus_dirty = false;
+                }
+                if minus_dirty {
+                    coalesce_spans(&mut minus_spans);
+                    minus_dirty = false;
+                }
+
+                for (us, ue) in all_unstr {
+                    let overlaps_plus = spans_overlap(&plus_spans, us, ue);
+                    let overlaps_minus = spans_overlap(&minus_spans, us, ue);
+                    if !overlaps_plus && !overlaps_minus {
+                        let inferred = if ue.saturating_sub(us) <= 250_000 {
+                            infer_unstranded_locus_strand(&pu, us, ue, &chrom_guides, fasta)
+                        } else {
+                            Strand::Unstranded
+                        };
+                        match inferred {
+                            Strand::Plus => {
+                                plus_spans.push((us, ue));
+                                plus_dirty = true;
+                            }
+                            Strand::Minus => {
+                                minus_spans.push((us, ue));
+                                minus_dirty = true;
+                            }
+                            Strand::Unstranded => unstr_spans.push((us, ue)),
+                        }
+                    } else if overlaps_plus && !overlaps_minus {
+                        let mut hit_idx: Option<usize> = None;
+                        let mut multi = false;
+                        for (idx, &(ps, pe)) in plus_spans.iter().enumerate() {
+                            if ps < ue && us < pe {
+                                if hit_idx.is_some() {
+                                    multi = true;
+                                    break;
+                                }
+                                hit_idx = Some(idx);
+                            }
+                        }
+                        if !multi {
+                            if let Some(pi) = hit_idx {
+                                let (ps, pe) = plus_spans[pi];
+                                let ext_s = us.max(ps.saturating_sub(2_500));
+                                let ext_e = ue.min(pe.saturating_add(2_500));
+                                if (ext_s < ps || ext_e > pe)
+                                    && !spans_overlap(&minus_spans, ext_s, ext_e)
+                                {
+                                    plus_spans[pi] = (ps.min(ext_s), pe.max(ext_e));
+                                    plus_dirty = true;
+                                }
+                            }
+                        }
+                    } else if overlaps_minus && !overlaps_plus {
+                        let mut hit_idx: Option<usize> = None;
+                        let mut multi = false;
+                        for (idx, &(ms, me)) in minus_spans.iter().enumerate() {
+                            if ms < ue && us < me {
+                                if hit_idx.is_some() {
+                                    multi = true;
+                                    break;
+                                }
+                                hit_idx = Some(idx);
+                            }
+                        }
+                        if !multi {
+                            if let Some(mi) = hit_idx {
+                                let (ms, me) = minus_spans[mi];
+                                let ext_s = us.max(ms.saturating_sub(2_500));
+                                let ext_e = ue.min(me.saturating_add(2_500));
+                                if (ext_s < ms || ext_e > me)
+                                    && !spans_overlap(&plus_spans, ext_s, ext_e)
+                                {
+                                    minus_spans[mi] = (ms.min(ext_s), me.max(ext_e));
+                                    minus_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if plus_dirty {
+                    coalesce_spans(&mut plus_spans);
+                }
+                if minus_dirty {
+                    coalesce_spans(&mut minus_spans);
+                }
+                // In mixed stranded+unstranded cohorts, shallow stranded libraries (e.g. polyA)
+                // can dip to zero coverage briefly inside an internal exon while deeper unstranded
+                // samples (e.g. total RNA) maintain continuous coverage across the gap. Bridge
+                // adjacent same-strand spans when unstranded coverage connects them and no
+                // opposite-strand span intervenes.
+                bridge_stranded_gaps_with_unstranded(&pu, calib, &mut plus_spans, &minus_spans);
+                bridge_stranded_gaps_with_unstranded(&pu, calib, &mut minus_spans, &plus_spans);
+                if !unstr_spans.is_empty() {
+                    proj_unstr = Some(pu);
+                }
             }
+        } else {
+            let pu = ProjectedStrandSignals::build(tile_group, Strand::Unstranded, calib, None);
+            let raw_spans = collect_locus_spans_from_proj(
+                &pu,
+                tile_group.start,
+                tile_group.end,
+                &chrom_guides,
+                calib,
+                false,
+            );
+            let mut plus_juncs: Vec<(u32, u32)> = Vec::new();
+            let mut minus_juncs: Vec<(u32, u32)> = Vec::new();
+            for (ls, le) in raw_spans {
+                if let Some(fa) = fasta {
+                    plus_juncs.clear();
+                    minus_juncs.clear();
+                    let mut raw_junc_cnt: BTreeMap<(u32, u32, u8), u32> = BTreeMap::new();
+                    for juncs in pu.juncs_per_sample.iter().take(pu.n_rna) {
+                        let start_idx = juncs.partition_point(|(jk, _)| jk.donor < ls);
+                        for (jk, st) in &juncs[start_idx..] {
+                            if jk.donor >= le {
+                                break;
+                            }
+                            if jk.acceptor <= le && jk.donor < jk.acceptor && st.read_count > 0 {
+                                let code = match jk.strand {
+                                    Strand::Plus => 1u8,
+                                    Strand::Minus => 2u8,
+                                    Strand::Unstranded => {
+                                        let p = crate::graph::filters::splice_dinucleotide_logodds(
+                                            Some(fa),
+                                            tile_group.chrom_id,
+                                            jk.donor,
+                                            jk.acceptor,
+                                            Strand::Plus,
+                                        );
+                                        let m = crate::graph::filters::splice_dinucleotide_logodds(
+                                            Some(fa),
+                                            tile_group.chrom_id,
+                                            jk.donor,
+                                            jk.acceptor,
+                                            Strand::Minus,
+                                        );
+                                        if p > m && p > 0.0 {
+                                            1u8
+                                        } else if m > p && m > 0.0 {
+                                            2u8
+                                        } else {
+                                            0u8
+                                        }
+                                    }
+                                };
+                                if code != 0 {
+                                    let entry = raw_junc_cnt
+                                        .entry((jk.donor, jk.acceptor, code))
+                                        .or_insert(0);
+                                    *entry = entry.saturating_add(st.read_count);
+                                }
+                            }
+                        }
+                    }
+                    for ((d, a, code), cnt) in raw_junc_cnt {
+                        if cnt >= 2 {
+                            if code == 1 {
+                                plus_juncs.push((d, a));
+                            } else if code == 2 {
+                                minus_juncs.push((d, a));
+                            }
+                        }
+                    }
+                    match (!plus_juncs.is_empty(), !minus_juncs.is_empty()) {
+                        (true, false) => plus_spans.push((ls, le)),
+                        (false, true) => minus_spans.push((ls, le)),
+                        (true, true) => {
+                            extend_unstranded_strand_spans(
+                                &pu,
+                                ls,
+                                le,
+                                Strand::Plus,
+                                &plus_juncs,
+                                &minus_juncs,
+                                &mut plus_spans,
+                            );
+                            extend_unstranded_strand_spans(
+                                &pu,
+                                ls,
+                                le,
+                                Strand::Minus,
+                                &minus_juncs,
+                                &plus_juncs,
+                                &mut minus_spans,
+                            );
+                        }
+                        (false, false) => {
+                            let inferred =
+                                infer_unstranded_locus_strand(&pu, ls, le, &chrom_guides, fasta);
+                            match inferred {
+                                Strand::Plus => plus_spans.push((ls, le)),
+                                Strand::Minus => minus_spans.push((ls, le)),
+                                Strand::Unstranded => unstr_spans.push((ls, le)),
+                            }
+                        }
+                    }
+                } else {
+                    let inferred = infer_unstranded_locus_strand(&pu, ls, le, &chrom_guides, fasta);
+                    match inferred {
+                        Strand::Plus => plus_spans.push((ls, le)),
+                        Strand::Minus => minus_spans.push((ls, le)),
+                        Strand::Unstranded => unstr_spans.push((ls, le)),
+                    }
+                }
+            }
+            coalesce_spans(&mut plus_spans);
+            coalesce_spans(&mut minus_spans);
+            if !plus_spans.is_empty() {
+                proj_plus = Some(ProjectedStrandSignals::build(
+                    tile_group,
+                    Strand::Plus,
+                    calib,
+                    boundary_out.plus.as_ref(),
+                ));
+            }
+            if !minus_spans.is_empty() {
+                proj_minus = Some(ProjectedStrandSignals::build(
+                    tile_group,
+                    Strand::Minus,
+                    calib,
+                    boundary_out.minus.as_ref(),
+                ));
+            }
+            if !unstr_spans.is_empty() {
+                proj_unstr = Some(pu);
+            }
+        }
+
+        if let Some(pp) = proj_plus.take() {
+            process_strand(
+                Strand::Plus,
+                &pp,
+                plus_spans,
+                boundary_out.split_points_plus.as_slice(),
+                boundary_out.plus.as_ref(),
+            );
+        }
+        if let Some(pm) = proj_minus.take() {
+            process_strand(
+                Strand::Minus,
+                &pm,
+                minus_spans,
+                boundary_out.split_points_minus.as_slice(),
+                boundary_out.minus.as_ref(),
+            );
+        }
+        if let Some(pu) = proj_unstr.take() {
+            process_strand(Strand::Unstranded, &pu, unstr_spans, &[], None);
         }
     }
 
@@ -5358,15 +5425,15 @@ fn detect_tandem_readthrough_contig_breaks(
     broken
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn compute_locus_nascent_summary(
     has_nascent_locus: bool,
     locus_start: u32,
     locus_end: u32,
     strand: Strand,
     nasc_10bp: &[Vec<(u32, f32)>],
-    nasc_1bp: &[Vec<(u32, f32)>],
-    nasc_rle: &[Vec<(u32, u32, f32)>],
+    nasc_1bp: &[Cow<'_, [(u32, f32)]>],
+    nasc_rle: &[Cow<'_, [(u32, u32, f32)]>],
     matched_active_tracks: &[usize],
     boundary_preds: Option<&BoundaryStrandPreds>,
     nascent_tus: &[NascentTu],

@@ -442,6 +442,22 @@ impl SeHead {
         self.out.forward_into(&hidden, &mut out);
         out[0]
     }
+
+    fn forward_batch_into(&self, embs: &[f32], n: usize, out: &mut [f32]) {
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            out[0] = self.forward(&embs[..SCORER_MLP_DIM]);
+            return;
+        }
+        let mut normed = vec![0.0_f32; n * SCORER_MLP_DIM];
+        let mut hidden = vec![0.0_f32; n * SCORER_SE_HEAD_HIDDEN];
+        self.ln
+            .forward_batch_into(&embs[..n * SCORER_MLP_DIM], n, &mut normed);
+        self.fc1.forward_batch_silu_into(&normed, n, &mut hidden);
+        self.out.forward_batch_into(&hidden, n, &mut out[..n]);
+    }
 }
 
 /// Pure-Rust calibrated exon-chain & locus-level cross-candidate transcript scorer.
@@ -645,20 +661,15 @@ impl PathScorerNet {
                 if ws.attn_logits.len() < seq_len {
                     ws.attn_logits.resize(seq_len, 0.0);
                 }
-                let mut proj_buf = [0.0_f32; SCORER_D_MODEL];
-
-                for pos in 0..seq_len {
-                    let tok = &flat_tokens[pos * PATH_TOKEN_DIM..(pos + 1) * PATH_TOKEN_DIM];
-                    self.tok_proj.forward_into(tok, &mut proj_buf);
-                    let out_slice = &mut ws.h[pos * d..(pos + 1) * d];
-                    self.tok_ln.forward_into(&proj_buf, out_slice);
-                    silu_inplace(out_slice);
-                    add_sinusoidal_pe(out_slice, pos);
-                }
-
-                // Temporarily take `h` out or split borrow? Use ptr/swap or split struct!
                 let mut h_buf = std::mem::take(&mut ws.h);
                 let h_slice = &mut h_buf[..need_h];
+                self.tok_proj
+                    .forward_batch_into(flat_tokens, seq_len, h_slice);
+                self.tok_ln.forward_batch_silu_inplace(h_slice, seq_len);
+                for pos in 0..seq_len {
+                    add_sinusoidal_pe(&mut h_slice[pos * d..(pos + 1) * d], pos);
+                }
+
                 self.enc[0].forward_inplace_with_ws(h_slice, seq_len, None, &mut ws);
                 self.enc[1].forward_inplace_with_ws(h_slice, seq_len, None, &mut ws);
 
@@ -666,12 +677,8 @@ impl PathScorerNet {
                     path_embed.copy_from_slice(&h_slice[..d]);
                 } else {
                     let attn_logits = &mut ws.attn_logits[..seq_len];
-                    let mut scalar_buf = [0.0_f32; 1];
-                    for pos in 0..seq_len {
-                        self.pool_attn
-                            .forward_into(&h_slice[pos * d..(pos + 1) * d], &mut scalar_buf);
-                        attn_logits[pos] = scalar_buf[0];
-                    }
+                    self.pool_attn
+                        .forward_batch_into(h_slice, seq_len, attn_logits);
                     softmax_inplace(attn_logits);
 
                     crate::nn::simd::weighted_sum_rows_into(
@@ -781,8 +788,12 @@ impl PathScorerNet {
         let temp = self.temperature();
         let se_temp = self.se_temperature();
         let mut results = Vec::with_capacity(m);
-        let has_any_se = self.se_head.is_some() && is_se.iter().any(|&v| v);
-        if !has_any_se {
+        let se_count = if self.se_head.is_some() {
+            is_se.iter().filter(|&&v| v).count()
+        } else {
+            0
+        };
+        if se_count == 0 {
             let mut raw_logits = vec![0.0_f32; m];
             self.head
                 .forward_batch_into(&h_cand[..m * SCORER_MLP_DIM], m, &mut raw_logits);
@@ -792,19 +803,47 @@ impl PathScorerNet {
             }
             return Ok(results);
         }
-        let mut out = [0.0_f32; 1];
+        if se_count == m {
+            let se_h = self.se_head.as_ref().unwrap();
+            let mut raw_logits = vec![0.0_f32; m];
+            se_h.forward_batch_into(&h_cand[..m * SCORER_MLP_DIM], m, &mut raw_logits);
+            let inv_se_temp = 1.0_f32 / se_temp;
+            for raw_logit in raw_logits {
+                results.push((raw_logit, raw_logit * inv_se_temp));
+            }
+            return Ok(results);
+        }
+        let se_h = self.se_head.as_ref().unwrap();
+        let me_count = m - se_count;
+        let mut se_embs = Vec::with_capacity(se_count * SCORER_MLP_DIM);
+        let mut me_embs = Vec::with_capacity(me_count * SCORER_MLP_DIM);
         for i in 0..m {
             let emb = &h_cand[i * SCORER_MLP_DIM..(i + 1) * SCORER_MLP_DIM];
-            if let Some(ref se_h) = self.se_head {
-                if is_se[i] {
-                    let raw_logit = se_h.forward(emb);
-                    results.push((raw_logit, raw_logit / se_temp));
-                    continue;
-                }
+            if is_se[i] {
+                se_embs.extend_from_slice(emb);
+            } else {
+                me_embs.extend_from_slice(emb);
             }
-            self.head.forward_into(emb, &mut out);
-            let raw_logit = out[0];
-            results.push((raw_logit, raw_logit / temp));
+        }
+        let mut se_logits = vec![0.0_f32; se_count];
+        let mut me_logits = vec![0.0_f32; me_count];
+        se_h.forward_batch_into(&se_embs, se_count, &mut se_logits);
+        self.head
+            .forward_batch_into(&me_embs, me_count, &mut me_logits);
+        let inv_temp = 1.0_f32 / temp;
+        let inv_se_temp = 1.0_f32 / se_temp;
+        let mut se_i = 0usize;
+        let mut me_i = 0usize;
+        for &se_flag in is_se.iter().take(m) {
+            if se_flag {
+                let raw_logit = se_logits[se_i];
+                se_i += 1;
+                results.push((raw_logit, raw_logit * inv_se_temp));
+            } else {
+                let raw_logit = me_logits[me_i];
+                me_i += 1;
+                results.push((raw_logit, raw_logit * inv_temp));
+            }
         }
         Ok(results)
     }

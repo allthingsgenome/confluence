@@ -410,6 +410,10 @@ fn revcomp_seq(seq: &[u8]) -> Vec<u8> {
 fn score_polya_forward(seq: &[u8]) -> f32 {
     let mut best = 0.0_f32;
     for w in seq.windows(6) {
+        // Every canonical and variant forward polyA hexamer ends with 'A'.
+        if w[5] != b'A' {
+            continue;
+        }
         if w == b"AATAAA" {
             return LOGODDS_AATAAA;
         } else if w == b"ATTAAA" {
@@ -425,6 +429,10 @@ fn score_polya_forward(seq: &[u8]) -> f32 {
 fn score_polya_revcomp(seq: &[u8]) -> f32 {
     let mut best = 0.0_f32;
     for w in seq.windows(6) {
+        // Every canonical and variant reverse-complement polyA hexamer starts with 'T'.
+        if w[0] != b'T' {
+            continue;
+        }
         if w == b"TTTATT" {
             return LOGODDS_AATAAA;
         } else if w == b"TTTAAT" {
@@ -442,21 +450,27 @@ fn has_atract(seq: &[u8]) -> bool {
 
 #[inline]
 fn has_atract_base(seq: &[u8], target: u8) -> bool {
-    if seq.len() >= 8 {
-        for w in seq.windows(8) {
-            if w.iter().filter(|&&b| b == target).count() >= 6 {
-                return true;
-            }
-        }
-    } else if seq.iter().filter(|&&b| b == target).count() >= 6 {
-        return true;
+    let n = seq.len();
+    if n < 6 {
+        return false;
     }
-
-    if seq.len() >= 18 {
-        for w in seq.windows(18) {
-            if w.iter().filter(|&&b| b == target).count() >= 12 {
-                return true;
-            }
+    let mut c8 = 0u32;
+    let mut c18 = 0u32;
+    for i in 0..n {
+        let hit = (seq[i] == target) as u32;
+        c8 += hit;
+        if i >= 8 {
+            c8 -= (seq[i - 8] == target) as u32;
+        }
+        if c8 >= 6 {
+            return true;
+        }
+        c18 += hit;
+        if i >= 18 {
+            c18 -= (seq[i - 18] == target) as u32;
+        }
+        if c18 >= 12 {
+            return true;
         }
     }
     false

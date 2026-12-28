@@ -366,7 +366,7 @@ pub struct Linear {
     pub(crate) packed_avx512: Vec<f32>,
 }
 
-fn pack_linear_16(weight: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
+pub(crate) fn pack_linear_16(weight: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
     if !out_dim.is_multiple_of(16) || out_dim == 0 || in_dim == 0 {
         return Vec::new();
     }

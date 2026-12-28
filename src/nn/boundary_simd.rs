@@ -32,34 +32,24 @@ mod avx512_fused {
     #[inline]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn fast_exp_ps_512(x: __m512) -> __m512 {
-        let clamp_hi = _mm512_set1_ps(88.0);
-        let clamp_lo = _mm512_set1_ps(-88.0);
-        let xc = _mm512_max_ps(_mm512_min_ps(x, clamp_hi), clamp_lo);
-
         let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
-        #[allow(clippy::excessive_precision)]
-        let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
-        #[allow(clippy::excessive_precision)]
-        let ln2_lo = _mm512_set1_ps(1.4286068203094172e-6_f32);
-
-        let k = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xc, log2e),
+        let z = _mm512_max_ps(
+            _mm512_min_ps(_mm512_mul_ps(x, log2e), _mm512_set1_ps(120.0)),
+            _mm512_set1_ps(-120.0),
         );
-        let r = _mm512_fnmadd_ps(k, ln2_lo, _mm512_fnmadd_ps(k, ln2_hi, xc));
+        let k = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(z);
+        let f = _mm512_sub_ps(z, k);
 
-        let c6 = _mm512_set1_ps(1.0 / 720.0);
-        let c5 = _mm512_set1_ps(1.0 / 120.0);
-        let c4 = _mm512_set1_ps(1.0 / 24.0);
-        let c3 = _mm512_set1_ps(1.0 / 6.0);
-        let c2 = _mm512_set1_ps(0.5);
-        let one = _mm512_set1_ps(1.0);
+        let p4 = _mm512_set1_ps(0.009_569_845_f32);
+        let p3 = _mm512_set1_ps(0.055_917_524_f32);
+        let p2 = _mm512_set1_ps(0.240_247_47_f32);
+        let p1 = _mm512_set1_ps(0.693_121_85_f32);
+        let p0 = _mm512_set1_ps(0.999_999_3_f32);
 
-        let mut p = _mm512_fmadd_ps(c6, r, c5);
-        p = _mm512_fmadd_ps(p, r, c4);
-        p = _mm512_fmadd_ps(p, r, c3);
-        p = _mm512_fmadd_ps(p, r, c2);
-        p = _mm512_fmadd_ps(p, r, one);
-        p = _mm512_fmadd_ps(p, r, one);
+        let mut p = _mm512_fmadd_ps(p4, f, p3);
+        p = _mm512_fmadd_ps(p, f, p2);
+        p = _mm512_fmadd_ps(p, f, p1);
+        p = _mm512_fmadd_ps(p, f, p0);
 
         _mm512_scalef_ps(p, k)
     }
@@ -72,67 +62,45 @@ mod avx512_fused {
         c: __m512,
         d: __m512,
     ) -> (__m512, __m512, __m512, __m512) {
-        let clamp_hi = _mm512_set1_ps(88.0);
-        let clamp_lo = _mm512_set1_ps(-88.0);
-        let xa = _mm512_max_ps(_mm512_min_ps(a, clamp_hi), clamp_lo);
-        let xb = _mm512_max_ps(_mm512_min_ps(b, clamp_hi), clamp_lo);
-        let xc = _mm512_max_ps(_mm512_min_ps(c, clamp_hi), clamp_lo);
-        let xd = _mm512_max_ps(_mm512_min_ps(d, clamp_hi), clamp_lo);
-
         let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
-        #[allow(clippy::excessive_precision)]
-        let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
-        #[allow(clippy::excessive_precision)]
-        let ln2_lo = _mm512_set1_ps(1.4286068203094172e-6_f32);
+        let clamp_hi = _mm512_set1_ps(120.0);
+        let clamp_lo = _mm512_set1_ps(-120.0);
+        let za = _mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(a, log2e), clamp_hi), clamp_lo);
+        let zb = _mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(b, log2e), clamp_hi), clamp_lo);
+        let zc = _mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(c, log2e), clamp_hi), clamp_lo);
+        let zd = _mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(d, log2e), clamp_hi), clamp_lo);
 
-        let ka = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xa, log2e),
-        );
-        let kb = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xb, log2e),
-        );
-        let kc = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xc, log2e),
-        );
-        let kd = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xd, log2e),
-        );
-        let ra = _mm512_fnmadd_ps(ka, ln2_lo, _mm512_fnmadd_ps(ka, ln2_hi, xa));
-        let rb = _mm512_fnmadd_ps(kb, ln2_lo, _mm512_fnmadd_ps(kb, ln2_hi, xb));
-        let rc = _mm512_fnmadd_ps(kc, ln2_lo, _mm512_fnmadd_ps(kc, ln2_hi, xc));
-        let rd = _mm512_fnmadd_ps(kd, ln2_lo, _mm512_fnmadd_ps(kd, ln2_hi, xd));
+        let ka = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(za);
+        let kb = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(zb);
+        let kc = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(zc);
+        let kd = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(zd);
+        let fa = _mm512_sub_ps(za, ka);
+        let fb = _mm512_sub_ps(zb, kb);
+        let fc = _mm512_sub_ps(zc, kc);
+        let fd = _mm512_sub_ps(zd, kd);
 
-        let c6 = _mm512_set1_ps(1.0 / 720.0);
-        let c5 = _mm512_set1_ps(1.0 / 120.0);
-        let c4 = _mm512_set1_ps(1.0 / 24.0);
-        let c3 = _mm512_set1_ps(1.0 / 6.0);
-        let c2 = _mm512_set1_ps(0.5);
-        let one = _mm512_set1_ps(1.0);
+        let p4 = _mm512_set1_ps(0.009_569_845_f32);
+        let p3 = _mm512_set1_ps(0.055_917_524_f32);
+        let p2 = _mm512_set1_ps(0.240_247_47_f32);
+        let p1 = _mm512_set1_ps(0.693_121_85_f32);
+        let p0 = _mm512_set1_ps(0.999_999_3_f32);
 
-        let mut pa = _mm512_fmadd_ps(c6, ra, c5);
-        let mut pb = _mm512_fmadd_ps(c6, rb, c5);
-        let mut pc = _mm512_fmadd_ps(c6, rc, c5);
-        let mut pd = _mm512_fmadd_ps(c6, rd, c5);
-        pa = _mm512_fmadd_ps(pa, ra, c4);
-        pb = _mm512_fmadd_ps(pb, rb, c4);
-        pc = _mm512_fmadd_ps(pc, rc, c4);
-        pd = _mm512_fmadd_ps(pd, rd, c4);
-        pa = _mm512_fmadd_ps(pa, ra, c3);
-        pb = _mm512_fmadd_ps(pb, rb, c3);
-        pc = _mm512_fmadd_ps(pc, rc, c3);
-        pd = _mm512_fmadd_ps(pd, rd, c3);
-        pa = _mm512_fmadd_ps(pa, ra, c2);
-        pb = _mm512_fmadd_ps(pb, rb, c2);
-        pc = _mm512_fmadd_ps(pc, rc, c2);
-        pd = _mm512_fmadd_ps(pd, rd, c2);
-        pa = _mm512_fmadd_ps(pa, ra, one);
-        pb = _mm512_fmadd_ps(pb, rb, one);
-        pc = _mm512_fmadd_ps(pc, rc, one);
-        pd = _mm512_fmadd_ps(pd, rd, one);
-        pa = _mm512_fmadd_ps(pa, ra, one);
-        pb = _mm512_fmadd_ps(pb, rb, one);
-        pc = _mm512_fmadd_ps(pc, rc, one);
-        pd = _mm512_fmadd_ps(pd, rd, one);
+        let mut pa = _mm512_fmadd_ps(p4, fa, p3);
+        let mut pb = _mm512_fmadd_ps(p4, fb, p3);
+        let mut pc = _mm512_fmadd_ps(p4, fc, p3);
+        let mut pd = _mm512_fmadd_ps(p4, fd, p3);
+        pa = _mm512_fmadd_ps(pa, fa, p2);
+        pb = _mm512_fmadd_ps(pb, fb, p2);
+        pc = _mm512_fmadd_ps(pc, fc, p2);
+        pd = _mm512_fmadd_ps(pd, fd, p2);
+        pa = _mm512_fmadd_ps(pa, fa, p1);
+        pb = _mm512_fmadd_ps(pb, fb, p1);
+        pc = _mm512_fmadd_ps(pc, fc, p1);
+        pd = _mm512_fmadd_ps(pd, fd, p1);
+        pa = _mm512_fmadd_ps(pa, fa, p0);
+        pb = _mm512_fmadd_ps(pb, fb, p0);
+        pc = _mm512_fmadd_ps(pc, fc, p0);
+        pd = _mm512_fmadd_ps(pd, fd, p0);
 
         (
             _mm512_scalef_ps(pa, ka),
@@ -775,51 +743,40 @@ mod avx512_fused {
     #[inline]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn silu_2x_512(a: __m512, b: __m512) -> (__m512, __m512) {
-        let clamp_hi = _mm512_set1_ps(88.0);
-        let clamp_lo = _mm512_set1_ps(-88.0);
-        let zero = _mm512_setzero_ps();
-        let xa = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, a), clamp_hi), clamp_lo);
-        let xb = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, b), clamp_hi), clamp_lo);
-
-        let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
-        #[allow(clippy::excessive_precision)]
-        let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
-        #[allow(clippy::excessive_precision)]
-        let ln2_lo = _mm512_set1_ps(1.4286068203094172e-6_f32);
-
-        let ka = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xa, log2e),
+        let neg_log2e = _mm512_set1_ps(-std::f32::consts::LOG2_E);
+        let clamp_hi = _mm512_set1_ps(120.0);
+        let clamp_lo = _mm512_set1_ps(-120.0);
+        let za = _mm512_max_ps(
+            _mm512_min_ps(_mm512_mul_ps(a, neg_log2e), clamp_hi),
+            clamp_lo,
         );
-        let kb = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xb, log2e),
+        let zb = _mm512_max_ps(
+            _mm512_min_ps(_mm512_mul_ps(b, neg_log2e), clamp_hi),
+            clamp_lo,
         );
-        let ra = _mm512_fnmadd_ps(ka, ln2_lo, _mm512_fnmadd_ps(ka, ln2_hi, xa));
-        let rb = _mm512_fnmadd_ps(kb, ln2_lo, _mm512_fnmadd_ps(kb, ln2_hi, xb));
 
-        let c6 = _mm512_set1_ps(1.0 / 720.0);
-        let c5 = _mm512_set1_ps(1.0 / 120.0);
-        let c4 = _mm512_set1_ps(1.0 / 24.0);
-        let c3 = _mm512_set1_ps(1.0 / 6.0);
-        let c2 = _mm512_set1_ps(0.5);
+        let ka = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(za);
+        let kb = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(zb);
+        let fa = _mm512_sub_ps(za, ka);
+        let fb = _mm512_sub_ps(zb, kb);
+
+        let p4 = _mm512_set1_ps(0.009_569_845_f32);
+        let p3 = _mm512_set1_ps(0.055_917_524_f32);
+        let p2 = _mm512_set1_ps(0.240_247_47_f32);
+        let p1 = _mm512_set1_ps(0.693_121_85_f32);
         let one = _mm512_set1_ps(1.0);
 
-        let mut pa = _mm512_fmadd_ps(c6, ra, c5);
-        let mut pb = _mm512_fmadd_ps(c6, rb, c5);
-        pa = _mm512_fmadd_ps(pa, ra, c4);
-        pb = _mm512_fmadd_ps(pb, rb, c4);
-        pa = _mm512_fmadd_ps(pa, ra, c3);
-        pb = _mm512_fmadd_ps(pb, rb, c3);
-        pa = _mm512_fmadd_ps(pa, ra, c2);
-        pb = _mm512_fmadd_ps(pb, rb, c2);
-        pa = _mm512_fmadd_ps(pa, ra, one);
-        pb = _mm512_fmadd_ps(pb, rb, one);
-        pa = _mm512_fmadd_ps(pa, ra, one);
-        pb = _mm512_fmadd_ps(pb, rb, one);
+        let mut pa = _mm512_fmadd_ps(p4, fa, p3);
+        let mut pb = _mm512_fmadd_ps(p4, fb, p3);
+        pa = _mm512_fmadd_ps(pa, fa, p2);
+        pb = _mm512_fmadd_ps(pb, fb, p2);
+        pa = _mm512_fmadd_ps(pa, fa, p1);
+        pb = _mm512_fmadd_ps(pb, fb, p1);
+        pa = _mm512_fmadd_ps(pa, fa, one);
+        pb = _mm512_fmadd_ps(pb, fb, one);
 
-        let pow2ka = _mm512_scalef_ps(pa, ka);
-        let pow2kb = _mm512_scalef_ps(pb, kb);
-        let da = _mm512_add_ps(pow2ka, one);
-        let db = _mm512_add_ps(pow2kb, one);
+        let da = _mm512_add_ps(_mm512_scalef_ps(pa, ka), one);
+        let db = _mm512_add_ps(_mm512_scalef_ps(pb, kb), one);
         (
             _mm512_mul_ps(a, rcp_nr_ps_512(da)),
             _mm512_mul_ps(b, rcp_nr_ps_512(db)),
@@ -834,68 +791,57 @@ mod avx512_fused {
         c: __m512,
         d: __m512,
     ) -> (__m512, __m512, __m512, __m512) {
-        let clamp_hi = _mm512_set1_ps(88.0);
-        let clamp_lo = _mm512_set1_ps(-88.0);
-        let zero = _mm512_setzero_ps();
-        let xa = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, a), clamp_hi), clamp_lo);
-        let xb = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, b), clamp_hi), clamp_lo);
-        let xc = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, c), clamp_hi), clamp_lo);
-        let xd = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(zero, d), clamp_hi), clamp_lo);
+        let neg_log2e = _mm512_set1_ps(-std::f32::consts::LOG2_E);
+        let clamp_hi = _mm512_set1_ps(120.0);
+        let clamp_lo = _mm512_set1_ps(-120.0);
+        let za = _mm512_max_ps(
+            _mm512_min_ps(_mm512_mul_ps(a, neg_log2e), clamp_hi),
+            clamp_lo,
+        );
+        let zb = _mm512_max_ps(
+            _mm512_min_ps(_mm512_mul_ps(b, neg_log2e), clamp_hi),
+            clamp_lo,
+        );
+        let zc = _mm512_max_ps(
+            _mm512_min_ps(_mm512_mul_ps(c, neg_log2e), clamp_hi),
+            clamp_lo,
+        );
+        let zd = _mm512_max_ps(
+            _mm512_min_ps(_mm512_mul_ps(d, neg_log2e), clamp_hi),
+            clamp_lo,
+        );
 
-        let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
-        #[allow(clippy::excessive_precision)]
-        let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
-        #[allow(clippy::excessive_precision)]
-        let ln2_lo = _mm512_set1_ps(1.4286068203094172e-6_f32);
+        let ka = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(za);
+        let kb = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(zb);
+        let kc = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(zc);
+        let kd = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(zd);
+        let fa = _mm512_sub_ps(za, ka);
+        let fb = _mm512_sub_ps(zb, kb);
+        let fc = _mm512_sub_ps(zc, kc);
+        let fd = _mm512_sub_ps(zd, kd);
 
-        let ka = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xa, log2e),
-        );
-        let kb = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xb, log2e),
-        );
-        let kc = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xc, log2e),
-        );
-        let kd = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm512_mul_ps(xd, log2e),
-        );
-        let ra = _mm512_fnmadd_ps(ka, ln2_lo, _mm512_fnmadd_ps(ka, ln2_hi, xa));
-        let rb = _mm512_fnmadd_ps(kb, ln2_lo, _mm512_fnmadd_ps(kb, ln2_hi, xb));
-        let rc = _mm512_fnmadd_ps(kc, ln2_lo, _mm512_fnmadd_ps(kc, ln2_hi, xc));
-        let rd = _mm512_fnmadd_ps(kd, ln2_lo, _mm512_fnmadd_ps(kd, ln2_hi, xd));
-
-        let c6 = _mm512_set1_ps(1.0 / 720.0);
-        let c5 = _mm512_set1_ps(1.0 / 120.0);
-        let c4 = _mm512_set1_ps(1.0 / 24.0);
-        let c3 = _mm512_set1_ps(1.0 / 6.0);
-        let c2 = _mm512_set1_ps(0.5);
+        let p4 = _mm512_set1_ps(0.009_569_845_f32);
+        let p3 = _mm512_set1_ps(0.055_917_524_f32);
+        let p2 = _mm512_set1_ps(0.240_247_47_f32);
+        let p1 = _mm512_set1_ps(0.693_121_85_f32);
         let one = _mm512_set1_ps(1.0);
 
-        let mut pa = _mm512_fmadd_ps(c6, ra, c5);
-        let mut pb = _mm512_fmadd_ps(c6, rb, c5);
-        let mut pc = _mm512_fmadd_ps(c6, rc, c5);
-        let mut pd = _mm512_fmadd_ps(c6, rd, c5);
-        pa = _mm512_fmadd_ps(pa, ra, c4);
-        pb = _mm512_fmadd_ps(pb, rb, c4);
-        pc = _mm512_fmadd_ps(pc, rc, c4);
-        pd = _mm512_fmadd_ps(pd, rd, c4);
-        pa = _mm512_fmadd_ps(pa, ra, c3);
-        pb = _mm512_fmadd_ps(pb, rb, c3);
-        pc = _mm512_fmadd_ps(pc, rc, c3);
-        pd = _mm512_fmadd_ps(pd, rd, c3);
-        pa = _mm512_fmadd_ps(pa, ra, c2);
-        pb = _mm512_fmadd_ps(pb, rb, c2);
-        pc = _mm512_fmadd_ps(pc, rc, c2);
-        pd = _mm512_fmadd_ps(pd, rd, c2);
-        pa = _mm512_fmadd_ps(pa, ra, one);
-        pb = _mm512_fmadd_ps(pb, rb, one);
-        pc = _mm512_fmadd_ps(pc, rc, one);
-        pd = _mm512_fmadd_ps(pd, rd, one);
-        pa = _mm512_fmadd_ps(pa, ra, one);
-        pb = _mm512_fmadd_ps(pb, rb, one);
-        pc = _mm512_fmadd_ps(pc, rc, one);
-        pd = _mm512_fmadd_ps(pd, rd, one);
+        let mut pa = _mm512_fmadd_ps(p4, fa, p3);
+        let mut pb = _mm512_fmadd_ps(p4, fb, p3);
+        let mut pc = _mm512_fmadd_ps(p4, fc, p3);
+        let mut pd = _mm512_fmadd_ps(p4, fd, p3);
+        pa = _mm512_fmadd_ps(pa, fa, p2);
+        pb = _mm512_fmadd_ps(pb, fb, p2);
+        pc = _mm512_fmadd_ps(pc, fc, p2);
+        pd = _mm512_fmadd_ps(pd, fd, p2);
+        pa = _mm512_fmadd_ps(pa, fa, p1);
+        pb = _mm512_fmadd_ps(pb, fb, p1);
+        pc = _mm512_fmadd_ps(pc, fc, p1);
+        pd = _mm512_fmadd_ps(pd, fd, p1);
+        pa = _mm512_fmadd_ps(pa, fa, one);
+        pb = _mm512_fmadd_ps(pb, fb, one);
+        pc = _mm512_fmadd_ps(pc, fc, one);
+        pd = _mm512_fmadd_ps(pd, fd, one);
 
         let da = _mm512_add_ps(_mm512_scalef_ps(pa, ka), one);
         let db = _mm512_add_ps(_mm512_scalef_ps(pb, kb), one);
@@ -919,288 +865,637 @@ mod avx512_fused {
         )
     }
 
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx512f,fma")]
-    unsafe fn ln32_silu_4x_store(
-        x00: __m512,
-        x01: __m512,
-        x10: __m512,
-        x11: __m512,
-        x20: __m512,
-        x21: __m512,
-        x30: __m512,
-        x31: __m512,
-        o_base: *mut f32,
-        w0: __m512,
-        w1: __m512,
-        b0: __m512,
-        b1: __m512,
-    ) {
-        let inv32 = _mm_set1_ps(1.0_f32 / 32.0_f32);
-        let sum4 = hsum4_512_ps(
-            _mm512_add_ps(x00, x01),
-            _mm512_add_ps(x10, x11),
-            _mm512_add_ps(x20, x21),
-            _mm512_add_ps(x30, x31),
-        );
-        let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv32));
-        let m0 = _mm512_permute_ps::<0x00>(bm);
-        let m1 = _mm512_permute_ps::<0x55>(bm);
-        let m2 = _mm512_permute_ps::<0xAA>(bm);
-        let m3 = _mm512_permute_ps::<0xFF>(bm);
+    macro_rules! ln32_silu_4x_store {
+        ($x00:expr, $x01:expr, $x10:expr, $x11:expr, $x20:expr, $x21:expr, $x30:expr, $x31:expr,
+         $o_base:expr, $w0:expr, $w1:expr, $b0:expr, $b1:expr $(,)?) => {{
+            let (x00, x01, x10, x11, x20, x21, x30, x31) =
+                ($x00, $x01, $x10, $x11, $x20, $x21, $x30, $x31);
+            let o_base: *mut f32 = $o_base;
+            let (w0, w1, b0, b1) = ($w0, $w1, $b0, $b1);
+            let inv32 = _mm_set1_ps(1.0_f32 / 32.0_f32);
+            let sum4 = hsum4_512_ps(
+                _mm512_add_ps(x00, x01),
+                _mm512_add_ps(x10, x11),
+                _mm512_add_ps(x20, x21),
+                _mm512_add_ps(x30, x31),
+            );
+            let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv32));
+            let m0 = _mm512_permute_ps::<0x00>(bm);
+            let m1 = _mm512_permute_ps::<0x55>(bm);
+            let m2 = _mm512_permute_ps::<0xAA>(bm);
+            let m3 = _mm512_permute_ps::<0xFF>(bm);
 
-        let d00 = _mm512_sub_ps(x00, m0);
-        let d01 = _mm512_sub_ps(x01, m0);
-        let d10 = _mm512_sub_ps(x10, m1);
-        let d11 = _mm512_sub_ps(x11, m1);
-        let d20 = _mm512_sub_ps(x20, m2);
-        let d21 = _mm512_sub_ps(x21, m2);
-        let d30 = _mm512_sub_ps(x30, m3);
-        let d31 = _mm512_sub_ps(x31, m3);
+            let d00 = _mm512_sub_ps(x00, m0);
+            let d01 = _mm512_sub_ps(x01, m0);
+            let d10 = _mm512_sub_ps(x10, m1);
+            let d11 = _mm512_sub_ps(x11, m1);
+            let d20 = _mm512_sub_ps(x20, m2);
+            let d21 = _mm512_sub_ps(x21, m2);
+            let d30 = _mm512_sub_ps(x30, m3);
+            let d31 = _mm512_sub_ps(x31, m3);
 
-        let vsum4 = hsum4_512_ps(
-            _mm512_fmadd_ps(d00, d00, _mm512_mul_ps(d01, d01)),
-            _mm512_fmadd_ps(d10, d10, _mm512_mul_ps(d11, d11)),
-            _mm512_fmadd_ps(d20, d20, _mm512_mul_ps(d21, d21)),
-            _mm512_fmadd_ps(d30, d30, _mm512_mul_ps(d31, d31)),
-        );
-        let var4 = _mm_fmadd_ps(vsum4, inv32, _mm_set1_ps(NORM_EPS));
-        let r4 = _mm_rsqrt_ps(var4);
-        let nr4 = _mm_mul_ps(
-            r4,
-            _mm_fnmadd_ps(
-                _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
-                _mm_mul_ps(r4, r4),
-                _mm_set1_ps(1.5_f32),
-            ),
-        );
-        let bi = _mm512_broadcast_f32x4(nr4);
+            let vsum4 = hsum4_512_ps(
+                _mm512_fmadd_ps(d00, d00, _mm512_mul_ps(d01, d01)),
+                _mm512_fmadd_ps(d10, d10, _mm512_mul_ps(d11, d11)),
+                _mm512_fmadd_ps(d20, d20, _mm512_mul_ps(d21, d21)),
+                _mm512_fmadd_ps(d30, d30, _mm512_mul_ps(d31, d31)),
+            );
+            let var4 = _mm_fmadd_ps(vsum4, inv32, _mm_set1_ps(NORM_EPS));
+            let r4 = _mm_rsqrt_ps(var4);
+            let nr4 = _mm_mul_ps(
+                r4,
+                _mm_fnmadd_ps(
+                    _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
+                    _mm_mul_ps(r4, r4),
+                    _mm_set1_ps(1.5_f32),
+                ),
+            );
+            let bi = _mm512_broadcast_f32x4(nr4);
 
-        let vi0 = _mm512_permute_ps::<0x00>(bi);
-        let vi1 = _mm512_permute_ps::<0x55>(bi);
-        let (y00, y01, y10, y11) = silu_4x_512(
-            _mm512_fmadd_ps(_mm512_mul_ps(d00, vi0), w0, b0),
-            _mm512_fmadd_ps(_mm512_mul_ps(d01, vi0), w1, b1),
-            _mm512_fmadd_ps(_mm512_mul_ps(d10, vi1), w0, b0),
-            _mm512_fmadd_ps(_mm512_mul_ps(d11, vi1), w1, b1),
-        );
-        _mm512_storeu_ps(o_base, y00);
-        _mm512_storeu_ps(o_base.add(16), y01);
-        _mm512_storeu_ps(o_base.add(32), y10);
-        _mm512_storeu_ps(o_base.add(48), y11);
-
-        let vi2 = _mm512_permute_ps::<0xAA>(bi);
-        let vi3 = _mm512_permute_ps::<0xFF>(bi);
-        let (y20, y21, y30, y31) = silu_4x_512(
-            _mm512_fmadd_ps(_mm512_mul_ps(d20, vi2), w0, b0),
-            _mm512_fmadd_ps(_mm512_mul_ps(d21, vi2), w1, b1),
-            _mm512_fmadd_ps(_mm512_mul_ps(d30, vi3), w0, b0),
-            _mm512_fmadd_ps(_mm512_mul_ps(d31, vi3), w1, b1),
-        );
-        _mm512_storeu_ps(o_base.add(64), y20);
-        _mm512_storeu_ps(o_base.add(80), y21);
-        _mm512_storeu_ps(o_base.add(96), y30);
-        _mm512_storeu_ps(o_base.add(112), y31);
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx512f,fma")]
-    unsafe fn ln32_silu_film_4x_store(
-        x00: __m512,
-        x01: __m512,
-        x10: __m512,
-        x11: __m512,
-        x20: __m512,
-        x21: __m512,
-        x30: __m512,
-        x31: __m512,
-        o_base: *mut f32,
-        w0: __m512,
-        w1: __m512,
-        b0: __m512,
-        b1: __m512,
-        fs0: __m512,
-        fs1: __m512,
-        fh0: __m512,
-        fh1: __m512,
-    ) {
-        let inv32 = _mm_set1_ps(1.0_f32 / 32.0_f32);
-        let sum4 = hsum4_512_ps(
-            _mm512_add_ps(x00, x01),
-            _mm512_add_ps(x10, x11),
-            _mm512_add_ps(x20, x21),
-            _mm512_add_ps(x30, x31),
-        );
-        let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv32));
-        let m0 = _mm512_permute_ps::<0x00>(bm);
-        let m1 = _mm512_permute_ps::<0x55>(bm);
-        let m2 = _mm512_permute_ps::<0xAA>(bm);
-        let m3 = _mm512_permute_ps::<0xFF>(bm);
-
-        let d00 = _mm512_sub_ps(x00, m0);
-        let d01 = _mm512_sub_ps(x01, m0);
-        let d10 = _mm512_sub_ps(x10, m1);
-        let d11 = _mm512_sub_ps(x11, m1);
-        let d20 = _mm512_sub_ps(x20, m2);
-        let d21 = _mm512_sub_ps(x21, m2);
-        let d30 = _mm512_sub_ps(x30, m3);
-        let d31 = _mm512_sub_ps(x31, m3);
-
-        let vsum4 = hsum4_512_ps(
-            _mm512_fmadd_ps(d00, d00, _mm512_mul_ps(d01, d01)),
-            _mm512_fmadd_ps(d10, d10, _mm512_mul_ps(d11, d11)),
-            _mm512_fmadd_ps(d20, d20, _mm512_mul_ps(d21, d21)),
-            _mm512_fmadd_ps(d30, d30, _mm512_mul_ps(d31, d31)),
-        );
-        let var4 = _mm_fmadd_ps(vsum4, inv32, _mm_set1_ps(NORM_EPS));
-        let r4 = _mm_rsqrt_ps(var4);
-        let nr4 = _mm_mul_ps(
-            r4,
-            _mm_fnmadd_ps(
-                _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
-                _mm_mul_ps(r4, r4),
-                _mm_set1_ps(1.5_f32),
-            ),
-        );
-        let bi = _mm512_broadcast_f32x4(nr4);
-
-        let vi0 = _mm512_permute_ps::<0x00>(bi);
-        let vi1 = _mm512_permute_ps::<0x55>(bi);
-        let (y00, y01, y10, y11) = silu_4x_512(
-            _mm512_fmadd_ps(_mm512_mul_ps(d00, vi0), w0, b0),
-            _mm512_fmadd_ps(_mm512_mul_ps(d01, vi0), w1, b1),
-            _mm512_fmadd_ps(_mm512_mul_ps(d10, vi1), w0, b0),
-            _mm512_fmadd_ps(_mm512_mul_ps(d11, vi1), w1, b1),
-        );
-        _mm512_storeu_ps(o_base, _mm512_fmadd_ps(y00, fs0, fh0));
-        _mm512_storeu_ps(o_base.add(16), _mm512_fmadd_ps(y01, fs1, fh1));
-        _mm512_storeu_ps(o_base.add(32), _mm512_fmadd_ps(y10, fs0, fh0));
-        _mm512_storeu_ps(o_base.add(48), _mm512_fmadd_ps(y11, fs1, fh1));
-
-        let vi2 = _mm512_permute_ps::<0xAA>(bi);
-        let vi3 = _mm512_permute_ps::<0xFF>(bi);
-        let (y20, y21, y30, y31) = silu_4x_512(
-            _mm512_fmadd_ps(_mm512_mul_ps(d20, vi2), w0, b0),
-            _mm512_fmadd_ps(_mm512_mul_ps(d21, vi2), w1, b1),
-            _mm512_fmadd_ps(_mm512_mul_ps(d30, vi3), w0, b0),
-            _mm512_fmadd_ps(_mm512_mul_ps(d31, vi3), w1, b1),
-        );
-        _mm512_storeu_ps(o_base.add(64), _mm512_fmadd_ps(y20, fs0, fh0));
-        _mm512_storeu_ps(o_base.add(80), _mm512_fmadd_ps(y21, fs1, fh1));
-        _mm512_storeu_ps(o_base.add(96), _mm512_fmadd_ps(y30, fs0, fh0));
-        _mm512_storeu_ps(o_base.add(112), _mm512_fmadd_ps(y31, fs1, fh1));
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx512f,fma")]
-    unsafe fn ln32_add_silu_4x_store(
-        x00: __m512,
-        x01: __m512,
-        x10: __m512,
-        x11: __m512,
-        x20: __m512,
-        x21: __m512,
-        x30: __m512,
-        x31: __m512,
-        r_base: *const f32,
-        o_base: *mut f32,
-        w0: __m512,
-        w1: __m512,
-        b0: __m512,
-        b1: __m512,
-    ) {
-        let inv32 = _mm_set1_ps(1.0_f32 / 32.0_f32);
-        let sum4 = hsum4_512_ps(
-            _mm512_add_ps(x00, x01),
-            _mm512_add_ps(x10, x11),
-            _mm512_add_ps(x20, x21),
-            _mm512_add_ps(x30, x31),
-        );
-        let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv32));
-        let m0 = _mm512_permute_ps::<0x00>(bm);
-        let m1 = _mm512_permute_ps::<0x55>(bm);
-        let m2 = _mm512_permute_ps::<0xAA>(bm);
-        let m3 = _mm512_permute_ps::<0xFF>(bm);
-
-        let d00 = _mm512_sub_ps(x00, m0);
-        let d01 = _mm512_sub_ps(x01, m0);
-        let d10 = _mm512_sub_ps(x10, m1);
-        let d11 = _mm512_sub_ps(x11, m1);
-        let d20 = _mm512_sub_ps(x20, m2);
-        let d21 = _mm512_sub_ps(x21, m2);
-        let d30 = _mm512_sub_ps(x30, m3);
-        let d31 = _mm512_sub_ps(x31, m3);
-
-        let vsum4 = hsum4_512_ps(
-            _mm512_fmadd_ps(d00, d00, _mm512_mul_ps(d01, d01)),
-            _mm512_fmadd_ps(d10, d10, _mm512_mul_ps(d11, d11)),
-            _mm512_fmadd_ps(d20, d20, _mm512_mul_ps(d21, d21)),
-            _mm512_fmadd_ps(d30, d30, _mm512_mul_ps(d31, d31)),
-        );
-        let var4 = _mm_fmadd_ps(vsum4, inv32, _mm_set1_ps(NORM_EPS));
-        let r4 = _mm_rsqrt_ps(var4);
-        let nr4 = _mm_mul_ps(
-            r4,
-            _mm_fnmadd_ps(
-                _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
-                _mm_mul_ps(r4, r4),
-                _mm_set1_ps(1.5_f32),
-            ),
-        );
-        let bi = _mm512_broadcast_f32x4(nr4);
-
-        let vi0 = _mm512_permute_ps::<0x00>(bi);
-        let vi1 = _mm512_permute_ps::<0x55>(bi);
-        let (y00, y01, y10, y11) = silu_4x_512(
-            _mm512_add_ps(
+            let vi0 = _mm512_permute_ps::<0x00>(bi);
+            let vi1 = _mm512_permute_ps::<0x55>(bi);
+            let (y00, y01, y10, y11) = silu_4x_512(
                 _mm512_fmadd_ps(_mm512_mul_ps(d00, vi0), w0, b0),
-                _mm512_loadu_ps(r_base),
-            ),
-            _mm512_add_ps(
                 _mm512_fmadd_ps(_mm512_mul_ps(d01, vi0), w1, b1),
-                _mm512_loadu_ps(r_base.add(16)),
-            ),
-            _mm512_add_ps(
                 _mm512_fmadd_ps(_mm512_mul_ps(d10, vi1), w0, b0),
-                _mm512_loadu_ps(r_base.add(32)),
-            ),
-            _mm512_add_ps(
                 _mm512_fmadd_ps(_mm512_mul_ps(d11, vi1), w1, b1),
-                _mm512_loadu_ps(r_base.add(48)),
-            ),
-        );
-        _mm512_storeu_ps(o_base, y00);
-        _mm512_storeu_ps(o_base.add(16), y01);
-        _mm512_storeu_ps(o_base.add(32), y10);
-        _mm512_storeu_ps(o_base.add(48), y11);
+            );
+            _mm512_storeu_ps(o_base, y00);
+            _mm512_storeu_ps(o_base.add(16), y01);
+            _mm512_storeu_ps(o_base.add(32), y10);
+            _mm512_storeu_ps(o_base.add(48), y11);
 
-        let vi2 = _mm512_permute_ps::<0xAA>(bi);
-        let vi3 = _mm512_permute_ps::<0xFF>(bi);
-        let (y20, y21, y30, y31) = silu_4x_512(
-            _mm512_add_ps(
+            let vi2 = _mm512_permute_ps::<0xAA>(bi);
+            let vi3 = _mm512_permute_ps::<0xFF>(bi);
+            let (y20, y21, y30, y31) = silu_4x_512(
                 _mm512_fmadd_ps(_mm512_mul_ps(d20, vi2), w0, b0),
-                _mm512_loadu_ps(r_base.add(64)),
-            ),
-            _mm512_add_ps(
                 _mm512_fmadd_ps(_mm512_mul_ps(d21, vi2), w1, b1),
-                _mm512_loadu_ps(r_base.add(80)),
-            ),
-            _mm512_add_ps(
                 _mm512_fmadd_ps(_mm512_mul_ps(d30, vi3), w0, b0),
-                _mm512_loadu_ps(r_base.add(96)),
-            ),
-            _mm512_add_ps(
                 _mm512_fmadd_ps(_mm512_mul_ps(d31, vi3), w1, b1),
-                _mm512_loadu_ps(r_base.add(112)),
-            ),
-        );
-        _mm512_storeu_ps(o_base.add(64), y20);
-        _mm512_storeu_ps(o_base.add(80), y21);
-        _mm512_storeu_ps(o_base.add(96), y30);
-        _mm512_storeu_ps(o_base.add(112), y31);
+            );
+            _mm512_storeu_ps(o_base.add(64), y20);
+            _mm512_storeu_ps(o_base.add(80), y21);
+            _mm512_storeu_ps(o_base.add(96), y30);
+            _mm512_storeu_ps(o_base.add(112), y31);
+        }};
+    }
+
+    macro_rules! ln32_silu_film_4x_store {
+        ($x00:expr, $x01:expr, $x10:expr, $x11:expr, $x20:expr, $x21:expr, $x30:expr, $x31:expr,
+         $o_base:expr, $w0:expr, $w1:expr, $b0:expr, $b1:expr,
+         $fs0:expr, $fs1:expr, $fh0:expr, $fh1:expr $(,)?) => {{
+            let (x00, x01, x10, x11, x20, x21, x30, x31) =
+                ($x00, $x01, $x10, $x11, $x20, $x21, $x30, $x31);
+            let o_base: *mut f32 = $o_base;
+            let (w0, w1, b0, b1, fs0, fs1, fh0, fh1) = ($w0, $w1, $b0, $b1, $fs0, $fs1, $fh0, $fh1);
+            let inv32 = _mm_set1_ps(1.0_f32 / 32.0_f32);
+            let sum4 = hsum4_512_ps(
+                _mm512_add_ps(x00, x01),
+                _mm512_add_ps(x10, x11),
+                _mm512_add_ps(x20, x21),
+                _mm512_add_ps(x30, x31),
+            );
+            let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv32));
+            let m0 = _mm512_permute_ps::<0x00>(bm);
+            let m1 = _mm512_permute_ps::<0x55>(bm);
+            let m2 = _mm512_permute_ps::<0xAA>(bm);
+            let m3 = _mm512_permute_ps::<0xFF>(bm);
+
+            let d00 = _mm512_sub_ps(x00, m0);
+            let d01 = _mm512_sub_ps(x01, m0);
+            let d10 = _mm512_sub_ps(x10, m1);
+            let d11 = _mm512_sub_ps(x11, m1);
+            let d20 = _mm512_sub_ps(x20, m2);
+            let d21 = _mm512_sub_ps(x21, m2);
+            let d30 = _mm512_sub_ps(x30, m3);
+            let d31 = _mm512_sub_ps(x31, m3);
+
+            let vsum4 = hsum4_512_ps(
+                _mm512_fmadd_ps(d00, d00, _mm512_mul_ps(d01, d01)),
+                _mm512_fmadd_ps(d10, d10, _mm512_mul_ps(d11, d11)),
+                _mm512_fmadd_ps(d20, d20, _mm512_mul_ps(d21, d21)),
+                _mm512_fmadd_ps(d30, d30, _mm512_mul_ps(d31, d31)),
+            );
+            let var4 = _mm_fmadd_ps(vsum4, inv32, _mm_set1_ps(NORM_EPS));
+            let r4 = _mm_rsqrt_ps(var4);
+            let nr4 = _mm_mul_ps(
+                r4,
+                _mm_fnmadd_ps(
+                    _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
+                    _mm_mul_ps(r4, r4),
+                    _mm_set1_ps(1.5_f32),
+                ),
+            );
+            let bi = _mm512_broadcast_f32x4(nr4);
+
+            let vi0 = _mm512_permute_ps::<0x00>(bi);
+            let vi1 = _mm512_permute_ps::<0x55>(bi);
+            let (y00, y01, y10, y11) = silu_4x_512(
+                _mm512_fmadd_ps(_mm512_mul_ps(d00, vi0), w0, b0),
+                _mm512_fmadd_ps(_mm512_mul_ps(d01, vi0), w1, b1),
+                _mm512_fmadd_ps(_mm512_mul_ps(d10, vi1), w0, b0),
+                _mm512_fmadd_ps(_mm512_mul_ps(d11, vi1), w1, b1),
+            );
+            _mm512_storeu_ps(o_base, _mm512_fmadd_ps(y00, fs0, fh0));
+            _mm512_storeu_ps(o_base.add(16), _mm512_fmadd_ps(y01, fs1, fh1));
+            _mm512_storeu_ps(o_base.add(32), _mm512_fmadd_ps(y10, fs0, fh0));
+            _mm512_storeu_ps(o_base.add(48), _mm512_fmadd_ps(y11, fs1, fh1));
+
+            let vi2 = _mm512_permute_ps::<0xAA>(bi);
+            let vi3 = _mm512_permute_ps::<0xFF>(bi);
+            let (y20, y21, y30, y31) = silu_4x_512(
+                _mm512_fmadd_ps(_mm512_mul_ps(d20, vi2), w0, b0),
+                _mm512_fmadd_ps(_mm512_mul_ps(d21, vi2), w1, b1),
+                _mm512_fmadd_ps(_mm512_mul_ps(d30, vi3), w0, b0),
+                _mm512_fmadd_ps(_mm512_mul_ps(d31, vi3), w1, b1),
+            );
+            _mm512_storeu_ps(o_base.add(64), _mm512_fmadd_ps(y20, fs0, fh0));
+            _mm512_storeu_ps(o_base.add(80), _mm512_fmadd_ps(y21, fs1, fh1));
+            _mm512_storeu_ps(o_base.add(96), _mm512_fmadd_ps(y30, fs0, fh0));
+            _mm512_storeu_ps(o_base.add(112), _mm512_fmadd_ps(y31, fs1, fh1));
+        }};
+    }
+
+    macro_rules! ln32_add_silu_4x_store {
+        ($x00:expr, $x01:expr, $x10:expr, $x11:expr, $x20:expr, $x21:expr, $x30:expr, $x31:expr,
+         $r_base:expr, $o_base:expr, $w0:expr, $w1:expr, $b0:expr, $b1:expr $(,)?) => {{
+            let (x00, x01, x10, x11, x20, x21, x30, x31) =
+                ($x00, $x01, $x10, $x11, $x20, $x21, $x30, $x31);
+            let r_base: *const f32 = $r_base;
+            let o_base: *mut f32 = $o_base;
+            let (w0, w1, b0, b1) = ($w0, $w1, $b0, $b1);
+            let inv32 = _mm_set1_ps(1.0_f32 / 32.0_f32);
+            let sum4 = hsum4_512_ps(
+                _mm512_add_ps(x00, x01),
+                _mm512_add_ps(x10, x11),
+                _mm512_add_ps(x20, x21),
+                _mm512_add_ps(x30, x31),
+            );
+            let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv32));
+            let m0 = _mm512_permute_ps::<0x00>(bm);
+            let m1 = _mm512_permute_ps::<0x55>(bm);
+            let m2 = _mm512_permute_ps::<0xAA>(bm);
+            let m3 = _mm512_permute_ps::<0xFF>(bm);
+
+            let d00 = _mm512_sub_ps(x00, m0);
+            let d01 = _mm512_sub_ps(x01, m0);
+            let d10 = _mm512_sub_ps(x10, m1);
+            let d11 = _mm512_sub_ps(x11, m1);
+            let d20 = _mm512_sub_ps(x20, m2);
+            let d21 = _mm512_sub_ps(x21, m2);
+            let d30 = _mm512_sub_ps(x30, m3);
+            let d31 = _mm512_sub_ps(x31, m3);
+
+            let vsum4 = hsum4_512_ps(
+                _mm512_fmadd_ps(d00, d00, _mm512_mul_ps(d01, d01)),
+                _mm512_fmadd_ps(d10, d10, _mm512_mul_ps(d11, d11)),
+                _mm512_fmadd_ps(d20, d20, _mm512_mul_ps(d21, d21)),
+                _mm512_fmadd_ps(d30, d30, _mm512_mul_ps(d31, d31)),
+            );
+            let var4 = _mm_fmadd_ps(vsum4, inv32, _mm_set1_ps(NORM_EPS));
+            let r4 = _mm_rsqrt_ps(var4);
+            let nr4 = _mm_mul_ps(
+                r4,
+                _mm_fnmadd_ps(
+                    _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
+                    _mm_mul_ps(r4, r4),
+                    _mm_set1_ps(1.5_f32),
+                ),
+            );
+            let bi = _mm512_broadcast_f32x4(nr4);
+
+            let vi0 = _mm512_permute_ps::<0x00>(bi);
+            let vi1 = _mm512_permute_ps::<0x55>(bi);
+            let (y00, y01, y10, y11) = silu_4x_512(
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(_mm512_mul_ps(d00, vi0), w0, b0),
+                    _mm512_loadu_ps(r_base),
+                ),
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(_mm512_mul_ps(d01, vi0), w1, b1),
+                    _mm512_loadu_ps(r_base.add(16)),
+                ),
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(_mm512_mul_ps(d10, vi1), w0, b0),
+                    _mm512_loadu_ps(r_base.add(32)),
+                ),
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(_mm512_mul_ps(d11, vi1), w1, b1),
+                    _mm512_loadu_ps(r_base.add(48)),
+                ),
+            );
+            _mm512_storeu_ps(o_base, y00);
+            _mm512_storeu_ps(o_base.add(16), y01);
+            _mm512_storeu_ps(o_base.add(32), y10);
+            _mm512_storeu_ps(o_base.add(48), y11);
+
+            let vi2 = _mm512_permute_ps::<0xAA>(bi);
+            let vi3 = _mm512_permute_ps::<0xFF>(bi);
+            let (y20, y21, y30, y31) = silu_4x_512(
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(_mm512_mul_ps(d20, vi2), w0, b0),
+                    _mm512_loadu_ps(r_base.add(64)),
+                ),
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(_mm512_mul_ps(d21, vi2), w1, b1),
+                    _mm512_loadu_ps(r_base.add(80)),
+                ),
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(_mm512_mul_ps(d30, vi3), w0, b0),
+                    _mm512_loadu_ps(r_base.add(96)),
+                ),
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(_mm512_mul_ps(d31, vi3), w1, b1),
+                    _mm512_loadu_ps(r_base.add(112)),
+                ),
+            );
+            _mm512_storeu_ps(o_base.add(64), y20);
+            _mm512_storeu_ps(o_base.add(80), y21);
+            _mm512_storeu_ps(o_base.add(96), y30);
+            _mm512_storeu_ps(o_base.add(112), y31);
+        }};
+    }
+
+    macro_rules! ln64_silu_4x_store {
+        ($a00:expr, $a01:expr, $a02:expr, $a03:expr,
+         $a10:expr, $a11:expr, $a12:expr, $a13:expr,
+         $a20:expr, $a21:expr, $a22:expr, $a23:expr,
+         $a30:expr, $a31:expr, $a32:expr, $a33:expr,
+         $o_base:expr, $lw0:expr, $lw1:expr, $lw2:expr, $lw3:expr,
+         $lb0:expr, $lb1:expr, $lb2:expr, $lb3:expr $(,)?) => {{
+            let (a00, a01, a02, a03) = ($a00, $a01, $a02, $a03);
+            let (a10, a11, a12, a13) = ($a10, $a11, $a12, $a13);
+            let (a20, a21, a22, a23) = ($a20, $a21, $a22, $a23);
+            let (a30, a31, a32, a33) = ($a30, $a31, $a32, $a33);
+            let o_base: *mut f32 = $o_base;
+            let (lw0, lw1, lw2, lw3) = ($lw0, $lw1, $lw2, $lw3);
+            let (lb0, lb1, lb2, lb3) = ($lb0, $lb1, $lb2, $lb3);
+            let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
+            let sum4 = hsum4_512_ps(
+                _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
+                _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
+                _mm512_add_ps(_mm512_add_ps(a20, a21), _mm512_add_ps(a22, a23)),
+                _mm512_add_ps(_mm512_add_ps(a30, a31), _mm512_add_ps(a32, a33)),
+            );
+            let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
+            let m0 = _mm512_permute_ps::<0x00>(bm);
+            let m1 = _mm512_permute_ps::<0x55>(bm);
+            let m2 = _mm512_permute_ps::<0xAA>(bm);
+            let m3 = _mm512_permute_ps::<0xFF>(bm);
+
+            let vsum_p = |x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512| -> __m512 {
+                let d0 = _mm512_sub_ps(x0, m);
+                let d1 = _mm512_sub_ps(x1, m);
+                let d2 = _mm512_sub_ps(x2, m);
+                let d3 = _mm512_sub_ps(x3, m);
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
+                    _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
+                )
+            };
+            let vsum4 = hsum4_512_ps(
+                vsum_p(a00, a01, a02, a03, m0),
+                vsum_p(a10, a11, a12, a13, m1),
+                vsum_p(a20, a21, a22, a23, m2),
+                vsum_p(a30, a31, a32, a33, m3),
+            );
+            let var4 = _mm_fmadd_ps(vsum4, inv64, _mm_set1_ps(NORM_EPS));
+            let r4 = _mm_rsqrt_ps(var4);
+            let inv4 = _mm_mul_ps(
+                r4,
+                _mm_fnmadd_ps(
+                    _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
+                    _mm_mul_ps(r4, r4),
+                    _mm_set1_ps(1.5_f32),
+                ),
+            );
+            let bi = _mm512_broadcast_f32x4(inv4);
+
+            let emit_one = |pos: usize,
+                            x0: __m512,
+                            x1: __m512,
+                            x2: __m512,
+                            x3: __m512,
+                            m: __m512,
+                            vi: __m512| {
+                let op = o_base.add(pos * 64);
+                let (y0, y1, y2, y3) = silu_4x_512(
+                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0),
+                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1),
+                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2),
+                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3),
+                );
+                _mm512_storeu_ps(op, y0);
+                _mm512_storeu_ps(op.add(16), y1);
+                _mm512_storeu_ps(op.add(32), y2);
+                _mm512_storeu_ps(op.add(48), y3);
+            };
+            emit_one(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
+            emit_one(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
+            emit_one(2, a20, a21, a22, a23, m2, _mm512_permute_ps::<0xAA>(bi));
+            emit_one(3, a30, a31, a32, a33, m3, _mm512_permute_ps::<0xFF>(bi));
+        }};
+    }
+
+    macro_rules! ln64_silu_2x_store {
+        ($a00:expr, $a01:expr, $a02:expr, $a03:expr,
+         $a10:expr, $a11:expr, $a12:expr, $a13:expr,
+         $o_base:expr, $lw0:expr, $lw1:expr, $lw2:expr, $lw3:expr,
+         $lb0:expr, $lb1:expr, $lb2:expr, $lb3:expr $(,)?) => {{
+            let (a00, a01, a02, a03) = ($a00, $a01, $a02, $a03);
+            let (a10, a11, a12, a13) = ($a10, $a11, $a12, $a13);
+            let o_base: *mut f32 = $o_base;
+            let (lw0, lw1, lw2, lw3) = ($lw0, $lw1, $lw2, $lw3);
+            let (lb0, lb1, lb2, lb3) = ($lb0, $lb1, $lb2, $lb3);
+            let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
+            let z = _mm512_setzero_ps();
+            let sum4 = hsum4_512_ps(
+                _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
+                _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
+                z,
+                z,
+            );
+            let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
+            let m0 = _mm512_permute_ps::<0x00>(bm);
+            let m1 = _mm512_permute_ps::<0x55>(bm);
+
+            let vsum_p = |x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512| -> __m512 {
+                let d0 = _mm512_sub_ps(x0, m);
+                let d1 = _mm512_sub_ps(x1, m);
+                let d2 = _mm512_sub_ps(x2, m);
+                let d3 = _mm512_sub_ps(x3, m);
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
+                    _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
+                )
+            };
+            let vsum4 = hsum4_512_ps(
+                vsum_p(a00, a01, a02, a03, m0),
+                vsum_p(a10, a11, a12, a13, m1),
+                z,
+                z,
+            );
+            let var4 = _mm_fmadd_ps(vsum4, inv64, _mm_set1_ps(NORM_EPS));
+            let r4 = _mm_rsqrt_ps(var4);
+            let inv4 = _mm_mul_ps(
+                r4,
+                _mm_fnmadd_ps(
+                    _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
+                    _mm_mul_ps(r4, r4),
+                    _mm_set1_ps(1.5_f32),
+                ),
+            );
+            let bi = _mm512_broadcast_f32x4(inv4);
+
+            let emit_one = |pos: usize,
+                            x0: __m512,
+                            x1: __m512,
+                            x2: __m512,
+                            x3: __m512,
+                            m: __m512,
+                            vi: __m512| {
+                let op = o_base.add(pos * 64);
+                let (y0, y1, y2, y3) = silu_4x_512(
+                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0),
+                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1),
+                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2),
+                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3),
+                );
+                _mm512_storeu_ps(op, y0);
+                _mm512_storeu_ps(op.add(16), y1);
+                _mm512_storeu_ps(op.add(32), y2);
+                _mm512_storeu_ps(op.add(48), y3);
+            };
+            emit_one(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
+            emit_one(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
+        }};
+    }
+
+    macro_rules! ln64_add_silu_4x_store {
+        ($write_out:expr;
+         $a00:expr, $a01:expr, $a02:expr, $a03:expr,
+         $a10:expr, $a11:expr, $a12:expr, $a13:expr,
+         $a20:expr, $a21:expr, $a22:expr, $a23:expr,
+         $a30:expr, $a31:expr, $a32:expr, $a33:expr,
+         $r_base:expr, $o_base:expr,
+         $lw0:expr, $lw1:expr, $lw2:expr, $lw3:expr,
+         $lb0:expr, $lb1:expr, $lb2:expr, $lb3:expr,
+         $skip_ptr:expr, $skip_overwrite:expr $(,)?) => {{
+            let (a00, a01, a02, a03) = ($a00, $a01, $a02, $a03);
+            let (a10, a11, a12, a13) = ($a10, $a11, $a12, $a13);
+            let (a20, a21, a22, a23) = ($a20, $a21, $a22, $a23);
+            let (a30, a31, a32, a33) = ($a30, $a31, $a32, $a33);
+            let r_base: *const f32 = $r_base;
+            let o_base: *mut f32 = $o_base;
+            let (lw0, lw1, lw2, lw3) = ($lw0, $lw1, $lw2, $lw3);
+            let (lb0, lb1, lb2, lb3) = ($lb0, $lb1, $lb2, $lb3);
+            let skip_ptr: Option<*mut f32> = $skip_ptr;
+            let skip_overwrite: bool = $skip_overwrite;
+            let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
+            let sum4 = hsum4_512_ps(
+                _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
+                _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
+                _mm512_add_ps(_mm512_add_ps(a20, a21), _mm512_add_ps(a22, a23)),
+                _mm512_add_ps(_mm512_add_ps(a30, a31), _mm512_add_ps(a32, a33)),
+            );
+            let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
+            let m0 = _mm512_permute_ps::<0x00>(bm);
+            let m1 = _mm512_permute_ps::<0x55>(bm);
+            let m2 = _mm512_permute_ps::<0xAA>(bm);
+            let m3 = _mm512_permute_ps::<0xFF>(bm);
+
+            let vsum_p = |x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512| -> __m512 {
+                let d0 = _mm512_sub_ps(x0, m);
+                let d1 = _mm512_sub_ps(x1, m);
+                let d2 = _mm512_sub_ps(x2, m);
+                let d3 = _mm512_sub_ps(x3, m);
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
+                    _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
+                )
+            };
+            let vsum4 = hsum4_512_ps(
+                vsum_p(a00, a01, a02, a03, m0),
+                vsum_p(a10, a11, a12, a13, m1),
+                vsum_p(a20, a21, a22, a23, m2),
+                vsum_p(a30, a31, a32, a33, m3),
+            );
+            let var4 = _mm_fmadd_ps(vsum4, inv64, _mm_set1_ps(NORM_EPS));
+            let r4 = _mm_rsqrt_ps(var4);
+            let inv4 = _mm_mul_ps(
+                r4,
+                _mm_fnmadd_ps(
+                    _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
+                    _mm_mul_ps(r4, r4),
+                    _mm_set1_ps(1.5_f32),
+                ),
+            );
+            let bi = _mm512_broadcast_f32x4(inv4);
+
+            let emit_one = |pos: usize,
+                            x0: __m512,
+                            x1: __m512,
+                            x2: __m512,
+                            x3: __m512,
+                            m: __m512,
+                            vi: __m512| {
+                let off = pos * 64;
+                let rp = r_base.add(off);
+                let (y0, y1, y2, y3) = silu_4x_512(
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0),
+                        _mm512_loadu_ps(rp),
+                    ),
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1),
+                        _mm512_loadu_ps(rp.add(16)),
+                    ),
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2),
+                        _mm512_loadu_ps(rp.add(32)),
+                    ),
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3),
+                        _mm512_loadu_ps(rp.add(48)),
+                    ),
+                );
+                if $write_out {
+                    let op = o_base.add(off);
+                    _mm512_storeu_ps(op, y0);
+                    _mm512_storeu_ps(op.add(16), y1);
+                    _mm512_storeu_ps(op.add(32), y2);
+                    _mm512_storeu_ps(op.add(48), y3);
+                }
+                if let Some(sp) = skip_ptr {
+                    let s = sp.add(off);
+                    if skip_overwrite {
+                        _mm512_storeu_ps(s, y0);
+                        _mm512_storeu_ps(s.add(16), y1);
+                        _mm512_storeu_ps(s.add(32), y2);
+                        _mm512_storeu_ps(s.add(48), y3);
+                    } else {
+                        _mm512_storeu_ps(s, _mm512_add_ps(_mm512_loadu_ps(s), y0));
+                        _mm512_storeu_ps(s.add(16), _mm512_add_ps(_mm512_loadu_ps(s.add(16)), y1));
+                        _mm512_storeu_ps(s.add(32), _mm512_add_ps(_mm512_loadu_ps(s.add(32)), y2));
+                        _mm512_storeu_ps(s.add(48), _mm512_add_ps(_mm512_loadu_ps(s.add(48)), y3));
+                    }
+                }
+            };
+            emit_one(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
+            emit_one(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
+            emit_one(2, a20, a21, a22, a23, m2, _mm512_permute_ps::<0xAA>(bi));
+            emit_one(3, a30, a31, a32, a33, m3, _mm512_permute_ps::<0xFF>(bi));
+        }};
+    }
+
+    macro_rules! ln64_add_silu_2x_store {
+        ($write_out:expr;
+         $a00:expr, $a01:expr, $a02:expr, $a03:expr,
+         $a10:expr, $a11:expr, $a12:expr, $a13:expr,
+         $r_base:expr, $o_base:expr,
+         $lw0:expr, $lw1:expr, $lw2:expr, $lw3:expr,
+         $lb0:expr, $lb1:expr, $lb2:expr, $lb3:expr,
+         $skip_ptr:expr, $skip_overwrite:expr $(,)?) => {{
+            let (a00, a01, a02, a03) = ($a00, $a01, $a02, $a03);
+            let (a10, a11, a12, a13) = ($a10, $a11, $a12, $a13);
+            let r_base: *const f32 = $r_base;
+            let o_base: *mut f32 = $o_base;
+            let (lw0, lw1, lw2, lw3) = ($lw0, $lw1, $lw2, $lw3);
+            let (lb0, lb1, lb2, lb3) = ($lb0, $lb1, $lb2, $lb3);
+            let skip_ptr: Option<*mut f32> = $skip_ptr;
+            let skip_overwrite: bool = $skip_overwrite;
+            let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
+            let z = _mm512_setzero_ps();
+            let sum4 = hsum4_512_ps(
+                _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
+                _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
+                z,
+                z,
+            );
+            let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
+            let m0 = _mm512_permute_ps::<0x00>(bm);
+            let m1 = _mm512_permute_ps::<0x55>(bm);
+
+            let vsum_p = |x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512| -> __m512 {
+                let d0 = _mm512_sub_ps(x0, m);
+                let d1 = _mm512_sub_ps(x1, m);
+                let d2 = _mm512_sub_ps(x2, m);
+                let d3 = _mm512_sub_ps(x3, m);
+                _mm512_add_ps(
+                    _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
+                    _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
+                )
+            };
+            let vsum4 = hsum4_512_ps(
+                vsum_p(a00, a01, a02, a03, m0),
+                vsum_p(a10, a11, a12, a13, m1),
+                z,
+                z,
+            );
+            let var4 = _mm_fmadd_ps(vsum4, inv64, _mm_set1_ps(NORM_EPS));
+            let r4 = _mm_rsqrt_ps(var4);
+            let inv4 = _mm_mul_ps(
+                r4,
+                _mm_fnmadd_ps(
+                    _mm_mul_ps(_mm_set1_ps(0.5_f32), var4),
+                    _mm_mul_ps(r4, r4),
+                    _mm_set1_ps(1.5_f32),
+                ),
+            );
+            let bi = _mm512_broadcast_f32x4(inv4);
+
+            let emit_one = |pos: usize,
+                            x0: __m512,
+                            x1: __m512,
+                            x2: __m512,
+                            x3: __m512,
+                            m: __m512,
+                            vi: __m512| {
+                let off = pos * 64;
+                let rp = r_base.add(off);
+                let (y0, y1, y2, y3) = silu_4x_512(
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0),
+                        _mm512_loadu_ps(rp),
+                    ),
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1),
+                        _mm512_loadu_ps(rp.add(16)),
+                    ),
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2),
+                        _mm512_loadu_ps(rp.add(32)),
+                    ),
+                    _mm512_add_ps(
+                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3),
+                        _mm512_loadu_ps(rp.add(48)),
+                    ),
+                );
+                if $write_out {
+                    let op = o_base.add(off);
+                    _mm512_storeu_ps(op, y0);
+                    _mm512_storeu_ps(op.add(16), y1);
+                    _mm512_storeu_ps(op.add(32), y2);
+                    _mm512_storeu_ps(op.add(48), y3);
+                }
+                if let Some(sp) = skip_ptr {
+                    let s = sp.add(off);
+                    if skip_overwrite {
+                        _mm512_storeu_ps(s, y0);
+                        _mm512_storeu_ps(s.add(16), y1);
+                        _mm512_storeu_ps(s.add(32), y2);
+                        _mm512_storeu_ps(s.add(48), y3);
+                    } else {
+                        _mm512_storeu_ps(s, _mm512_add_ps(_mm512_loadu_ps(s), y0));
+                        _mm512_storeu_ps(s.add(16), _mm512_add_ps(_mm512_loadu_ps(s.add(16)), y1));
+                        _mm512_storeu_ps(s.add(32), _mm512_add_ps(_mm512_loadu_ps(s.add(32)), y2));
+                        _mm512_storeu_ps(s.add(48), _mm512_add_ps(_mm512_loadu_ps(s.add(48)), y3));
+                    }
+                }
+            };
+            emit_one(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
+            emit_one(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
+        }};
     }
 
     #[target_feature(enable = "avx512f")]
@@ -1252,16 +1547,135 @@ mod avx512_fused {
         (active, n_act)
     }
 
+    struct ChannelClass24 {
+        all_active: [usize; 24],
+        n_all: usize,
+        varying: [usize; 24],
+        n_var: usize,
+        const_ics: [usize; 24],
+        const_vals: [f32; 24],
+        n_const: usize,
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn classify_channels_24(features_24xl: &[f32], len: usize) -> ChannelClass24 {
+        let mut cls = ChannelClass24 {
+            all_active: [0; 24],
+            n_all: 0,
+            varying: [0; 24],
+            n_var: 0,
+            const_ics: [0; 24],
+            const_vals: [0.0; 24],
+            n_const: 0,
+        };
+        if len == 0 {
+            return cls;
+        }
+        let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let fp = features_24xl.as_ptr();
+        for c in 0..24usize {
+            let cp = fp.add(c * len);
+            let first_val = *cp;
+            let first_bits = first_val.to_bits() as i32;
+            let vfirst = _mm512_set1_epi32(first_bits);
+            let mut is_const = true;
+            let mut i = 0usize;
+            while i + 64 <= len {
+                let v0 = _mm512_loadu_si512(cp.add(i) as *const __m512i);
+                let v1 = _mm512_loadu_si512(cp.add(i + 16) as *const __m512i);
+                let v2 = _mm512_loadu_si512(cp.add(i + 32) as *const __m512i);
+                let v3 = _mm512_loadu_si512(cp.add(i + 48) as *const __m512i);
+                let d0 = _mm512_xor_si512(v0, vfirst);
+                let d1 = _mm512_xor_si512(v1, vfirst);
+                let d2 = _mm512_xor_si512(v2, vfirst);
+                let d3 = _mm512_xor_si512(v3, vfirst);
+                let acc = _mm512_or_si512(_mm512_or_si512(d0, d1), _mm512_or_si512(d2, d3));
+                if _mm512_test_epi32_mask(acc, _mm512_set1_epi32(-1)) != 0 {
+                    is_const = false;
+                    break;
+                }
+                i += 64;
+            }
+            if is_const {
+                while i + 16 <= len {
+                    let v = _mm512_loadu_si512(cp.add(i) as *const __m512i);
+                    let d = _mm512_xor_si512(v, vfirst);
+                    if _mm512_test_epi32_mask(d, _mm512_set1_epi32(-1)) != 0 {
+                        is_const = false;
+                        break;
+                    }
+                    i += 16;
+                }
+            }
+            if is_const {
+                while i < len {
+                    if (*cp.add(i)).to_bits() as i32 != first_bits {
+                        is_const = false;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if is_const {
+                if (first_bits as u32) & 0x7FFF_FFFF != 0 {
+                    cls.all_active[cls.n_all] = c;
+                    cls.n_all += 1;
+                    cls.const_ics[cls.n_const] = c;
+                    cls.const_vals[cls.n_const] = first_val;
+                    cls.n_const += 1;
+                }
+            } else {
+                // Non-constant channel might still have only +0.0 / -0.0; check non-zero abs.
+                let mut nz = false;
+                let mut j = 0usize;
+                while j + 16 <= len {
+                    let v = _mm512_loadu_si512(cp.add(j) as *const __m512i);
+                    if _mm512_test_epi32_mask(v, abs_mask) != 0 {
+                        nz = true;
+                        break;
+                    }
+                    j += 16;
+                }
+                if !nz {
+                    while j < len {
+                        if (*cp.add(j)).to_bits() & 0x7FFF_FFFF != 0 {
+                            nz = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                if nz {
+                    cls.all_active[cls.n_all] = c;
+                    cls.n_all += 1;
+                    cls.varying[cls.n_var] = c;
+                    cls.n_var += 1;
+                }
+            }
+        }
+        cls
+    }
+
+    #[inline(never)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn coarse_stem_ln_silu_64(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn coarse_stem_ln_silu_64_range(
         len: usize,
+        t_lo: usize,
+        t_hi: usize,
         w_stem: &[f32],
+        const_sums: &[f32],
         ln_w: &[f32],
         ln_b: &[f32],
         features_24xl: &[f32],
         out_lc: &mut [f32],
-        active_ics: &[usize],
+        cls: &ChannelClass24,
     ) {
+        if t_lo >= t_hi {
+            return;
+        }
+        let active_ics = &cls.all_active[..cls.n_all];
+        let varying_ics = &cls.varying[..cls.n_var];
         let fp = features_24xl.as_ptr();
         let out_ptr = out_lc.as_mut_ptr();
         let w_ptr = w_stem.as_ptr();
@@ -1274,11 +1688,26 @@ mod avx512_fused {
         let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
         let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
 
-        let t_mid_start = 3usize.min(len);
+        let mut cb0 = _mm512_setzero_ps();
+        let mut cb1 = _mm512_setzero_ps();
+        let mut cb2 = _mm512_setzero_ps();
+        let mut cb3 = _mm512_setzero_ps();
+        let cs_ptr = const_sums.as_ptr();
+        for idx in 0..cls.n_const {
+            let ic = cls.const_ics[idx];
+            let v = _mm512_set1_ps(cls.const_vals[idx]);
+            let cr = cs_ptr.add(ic * 64);
+            cb0 = _mm512_fmadd_ps(_mm512_loadu_ps(cr), v, cb0);
+            cb1 = _mm512_fmadd_ps(_mm512_loadu_ps(cr.add(16)), v, cb1);
+            cb2 = _mm512_fmadd_ps(_mm512_loadu_ps(cr.add(32)), v, cb2);
+            cb3 = _mm512_fmadd_ps(_mm512_loadu_ps(cr.add(48)), v, cb3);
+        }
+
+        let t_mid_start = 3usize.min(len).max(t_lo).min(t_hi);
         let t_mid_end = len
             .saturating_add(3)
             .saturating_sub(6)
-            .min(len)
+            .min(t_hi)
             .max(t_mid_start);
 
         let border = |t: usize| {
@@ -1311,31 +1740,131 @@ mod avx512_fused {
             _mm512_storeu_ps(or.add(48), y3);
         };
 
-        for t in 0..t_mid_start {
+        for t in t_lo..t_mid_start {
             border(t);
         }
         let mut t = t_mid_start;
         let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
-        while t + 4 <= t_mid_end {
-            let mut a00 = _mm512_setzero_ps();
-            let mut a01 = _mm512_setzero_ps();
-            let mut a02 = _mm512_setzero_ps();
-            let mut a03 = _mm512_setzero_ps();
-            let mut a10 = _mm512_setzero_ps();
-            let mut a11 = _mm512_setzero_ps();
-            let mut a12 = _mm512_setzero_ps();
-            let mut a13 = _mm512_setzero_ps();
-            let mut a20 = _mm512_setzero_ps();
-            let mut a21 = _mm512_setzero_ps();
-            let mut a22 = _mm512_setzero_ps();
-            let mut a23 = _mm512_setzero_ps();
-            let mut a30 = _mm512_setzero_ps();
-            let mut a31 = _mm512_setzero_ps();
-            let mut a32 = _mm512_setzero_ps();
-            let mut a33 = _mm512_setzero_ps();
+        while t + 6 <= t_mid_end {
+            let mut a00 = cb0;
+            let mut a01 = cb1;
+            let mut a02 = cb2;
+            let mut a03 = cb3;
+            let mut a10 = cb0;
+            let mut a11 = cb1;
+            let mut a12 = cb2;
+            let mut a13 = cb3;
+            let mut a20 = cb0;
+            let mut a21 = cb1;
+            let mut a22 = cb2;
+            let mut a23 = cb3;
+            let mut a30 = cb0;
+            let mut a31 = cb1;
+            let mut a32 = cb2;
+            let mut a33 = cb3;
+            let mut a40 = cb0;
+            let mut a41 = cb1;
+            let mut a42 = cb2;
+            let mut a43 = cb3;
+            let mut a50 = cb0;
+            let mut a51 = cb1;
+            let mut a52 = cb2;
+            let mut a53 = cb3;
 
             let base0 = t - 3;
-            for &ic in active_ics {
+            for &ic in varying_ics {
+                let f_ic = fp.add(ic * len + base0);
+                // 6 output positions x k=7 => 12 input positions (mask 0x0FFF).
+                let z_win = _mm512_maskz_loadu_epi32(0x0FFF, f_ic as *const i32);
+                if _mm512_test_epi32_mask(z_win, abs_mask) == 0 {
+                    continue;
+                }
+                let ic64 = ic * 64;
+                for k in 0..7usize {
+                    let wr = w_ptr.add(k * 24 * 64 + ic64);
+                    let w0 = _mm512_loadu_ps(wr);
+                    let w1 = _mm512_loadu_ps(wr.add(16));
+                    let w2 = _mm512_loadu_ps(wr.add(32));
+                    let w3 = _mm512_loadu_ps(wr.add(48));
+                    let fk = f_ic.add(k);
+                    let x0 = _mm512_set1_ps(*fk);
+                    let x1 = _mm512_set1_ps(*fk.add(1));
+                    a00 = _mm512_fmadd_ps(w0, x0, a00);
+                    a01 = _mm512_fmadd_ps(w1, x0, a01);
+                    a02 = _mm512_fmadd_ps(w2, x0, a02);
+                    a03 = _mm512_fmadd_ps(w3, x0, a03);
+                    a10 = _mm512_fmadd_ps(w0, x1, a10);
+                    a11 = _mm512_fmadd_ps(w1, x1, a11);
+                    a12 = _mm512_fmadd_ps(w2, x1, a12);
+                    a13 = _mm512_fmadd_ps(w3, x1, a13);
+                    let x2 = _mm512_set1_ps(*fk.add(2));
+                    let x3 = _mm512_set1_ps(*fk.add(3));
+                    a20 = _mm512_fmadd_ps(w0, x2, a20);
+                    a21 = _mm512_fmadd_ps(w1, x2, a21);
+                    a22 = _mm512_fmadd_ps(w2, x2, a22);
+                    a23 = _mm512_fmadd_ps(w3, x2, a23);
+                    a30 = _mm512_fmadd_ps(w0, x3, a30);
+                    a31 = _mm512_fmadd_ps(w1, x3, a31);
+                    a32 = _mm512_fmadd_ps(w2, x3, a32);
+                    a33 = _mm512_fmadd_ps(w3, x3, a33);
+                    let x4 = _mm512_set1_ps(*fk.add(4));
+                    let x5 = _mm512_set1_ps(*fk.add(5));
+                    a40 = _mm512_fmadd_ps(w0, x4, a40);
+                    a41 = _mm512_fmadd_ps(w1, x4, a41);
+                    a42 = _mm512_fmadd_ps(w2, x4, a42);
+                    a43 = _mm512_fmadd_ps(w3, x4, a43);
+                    a50 = _mm512_fmadd_ps(w0, x5, a50);
+                    a51 = _mm512_fmadd_ps(w1, x5, a51);
+                    a52 = _mm512_fmadd_ps(w2, x5, a52);
+                    a53 = _mm512_fmadd_ps(w3, x5, a53);
+                }
+            }
+            let or0 = out_ptr.add(t * 64);
+            ln64_silu_4x_store!(
+                a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23, a30, a31, a32, a33,
+                or0, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3,
+            );
+            ln64_silu_2x_store!(
+                a40,
+                a41,
+                a42,
+                a43,
+                a50,
+                a51,
+                a52,
+                a53,
+                or0.add(256),
+                lw0,
+                lw1,
+                lw2,
+                lw3,
+                lb0,
+                lb1,
+                lb2,
+                lb3,
+            );
+            t += 6;
+        }
+        while t + 4 <= t_mid_end {
+            let mut a00 = cb0;
+            let mut a01 = cb1;
+            let mut a02 = cb2;
+            let mut a03 = cb3;
+            let mut a10 = cb0;
+            let mut a11 = cb1;
+            let mut a12 = cb2;
+            let mut a13 = cb3;
+            let mut a20 = cb0;
+            let mut a21 = cb1;
+            let mut a22 = cb2;
+            let mut a23 = cb3;
+            let mut a30 = cb0;
+            let mut a31 = cb1;
+            let mut a32 = cb2;
+            let mut a33 = cb3;
+
+            let base0 = t - 3;
+            for &ic in varying_ics {
                 let f_ic = fp.add(ic * len + base0);
                 let z_win = _mm512_maskz_loadu_epi32(0x03FF, f_ic as *const i32);
                 if _mm512_test_epi32_mask(z_win, abs_mask) == 0 {
@@ -1372,395 +1901,49 @@ mod avx512_fused {
                 }
             }
             let or0 = out_ptr.add(t * 64);
-            ln64_silu_4x_store(
+            ln64_silu_4x_store!(
                 a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23, a30, a31, a32, a33,
                 or0, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3,
             );
             t += 4;
         }
-        while t < len {
+        while t < t_hi {
             border(t);
             t += 1;
         }
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn ln64_silu_4x_store(
-        a00: __m512,
-        a01: __m512,
-        a02: __m512,
-        a03: __m512,
-        a10: __m512,
-        a11: __m512,
-        a12: __m512,
-        a13: __m512,
-        a20: __m512,
-        a21: __m512,
-        a22: __m512,
-        a23: __m512,
-        a30: __m512,
-        a31: __m512,
-        a32: __m512,
-        a33: __m512,
-        o_base: *mut f32,
-        lw0: __m512,
-        lw1: __m512,
-        lw2: __m512,
-        lw3: __m512,
-        lb0: __m512,
-        lb1: __m512,
-        lb2: __m512,
-        lb3: __m512,
-    ) {
-        let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
-        let sum4 = hsum4_512_ps(
-            _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
-            _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
-            _mm512_add_ps(_mm512_add_ps(a20, a21), _mm512_add_ps(a22, a23)),
-            _mm512_add_ps(_mm512_add_ps(a30, a31), _mm512_add_ps(a32, a33)),
-        );
-        let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
-        let m0 = _mm512_permute_ps::<0x00>(bm);
-        let m1 = _mm512_permute_ps::<0x55>(bm);
-        let m2 = _mm512_permute_ps::<0xAA>(bm);
-        let m3 = _mm512_permute_ps::<0xFF>(bm);
-
-        let vsum_p = |x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512| -> __m512 {
-            let d0 = _mm512_sub_ps(x0, m);
-            let d1 = _mm512_sub_ps(x1, m);
-            let d2 = _mm512_sub_ps(x2, m);
-            let d3 = _mm512_sub_ps(x3, m);
-            _mm512_add_ps(
-                _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
-                _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
-            )
-        };
-        let vsum4 = hsum4_512_ps(
-            vsum_p(a00, a01, a02, a03, m0),
-            vsum_p(a10, a11, a12, a13, m1),
-            vsum_p(a20, a21, a22, a23, m2),
-            vsum_p(a30, a31, a32, a33, m3),
-        );
-        let var4 = _mm_fmadd_ps(vsum4, inv64, _mm_set1_ps(NORM_EPS));
-        let inv4 = _mm_div_ps(_mm_set1_ps(1.0_f32), _mm_sqrt_ps(var4));
-        let bi = _mm512_broadcast_f32x4(inv4);
-
-        let emit_one =
-            |pos: usize, x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512, vi: __m512| {
-                let op = o_base.add(pos * 64);
-                let (y0, y1, y2, y3) = silu_4x_512(
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0),
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1),
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2),
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3),
-                );
-                _mm512_storeu_ps(op, y0);
-                _mm512_storeu_ps(op.add(16), y1);
-                _mm512_storeu_ps(op.add(32), y2);
-                _mm512_storeu_ps(op.add(48), y3);
-            };
-
-        emit_one(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
-        emit_one(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
-        emit_one(2, a20, a21, a22, a23, m2, _mm512_permute_ps::<0xAA>(bi));
-        emit_one(3, a30, a31, a32, a33, m3, _mm512_permute_ps::<0xFF>(bi));
-    }
-
-    #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx512f,fma")]
-    unsafe fn ln64_silu_2x_store(
-        a00: __m512,
-        a01: __m512,
-        a02: __m512,
-        a03: __m512,
-        a10: __m512,
-        a11: __m512,
-        a12: __m512,
-        a13: __m512,
-        o_base: *mut f32,
-        lw0: __m512,
-        lw1: __m512,
-        lw2: __m512,
-        lw3: __m512,
-        lb0: __m512,
-        lb1: __m512,
-        lb2: __m512,
-        lb3: __m512,
+    unsafe fn coarse_stem_ln_silu_64(
+        len: usize,
+        w_stem: &[f32],
+        const_sums: &[f32],
+        ln_w: &[f32],
+        ln_b: &[f32],
+        features_24xl: &[f32],
+        out_lc: &mut [f32],
+        cls: &ChannelClass24,
     ) {
-        let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
-        let z = _mm512_setzero_ps();
-        let sum4 = hsum4_512_ps(
-            _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
-            _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
-            z,
-            z,
+        coarse_stem_ln_silu_64_range(
+            len,
+            0,
+            len,
+            w_stem,
+            const_sums,
+            ln_w,
+            ln_b,
+            features_24xl,
+            out_lc,
+            cls,
         );
-        let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
-        let m0 = _mm512_permute_ps::<0x00>(bm);
-        let m1 = _mm512_permute_ps::<0x55>(bm);
-
-        let vsum_p = |x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512| -> __m512 {
-            let d0 = _mm512_sub_ps(x0, m);
-            let d1 = _mm512_sub_ps(x1, m);
-            let d2 = _mm512_sub_ps(x2, m);
-            let d3 = _mm512_sub_ps(x3, m);
-            _mm512_add_ps(
-                _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
-                _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
-            )
-        };
-        let vsum4 = hsum4_512_ps(
-            vsum_p(a00, a01, a02, a03, m0),
-            vsum_p(a10, a11, a12, a13, m1),
-            z,
-            z,
-        );
-        let var4 = _mm_fmadd_ps(vsum4, inv64, _mm_set1_ps(NORM_EPS));
-        let inv4 = _mm_div_ps(_mm_set1_ps(1.0_f32), _mm_sqrt_ps(var4));
-        let bi = _mm512_broadcast_f32x4(inv4);
-
-        let emit_one =
-            |pos: usize, x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512, vi: __m512| {
-                let op = o_base.add(pos * 64);
-                let (y0, y1, y2, y3) = silu_4x_512(
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0),
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1),
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2),
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3),
-                );
-                _mm512_storeu_ps(op, y0);
-                _mm512_storeu_ps(op.add(16), y1);
-                _mm512_storeu_ps(op.add(32), y2);
-                _mm512_storeu_ps(op.add(48), y3);
-            };
-        emit_one(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
-        emit_one(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx512f,fma")]
-    unsafe fn ln64_add_silu_4x_store(
-        a00: __m512,
-        a01: __m512,
-        a02: __m512,
-        a03: __m512,
-        a10: __m512,
-        a11: __m512,
-        a12: __m512,
-        a13: __m512,
-        a20: __m512,
-        a21: __m512,
-        a22: __m512,
-        a23: __m512,
-        a30: __m512,
-        a31: __m512,
-        a32: __m512,
-        a33: __m512,
-        r_base: *const f32,
-        o_base: *mut f32,
-        lw0: __m512,
-        lw1: __m512,
-        lw2: __m512,
-        lw3: __m512,
-        lb0: __m512,
-        lb1: __m512,
-        lb2: __m512,
-        lb3: __m512,
-        skip_ptr: Option<*mut f32>,
-        skip_overwrite: bool,
-    ) {
-        let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
-        let sum4 = hsum4_512_ps(
-            _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
-            _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
-            _mm512_add_ps(_mm512_add_ps(a20, a21), _mm512_add_ps(a22, a23)),
-            _mm512_add_ps(_mm512_add_ps(a30, a31), _mm512_add_ps(a32, a33)),
-        );
-        let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
-        let m0 = _mm512_permute_ps::<0x00>(bm);
-        let m1 = _mm512_permute_ps::<0x55>(bm);
-        let m2 = _mm512_permute_ps::<0xAA>(bm);
-        let m3 = _mm512_permute_ps::<0xFF>(bm);
-
-        let vsum_p = |x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512| -> __m512 {
-            let d0 = _mm512_sub_ps(x0, m);
-            let d1 = _mm512_sub_ps(x1, m);
-            let d2 = _mm512_sub_ps(x2, m);
-            let d3 = _mm512_sub_ps(x3, m);
-            _mm512_add_ps(
-                _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
-                _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
-            )
-        };
-        let vsum4 = hsum4_512_ps(
-            vsum_p(a00, a01, a02, a03, m0),
-            vsum_p(a10, a11, a12, a13, m1),
-            vsum_p(a20, a21, a22, a23, m2),
-            vsum_p(a30, a31, a32, a33, m3),
-        );
-        let var4 = _mm_fmadd_ps(vsum4, inv64, _mm_set1_ps(NORM_EPS));
-        let inv4 = _mm_div_ps(_mm_set1_ps(1.0_f32), _mm_sqrt_ps(var4));
-        let bi = _mm512_broadcast_f32x4(inv4);
-
-        let emit_one =
-            |pos: usize, x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512, vi: __m512| {
-                let off = pos * 64;
-                let rp = r_base.add(off);
-                let op = o_base.add(off);
-                let (y0, y1, y2, y3) = silu_4x_512(
-                    _mm512_add_ps(
-                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0),
-                        _mm512_loadu_ps(rp),
-                    ),
-                    _mm512_add_ps(
-                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1),
-                        _mm512_loadu_ps(rp.add(16)),
-                    ),
-                    _mm512_add_ps(
-                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2),
-                        _mm512_loadu_ps(rp.add(32)),
-                    ),
-                    _mm512_add_ps(
-                        _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3),
-                        _mm512_loadu_ps(rp.add(48)),
-                    ),
-                );
-                _mm512_storeu_ps(op, y0);
-                _mm512_storeu_ps(op.add(16), y1);
-                _mm512_storeu_ps(op.add(32), y2);
-                _mm512_storeu_ps(op.add(48), y3);
-                if let Some(sp) = skip_ptr {
-                    let s = sp.add(off);
-                    if skip_overwrite {
-                        _mm512_storeu_ps(s, y0);
-                        _mm512_storeu_ps(s.add(16), y1);
-                        _mm512_storeu_ps(s.add(32), y2);
-                        _mm512_storeu_ps(s.add(48), y3);
-                    } else {
-                        _mm512_storeu_ps(s, _mm512_add_ps(_mm512_loadu_ps(s), y0));
-                        _mm512_storeu_ps(s.add(16), _mm512_add_ps(_mm512_loadu_ps(s.add(16)), y1));
-                        _mm512_storeu_ps(s.add(32), _mm512_add_ps(_mm512_loadu_ps(s.add(32)), y2));
-                        _mm512_storeu_ps(s.add(48), _mm512_add_ps(_mm512_loadu_ps(s.add(48)), y3));
-                    }
-                }
-            };
-
-        emit_one(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
-        emit_one(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
-        emit_one(2, a20, a21, a22, a23, m2, _mm512_permute_ps::<0xAA>(bi));
-        emit_one(3, a30, a31, a32, a33, m3, _mm512_permute_ps::<0xFF>(bi));
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx512f,fma")]
-    unsafe fn ln64_add_silu_2x_store(
-        a00: __m512,
-        a01: __m512,
-        a02: __m512,
-        a03: __m512,
-        a10: __m512,
-        a11: __m512,
-        a12: __m512,
-        a13: __m512,
-        r_base: *const f32,
-        o_base: *mut f32,
-        lw0: __m512,
-        lw1: __m512,
-        lw2: __m512,
-        lw3: __m512,
-        lb0: __m512,
-        lb1: __m512,
-        lb2: __m512,
-        lb3: __m512,
-        skip_ptr: Option<*mut f32>,
-        skip_overwrite: bool,
-    ) {
-        let inv64 = _mm_set1_ps(1.0_f32 / 64.0_f32);
-        let z = _mm512_setzero_ps();
-        let sum4 = hsum4_512_ps(
-            _mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)),
-            _mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)),
-            z,
-            z,
-        );
-        let bm = _mm512_broadcast_f32x4(_mm_mul_ps(sum4, inv64));
-        let m0 = _mm512_permute_ps::<0x00>(bm);
-        let m1 = _mm512_permute_ps::<0x55>(bm);
-
-        let vsum_p = |x0: __m512, x1: __m512, x2: __m512, x3: __m512, m: __m512| -> __m512 {
-            let d0 = _mm512_sub_ps(x0, m);
-            let d1 = _mm512_sub_ps(x1, m);
-            let d2 = _mm512_sub_ps(x2, m);
-            let d3 = _mm512_sub_ps(x3, m);
-            _mm512_add_ps(
-                _mm512_fmadd_ps(d0, d0, _mm512_mul_ps(d1, d1)),
-                _mm512_fmadd_ps(d2, d2, _mm512_mul_ps(d3, d3)),
-            )
-        };
-        let vsum4 = hsum4_512_ps(
-            vsum_p(a00, a01, a02, a03, m0),
-            vsum_p(a10, a11, a12, a13, m1),
-            z,
-            z,
-        );
-        let var4 = _mm_fmadd_ps(vsum4, inv64, _mm_set1_ps(NORM_EPS));
-        let inv4 = _mm_div_ps(_mm_set1_ps(1.0_f32), _mm_sqrt_ps(var4));
-        let bi = _mm512_broadcast_f32x4(inv4);
-
-        let emit_one = |pos: usize, x0, x1, x2, x3, m, vi| {
-            let off = pos * 64;
-            let rp = r_base.add(off);
-            let op = o_base.add(off);
-            let (y0, y1, y2, y3) = silu_4x_512(
-                _mm512_add_ps(
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x0, m), vi), lw0, lb0),
-                    _mm512_loadu_ps(rp),
-                ),
-                _mm512_add_ps(
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x1, m), vi), lw1, lb1),
-                    _mm512_loadu_ps(rp.add(16)),
-                ),
-                _mm512_add_ps(
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x2, m), vi), lw2, lb2),
-                    _mm512_loadu_ps(rp.add(32)),
-                ),
-                _mm512_add_ps(
-                    _mm512_fmadd_ps(_mm512_mul_ps(_mm512_sub_ps(x3, m), vi), lw3, lb3),
-                    _mm512_loadu_ps(rp.add(48)),
-                ),
-            );
-            _mm512_storeu_ps(op, y0);
-            _mm512_storeu_ps(op.add(16), y1);
-            _mm512_storeu_ps(op.add(32), y2);
-            _mm512_storeu_ps(op.add(48), y3);
-            if let Some(sp) = skip_ptr {
-                let s = sp.add(off);
-                if skip_overwrite {
-                    _mm512_storeu_ps(s, y0);
-                    _mm512_storeu_ps(s.add(16), y1);
-                    _mm512_storeu_ps(s.add(32), y2);
-                    _mm512_storeu_ps(s.add(48), y3);
-                } else {
-                    _mm512_storeu_ps(s, _mm512_add_ps(_mm512_loadu_ps(s), y0));
-                    _mm512_storeu_ps(s.add(16), _mm512_add_ps(_mm512_loadu_ps(s.add(16)), y1));
-                    _mm512_storeu_ps(s.add(32), _mm512_add_ps(_mm512_loadu_ps(s.add(32)), y2));
-                    _mm512_storeu_ps(s.add(48), _mm512_add_ps(_mm512_loadu_ps(s.add(48)), y3));
-                }
-            }
-        };
-        emit_one(0, a00, a01, a02, a03, m0, _mm512_permute_ps::<0x00>(bi));
-        emit_one(1, a10, a11, a12, a13, m1, _mm512_permute_ps::<0x55>(bi));
     }
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn pw_ln_add_silu_64(
+    unsafe fn pw_ln_add_silu_64<const WRITE_OUT: bool>(
         len: usize,
         pw_w: &[f32],
         pw_b: &[f32],
@@ -1778,21 +1961,13 @@ mod avx512_fused {
 
         let skip_overwrite = skip_lc.as_ref().map(|(_, ow)| *ow).unwrap_or(false);
         let skip_ptr = skip_lc.map(|(s, _)| s.as_mut_ptr());
-        let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
-        let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
-        let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
-        let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
-        let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
-        let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
-        let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
-        let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
-        let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
-        let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
-        let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
-        let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
 
         let mut t = 0;
         while t + 6 <= len {
+            let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
+            let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
+            let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
+            let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
             let mut a00 = vb0;
             let mut a01 = vb1;
             let mut a02 = vb2;
@@ -1832,10 +2007,6 @@ mod avx512_fused {
                 let w3 = _mm512_loadu_ps(wr.add(48));
                 let x0 = _mm512_set1_ps(*ir0.add(ic));
                 let x1 = _mm512_set1_ps(*ir1.add(ic));
-                let x2 = _mm512_set1_ps(*ir2.add(ic));
-                let x3 = _mm512_set1_ps(*ir3.add(ic));
-                let x4 = _mm512_set1_ps(*ir4.add(ic));
-                let x5 = _mm512_set1_ps(*ir5.add(ic));
                 a00 = _mm512_fmadd_ps(w0, x0, a00);
                 a01 = _mm512_fmadd_ps(w1, x0, a01);
                 a02 = _mm512_fmadd_ps(w2, x0, a02);
@@ -1844,6 +2015,8 @@ mod avx512_fused {
                 a11 = _mm512_fmadd_ps(w1, x1, a11);
                 a12 = _mm512_fmadd_ps(w2, x1, a12);
                 a13 = _mm512_fmadd_ps(w3, x1, a13);
+                let x2 = _mm512_set1_ps(*ir2.add(ic));
+                let x3 = _mm512_set1_ps(*ir3.add(ic));
                 a20 = _mm512_fmadd_ps(w0, x2, a20);
                 a21 = _mm512_fmadd_ps(w1, x2, a21);
                 a22 = _mm512_fmadd_ps(w2, x2, a22);
@@ -1852,6 +2025,8 @@ mod avx512_fused {
                 a31 = _mm512_fmadd_ps(w1, x3, a31);
                 a32 = _mm512_fmadd_ps(w2, x3, a32);
                 a33 = _mm512_fmadd_ps(w3, x3, a33);
+                let x4 = _mm512_set1_ps(*ir4.add(ic));
+                let x5 = _mm512_set1_ps(*ir5.add(ic));
                 a40 = _mm512_fmadd_ps(w0, x4, a40);
                 a41 = _mm512_fmadd_ps(w1, x4, a41);
                 a42 = _mm512_fmadd_ps(w2, x4, a42);
@@ -1861,9 +2036,17 @@ mod avx512_fused {
                 a52 = _mm512_fmadd_ps(w2, x5, a52);
                 a53 = _mm512_fmadd_ps(w3, x5, a53);
             }
+            let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+            let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+            let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+            let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+            let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+            let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+            let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+            let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
             let rr0 = res_ptr.add(t * 64);
             let or0 = out_ptr.add(t * 64);
-            ln64_add_silu_4x_store(
+            ln64_add_silu_4x_store!(WRITE_OUT;
                 a00,
                 a01,
                 a02,
@@ -1893,7 +2076,7 @@ mod avx512_fused {
                 skip_ptr.map(|sp| sp.add(t * 64)),
                 skip_overwrite,
             );
-            ln64_add_silu_2x_store(
+            ln64_add_silu_2x_store!(WRITE_OUT;
                 a40,
                 a41,
                 a42,
@@ -1918,6 +2101,10 @@ mod avx512_fused {
             t += 6;
         }
         while t + 4 <= len {
+            let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
+            let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
+            let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
+            let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
             let mut a00 = vb0;
             let mut a01 = vb1;
             let mut a02 = vb2;
@@ -1947,8 +2134,6 @@ mod avx512_fused {
                 let w3 = _mm512_loadu_ps(wr.add(48));
                 let x0 = _mm512_set1_ps(*ir0.add(ic));
                 let x1 = _mm512_set1_ps(*ir1.add(ic));
-                let x2 = _mm512_set1_ps(*ir2.add(ic));
-                let x3 = _mm512_set1_ps(*ir3.add(ic));
                 a00 = _mm512_fmadd_ps(w0, x0, a00);
                 a01 = _mm512_fmadd_ps(w1, x0, a01);
                 a02 = _mm512_fmadd_ps(w2, x0, a02);
@@ -1957,6 +2142,8 @@ mod avx512_fused {
                 a11 = _mm512_fmadd_ps(w1, x1, a11);
                 a12 = _mm512_fmadd_ps(w2, x1, a12);
                 a13 = _mm512_fmadd_ps(w3, x1, a13);
+                let x2 = _mm512_set1_ps(*ir2.add(ic));
+                let x3 = _mm512_set1_ps(*ir3.add(ic));
                 a20 = _mm512_fmadd_ps(w0, x2, a20);
                 a21 = _mm512_fmadd_ps(w1, x2, a21);
                 a22 = _mm512_fmadd_ps(w2, x2, a22);
@@ -1967,9 +2154,17 @@ mod avx512_fused {
                 a33 = _mm512_fmadd_ps(w3, x3, a33);
             }
 
+            let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+            let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+            let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+            let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+            let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+            let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+            let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+            let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
             let rr0 = res_ptr.add(t * 64);
             let or0 = out_ptr.add(t * 64);
-            ln64_add_silu_4x_store(
+            ln64_add_silu_4x_store!(WRITE_OUT;
                 a00,
                 a01,
                 a02,
@@ -2002,6 +2197,18 @@ mod avx512_fused {
             t += 4;
         }
         if t < len {
+            let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
+            let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
+            let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
+            let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
+            let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+            let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+            let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+            let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+            let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+            let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+            let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+            let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
             while t < len {
                 let mut a0 = vb0;
                 let mut a1 = vb1;
@@ -2017,13 +2224,15 @@ mod avx512_fused {
                     a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(48)), x, a3);
                 }
                 let rr = res_ptr.add(t * 64);
-                let or = out_ptr.add(t * 64);
                 let (y0, y1, y2, y3) =
                     ln64_add_silu_regs(a0, a1, a2, a3, rr, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3);
-                _mm512_storeu_ps(or, y0);
-                _mm512_storeu_ps(or.add(16), y1);
-                _mm512_storeu_ps(or.add(32), y2);
-                _mm512_storeu_ps(or.add(48), y3);
+                if WRITE_OUT {
+                    let or = out_ptr.add(t * 64);
+                    _mm512_storeu_ps(or, y0);
+                    _mm512_storeu_ps(or.add(16), y1);
+                    _mm512_storeu_ps(or.add(32), y2);
+                    _mm512_storeu_ps(or.add(48), y3);
+                }
                 if let Some(sp) = skip_ptr {
                     let sr = sp.add(t * 64);
                     if skip_overwrite {
@@ -2052,6 +2261,7 @@ mod avx512_fused {
         }
     }
 
+    #[inline(never)]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn pw_silu_64(
         len: usize,
@@ -2063,13 +2273,13 @@ mod avx512_fused {
         let in_ptr = in_lc.as_ptr();
         let out_ptr = out_lc.as_mut_ptr();
         let w_ptr = pw_w.as_ptr();
-        let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
-        let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
-        let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
-        let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
 
         let mut t = 0;
         while t + 6 <= len {
+            let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
+            let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
+            let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
+            let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
             let mut a00 = vb0;
             let mut a01 = vb1;
             let mut a02 = vb2;
@@ -2109,10 +2319,6 @@ mod avx512_fused {
                 let w3 = _mm512_loadu_ps(wr.add(48));
                 let x0 = _mm512_set1_ps(*ir0.add(ic));
                 let x1 = _mm512_set1_ps(*ir1.add(ic));
-                let x2 = _mm512_set1_ps(*ir2.add(ic));
-                let x3 = _mm512_set1_ps(*ir3.add(ic));
-                let x4 = _mm512_set1_ps(*ir4.add(ic));
-                let x5 = _mm512_set1_ps(*ir5.add(ic));
                 a00 = _mm512_fmadd_ps(w0, x0, a00);
                 a01 = _mm512_fmadd_ps(w1, x0, a01);
                 a02 = _mm512_fmadd_ps(w2, x0, a02);
@@ -2121,6 +2327,8 @@ mod avx512_fused {
                 a11 = _mm512_fmadd_ps(w1, x1, a11);
                 a12 = _mm512_fmadd_ps(w2, x1, a12);
                 a13 = _mm512_fmadd_ps(w3, x1, a13);
+                let x2 = _mm512_set1_ps(*ir2.add(ic));
+                let x3 = _mm512_set1_ps(*ir3.add(ic));
                 a20 = _mm512_fmadd_ps(w0, x2, a20);
                 a21 = _mm512_fmadd_ps(w1, x2, a21);
                 a22 = _mm512_fmadd_ps(w2, x2, a22);
@@ -2129,6 +2337,8 @@ mod avx512_fused {
                 a31 = _mm512_fmadd_ps(w1, x3, a31);
                 a32 = _mm512_fmadd_ps(w2, x3, a32);
                 a33 = _mm512_fmadd_ps(w3, x3, a33);
+                let x4 = _mm512_set1_ps(*ir4.add(ic));
+                let x5 = _mm512_set1_ps(*ir5.add(ic));
                 a40 = _mm512_fmadd_ps(w0, x4, a40);
                 a41 = _mm512_fmadd_ps(w1, x4, a41);
                 a42 = _mm512_fmadd_ps(w2, x4, a42);
@@ -2140,31 +2350,31 @@ mod avx512_fused {
             }
             let or0 = out_ptr.add(t * 64);
             let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
-            let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
-            let (y20, y21, y22, y23) = silu_4x_512(a20, a21, a22, a23);
-            let (y30, y31, y32, y33) = silu_4x_512(a30, a31, a32, a33);
-            let (y40, y41, y42, y43) = silu_4x_512(a40, a41, a42, a43);
-            let (y50, y51, y52, y53) = silu_4x_512(a50, a51, a52, a53);
             _mm512_storeu_ps(or0, y00);
             _mm512_storeu_ps(or0.add(16), y01);
             _mm512_storeu_ps(or0.add(32), y02);
             _mm512_storeu_ps(or0.add(48), y03);
+            let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
             _mm512_storeu_ps(or0.add(64), y10);
             _mm512_storeu_ps(or0.add(80), y11);
             _mm512_storeu_ps(or0.add(96), y12);
             _mm512_storeu_ps(or0.add(112), y13);
+            let (y20, y21, y22, y23) = silu_4x_512(a20, a21, a22, a23);
             _mm512_storeu_ps(or0.add(128), y20);
             _mm512_storeu_ps(or0.add(144), y21);
             _mm512_storeu_ps(or0.add(160), y22);
             _mm512_storeu_ps(or0.add(176), y23);
+            let (y30, y31, y32, y33) = silu_4x_512(a30, a31, a32, a33);
             _mm512_storeu_ps(or0.add(192), y30);
             _mm512_storeu_ps(or0.add(208), y31);
             _mm512_storeu_ps(or0.add(224), y32);
             _mm512_storeu_ps(or0.add(240), y33);
+            let (y40, y41, y42, y43) = silu_4x_512(a40, a41, a42, a43);
             _mm512_storeu_ps(or0.add(256), y40);
             _mm512_storeu_ps(or0.add(272), y41);
             _mm512_storeu_ps(or0.add(288), y42);
             _mm512_storeu_ps(or0.add(304), y43);
+            let (y50, y51, y52, y53) = silu_4x_512(a50, a51, a52, a53);
             _mm512_storeu_ps(or0.add(320), y50);
             _mm512_storeu_ps(or0.add(336), y51);
             _mm512_storeu_ps(or0.add(352), y52);
@@ -2172,6 +2382,10 @@ mod avx512_fused {
             t += 6;
         }
         while t + 4 <= len {
+            let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
+            let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
+            let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
+            let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
             let mut a00 = vb0;
             let mut a01 = vb1;
             let mut a02 = vb2;
@@ -2201,8 +2415,6 @@ mod avx512_fused {
                 let w3 = _mm512_loadu_ps(wr.add(48));
                 let x0 = _mm512_set1_ps(*ir0.add(ic));
                 let x1 = _mm512_set1_ps(*ir1.add(ic));
-                let x2 = _mm512_set1_ps(*ir2.add(ic));
-                let x3 = _mm512_set1_ps(*ir3.add(ic));
                 a00 = _mm512_fmadd_ps(w0, x0, a00);
                 a01 = _mm512_fmadd_ps(w1, x0, a01);
                 a02 = _mm512_fmadd_ps(w2, x0, a02);
@@ -2211,6 +2423,8 @@ mod avx512_fused {
                 a11 = _mm512_fmadd_ps(w1, x1, a11);
                 a12 = _mm512_fmadd_ps(w2, x1, a12);
                 a13 = _mm512_fmadd_ps(w3, x1, a13);
+                let x2 = _mm512_set1_ps(*ir2.add(ic));
+                let x3 = _mm512_set1_ps(*ir3.add(ic));
                 a20 = _mm512_fmadd_ps(w0, x2, a20);
                 a21 = _mm512_fmadd_ps(w1, x2, a21);
                 a22 = _mm512_fmadd_ps(w2, x2, a22);
@@ -2222,48 +2436,54 @@ mod avx512_fused {
             }
             let or0 = out_ptr.add(t * 64);
             let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
-            let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
-            let (y20, y21, y22, y23) = silu_4x_512(a20, a21, a22, a23);
-            let (y30, y31, y32, y33) = silu_4x_512(a30, a31, a32, a33);
             _mm512_storeu_ps(or0, y00);
             _mm512_storeu_ps(or0.add(16), y01);
             _mm512_storeu_ps(or0.add(32), y02);
             _mm512_storeu_ps(or0.add(48), y03);
+            let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
             _mm512_storeu_ps(or0.add(64), y10);
             _mm512_storeu_ps(or0.add(80), y11);
             _mm512_storeu_ps(or0.add(96), y12);
             _mm512_storeu_ps(or0.add(112), y13);
+            let (y20, y21, y22, y23) = silu_4x_512(a20, a21, a22, a23);
             _mm512_storeu_ps(or0.add(128), y20);
             _mm512_storeu_ps(or0.add(144), y21);
             _mm512_storeu_ps(or0.add(160), y22);
             _mm512_storeu_ps(or0.add(176), y23);
+            let (y30, y31, y32, y33) = silu_4x_512(a30, a31, a32, a33);
             _mm512_storeu_ps(or0.add(192), y30);
             _mm512_storeu_ps(or0.add(208), y31);
             _mm512_storeu_ps(or0.add(224), y32);
             _mm512_storeu_ps(or0.add(240), y33);
             t += 4;
         }
-        while t < len {
-            let mut a0 = vb0;
-            let mut a1 = vb1;
-            let mut a2 = vb2;
-            let mut a3 = vb3;
-            let ir = in_ptr.add(t * 64);
-            for ic in 0..64usize {
-                let x = _mm512_set1_ps(*ir.add(ic));
-                let wr = w_ptr.add(ic * 64);
-                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr), x, a0);
-                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(16)), x, a1);
-                a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(32)), x, a2);
-                a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(48)), x, a3);
+        if t < len {
+            let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
+            let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
+            let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
+            let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
+            while t < len {
+                let mut a0 = vb0;
+                let mut a1 = vb1;
+                let mut a2 = vb2;
+                let mut a3 = vb3;
+                let ir = in_ptr.add(t * 64);
+                for ic in 0..64usize {
+                    let x = _mm512_set1_ps(*ir.add(ic));
+                    let wr = w_ptr.add(ic * 64);
+                    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr), x, a0);
+                    a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(16)), x, a1);
+                    a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(32)), x, a2);
+                    a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(48)), x, a3);
+                }
+                let or = out_ptr.add(t * 64);
+                let (y0, y1, y2, y3) = silu_4x_512(a0, a1, a2, a3);
+                _mm512_storeu_ps(or, y0);
+                _mm512_storeu_ps(or.add(16), y1);
+                _mm512_storeu_ps(or.add(32), y2);
+                _mm512_storeu_ps(or.add(48), y3);
+                t += 1;
             }
-            let or = out_ptr.add(t * 64);
-            let (y0, y1, y2, y3) = silu_4x_512(a0, a1, a2, a3);
-            _mm512_storeu_ps(or, y0);
-            _mm512_storeu_ps(or.add(16), y1);
-            _mm512_storeu_ps(or.add(32), y2);
-            _mm512_storeu_ps(or.add(48), y3);
-            t += 1;
         }
     }
 
@@ -2271,15 +2491,23 @@ mod avx512_fused {
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn fine_stem_ln_silu_film_32(
         len: usize,
+        t_lo: usize,
+        t_hi: usize,
         w_stem: &[f32],
+        const_sums: &[f32],
         ln_w: &[f32],
         ln_b: &[f32],
         film_scale: &[f32; 32],
         film_shift: &[f32; 32],
         features_24xl: &[f32],
         out_lc: &mut [f32],
-        active_ics: &[usize],
+        cls: &ChannelClass24,
     ) {
+        if t_lo >= t_hi {
+            return;
+        }
+        let active_ics = &cls.all_active[..cls.n_all];
+        let varying_ics = &cls.varying[..cls.n_var];
         let fp = features_24xl.as_ptr();
         let out_ptr = out_lc.as_mut_ptr();
         let w_ptr = w_stem.as_ptr();
@@ -2292,11 +2520,22 @@ mod avx512_fused {
         let fh0 = _mm512_loadu_ps(film_shift.as_ptr());
         let fh1 = _mm512_loadu_ps(film_shift.as_ptr().add(16));
 
-        let t_mid_start = 2usize.min(len);
+        let mut cb0 = _mm512_setzero_ps();
+        let mut cb1 = _mm512_setzero_ps();
+        let cs_ptr = const_sums.as_ptr();
+        for idx in 0..cls.n_const {
+            let ic = cls.const_ics[idx];
+            let v = _mm512_set1_ps(cls.const_vals[idx]);
+            let cr = cs_ptr.add(ic * 32);
+            cb0 = _mm512_fmadd_ps(_mm512_loadu_ps(cr), v, cb0);
+            cb1 = _mm512_fmadd_ps(_mm512_loadu_ps(cr.add(16)), v, cb1);
+        }
+
+        let t_mid_start = 2usize.min(len).max(t_lo).min(t_hi);
         let t_mid_end = len
             .saturating_add(2)
             .saturating_sub(4)
-            .min(len)
+            .min(t_hi)
             .max(t_mid_start);
 
         let border = |t: usize| {
@@ -2322,31 +2561,31 @@ mod avx512_fused {
             _mm512_storeu_ps(or.add(16), _mm512_fmadd_ps(y1, fs1, fh1));
         };
 
-        for t in 0..t_mid_start {
+        for t in t_lo..t_mid_start {
             border(t);
         }
         let mut t = t_mid_start;
         let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
         while t + 8 <= t_mid_end {
-            let mut a00 = _mm512_setzero_ps();
-            let mut a01 = _mm512_setzero_ps();
-            let mut a10 = _mm512_setzero_ps();
-            let mut a11 = _mm512_setzero_ps();
-            let mut a20 = _mm512_setzero_ps();
-            let mut a21 = _mm512_setzero_ps();
-            let mut a30 = _mm512_setzero_ps();
-            let mut a31 = _mm512_setzero_ps();
-            let mut a40 = _mm512_setzero_ps();
-            let mut a41 = _mm512_setzero_ps();
-            let mut a50 = _mm512_setzero_ps();
-            let mut a51 = _mm512_setzero_ps();
-            let mut a60 = _mm512_setzero_ps();
-            let mut a61 = _mm512_setzero_ps();
-            let mut a70 = _mm512_setzero_ps();
-            let mut a71 = _mm512_setzero_ps();
+            let mut a00 = cb0;
+            let mut a01 = cb1;
+            let mut a10 = cb0;
+            let mut a11 = cb1;
+            let mut a20 = cb0;
+            let mut a21 = cb1;
+            let mut a30 = cb0;
+            let mut a31 = cb1;
+            let mut a40 = cb0;
+            let mut a41 = cb1;
+            let mut a50 = cb0;
+            let mut a51 = cb1;
+            let mut a60 = cb0;
+            let mut a61 = cb1;
+            let mut a70 = cb0;
+            let mut a71 = cb1;
 
             let base0 = t - 2;
-            for &ic in active_ics {
+            for &ic in varying_ics {
                 let f_ic = fp.add(ic * len + base0);
                 let z_win = _mm512_maskz_loadu_epi32(0x0FFF, f_ic as *const i32);
                 if _mm512_test_epi32_mask(z_win, abs_mask) == 0 {
@@ -2386,10 +2625,11 @@ mod avx512_fused {
                 }
             }
             let or0 = out_ptr.add(t * 32);
-            ln32_silu_film_4x_store(
-                a00, a01, a10, a11, a20, a21, a30, a31, or0, lw0, lw1, lb0, lb1, fs0, fs1, fh0, fh1,
+            ln32_silu_film_4x_store!(
+                a00, a01, a10, a11, a20, a21, a30, a31, or0, lw0, lw1, lb0, lb1, fs0, fs1, fh0,
+                fh1,
             );
-            ln32_silu_film_4x_store(
+            ln32_silu_film_4x_store!(
                 a40,
                 a41,
                 a50,
@@ -2410,7 +2650,7 @@ mod avx512_fused {
             );
             t += 8;
         }
-        while t < len {
+        while t < t_hi {
             border(t);
             t += 1;
         }
@@ -2520,7 +2760,7 @@ mod avx512_fused {
                     }
                 }
             }
-            ln32_silu_4x_store(
+            ln32_silu_4x_store!(
                 a0,
                 a1,
                 b0,
@@ -2555,6 +2795,77 @@ mod avx512_fused {
             let pad_off = padding * 32;
 
             t = mid_a;
+            while t + 8 <= mid_b {
+                let p0 = in_ptr.add(t * 32 - pad_off);
+                let p1 = p0.add(32);
+                let p2 = p0.add(64);
+                let p3 = p0.add(96);
+                let p4 = p0.add(128);
+                let p5 = p0.add(160);
+                let p6 = p0.add(192);
+                let p7 = p0.add(224);
+                let w00 = _mm512_loadu_ps(w_ptr);
+                let w01 = _mm512_loadu_ps(w_ptr.add(16));
+                let mut a0 = _mm512_mul_ps(w00, _mm512_loadu_ps(p0));
+                let mut a1 = _mm512_mul_ps(w01, _mm512_loadu_ps(p0.add(16)));
+                let mut b0 = _mm512_mul_ps(w00, _mm512_loadu_ps(p1));
+                let mut b1 = _mm512_mul_ps(w01, _mm512_loadu_ps(p1.add(16)));
+                let mut c0 = _mm512_mul_ps(w00, _mm512_loadu_ps(p2));
+                let mut c1 = _mm512_mul_ps(w01, _mm512_loadu_ps(p2.add(16)));
+                let mut d0_acc = _mm512_mul_ps(w00, _mm512_loadu_ps(p3));
+                let mut d1_acc = _mm512_mul_ps(w01, _mm512_loadu_ps(p3.add(16)));
+                let mut e0 = _mm512_mul_ps(w00, _mm512_loadu_ps(p4));
+                let mut e1 = _mm512_mul_ps(w01, _mm512_loadu_ps(p4.add(16)));
+                let mut f0 = _mm512_mul_ps(w00, _mm512_loadu_ps(p5));
+                let mut f1 = _mm512_mul_ps(w01, _mm512_loadu_ps(p5.add(16)));
+                let mut g0 = _mm512_mul_ps(w00, _mm512_loadu_ps(p6));
+                let mut g1 = _mm512_mul_ps(w01, _mm512_loadu_ps(p6.add(16)));
+                let mut h0 = _mm512_mul_ps(w00, _mm512_loadu_ps(p7));
+                let mut h1 = _mm512_mul_ps(w01, _mm512_loadu_ps(p7.add(16)));
+
+                for (woff, doff) in [(32, d1), (64, d2), (96, d3), (128, d4)] {
+                    let wr = w_ptr.add(woff);
+                    let wk0 = _mm512_loadu_ps(wr);
+                    let wk1 = _mm512_loadu_ps(wr.add(16));
+                    a0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p0.add(doff)), a0);
+                    a1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p0.add(doff + 16)), a1);
+                    b0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p1.add(doff)), b0);
+                    b1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p1.add(doff + 16)), b1);
+                    c0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p2.add(doff)), c0);
+                    c1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p2.add(doff + 16)), c1);
+                    d0_acc = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p3.add(doff)), d0_acc);
+                    d1_acc = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p3.add(doff + 16)), d1_acc);
+                    e0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p4.add(doff)), e0);
+                    e1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p4.add(doff + 16)), e1);
+                    f0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p5.add(doff)), f0);
+                    f1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p5.add(doff + 16)), f1);
+                    g0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p6.add(doff)), g0);
+                    g1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p6.add(doff + 16)), g1);
+                    h0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p7.add(doff)), h0);
+                    h1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p7.add(doff + 16)), h1);
+                }
+
+                let or0 = out_ptr.add((t - t0) * 32);
+                ln32_silu_4x_store!(
+                    a0, a1, b0, b1, c0, c1, d0_acc, d1_acc, or0, lw0, lw1, lb0, lb1,
+                );
+                ln32_silu_4x_store!(
+                    e0,
+                    e1,
+                    f0,
+                    f1,
+                    g0,
+                    g1,
+                    h0,
+                    h1,
+                    or0.add(128),
+                    lw0,
+                    lw1,
+                    lb0,
+                    lb1,
+                );
+                t += 8;
+            }
             while t + 4 <= mid_b {
                 let p0 = in_ptr.add(t * 32 - pad_off);
                 let p1 = p0.add(32);
@@ -2585,7 +2896,7 @@ mod avx512_fused {
                     d1_acc = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p3.add(doff + 16)), d1_acc);
                 }
 
-                ln32_silu_4x_store(
+                ln32_silu_4x_store!(
                     a0,
                     a1,
                     b0,
@@ -2693,10 +3004,10 @@ mod avx512_fused {
             let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
             let rr0 = res_ptr.add(t * 32);
             let or0 = out_ptr.add(t * 32);
-            ln32_add_silu_4x_store(
+            ln32_add_silu_4x_store!(
                 a00, a01, a10, a11, a20, a21, a30, a31, rr0, or0, lw0, lw1, lb0, lb1,
             );
-            ln32_add_silu_4x_store(
+            ln32_add_silu_4x_store!(
                 a40,
                 a41,
                 a50,
@@ -2747,7 +3058,7 @@ mod avx512_fused {
             let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
             let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
             let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
-            ln32_add_silu_4x_store(
+            ln32_add_silu_4x_store!(
                 a00,
                 a01,
                 a10,
@@ -2809,14 +3120,6 @@ mod avx512_fused {
         let in_ptr = in_lc.as_ptr();
         let out_ptr = out_tile_lc.as_mut_ptr();
         let w_ptr = dw_w.as_ptr();
-        let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
-        let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
-        let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
-        let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
-        let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
-        let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
-        let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
-        let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
 
         let t_mid_start = padding.min(len);
         let t_mid_end = len
@@ -2855,6 +3158,14 @@ mod avx512_fused {
                     );
                 }
             }
+            let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+            let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+            let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+            let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+            let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+            let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+            let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+            let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
             let (y0, y1, y2, y3) =
                 ln64_silu_regs(a0, a1, a2, a3, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3);
             let or = out_ptr.add((t - t0) * 64);
@@ -2940,7 +3251,15 @@ mod avx512_fused {
                     }
                 }
             }
-            ln64_silu_4x_store(
+            let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+            let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+            let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+            let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+            let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+            let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+            let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+            let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
+            ln64_silu_4x_store!(
                 a0,
                 a1,
                 a2,
@@ -2985,107 +3304,6 @@ mod avx512_fused {
             let d4 = 4 * d1;
             let pad_off = padding * 64;
             t = mid_a;
-            while t + 6 <= mid_b {
-                let p0 = in_ptr.add(t * 64 - pad_off);
-                let p1 = p0.add(64);
-                let p2 = p0.add(128);
-                let p3 = p0.add(192);
-                let p4 = p0.add(256);
-                let p5 = p0.add(320);
-
-                let wk0 = _mm512_loadu_ps(w_ptr);
-                let wk1 = _mm512_loadu_ps(w_ptr.add(16));
-                let wk2 = _mm512_loadu_ps(w_ptr.add(32));
-                let wk3 = _mm512_loadu_ps(w_ptr.add(48));
-                let mut a0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p0));
-                let mut a1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p0.add(16)));
-                let mut a2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p0.add(32)));
-                let mut a3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p0.add(48)));
-                let mut b0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p1));
-                let mut b1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p1.add(16)));
-                let mut b2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p1.add(32)));
-                let mut b3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p1.add(48)));
-                let mut c0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p2));
-                let mut c1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p2.add(16)));
-                let mut c2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p2.add(32)));
-                let mut c3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p2.add(48)));
-                let mut d0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p3));
-                let mut d1_acc = _mm512_mul_ps(wk1, _mm512_loadu_ps(p3.add(16)));
-                let mut d2_acc = _mm512_mul_ps(wk2, _mm512_loadu_ps(p3.add(32)));
-                let mut d3_acc = _mm512_mul_ps(wk3, _mm512_loadu_ps(p3.add(48)));
-                let mut e0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p4));
-                let mut e1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p4.add(16)));
-                let mut e2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p4.add(32)));
-                let mut e3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p4.add(48)));
-                let mut f0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p5));
-                let mut f1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p5.add(16)));
-                let mut f2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p5.add(32)));
-                let mut f3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p5.add(48)));
-
-                for (woff, doff) in [(64, d1), (128, d2), (192, d3), (256, d4)] {
-                    let wk = w_ptr.add(woff);
-                    let wk0 = _mm512_loadu_ps(wk);
-                    let wk1 = _mm512_loadu_ps(wk.add(16));
-                    let wk2 = _mm512_loadu_ps(wk.add(32));
-                    let wk3 = _mm512_loadu_ps(wk.add(48));
-                    let q0 = p0.add(doff);
-                    let q1 = p1.add(doff);
-                    let q2 = p2.add(doff);
-                    let q3 = p3.add(doff);
-                    let q4 = p4.add(doff);
-                    let q5 = p5.add(doff);
-                    a0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(q0), a0);
-                    a1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(q0.add(16)), a1);
-                    a2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(q0.add(32)), a2);
-                    a3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(q0.add(48)), a3);
-                    b0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(q1), b0);
-                    b1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(q1.add(16)), b1);
-                    b2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(q1.add(32)), b2);
-                    b3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(q1.add(48)), b3);
-                    c0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(q2), c0);
-                    c1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(q2.add(16)), c1);
-                    c2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(q2.add(32)), c2);
-                    c3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(q2.add(48)), c3);
-                    d0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(q3), d0);
-                    d1_acc = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(q3.add(16)), d1_acc);
-                    d2_acc = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(q3.add(32)), d2_acc);
-                    d3_acc = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(q3.add(48)), d3_acc);
-                    e0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(q4), e0);
-                    e1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(q4.add(16)), e1);
-                    e2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(q4.add(32)), e2);
-                    e3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(q4.add(48)), e3);
-                    f0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(q5), f0);
-                    f1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(q5.add(16)), f1);
-                    f2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(q5.add(32)), f2);
-                    f3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(q5.add(48)), f3);
-                }
-
-                let or0 = out_ptr.add((t - t0) * 64);
-                ln64_silu_4x_store(
-                    a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1_acc, d2_acc, d3_acc,
-                    or0, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3,
-                );
-                ln64_silu_2x_store(
-                    e0,
-                    e1,
-                    e2,
-                    e3,
-                    f0,
-                    f1,
-                    f2,
-                    f3,
-                    or0.add(256),
-                    lw0,
-                    lw1,
-                    lw2,
-                    lw3,
-                    lb0,
-                    lb1,
-                    lb2,
-                    lb3,
-                );
-                t += 6;
-            }
             while t + 4 <= mid_b {
                 let p0 = in_ptr.add(t * 64 - pad_off);
                 let p1 = p0.add(64);
@@ -3141,7 +3359,15 @@ mod avx512_fused {
                     d3_acc = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(q3.add(48)), d3_acc);
                 }
 
-                ln64_silu_4x_store(
+                let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+                let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+                let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+                let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+                let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+                let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+                let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+                let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
+                ln64_silu_4x_store!(
                     a0,
                     a1,
                     a2,
@@ -3186,22 +3412,26 @@ mod avx512_fused {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn block_64_fused(
+    unsafe fn block_64_fused_range<const WRITE_OUT: bool>(
         block: &PackedDWResBlockLN,
         x_slice: &[f32],
         len: usize,
-        _dw_buf: &mut [f32],
+        t_start: usize,
+        t_end: usize,
         out_slice: &mut [f32],
         mut skip_opt: Option<(&mut [f32], bool)>,
     ) {
-        #[repr(align(64))]
-        struct Tile64(std::mem::MaybeUninit<[f32; 48 * 64]>);
-        let mut dw_tile = Tile64(std::mem::MaybeUninit::uninit());
+        // TILE_T = 48 (8 * 6, divisible by both 4 for DW and 6 for PW) keeps
+        // dw_tile (12 KiB) + pw_weight (16 KiB) = 28 KiB inside 32 KiB L1d.
         const TILE_T: usize = 48;
-        let mut t0 = 0usize;
-        while t0 < len {
-            let t1 = (t0 + TILE_T).min(len);
+        #[repr(align(64))]
+        struct Tile64(std::mem::MaybeUninit<[f32; TILE_T * 64]>);
+        let mut dw_tile = Tile64(std::mem::MaybeUninit::uninit());
+        let mut t0 = t_start;
+        while t0 < t_end {
+            let t1 = (t0 + TILE_T).min(t_end);
             let len_t = t1 - t0;
             let row0 = t0 * 64;
             let row1 = t1 * 64;
@@ -3220,7 +3450,7 @@ mod avx512_fused {
                 tile_slice,
             );
             let skip_tile = skip_opt.as_mut().map(|(s, ow)| (&mut s[row0..row1], *ow));
-            pw_ln_add_silu_64(
+            pw_ln_add_silu_64::<WRITE_OUT>(
                 len_t,
                 &block.pw_weight,
                 &block.pw_bias,
@@ -3236,44 +3466,36 @@ mod avx512_fused {
     }
 
     #[target_feature(enable = "avx512f,fma")]
+    unsafe fn block_64_fused(
+        block: &PackedDWResBlockLN,
+        x_slice: &[f32],
+        len: usize,
+        _dw_buf: &mut [f32],
+        out_slice: &mut [f32],
+        skip_opt: Option<(&mut [f32], bool)>,
+    ) {
+        block_64_fused_range::<true>(block, x_slice, len, 0, len, out_slice, skip_opt);
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
     unsafe fn block_32_fused(
         block: &PackedDWResBlockLN,
         x_slice: &[f32],
         len: usize,
-        dw_buf: &mut [f32],
+        need_lo: usize,
+        need_hi: usize,
+        _dw_buf: &mut [f32],
         out_slice: &mut [f32],
     ) {
-        if len <= 513 {
-            dw_k5_ln_silu_32_tile(
-                0,
-                len,
-                len,
-                block.dilation,
-                &block.dw_weight,
-                &block.ln1_weight,
-                &block.ln1_bias,
-                x_slice,
-                dw_buf,
-            );
-            pw_ln_add_silu_32(
-                len,
-                &block.pw_weight,
-                &block.pw_bias,
-                &block.ln2_weight,
-                &block.ln2_bias,
-                dw_buf,
-                x_slice,
-                out_slice,
-            );
-            return;
-        }
+        // TILE_T = 144 (12 * 12) keeps dw_tile (18 KiB) + pw_weight (4 KiB) strictly inside
+        // 32 KiB L1d across all 513-bp fine windows, eliminating L1d evictions between DW and PW.
+        const TILE_T: usize = 144;
         #[repr(align(64))]
-        struct Tile32(std::mem::MaybeUninit<[f32; 256 * 32]>);
+        struct Tile32(std::mem::MaybeUninit<[f32; TILE_T * 32]>);
         let mut dw_tile = Tile32(std::mem::MaybeUninit::uninit());
-        const TILE_T: usize = 256;
-        let mut t0 = 0usize;
-        while t0 < len {
-            let t1 = (t0 + TILE_T).min(len);
+        let mut t0 = need_lo;
+        while t0 < need_hi {
+            let t1 = (t0 + TILE_T).min(need_hi);
             let len_t = t1 - t0;
             let row0 = t0 * 32;
             let row1 = t1 * 32;
@@ -3317,16 +3539,17 @@ mod avx512_fused {
         skip_slice: &mut [f32],
         fused_lc: &mut [f32],
     ) {
-        let (active_ics, n_act) = active_channels_24(features_24xl, len);
+        let cls = classify_channels_24(features_24xl, len);
 
         coarse_stem_ln_silu_64(
             len,
             &net.coarse_stem_weight,
+            &net.coarse_stem_const_sums,
             &net.coarse_stem_ln_weight,
             &net.coarse_stem_ln_bias,
             features_24xl,
             x_slice,
-            &active_ics[..n_act],
+            &cls,
         );
 
         let dw_buf = &mut in_lc[..BOUNDARY_COARSE_CHANNELS * len];
@@ -3921,31 +4144,129 @@ mod avx512_fused {
         x_slice: &mut [f32],
         y_slice: &mut [f32],
     ) -> bool {
-        let (active_ics, n_act) = active_channels_24(features_24xl, len);
+        let cls = classify_channels_24(features_24xl, len);
 
         fine_stem_ln_silu_film_32(
             len,
+            0,
+            len,
             &net.fine_stem_weight,
+            &net.fine_stem_const_sums,
             &net.fine_stem_ln_weight,
             &net.fine_stem_ln_bias,
             film_scale,
             film_shift,
             features_24xl,
             x_slice,
-            &active_ics[..n_act],
+            &cls,
         );
 
         let dw_buf = &mut in_lc[..BOUNDARY_FINE_CHANNELS * len];
         let mut x_is_primary = true;
         for block in &net.fine_blocks {
             if x_is_primary {
-                block_32_fused(block, x_slice, len, dw_buf, y_slice);
+                block_32_fused(block, x_slice, len, 0, len, dw_buf, y_slice);
             } else {
-                block_32_fused(block, y_slice, len, dw_buf, x_slice);
+                block_32_fused(block, y_slice, len, 0, len, dw_buf, x_slice);
             }
             x_is_primary = !x_is_primary;
         }
         x_is_primary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn fine_forward_and_heads_range_avx512(
+        net: &BoundaryNet,
+        features_24xl: &[f32],
+        len: usize,
+        q_lo: usize,
+        q_hi: usize,
+        film_scale: &[f32; BOUNDARY_FINE_CHANNELS],
+        film_shift: &[f32; BOUNDARY_FINE_CHANNELS],
+        in_lc: &mut [f32],
+        x_slice: &mut [f32],
+        y_slice: &mut [f32],
+        tss_out: &mut [f32],
+        tes_out: &mut [f32],
+        split_out: &mut [f32],
+    ) {
+        let q_lo = q_lo.min(len);
+        let q_hi = q_hi.min(len);
+        if q_lo >= q_hi {
+            tss_out[..len].fill(0.0);
+            tes_out[..len].fill(0.0);
+            split_out[..len].fill(0.0);
+            return;
+        }
+
+        // Exact backward receptive-field bounding boxes `[lo, hi)` for blocks 5..0 + stem.
+        let n_blk = net.fine_blocks.len();
+        let mut need = [(0usize, len); 8];
+        need[n_blk - 1] = (q_lo, q_hi);
+        for l in (0..n_blk - 1).rev() {
+            let pad = 2 * net.fine_blocks[l + 1].dilation;
+            need[l] = (
+                need[l + 1].0.saturating_sub(pad),
+                (need[l + 1].1 + pad).min(len),
+            );
+        }
+        let stem_pad = 2 * net.fine_blocks[0].dilation;
+        let stem_lo = need[0].0.saturating_sub(stem_pad);
+        let stem_hi = (need[0].1 + stem_pad).min(len);
+
+        let cls = classify_channels_24(features_24xl, len);
+        fine_stem_ln_silu_film_32(
+            len,
+            stem_lo,
+            stem_hi,
+            &net.fine_stem_weight,
+            &net.fine_stem_const_sums,
+            &net.fine_stem_ln_weight,
+            &net.fine_stem_ln_bias,
+            film_scale,
+            film_shift,
+            features_24xl,
+            x_slice,
+            &cls,
+        );
+
+        let dw_buf = &mut in_lc[..BOUNDARY_FINE_CHANNELS * len];
+        let mut x_is_primary = true;
+        for (l, block) in net.fine_blocks.iter().enumerate() {
+            let (nlo, nhi) = need[l];
+            if x_is_primary {
+                block_32_fused(block, x_slice, len, nlo, nhi, dw_buf, y_slice);
+            } else {
+                block_32_fused(block, y_slice, len, nlo, nhi, dw_buf, x_slice);
+            }
+            x_is_primary = !x_is_primary;
+        }
+        let final_feats = if x_is_primary {
+            &x_slice[q_lo * 32..q_hi * 32]
+        } else {
+            &y_slice[q_lo * 32..q_hi * 32]
+        };
+
+        if q_lo > 0 {
+            tss_out[..q_lo].fill(0.0);
+            tes_out[..q_lo].fill(0.0);
+            split_out[..q_lo].fill(0.0);
+        }
+        if q_hi < len {
+            tss_out[q_hi..len].fill(0.0);
+            tes_out[q_hi..len].fill(0.0);
+            split_out[q_hi..len].fill(0.0);
+        }
+        fine_heads_sigmoid_32_to_3_avx512(
+            q_hi - q_lo,
+            &net.fine_head_weight,
+            &net.fine_head_bias,
+            final_feats,
+            &mut tss_out[q_lo..q_hi],
+            &mut tes_out[q_lo..q_hi],
+            &mut split_out[q_lo..q_hi],
+        );
     }
 
     #[inline]
@@ -4482,6 +4803,1630 @@ mod avx512_fused {
             state_out,
         );
     }
+
+    type BitSet1024 = [u64; 16];
+
+    #[inline]
+    fn bs_valid(len: usize) -> BitSet1024 {
+        let mut out = [0u64; 16];
+        for (w, slot) in out.iter_mut().enumerate() {
+            let bit0 = w * 64;
+            if bit0 >= len {
+                break;
+            }
+            if bit0 + 64 <= len {
+                *slot = u64::MAX;
+            } else {
+                *slot = (1u64 << (len - bit0)) - 1;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn bs_shl(a: &BitSet1024, shift: usize, valid: &BitSet1024) -> BitSet1024 {
+        let mut out = [0u64; 16];
+        if shift >= 1024 {
+            return out;
+        }
+        let ws = shift / 64;
+        let rem = shift % 64;
+        if rem == 0 {
+            for w in ws..16 {
+                out[w] = a[w - ws] & valid[w];
+            }
+        } else {
+            let rshift = 64 - rem;
+            for w in ws..16 {
+                let lo = a[w - ws] << rem;
+                let hi = if w > ws { a[w - ws - 1] >> rshift } else { 0 };
+                out[w] = (lo | hi) & valid[w];
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn bs_shr(a: &BitSet1024, shift: usize, valid: &BitSet1024) -> BitSet1024 {
+        let mut out = [0u64; 16];
+        if shift >= 1024 {
+            return out;
+        }
+        let ws = shift / 64;
+        let rem = shift % 64;
+        if rem == 0 {
+            for w in 0..(16 - ws) {
+                out[w] = a[w + ws] & valid[w];
+            }
+        } else {
+            let lshift = 64 - rem;
+            for w in 0..(16 - ws) {
+                let lo = a[w + ws] >> rem;
+                let hi = if w + ws + 1 < 16 {
+                    a[w + ws + 1] << lshift
+                } else {
+                    0
+                };
+                out[w] = (lo | hi) & valid[w];
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn bs_dilate_k5(a: &BitSet1024, d: usize, valid: &BitSet1024) -> BitSet1024 {
+        let l1 = bs_shl(a, d, valid);
+        let l2 = bs_shl(a, 2 * d, valid);
+        let r1 = bs_shr(a, d, valid);
+        let r2 = bs_shr(a, 2 * d, valid);
+        let mut out = [0u64; 16];
+        for w in 0..16 {
+            out[w] = (a[w] | l1[w] | l2[w] | r1[w] | r2[w]) & valid[w];
+        }
+        out
+    }
+
+    #[inline]
+    fn bs_erode_k5(a: &BitSet1024, d: usize, valid: &BitSet1024) -> BitSet1024 {
+        let l1 = bs_shl(a, d, valid);
+        let l2 = bs_shl(a, 2 * d, valid);
+        let r1 = bs_shr(a, d, valid);
+        let r2 = bs_shr(a, 2 * d, valid);
+        let mut out = [0u64; 16];
+        for w in 0..16 {
+            out[w] = a[w] & l1[w] & l2[w] & r1[w] & r2[w];
+        }
+        out
+    }
+
+    #[inline]
+    fn bs_erode_stem_k7(a: &BitSet1024, valid: &BitSet1024) -> BitSet1024 {
+        let l1 = bs_shl(a, 1, valid);
+        let r1 = bs_shr(a, 1, valid);
+        let mut e1 = [0u64; 16];
+        for w in 0..16 {
+            e1[w] = a[w] & l1[w] & r1[w];
+        }
+        let l2 = bs_shl(&e1, 2, valid);
+        let r2 = bs_shr(&e1, 2, valid);
+        let mut out = [0u64; 16];
+        for w in 0..16 {
+            out[w] = e1[w] & l2[w] & r2[w];
+        }
+        out
+    }
+
+    #[inline]
+    fn bs_and(a: &BitSet1024, b: &BitSet1024) -> BitSet1024 {
+        let mut out = [0u64; 16];
+        for w in 0..16 {
+            out[w] = a[w] & b[w];
+        }
+        out
+    }
+
+    #[inline]
+    fn bs_and_not(a: &BitSet1024, b: &BitSet1024) -> BitSet1024 {
+        let mut out = [0u64; 16];
+        for w in 0..16 {
+            out[w] = a[w] & !b[w];
+        }
+        out
+    }
+
+    #[inline]
+    fn bs_any(a: &BitSet1024) -> bool {
+        let mut acc = 0u64;
+        for &v in a {
+            acc |= v;
+        }
+        acc != 0
+    }
+
+    #[inline]
+    fn bs_test(a: &BitSet1024, idx: usize) -> bool {
+        ((a[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn bs_collect(a: &BitSet1024, out: &mut [u16; 1024]) -> usize {
+        let mut n = 0usize;
+        for (w, &word_init) in a.iter().enumerate() {
+            let mut word = word_init;
+            let base = (w * 64) as u16;
+            while word != 0 {
+                let tz = word.trailing_zeros() as u16;
+                out[n] = base + tz;
+                n += 1;
+                word &= word - 1;
+            }
+        }
+        n
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn build_const_in_bitset(
+        features_24xl: &[f32],
+        len: usize,
+        varying_ics: &[usize],
+        valid: &BitSet1024,
+    ) -> BitSet1024 {
+        let mut nz = [0u64; 16];
+        let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let fp = features_24xl.as_ptr();
+        for &ic in varying_ics {
+            let cp = fp.add(ic * len);
+            let mut i = 0usize;
+            while i + 64 <= len {
+                let m0 = _mm512_test_epi32_mask(
+                    _mm512_loadu_si512(cp.add(i) as *const __m512i),
+                    abs_mask,
+                ) as u64;
+                let m1 = _mm512_test_epi32_mask(
+                    _mm512_loadu_si512(cp.add(i + 16) as *const __m512i),
+                    abs_mask,
+                ) as u64;
+                let m2 = _mm512_test_epi32_mask(
+                    _mm512_loadu_si512(cp.add(i + 32) as *const __m512i),
+                    abs_mask,
+                ) as u64;
+                let m3 = _mm512_test_epi32_mask(
+                    _mm512_loadu_si512(cp.add(i + 48) as *const __m512i),
+                    abs_mask,
+                ) as u64;
+                nz[i >> 6] |= m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+                i += 64;
+            }
+            while i + 16 <= len {
+                let m = _mm512_test_epi32_mask(
+                    _mm512_loadu_si512(cp.add(i) as *const __m512i),
+                    abs_mask,
+                ) as u64;
+                nz[i >> 6] |= m << (i & 63);
+                i += 16;
+            }
+            while i < len {
+                if (*cp.add(i)).to_bits() & 0x7FFF_FFFF != 0 {
+                    nz[i >> 6] |= 1u64 << (i & 63);
+                }
+                i += 1;
+            }
+        }
+        let mut c = [0u64; 16];
+        for w in 0..16 {
+            c[w] = (!nz[w]) & valid[w];
+        }
+        c
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn block_64_const_proto(
+        block: &PackedDWResBlockLN,
+        vc0: __m512,
+        vc1: __m512,
+        vc2: __m512,
+        vc3: __m512,
+    ) -> (__m512, __m512, __m512, __m512) {
+        let dw_ptr = block.dw_weight.as_ptr();
+        let mut a0 = _mm512_mul_ps(_mm512_loadu_ps(dw_ptr), vc0);
+        let mut a1 = _mm512_mul_ps(_mm512_loadu_ps(dw_ptr.add(16)), vc1);
+        let mut a2 = _mm512_mul_ps(_mm512_loadu_ps(dw_ptr.add(32)), vc2);
+        let mut a3 = _mm512_mul_ps(_mm512_loadu_ps(dw_ptr.add(48)), vc3);
+        for k in 1..5usize {
+            let wr = dw_ptr.add(k * 64);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr), vc0, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(16)), vc1, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(32)), vc2, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(48)), vc3, a3);
+        }
+        let (d0, d1, d2, d3) = ln64_silu_regs(
+            a0,
+            a1,
+            a2,
+            a3,
+            _mm512_loadu_ps(block.ln1_weight.as_ptr()),
+            _mm512_loadu_ps(block.ln1_weight.as_ptr().add(16)),
+            _mm512_loadu_ps(block.ln1_weight.as_ptr().add(32)),
+            _mm512_loadu_ps(block.ln1_weight.as_ptr().add(48)),
+            _mm512_loadu_ps(block.ln1_bias.as_ptr()),
+            _mm512_loadu_ps(block.ln1_bias.as_ptr().add(16)),
+            _mm512_loadu_ps(block.ln1_bias.as_ptr().add(32)),
+            _mm512_loadu_ps(block.ln1_bias.as_ptr().add(48)),
+        );
+        #[repr(align(64))]
+        struct Buf64([f32; 64]);
+        let mut dw_arr = Buf64([0.0; 64]);
+        let mut res_arr = Buf64([0.0; 64]);
+        _mm512_store_ps(dw_arr.0.as_mut_ptr(), d0);
+        _mm512_store_ps(dw_arr.0.as_mut_ptr().add(16), d1);
+        _mm512_store_ps(dw_arr.0.as_mut_ptr().add(32), d2);
+        _mm512_store_ps(dw_arr.0.as_mut_ptr().add(48), d3);
+        _mm512_store_ps(res_arr.0.as_mut_ptr(), vc0);
+        _mm512_store_ps(res_arr.0.as_mut_ptr().add(16), vc1);
+        _mm512_store_ps(res_arr.0.as_mut_ptr().add(32), vc2);
+        _mm512_store_ps(res_arr.0.as_mut_ptr().add(48), vc3);
+
+        let w_ptr = block.pw_weight.as_ptr();
+        let mut p0 = _mm512_loadu_ps(block.pw_bias.as_ptr());
+        let mut p1 = _mm512_loadu_ps(block.pw_bias.as_ptr().add(16));
+        let mut p2 = _mm512_loadu_ps(block.pw_bias.as_ptr().add(32));
+        let mut p3 = _mm512_loadu_ps(block.pw_bias.as_ptr().add(48));
+        for ic in 0..64usize {
+            let x = _mm512_set1_ps(*dw_arr.0.as_ptr().add(ic));
+            let wr = w_ptr.add(ic * 64);
+            p0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr), x, p0);
+            p1 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(16)), x, p1);
+            p2 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(32)), x, p2);
+            p3 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(48)), x, p3);
+        }
+        ln64_add_silu_regs(
+            p0,
+            p1,
+            p2,
+            p3,
+            res_arr.0.as_ptr(),
+            _mm512_loadu_ps(block.ln2_weight.as_ptr()),
+            _mm512_loadu_ps(block.ln2_weight.as_ptr().add(16)),
+            _mm512_loadu_ps(block.ln2_weight.as_ptr().add(32)),
+            _mm512_loadu_ps(block.ln2_weight.as_ptr().add(48)),
+            _mm512_loadu_ps(block.ln2_bias.as_ptr()),
+            _mm512_loadu_ps(block.ln2_bias.as_ptr().add(16)),
+            _mm512_loadu_ps(block.ln2_bias.as_ptr().add(32)),
+            _mm512_loadu_ps(block.ln2_bias.as_ptr().add(48)),
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn coarse_stem_ln_silu_64_positions(
+        len: usize,
+        w_stem: &[f32],
+        ln_w: &[f32],
+        ln_b: &[f32],
+        cb0: __m512,
+        cb1: __m512,
+        cb2: __m512,
+        cb3: __m512,
+        features_24xl: &[f32],
+        out_lc: &mut [f32],
+        cls: &ChannelClass24,
+        positions: &[u16],
+    ) {
+        let active_ics = &cls.all_active[..cls.n_all];
+        let varying_ics = &cls.varying[..cls.n_var];
+        let fp = features_24xl.as_ptr();
+        let out_ptr = out_lc.as_mut_ptr();
+        let w_ptr = w_stem.as_ptr();
+        let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+        let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+        let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+        let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+        let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+        let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+        let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+        let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
+        let t_mid_start = 3usize.min(len);
+        let t_mid_end = len
+            .saturating_add(3)
+            .saturating_sub(6)
+            .min(len)
+            .max(t_mid_start);
+        let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+
+        let border = |t: usize| {
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            for k in 0..7usize {
+                let in_pos = (t + k) as isize - 3;
+                if in_pos < 0 || (in_pos as usize) >= len {
+                    continue;
+                }
+                let p_off = in_pos as usize;
+                let wk = w_ptr.add(k * 24 * 64);
+                for &ic in active_ics {
+                    let x = _mm512_set1_ps(*fp.add(ic * len + p_off));
+                    let wr = wk.add(ic * 64);
+                    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr), x, a0);
+                    a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(16)), x, a1);
+                    a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(32)), x, a2);
+                    a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(48)), x, a3);
+                }
+            }
+            let (y0, y1, y2, y3) =
+                ln64_silu_regs(a0, a1, a2, a3, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3);
+            let or = out_ptr.add(t * 64);
+            _mm512_storeu_ps(or, y0);
+            _mm512_storeu_ps(or.add(16), y1);
+            _mm512_storeu_ps(or.add(32), y2);
+            _mm512_storeu_ps(or.add(48), y3);
+        };
+
+        let mut i = 0usize;
+        let m = positions.len();
+        while i < m {
+            let t0 = positions[i] as usize;
+            // Contiguous 6-pos interior fast-path
+            if i + 6 <= m
+                && t0 >= t_mid_start
+                && t0 + 6 <= t_mid_end
+                && positions[i + 5] as usize == t0 + 5
+            {
+                let mut a00 = cb0;
+                let mut a01 = cb1;
+                let mut a02 = cb2;
+                let mut a03 = cb3;
+                let mut a10 = cb0;
+                let mut a11 = cb1;
+                let mut a12 = cb2;
+                let mut a13 = cb3;
+                let mut a20 = cb0;
+                let mut a21 = cb1;
+                let mut a22 = cb2;
+                let mut a23 = cb3;
+                let mut a30 = cb0;
+                let mut a31 = cb1;
+                let mut a32 = cb2;
+                let mut a33 = cb3;
+                let mut a40 = cb0;
+                let mut a41 = cb1;
+                let mut a42 = cb2;
+                let mut a43 = cb3;
+                let mut a50 = cb0;
+                let mut a51 = cb1;
+                let mut a52 = cb2;
+                let mut a53 = cb3;
+                let base0 = t0 - 3;
+                for &ic in varying_ics {
+                    let f_ic = fp.add(ic * len + base0);
+                    let z_win = _mm512_maskz_loadu_epi32(0x0FFF, f_ic as *const i32);
+                    if _mm512_test_epi32_mask(z_win, abs_mask) == 0 {
+                        continue;
+                    }
+                    let ic64 = ic * 64;
+                    for k in 0..7usize {
+                        let wr = w_ptr.add(k * 24 * 64 + ic64);
+                        let w0 = _mm512_loadu_ps(wr);
+                        let w1 = _mm512_loadu_ps(wr.add(16));
+                        let w2 = _mm512_loadu_ps(wr.add(32));
+                        let w3 = _mm512_loadu_ps(wr.add(48));
+                        let fk = f_ic.add(k);
+                        let x0 = _mm512_set1_ps(*fk);
+                        let x1 = _mm512_set1_ps(*fk.add(1));
+                        a00 = _mm512_fmadd_ps(w0, x0, a00);
+                        a01 = _mm512_fmadd_ps(w1, x0, a01);
+                        a02 = _mm512_fmadd_ps(w2, x0, a02);
+                        a03 = _mm512_fmadd_ps(w3, x0, a03);
+                        a10 = _mm512_fmadd_ps(w0, x1, a10);
+                        a11 = _mm512_fmadd_ps(w1, x1, a11);
+                        a12 = _mm512_fmadd_ps(w2, x1, a12);
+                        a13 = _mm512_fmadd_ps(w3, x1, a13);
+                        let x2 = _mm512_set1_ps(*fk.add(2));
+                        let x3 = _mm512_set1_ps(*fk.add(3));
+                        a20 = _mm512_fmadd_ps(w0, x2, a20);
+                        a21 = _mm512_fmadd_ps(w1, x2, a21);
+                        a22 = _mm512_fmadd_ps(w2, x2, a22);
+                        a23 = _mm512_fmadd_ps(w3, x2, a23);
+                        a30 = _mm512_fmadd_ps(w0, x3, a30);
+                        a31 = _mm512_fmadd_ps(w1, x3, a31);
+                        a32 = _mm512_fmadd_ps(w2, x3, a32);
+                        a33 = _mm512_fmadd_ps(w3, x3, a33);
+                        let x4 = _mm512_set1_ps(*fk.add(4));
+                        let x5 = _mm512_set1_ps(*fk.add(5));
+                        a40 = _mm512_fmadd_ps(w0, x4, a40);
+                        a41 = _mm512_fmadd_ps(w1, x4, a41);
+                        a42 = _mm512_fmadd_ps(w2, x4, a42);
+                        a43 = _mm512_fmadd_ps(w3, x4, a43);
+                        a50 = _mm512_fmadd_ps(w0, x5, a50);
+                        a51 = _mm512_fmadd_ps(w1, x5, a51);
+                        a52 = _mm512_fmadd_ps(w2, x5, a52);
+                        a53 = _mm512_fmadd_ps(w3, x5, a53);
+                    }
+                }
+                let or0 = out_ptr.add(t0 * 64);
+                ln64_silu_4x_store!(
+                    a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23, a30, a31, a32, a33,
+                    or0, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3,
+                );
+                ln64_silu_2x_store!(
+                    a40,
+                    a41,
+                    a42,
+                    a43,
+                    a50,
+                    a51,
+                    a52,
+                    a53,
+                    or0.add(256),
+                    lw0,
+                    lw1,
+                    lw2,
+                    lw3,
+                    lb0,
+                    lb1,
+                    lb2,
+                    lb3,
+                );
+                i += 6;
+            } else if i + 4 <= m
+                && t0 >= t_mid_start
+                && t0 + 4 <= t_mid_end
+                && positions[i + 3] as usize == t0 + 3
+            {
+                let mut a00 = cb0;
+                let mut a01 = cb1;
+                let mut a02 = cb2;
+                let mut a03 = cb3;
+                let mut a10 = cb0;
+                let mut a11 = cb1;
+                let mut a12 = cb2;
+                let mut a13 = cb3;
+                let mut a20 = cb0;
+                let mut a21 = cb1;
+                let mut a22 = cb2;
+                let mut a23 = cb3;
+                let mut a30 = cb0;
+                let mut a31 = cb1;
+                let mut a32 = cb2;
+                let mut a33 = cb3;
+                let base0 = t0 - 3;
+                for &ic in varying_ics {
+                    let f_ic = fp.add(ic * len + base0);
+                    let z_win = _mm512_maskz_loadu_epi32(0x03FF, f_ic as *const i32);
+                    if _mm512_test_epi32_mask(z_win, abs_mask) == 0 {
+                        continue;
+                    }
+                    let ic64 = ic * 64;
+                    for k in 0..7usize {
+                        let wr = w_ptr.add(k * 24 * 64 + ic64);
+                        let w0 = _mm512_loadu_ps(wr);
+                        let w1 = _mm512_loadu_ps(wr.add(16));
+                        let w2 = _mm512_loadu_ps(wr.add(32));
+                        let w3 = _mm512_loadu_ps(wr.add(48));
+                        let bx = _mm512_broadcast_f32x4(_mm_loadu_ps(f_ic.add(k)));
+                        let x0 = _mm512_permute_ps::<0x00>(bx);
+                        let x1 = _mm512_permute_ps::<0x55>(bx);
+                        let x2 = _mm512_permute_ps::<0xAA>(bx);
+                        let x3 = _mm512_permute_ps::<0xFF>(bx);
+                        a00 = _mm512_fmadd_ps(w0, x0, a00);
+                        a01 = _mm512_fmadd_ps(w1, x0, a01);
+                        a02 = _mm512_fmadd_ps(w2, x0, a02);
+                        a03 = _mm512_fmadd_ps(w3, x0, a03);
+                        a10 = _mm512_fmadd_ps(w0, x1, a10);
+                        a11 = _mm512_fmadd_ps(w1, x1, a11);
+                        a12 = _mm512_fmadd_ps(w2, x1, a12);
+                        a13 = _mm512_fmadd_ps(w3, x1, a13);
+                        a20 = _mm512_fmadd_ps(w0, x2, a20);
+                        a21 = _mm512_fmadd_ps(w1, x2, a21);
+                        a22 = _mm512_fmadd_ps(w2, x2, a22);
+                        a23 = _mm512_fmadd_ps(w3, x2, a23);
+                        a30 = _mm512_fmadd_ps(w0, x3, a30);
+                        a31 = _mm512_fmadd_ps(w1, x3, a31);
+                        a32 = _mm512_fmadd_ps(w2, x3, a32);
+                        a33 = _mm512_fmadd_ps(w3, x3, a33);
+                    }
+                }
+                let or0 = out_ptr.add(t0 * 64);
+                ln64_silu_4x_store!(
+                    a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23, a30, a31, a32, a33,
+                    or0, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3,
+                );
+                i += 4;
+            } else {
+                border(t0);
+                i += 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn dw_k5_ln_silu_64_indexed(
+        pos_batch: &[u16],
+        len: usize,
+        dilation: usize,
+        dw_w: &[f32],
+        ln_w: &[f32],
+        ln_b: &[f32],
+        in_lc: &[f32],
+        out_tile_lc: &mut [f32],
+    ) {
+        let padding = 2 * dilation;
+        let in_ptr = in_lc.as_ptr();
+        let out_ptr = out_tile_lc.as_mut_ptr();
+        let w_ptr = dw_w.as_ptr();
+        let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+        let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+        let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+        let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+        let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+        let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+        let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+        let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
+
+        let m = pos_batch.len();
+        let mut j = 0usize;
+        while j + 6 <= m {
+            let t0 = pos_batch[j] as usize;
+            if pos_batch[j + 5] as usize == t0 + 5 && t0 >= padding && t0 + 5 + padding < len {
+                let d1 = dilation * 64;
+                let d2 = 2 * d1;
+                let d3 = 3 * d1;
+                let d4 = 4 * d1;
+                let p0 = in_ptr.add((t0 - padding) * 64);
+                let p1 = p0.add(64);
+                let p2 = p0.add(128);
+                let p3 = p0.add(192);
+                let p4 = p0.add(256);
+                let p5 = p0.add(320);
+
+                let wk0 = _mm512_loadu_ps(w_ptr);
+                let wk1 = _mm512_loadu_ps(w_ptr.add(16));
+                let wk2 = _mm512_loadu_ps(w_ptr.add(32));
+                let wk3 = _mm512_loadu_ps(w_ptr.add(48));
+                let mut a0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p0));
+                let mut a1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p0.add(16)));
+                let mut a2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p0.add(32)));
+                let mut a3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p0.add(48)));
+                let mut b0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p1));
+                let mut b1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p1.add(16)));
+                let mut b2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p1.add(32)));
+                let mut b3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p1.add(48)));
+                let mut c0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p2));
+                let mut c1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p2.add(16)));
+                let mut c2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p2.add(32)));
+                let mut c3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p2.add(48)));
+                let mut d0_acc = _mm512_mul_ps(wk0, _mm512_loadu_ps(p3));
+                let mut d1_acc = _mm512_mul_ps(wk1, _mm512_loadu_ps(p3.add(16)));
+                let mut d2_acc = _mm512_mul_ps(wk2, _mm512_loadu_ps(p3.add(32)));
+                let mut d3_acc = _mm512_mul_ps(wk3, _mm512_loadu_ps(p3.add(48)));
+                let mut e0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p4));
+                let mut e1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p4.add(16)));
+                let mut e2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p4.add(32)));
+                let mut e3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p4.add(48)));
+                let mut f0 = _mm512_mul_ps(wk0, _mm512_loadu_ps(p5));
+                let mut f1 = _mm512_mul_ps(wk1, _mm512_loadu_ps(p5.add(16)));
+                let mut f2 = _mm512_mul_ps(wk2, _mm512_loadu_ps(p5.add(32)));
+                let mut f3 = _mm512_mul_ps(wk3, _mm512_loadu_ps(p5.add(48)));
+
+                for (woff, doff) in [(64, d1), (128, d2), (192, d3), (256, d4)] {
+                    let wr = w_ptr.add(woff);
+                    let w0 = _mm512_loadu_ps(wr);
+                    let w1 = _mm512_loadu_ps(wr.add(16));
+                    let w2 = _mm512_loadu_ps(wr.add(32));
+                    let w3 = _mm512_loadu_ps(wr.add(48));
+                    a0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p0.add(doff)), a0);
+                    a1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(p0.add(doff + 16)), a1);
+                    a2 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(p0.add(doff + 32)), a2);
+                    a3 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(p0.add(doff + 48)), a3);
+                    b0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p1.add(doff)), b0);
+                    b1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(p1.add(doff + 16)), b1);
+                    b2 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(p1.add(doff + 32)), b2);
+                    b3 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(p1.add(doff + 48)), b3);
+                    c0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p2.add(doff)), c0);
+                    c1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(p2.add(doff + 16)), c1);
+                    c2 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(p2.add(doff + 32)), c2);
+                    c3 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(p2.add(doff + 48)), c3);
+                    d0_acc = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p3.add(doff)), d0_acc);
+                    d1_acc = _mm512_fmadd_ps(w1, _mm512_loadu_ps(p3.add(doff + 16)), d1_acc);
+                    d2_acc = _mm512_fmadd_ps(w2, _mm512_loadu_ps(p3.add(doff + 32)), d2_acc);
+                    d3_acc = _mm512_fmadd_ps(w3, _mm512_loadu_ps(p3.add(doff + 48)), d3_acc);
+                    e0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p4.add(doff)), e0);
+                    e1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(p4.add(doff + 16)), e1);
+                    e2 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(p4.add(doff + 32)), e2);
+                    e3 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(p4.add(doff + 48)), e3);
+                    f0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p5.add(doff)), f0);
+                    f1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(p5.add(doff + 16)), f1);
+                    f2 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(p5.add(doff + 32)), f2);
+                    f3 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(p5.add(doff + 48)), f3);
+                }
+
+                let or0 = out_ptr.add(j * 64);
+                ln64_silu_4x_store!(
+                    a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0_acc, d1_acc, d2_acc, d3_acc,
+                    or0, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3,
+                );
+                ln64_silu_2x_store!(
+                    e0,
+                    e1,
+                    e2,
+                    e3,
+                    f0,
+                    f1,
+                    f2,
+                    f3,
+                    or0.add(256),
+                    lw0,
+                    lw1,
+                    lw2,
+                    lw3,
+                    lb0,
+                    lb1,
+                    lb2,
+                    lb3,
+                );
+                j += 6;
+                continue;
+            }
+            break;
+        }
+        while j + 4 <= m {
+            let t0 = pos_batch[j] as usize;
+            let t1 = pos_batch[j + 1] as usize;
+            let t2 = pos_batch[j + 2] as usize;
+            let t3 = pos_batch[j + 3] as usize;
+            let interior = t0 >= padding && t3 + padding < len;
+
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            let mut b0 = _mm512_setzero_ps();
+            let mut b1 = _mm512_setzero_ps();
+            let mut b2 = _mm512_setzero_ps();
+            let mut b3 = _mm512_setzero_ps();
+            let mut c0 = _mm512_setzero_ps();
+            let mut c1 = _mm512_setzero_ps();
+            let mut c2 = _mm512_setzero_ps();
+            let mut c3 = _mm512_setzero_ps();
+            let mut d0 = _mm512_setzero_ps();
+            let mut d1 = _mm512_setzero_ps();
+            let mut d2 = _mm512_setzero_ps();
+            let mut d3 = _mm512_setzero_ps();
+
+            if interior {
+                let d1_off = dilation * 64;
+                let pad_off = padding * 64;
+                let p0 = in_ptr.add(t0 * 64 - pad_off);
+                let p1 = in_ptr.add(t1 * 64 - pad_off);
+                let p2 = in_ptr.add(t2 * 64 - pad_off);
+                let p3 = in_ptr.add(t3 * 64 - pad_off);
+                for k in 0..5usize {
+                    let wk = w_ptr.add(k * 64);
+                    let wk0 = _mm512_loadu_ps(wk);
+                    let wk1 = _mm512_loadu_ps(wk.add(16));
+                    let wk2 = _mm512_loadu_ps(wk.add(32));
+                    let wk3 = _mm512_loadu_ps(wk.add(48));
+                    let ko = k * d1_off;
+                    a0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p0.add(ko)), a0);
+                    a1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p0.add(ko + 16)), a1);
+                    a2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(p0.add(ko + 32)), a2);
+                    a3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(p0.add(ko + 48)), a3);
+                    b0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p1.add(ko)), b0);
+                    b1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p1.add(ko + 16)), b1);
+                    b2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(p1.add(ko + 32)), b2);
+                    b3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(p1.add(ko + 48)), b3);
+                    c0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p2.add(ko)), c0);
+                    c1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p2.add(ko + 16)), c1);
+                    c2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(p2.add(ko + 32)), c2);
+                    c3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(p2.add(ko + 48)), c3);
+                    d0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(p3.add(ko)), d0);
+                    d1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(p3.add(ko + 16)), d1);
+                    d2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(p3.add(ko + 32)), d2);
+                    d3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(p3.add(ko + 48)), d3);
+                }
+            } else {
+                for k in 0..5usize {
+                    let wk = w_ptr.add(k * 64);
+                    let wk0 = _mm512_loadu_ps(wk);
+                    let wk1 = _mm512_loadu_ps(wk.add(16));
+                    let wk2 = _mm512_loadu_ps(wk.add(32));
+                    let wk3 = _mm512_loadu_ps(wk.add(48));
+                    let shift = (k * dilation) as isize - padding as isize;
+                    let p0_s = (t0 as isize) + shift;
+                    if p0_s >= 0 && (p0_s as usize) < len {
+                        let ir = in_ptr.add((p0_s as usize) * 64);
+                        a0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(ir), a0);
+                        a1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(ir.add(16)), a1);
+                        a2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(ir.add(32)), a2);
+                        a3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(ir.add(48)), a3);
+                    }
+                    let p1_s = (t1 as isize) + shift;
+                    if p1_s >= 0 && (p1_s as usize) < len {
+                        let ir = in_ptr.add((p1_s as usize) * 64);
+                        b0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(ir), b0);
+                        b1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(ir.add(16)), b1);
+                        b2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(ir.add(32)), b2);
+                        b3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(ir.add(48)), b3);
+                    }
+                    let p2_s = (t2 as isize) + shift;
+                    if p2_s >= 0 && (p2_s as usize) < len {
+                        let ir = in_ptr.add((p2_s as usize) * 64);
+                        c0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(ir), c0);
+                        c1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(ir.add(16)), c1);
+                        c2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(ir.add(32)), c2);
+                        c3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(ir.add(48)), c3);
+                    }
+                    let p3_s = (t3 as isize) + shift;
+                    if p3_s >= 0 && (p3_s as usize) < len {
+                        let ir = in_ptr.add((p3_s as usize) * 64);
+                        d0 = _mm512_fmadd_ps(wk0, _mm512_loadu_ps(ir), d0);
+                        d1 = _mm512_fmadd_ps(wk1, _mm512_loadu_ps(ir.add(16)), d1);
+                        d2 = _mm512_fmadd_ps(wk2, _mm512_loadu_ps(ir.add(32)), d2);
+                        d3 = _mm512_fmadd_ps(wk3, _mm512_loadu_ps(ir.add(48)), d3);
+                    }
+                }
+            }
+            ln64_silu_4x_store!(
+                a0,
+                a1,
+                a2,
+                a3,
+                b0,
+                b1,
+                b2,
+                b3,
+                c0,
+                c1,
+                c2,
+                c3,
+                d0,
+                d1,
+                d2,
+                d3,
+                out_ptr.add(j * 64),
+                lw0,
+                lw1,
+                lw2,
+                lw3,
+                lb0,
+                lb1,
+                lb2,
+                lb3,
+            );
+            j += 4;
+        }
+        while j < m {
+            let t = pos_batch[j] as usize;
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            for k in 0..5usize {
+                let in_pos = (t + k * dilation) as isize - padding as isize;
+                if in_pos >= 0 && (in_pos as usize) < len {
+                    let ir = in_ptr.add((in_pos as usize) * 64);
+                    let wr = w_ptr.add(k * 64);
+                    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr), _mm512_loadu_ps(ir), a0);
+                    a1 = _mm512_fmadd_ps(
+                        _mm512_loadu_ps(wr.add(16)),
+                        _mm512_loadu_ps(ir.add(16)),
+                        a1,
+                    );
+                    a2 = _mm512_fmadd_ps(
+                        _mm512_loadu_ps(wr.add(32)),
+                        _mm512_loadu_ps(ir.add(32)),
+                        a2,
+                    );
+                    a3 = _mm512_fmadd_ps(
+                        _mm512_loadu_ps(wr.add(48)),
+                        _mm512_loadu_ps(ir.add(48)),
+                        a3,
+                    );
+                }
+            }
+            let (y0, y1, y2, y3) =
+                ln64_silu_regs(a0, a1, a2, a3, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3);
+            let or = out_ptr.add(j * 64);
+            _mm512_storeu_ps(or, y0);
+            _mm512_storeu_ps(or.add(16), y1);
+            _mm512_storeu_ps(or.add(32), y2);
+            _mm512_storeu_ps(or.add(48), y3);
+            j += 1;
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn pw_ln_add_silu_64_inplace(
+        len: usize,
+        pw_w: &[f32],
+        pw_b: &[f32],
+        ln_w: &[f32],
+        ln_b: &[f32],
+        in_lc: &[f32],
+        res_out_lc: &mut [f32],
+    ) {
+        let in_ptr = in_lc.as_ptr();
+        let ro_ptr = res_out_lc.as_mut_ptr();
+        let w_ptr = pw_w.as_ptr();
+
+        let mut t = 0;
+        while t + 6 <= len {
+            let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
+            let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
+            let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
+            let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
+            let mut a00 = vb0;
+            let mut a01 = vb1;
+            let mut a02 = vb2;
+            let mut a03 = vb3;
+            let mut a10 = vb0;
+            let mut a11 = vb1;
+            let mut a12 = vb2;
+            let mut a13 = vb3;
+            let mut a20 = vb0;
+            let mut a21 = vb1;
+            let mut a22 = vb2;
+            let mut a23 = vb3;
+            let mut a30 = vb0;
+            let mut a31 = vb1;
+            let mut a32 = vb2;
+            let mut a33 = vb3;
+            let mut a40 = vb0;
+            let mut a41 = vb1;
+            let mut a42 = vb2;
+            let mut a43 = vb3;
+            let mut a50 = vb0;
+            let mut a51 = vb1;
+            let mut a52 = vb2;
+            let mut a53 = vb3;
+
+            let ir0 = in_ptr.add(t * 64);
+            let ir1 = ir0.add(64);
+            let ir2 = ir0.add(128);
+            let ir3 = ir0.add(192);
+            let ir4 = ir0.add(256);
+            let ir5 = ir0.add(320);
+            for ic in 0..64usize {
+                let wr = w_ptr.add(ic * 64);
+                let w0 = _mm512_loadu_ps(wr);
+                let w1 = _mm512_loadu_ps(wr.add(16));
+                let w2 = _mm512_loadu_ps(wr.add(32));
+                let w3 = _mm512_loadu_ps(wr.add(48));
+                let x0 = _mm512_set1_ps(*ir0.add(ic));
+                let x1 = _mm512_set1_ps(*ir1.add(ic));
+                a00 = _mm512_fmadd_ps(w0, x0, a00);
+                a01 = _mm512_fmadd_ps(w1, x0, a01);
+                a02 = _mm512_fmadd_ps(w2, x0, a02);
+                a03 = _mm512_fmadd_ps(w3, x0, a03);
+                a10 = _mm512_fmadd_ps(w0, x1, a10);
+                a11 = _mm512_fmadd_ps(w1, x1, a11);
+                a12 = _mm512_fmadd_ps(w2, x1, a12);
+                a13 = _mm512_fmadd_ps(w3, x1, a13);
+                let x2 = _mm512_set1_ps(*ir2.add(ic));
+                let x3 = _mm512_set1_ps(*ir3.add(ic));
+                a20 = _mm512_fmadd_ps(w0, x2, a20);
+                a21 = _mm512_fmadd_ps(w1, x2, a21);
+                a22 = _mm512_fmadd_ps(w2, x2, a22);
+                a23 = _mm512_fmadd_ps(w3, x2, a23);
+                a30 = _mm512_fmadd_ps(w0, x3, a30);
+                a31 = _mm512_fmadd_ps(w1, x3, a31);
+                a32 = _mm512_fmadd_ps(w2, x3, a32);
+                a33 = _mm512_fmadd_ps(w3, x3, a33);
+                let x4 = _mm512_set1_ps(*ir4.add(ic));
+                let x5 = _mm512_set1_ps(*ir5.add(ic));
+                a40 = _mm512_fmadd_ps(w0, x4, a40);
+                a41 = _mm512_fmadd_ps(w1, x4, a41);
+                a42 = _mm512_fmadd_ps(w2, x4, a42);
+                a43 = _mm512_fmadd_ps(w3, x4, a43);
+                a50 = _mm512_fmadd_ps(w0, x5, a50);
+                a51 = _mm512_fmadd_ps(w1, x5, a51);
+                a52 = _mm512_fmadd_ps(w2, x5, a52);
+                a53 = _mm512_fmadd_ps(w3, x5, a53);
+            }
+            let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+            let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+            let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+            let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+            let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+            let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+            let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+            let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
+            let ro0 = ro_ptr.add(t * 64);
+            ln64_add_silu_4x_store!(true;
+                a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23, a30, a31, a32, a33,
+                ro0, ro0, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3, None, false,
+            );
+            ln64_add_silu_2x_store!(true;
+                a40,
+                a41,
+                a42,
+                a43,
+                a50,
+                a51,
+                a52,
+                a53,
+                ro0.add(256),
+                ro0.add(256),
+                lw0,
+                lw1,
+                lw2,
+                lw3,
+                lb0,
+                lb1,
+                lb2,
+                lb3,
+                None,
+                false,
+            );
+            t += 6;
+        }
+        if t < len {
+            let vb0 = _mm512_loadu_ps(pw_b.as_ptr());
+            let vb1 = _mm512_loadu_ps(pw_b.as_ptr().add(16));
+            let vb2 = _mm512_loadu_ps(pw_b.as_ptr().add(32));
+            let vb3 = _mm512_loadu_ps(pw_b.as_ptr().add(48));
+            let lw0 = _mm512_loadu_ps(ln_w.as_ptr());
+            let lw1 = _mm512_loadu_ps(ln_w.as_ptr().add(16));
+            let lw2 = _mm512_loadu_ps(ln_w.as_ptr().add(32));
+            let lw3 = _mm512_loadu_ps(ln_w.as_ptr().add(48));
+            let lb0 = _mm512_loadu_ps(ln_b.as_ptr());
+            let lb1 = _mm512_loadu_ps(ln_b.as_ptr().add(16));
+            let lb2 = _mm512_loadu_ps(ln_b.as_ptr().add(32));
+            let lb3 = _mm512_loadu_ps(ln_b.as_ptr().add(48));
+            while t < len {
+                let mut a0 = vb0;
+                let mut a1 = vb1;
+                let mut a2 = vb2;
+                let mut a3 = vb3;
+                let ir = in_ptr.add(t * 64);
+                for ic in 0..64usize {
+                    let x = _mm512_set1_ps(*ir.add(ic));
+                    let wr = w_ptr.add(ic * 64);
+                    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr), x, a0);
+                    a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(16)), x, a1);
+                    a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(32)), x, a2);
+                    a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(48)), x, a3);
+                }
+                let ro = ro_ptr.add(t * 64);
+                let (y0, y1, y2, y3) =
+                    ln64_add_silu_regs(a0, a1, a2, a3, ro, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3);
+                _mm512_storeu_ps(ro, y0);
+                _mm512_storeu_ps(ro.add(16), y1);
+                _mm512_storeu_ps(ro.add(32), y2);
+                _mm512_storeu_ps(ro.add(48), y3);
+                t += 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn block_64_sparse(
+        block: &PackedDWResBlockLN,
+        x_slice: &[f32],
+        len: usize,
+        out_slice: &mut [f32],
+        mut skip_opt: Option<(&mut [f32], bool)>,
+        write_out: bool,
+        q_bits: &BitSet1024,
+        eval_pos: &[u16],
+    ) {
+        // TILE_T = 24 (4 * 6) with in-place res_out_tile keeps:
+        // dw_tile (6 KiB) + res_out_tile (6 KiB) + pw_weight (16 KiB) = 28 KiB <= 32 KiB L1d!
+        const TILE_T: usize = 24;
+        #[repr(align(64))]
+        struct Tile64(std::mem::MaybeUninit<[f32; TILE_T * 64]>);
+        let mut dw_tile = Tile64(std::mem::MaybeUninit::uninit());
+        let mut res_out_tile = Tile64(std::mem::MaybeUninit::uninit());
+
+        let x_ptr = x_slice.as_ptr();
+        let out_ptr = out_slice.as_mut_ptr();
+        let skip_ow = skip_opt.as_ref().map(|(_, ow)| *ow).unwrap_or(false);
+        let skip_ptr = skip_opt.as_mut().map(|(s, _)| s.as_mut_ptr());
+
+        let mut i0 = 0usize;
+        let m = eval_pos.len();
+        while i0 < m {
+            let i1 = (i0 + TILE_T).min(m);
+            let len_t = i1 - i0;
+            let batch = &eval_pos[i0..i1];
+            let dw_s =
+                std::slice::from_raw_parts_mut(dw_tile.0.as_mut_ptr() as *mut f32, len_t * 64);
+            let ro_s =
+                std::slice::from_raw_parts_mut(res_out_tile.0.as_mut_ptr() as *mut f32, len_t * 64);
+
+            dw_k5_ln_silu_64_indexed(
+                batch,
+                len,
+                block.dilation,
+                &block.dw_weight,
+                &block.ln1_weight,
+                &block.ln1_bias,
+                x_slice,
+                dw_s,
+            );
+
+            let ro_p = ro_s.as_mut_ptr();
+            for (j, &pos_u16) in batch.iter().enumerate() {
+                let src = x_ptr.add((pos_u16 as usize) * 64);
+                let dst = ro_p.add(j * 64);
+                _mm512_store_ps(dst, _mm512_loadu_ps(src));
+                _mm512_store_ps(dst.add(16), _mm512_loadu_ps(src.add(16)));
+                _mm512_store_ps(dst.add(32), _mm512_loadu_ps(src.add(32)));
+                _mm512_store_ps(dst.add(48), _mm512_loadu_ps(src.add(48)));
+            }
+
+            pw_ln_add_silu_64_inplace(
+                len_t,
+                &block.pw_weight,
+                &block.pw_bias,
+                &block.ln2_weight,
+                &block.ln2_bias,
+                dw_s,
+                ro_s,
+            );
+
+            let ot_p = ro_s.as_ptr();
+            for (j, &pos_u16) in batch.iter().enumerate() {
+                let pos = pos_u16 as usize;
+                let src = ot_p.add(j * 64);
+                let v0 = _mm512_load_ps(src);
+                let v1 = _mm512_load_ps(src.add(16));
+                let v2 = _mm512_load_ps(src.add(32));
+                let v3 = _mm512_load_ps(src.add(48));
+                if write_out {
+                    let dst = out_ptr.add(pos * 64);
+                    _mm512_storeu_ps(dst, v0);
+                    _mm512_storeu_ps(dst.add(16), v1);
+                    _mm512_storeu_ps(dst.add(32), v2);
+                    _mm512_storeu_ps(dst.add(48), v3);
+                }
+                if let Some(sp) = skip_ptr {
+                    if bs_test(q_bits, pos) {
+                        let s = sp.add(pos * 64);
+                        if skip_ow {
+                            _mm512_storeu_ps(s, v0);
+                            _mm512_storeu_ps(s.add(16), v1);
+                            _mm512_storeu_ps(s.add(32), v2);
+                            _mm512_storeu_ps(s.add(48), v3);
+                        } else {
+                            _mm512_storeu_ps(s, _mm512_add_ps(_mm512_loadu_ps(s), v0));
+                            _mm512_storeu_ps(
+                                s.add(16),
+                                _mm512_add_ps(_mm512_loadu_ps(s.add(16)), v1),
+                            );
+                            _mm512_storeu_ps(
+                                s.add(32),
+                                _mm512_add_ps(_mm512_loadu_ps(s.add(32)), v2),
+                            );
+                            _mm512_storeu_ps(
+                                s.add(48),
+                                _mm512_add_ps(_mm512_loadu_ps(s.add(48)), v3),
+                            );
+                        }
+                    }
+                }
+            }
+            i0 = i1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub unsafe fn coarse_forward_and_heads_masked_avx512(
+        net: &BoundaryNet,
+        features_24xl: &[f32],
+        len: usize,
+        query_mask: Option<&[u8]>,
+        in_lc: &mut [f32],
+        x_slice: &mut [f32],
+        y_slice: &mut [f32],
+        skip_slice: &mut [f32],
+        fused_lc: &mut [f32],
+        tss_out: &mut [f32],
+        tes_out: &mut [f32],
+        ttz_out: &mut [f32],
+        split_out: &mut [f32],
+        state_out: &mut [[f32; 4]],
+    ) {
+        if !(48..=1024).contains(&len) {
+            coarse_forward_avx512(
+                net,
+                features_24xl,
+                len,
+                in_lc,
+                x_slice,
+                y_slice,
+                skip_slice,
+                fused_lc,
+            );
+            coarse_heads_probs_c_to_8_avx512::<64>(
+                len,
+                &net.coarse_heads_weight,
+                &net.coarse_heads_bias,
+                fused_lc,
+                tss_out,
+                tes_out,
+                ttz_out,
+                split_out,
+                state_out,
+            );
+            if let Some(q) = query_mask {
+                for t in 0..len {
+                    if q[t] == 0 {
+                        tss_out[t] = 0.0;
+                        tes_out[t] = 0.0;
+                        ttz_out[t] = 0.0;
+                        split_out[t] = 0.0;
+                        state_out[t] = [1.0, 0.0, 0.0, 0.0];
+                    }
+                }
+            }
+            return;
+        }
+
+        let valid = bs_valid(len);
+        let q_bits: BitSet1024 = if let Some(q) = query_mask {
+            let mut qb = [0u64; 16];
+            for (t, &v) in q.iter().take(len).enumerate() {
+                if v != 0 {
+                    qb[t >> 6] |= 1u64 << (t & 63);
+                }
+            }
+            qb
+        } else {
+            valid
+        };
+
+        let mut q_pos = [0u16; 1024];
+        let q_count = bs_collect(&q_bits, &mut q_pos);
+        if q_count == 0 {
+            tss_out[..len].fill(0.0);
+            tes_out[..len].fill(0.0);
+            ttz_out[..len].fill(0.0);
+            split_out[..len].fill(0.0);
+            state_out[..len].fill([1.0, 0.0, 0.0, 0.0]);
+            return;
+        }
+
+        let cls = classify_channels_24(features_24xl, len);
+        let const_in = build_const_in_bitset(features_24xl, len, &cls.varying[..cls.n_var], &valid);
+
+        // Forward constant-run masks: after stem + after each block 0..8
+        let const_stem = bs_erode_stem_k7(&const_in, &valid);
+        let mut const_blk = [[0u64; 16]; 8];
+        let mut prev_c = const_stem;
+        for (l, block) in net.coarse_blocks.iter().enumerate() {
+            let c_next = bs_erode_k5(&prev_c, block.dilation, &valid);
+            const_blk[l] = c_next;
+            prev_c = c_next;
+        }
+
+        // Backward light-cone dependency masks: need_blk[l] = positions needed from block l's output
+        let mut need_blk = [[0u64; 16]; 8];
+        need_blk[7] = q_bits;
+        for l in (0..7).rev() {
+            need_blk[l] = bs_dilate_k5(&need_blk[l + 1], net.coarse_blocks[l + 1].dilation, &valid);
+        }
+        let need_stem = bs_dilate_k5(&need_blk[0], net.coarse_blocks[0].dilation, &valid);
+
+        // Compute stem constant-channel bias registers once
+        let mut cb0 = _mm512_setzero_ps();
+        let mut cb1 = _mm512_setzero_ps();
+        let mut cb2 = _mm512_setzero_ps();
+        let mut cb3 = _mm512_setzero_ps();
+        let cs_ptr = net.coarse_stem_const_sums.as_ptr();
+        for idx in 0..cls.n_const {
+            let ic = cls.const_ics[idx];
+            let v = _mm512_set1_ps(cls.const_vals[idx]);
+            let cr = cs_ptr.add(ic * 64);
+            cb0 = _mm512_fmadd_ps(_mm512_loadu_ps(cr), v, cb0);
+            cb1 = _mm512_fmadd_ps(_mm512_loadu_ps(cr.add(16)), v, cb1);
+            cb2 = _mm512_fmadd_ps(_mm512_loadu_ps(cr.add(32)), v, cb2);
+            cb3 = _mm512_fmadd_ps(_mm512_loadu_ps(cr.add(48)), v, cb3);
+        }
+
+        let mut eval_pos = [0u16; 1024];
+        let mut sparse_pos = [0u16; 1024];
+        let mut const_pos = [0u16; 1024];
+
+        // 1. Stem
+        let stem_const_needed = bs_and(&need_stem, &const_stem);
+        let has_const_stem = bs_any(&stem_const_needed);
+        let mut vc = if has_const_stem {
+            let lw0 = _mm512_loadu_ps(net.coarse_stem_ln_weight.as_ptr());
+            let lw1 = _mm512_loadu_ps(net.coarse_stem_ln_weight.as_ptr().add(16));
+            let lw2 = _mm512_loadu_ps(net.coarse_stem_ln_weight.as_ptr().add(32));
+            let lw3 = _mm512_loadu_ps(net.coarse_stem_ln_weight.as_ptr().add(48));
+            let lb0 = _mm512_loadu_ps(net.coarse_stem_ln_bias.as_ptr());
+            let lb1 = _mm512_loadu_ps(net.coarse_stem_ln_bias.as_ptr().add(16));
+            let lb2 = _mm512_loadu_ps(net.coarse_stem_ln_bias.as_ptr().add(32));
+            let lb3 = _mm512_loadu_ps(net.coarse_stem_ln_bias.as_ptr().add(48));
+            Some(ln64_silu_regs(
+                cb0, cb1, cb2, cb3, lw0, lw1, lw2, lw3, lb0, lb1, lb2, lb3,
+            ))
+        } else {
+            None
+        };
+
+        let stem_eval_bits = if has_const_stem {
+            bs_and_not(&need_stem, &const_stem)
+        } else {
+            need_stem
+        };
+        let stem_eval_n = bs_collect(&stem_eval_bits, &mut eval_pos);
+        if !has_const_stem && stem_eval_n == len {
+            coarse_stem_ln_silu_64_range(
+                len,
+                0,
+                len,
+                &net.coarse_stem_weight,
+                &net.coarse_stem_const_sums,
+                &net.coarse_stem_ln_weight,
+                &net.coarse_stem_ln_bias,
+                features_24xl,
+                x_slice,
+                &cls,
+            );
+        } else {
+            if let Some((v0, v1, v2, v3)) = vc {
+                let cn = bs_collect(&stem_const_needed, &mut const_pos);
+                let xp = x_slice.as_mut_ptr();
+                for &p in &const_pos[..cn] {
+                    let dst = xp.add((p as usize) * 64);
+                    _mm512_storeu_ps(dst, v0);
+                    _mm512_storeu_ps(dst.add(16), v1);
+                    _mm512_storeu_ps(dst.add(32), v2);
+                    _mm512_storeu_ps(dst.add(48), v3);
+                }
+            }
+            if stem_eval_n > 0 {
+                let mut n_sp = 0usize;
+                let mut ri = 0usize;
+                while ri < stem_eval_n {
+                    let r_lo = eval_pos[ri] as usize;
+                    let mut r_hi = r_lo + 1;
+                    let ri0 = ri;
+                    ri += 1;
+                    while ri < stem_eval_n && (eval_pos[ri] as usize) == r_hi {
+                        r_hi += 1;
+                        ri += 1;
+                    }
+                    if r_hi - r_lo >= 12 {
+                        coarse_stem_ln_silu_64_range(
+                            len,
+                            r_lo,
+                            r_hi,
+                            &net.coarse_stem_weight,
+                            &net.coarse_stem_const_sums,
+                            &net.coarse_stem_ln_weight,
+                            &net.coarse_stem_ln_bias,
+                            features_24xl,
+                            x_slice,
+                            &cls,
+                        );
+                    } else {
+                        for &p in &eval_pos[ri0..ri] {
+                            sparse_pos[n_sp] = p;
+                            n_sp += 1;
+                        }
+                    }
+                }
+                if n_sp > 0 {
+                    coarse_stem_ln_silu_64_positions(
+                        len,
+                        &net.coarse_stem_weight,
+                        &net.coarse_stem_ln_weight,
+                        &net.coarse_stem_ln_bias,
+                        cb0,
+                        cb1,
+                        cb2,
+                        cb3,
+                        features_24xl,
+                        x_slice,
+                        &cls,
+                        &sparse_pos[..n_sp],
+                    );
+                }
+            }
+        }
+
+        // 2. Dilated DW-ResBlocks 0..8
+        let mut x_is_primary = true;
+        for (idx, block) in net.coarse_blocks.iter().enumerate() {
+            let blk_const_needed = bs_and(&need_blk[idx], &const_blk[idx]);
+            let has_const = vc.is_some() && bs_any(&blk_const_needed);
+            if has_const {
+                let (v0, v1, v2, v3) = vc.unwrap();
+                vc = Some(block_64_const_proto(block, v0, v1, v2, v3));
+            } else {
+                vc = None;
+            }
+            let blk_eval_bits = if has_const {
+                bs_and_not(&need_blk[idx], &const_blk[idx])
+            } else {
+                need_blk[idx]
+            };
+            let eval_n = bs_collect(&blk_eval_bits, &mut eval_pos);
+
+            let is_skip = idx == 1 || idx == 3 || idx == 5 || idx == 7;
+            let skip_ow = idx == 1;
+            let write_out = idx < 7;
+
+            let (in_s, out_s) = if x_is_primary {
+                (&*x_slice, &mut *y_slice)
+            } else {
+                (&*y_slice, &mut *x_slice)
+            };
+
+            if let Some((v0, v1, v2, v3)) = vc {
+                let cn = bs_collect(&blk_const_needed, &mut const_pos);
+                let op = out_s.as_mut_ptr();
+                let sp = if is_skip {
+                    Some(skip_slice.as_mut_ptr())
+                } else {
+                    None
+                };
+                for &p in &const_pos[..cn] {
+                    let pos = p as usize;
+                    if write_out {
+                        let dst = op.add(pos * 64);
+                        _mm512_storeu_ps(dst, v0);
+                        _mm512_storeu_ps(dst.add(16), v1);
+                        _mm512_storeu_ps(dst.add(32), v2);
+                        _mm512_storeu_ps(dst.add(48), v3);
+                    }
+                    if let Some(skip_p) = sp {
+                        if bs_test(&q_bits, pos) {
+                            let s = skip_p.add(pos * 64);
+                            if skip_ow {
+                                _mm512_storeu_ps(s, v0);
+                                _mm512_storeu_ps(s.add(16), v1);
+                                _mm512_storeu_ps(s.add(32), v2);
+                                _mm512_storeu_ps(s.add(48), v3);
+                            } else {
+                                _mm512_storeu_ps(s, _mm512_add_ps(_mm512_loadu_ps(s), v0));
+                                _mm512_storeu_ps(
+                                    s.add(16),
+                                    _mm512_add_ps(_mm512_loadu_ps(s.add(16)), v1),
+                                );
+                                _mm512_storeu_ps(
+                                    s.add(32),
+                                    _mm512_add_ps(_mm512_loadu_ps(s.add(32)), v2),
+                                );
+                                _mm512_storeu_ps(
+                                    s.add(48),
+                                    _mm512_add_ps(_mm512_loadu_ps(s.add(48)), v3),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if eval_n > 0 {
+                // Contiguous runs >= 12 execute directly via zero-gather/scatter `block_64_fused_range`
+                // (safe for skip_slice because Step 3 reads skip_slice strictly at `q_pos`, which
+                // is always a subset of `need_blk[idx]`). Scattered fragments fall through to
+                // `block_64_sparse`.
+                let mut n_sp = 0usize;
+                let mut ri = 0usize;
+                while ri < eval_n {
+                    let r_lo = eval_pos[ri] as usize;
+                    let mut r_hi = r_lo + 1;
+                    let ri0 = ri;
+                    ri += 1;
+                    while ri < eval_n && (eval_pos[ri] as usize) == r_hi {
+                        r_hi += 1;
+                        ri += 1;
+                    }
+                    if r_hi - r_lo >= 12 {
+                        let skip_opt = if is_skip {
+                            Some((&mut *skip_slice, skip_ow))
+                        } else {
+                            None
+                        };
+                        if write_out {
+                            block_64_fused_range::<true>(
+                                block, in_s, len, r_lo, r_hi, out_s, skip_opt,
+                            );
+                        } else {
+                            block_64_fused_range::<false>(
+                                block, in_s, len, r_lo, r_hi, out_s, skip_opt,
+                            );
+                        }
+                    } else {
+                        for &p in &eval_pos[ri0..ri] {
+                            sparse_pos[n_sp] = p;
+                            n_sp += 1;
+                        }
+                    }
+                }
+                if n_sp > 0 {
+                    let skip_opt = if is_skip {
+                        Some((&mut *skip_slice, skip_ow))
+                    } else {
+                        None
+                    };
+                    block_64_sparse(
+                        block,
+                        in_s,
+                        len,
+                        out_s,
+                        skip_opt,
+                        write_out,
+                        &q_bits,
+                        &sparse_pos[..n_sp],
+                    );
+                }
+            }
+            x_is_primary = !x_is_primary;
+        }
+
+        // 3. Fuse + Heads strictly on Q (q_pos[..q_count])
+        if q_count == len {
+            pw_silu_64(
+                len,
+                &net.coarse_fuse_weight,
+                &net.coarse_fuse_bias,
+                skip_slice,
+                fused_lc,
+            );
+            coarse_heads_probs_c_to_8_avx512::<64>(
+                len,
+                &net.coarse_heads_weight,
+                &net.coarse_heads_bias,
+                fused_lc,
+                tss_out,
+                tes_out,
+                ttz_out,
+                split_out,
+                state_out,
+            );
+        } else {
+            tss_out[..len].fill(0.0);
+            tes_out[..len].fill(0.0);
+            ttz_out[..len].fill(0.0);
+            split_out[..len].fill(0.0);
+            state_out[..len].fill([1.0, 0.0, 0.0, 0.0]);
+
+            // Gather skip_slice[q_pos] into compact dead in_lc[..q_count*64]
+            let compact_in = &mut in_lc[..q_count * 64];
+            let sp = skip_slice.as_ptr();
+            let cp = compact_in.as_mut_ptr();
+            for (j, &p) in q_pos[..q_count].iter().enumerate() {
+                let src = sp.add((p as usize) * 64);
+                let dst = cp.add(j * 64);
+                _mm512_storeu_ps(dst, _mm512_loadu_ps(src));
+                _mm512_storeu_ps(dst.add(16), _mm512_loadu_ps(src.add(16)));
+                _mm512_storeu_ps(dst.add(32), _mm512_loadu_ps(src.add(32)));
+                _mm512_storeu_ps(dst.add(48), _mm512_loadu_ps(src.add(48)));
+            }
+
+            let compact_fused = &mut x_slice[..q_count * 64];
+            pw_silu_64(
+                q_count,
+                &net.coarse_fuse_weight,
+                &net.coarse_fuse_bias,
+                compact_in,
+                compact_fused,
+            );
+
+            let mut tss_c = [0.0f32; 1024];
+            let mut tes_c = [0.0f32; 1024];
+            let mut ttz_c = [0.0f32; 1024];
+            let mut split_c = [0.0f32; 1024];
+            let mut state_c = [[1.0f32, 0.0, 0.0, 0.0]; 1024];
+            coarse_heads_probs_c_to_8_avx512::<64>(
+                q_count,
+                &net.coarse_heads_weight,
+                &net.coarse_heads_bias,
+                compact_fused,
+                &mut tss_c[..q_count],
+                &mut tes_c[..q_count],
+                &mut ttz_c[..q_count],
+                &mut split_c[..q_count],
+                &mut state_c[..q_count],
+            );
+
+            let cf_ptr = compact_fused.as_ptr();
+            let fl_ptr = fused_lc.as_mut_ptr();
+            for (j, &p) in q_pos[..q_count].iter().enumerate() {
+                let pos = p as usize;
+                let src = cf_ptr.add(j * 64);
+                let dst = fl_ptr.add(pos * 64);
+                _mm512_storeu_ps(dst, _mm512_loadu_ps(src));
+                _mm512_storeu_ps(dst.add(16), _mm512_loadu_ps(src.add(16)));
+                _mm512_storeu_ps(dst.add(32), _mm512_loadu_ps(src.add(32)));
+                _mm512_storeu_ps(dst.add(48), _mm512_loadu_ps(src.add(48)));
+                tss_out[pos] = tss_c[j];
+                tes_out[pos] = tes_c[j];
+                ttz_out[pos] = ttz_c[j];
+                split_out[pos] = split_c[j];
+                state_out[pos] = state_c[j];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_coarse_forward_and_heads_masked_avx512(
+    net: &BoundaryNet,
+    features_24xl: &[f32],
+    len: usize,
+    query_mask: Option<&[u8]>,
+    in_lc: &mut [f32],
+    x_slice: &mut [f32],
+    y_slice: &mut [f32],
+    skip_slice: &mut [f32],
+    fused_lc: &mut [f32],
+    tss_out: &mut [f32],
+    tes_out: &mut [f32],
+    ttz_out: &mut [f32],
+    split_out: &mut [f32],
+    state_out: &mut [[f32; 4]],
+) -> bool {
+    if !is_avx512_available() || net.coarse_channels != 64 {
+        return false;
+    }
+    let c = 64usize;
+    let in_total = NUM_BOUNDARY_CHANNELS * len;
+    let total = c * len;
+    assert!(features_24xl.len() >= in_total);
+    assert!(in_lc.len() >= in_total.max(total));
+    assert!(x_slice.len() >= total && y_slice.len() >= total && skip_slice.len() >= total);
+    assert!(fused_lc.len() >= total);
+    assert!(
+        tss_out.len() >= len
+            && tes_out.len() >= len
+            && ttz_out.len() >= len
+            && split_out.len() >= len
+            && state_out.len() >= len
+    );
+    if let Some(q) = query_mask {
+        assert!(q.len() >= len);
+    }
+    assert!(net.coarse_stem_weight.len() >= 7 * 24 * c);
+    assert!(net.coarse_stem_const_sums.len() >= 24 * c);
+    assert!(net.coarse_stem_ln_weight.len() >= c && net.coarse_stem_ln_bias.len() >= c);
+    assert!(net.coarse_fuse_weight.len() >= c * c && net.coarse_fuse_bias.len() >= c);
+    assert!(net.coarse_heads_weight.len() >= c * 8);
+    assert_eq!(net.coarse_blocks.len(), 8);
+    for b in &net.coarse_blocks {
+        assert_eq!(b.channels, c);
+        assert!(b.dw_weight.len() >= 5 * c && b.pw_weight.len() >= c * c);
+        assert!(b.pw_bias.len() >= c && b.ln1_weight.len() >= c && b.ln1_bias.len() >= c);
+        assert!(b.ln2_weight.len() >= c && b.ln2_bias.len() >= c);
+    }
+    // SAFETY: AVX-512F + FMA verified at runtime and all tensor/slice lengths asserted above.
+    unsafe {
+        avx512_fused::coarse_forward_and_heads_masked_avx512(
+            net,
+            features_24xl,
+            len,
+            query_mask,
+            in_lc,
+            x_slice,
+            y_slice,
+            skip_slice,
+            fused_lc,
+            tss_out,
+            tes_out,
+            ttz_out,
+            split_out,
+            state_out,
+        );
+    }
+    true
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -4759,6 +6704,63 @@ pub(crate) fn try_fine_heads_sigmoid_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn try_fine_forward_and_heads_range_avx512(
+    net: &BoundaryNet,
+    features_24xl: &[f32],
+    len: usize,
+    q_lo: usize,
+    q_hi: usize,
+    film_scale: &[f32; BOUNDARY_FINE_CHANNELS],
+    film_shift: &[f32; BOUNDARY_FINE_CHANNELS],
+    in_lc: &mut [f32],
+    x_slice: &mut [f32],
+    y_slice: &mut [f32],
+    tss_out: &mut [f32],
+    tes_out: &mut [f32],
+    split_out: &mut [f32],
+) -> bool {
+    if !is_avx512_available() || net.fine_blocks.is_empty() || net.fine_blocks.len() > 8 {
+        return false;
+    }
+    let in_total = NUM_BOUNDARY_CHANNELS * len;
+    let total = BOUNDARY_FINE_CHANNELS * len;
+    assert!(features_24xl.len() >= in_total);
+    assert!(in_lc.len() >= in_total.max(total));
+    assert!(x_slice.len() >= total && y_slice.len() >= total);
+    assert!(tss_out.len() >= len && tes_out.len() >= len && split_out.len() >= len);
+    assert!(net.fine_stem_weight.len() >= 5 * 24 * 32);
+    assert!(net.fine_stem_const_sums.len() >= 24 * 32);
+    assert!(net.fine_stem_ln_weight.len() >= 32 && net.fine_stem_ln_bias.len() >= 32);
+    assert!(net.fine_head_weight.len() >= 32 * 4);
+    for b in &net.fine_blocks {
+        assert_eq!(b.channels, 32);
+        assert!(b.dw_weight.len() >= 5 * 32 && b.pw_weight.len() >= 32 * 32);
+        assert!(b.pw_bias.len() >= 32 && b.ln1_weight.len() >= 32 && b.ln1_bias.len() >= 32);
+        assert!(b.ln2_weight.len() >= 32 && b.ln2_bias.len() >= 32);
+    }
+    // SAFETY: AVX-512F + FMA verified at runtime and all tensor/slice lengths asserted above.
+    unsafe {
+        avx512_fused::fine_forward_and_heads_range_avx512(
+            net,
+            features_24xl,
+            len,
+            q_lo,
+            q_hi,
+            film_scale,
+            film_shift,
+            in_lc,
+            x_slice,
+            y_slice,
+            tss_out,
+            tes_out,
+            split_out,
+        );
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_fine_forward_avx512(
     net: &BoundaryNet,
     features_24xl: &[f32],
@@ -4798,6 +6800,27 @@ pub(crate) fn try_fine_forward_avx512(
             y_slice,
         )
     })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_coarse_forward_and_heads_masked_avx512(
+    _net: &crate::nn::boundary_net::BoundaryNet,
+    _features_24xl: &[f32],
+    _len: usize,
+    _query_mask: Option<&[u8]>,
+    _in_lc: &mut [f32],
+    _x_slice: &mut [f32],
+    _y_slice: &mut [f32],
+    _skip_slice: &mut [f32],
+    _fused_lc: &mut [f32],
+    _tss_out: &mut [f32],
+    _tes_out: &mut [f32],
+    _ttz_out: &mut [f32],
+    _split_out: &mut [f32],
+    _state_out: &mut [[f32; 4]],
+) -> bool {
+    false
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -4876,6 +6899,26 @@ pub(crate) fn try_fine_heads_sigmoid_avx512(
     _weight_ic_oc4: &[f32],
     _bias4: &[f32; 4],
     _input_lc: &[f32],
+    _tss_out: &mut [f32],
+    _tes_out: &mut [f32],
+    _split_out: &mut [f32],
+) -> bool {
+    false
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_fine_forward_and_heads_range_avx512(
+    _net: &crate::nn::boundary_net::BoundaryNet,
+    _features_24xl: &[f32],
+    _len: usize,
+    _q_lo: usize,
+    _q_hi: usize,
+    _film_scale: &[f32; crate::nn::boundary_net::BOUNDARY_FINE_CHANNELS],
+    _film_shift: &[f32; crate::nn::boundary_net::BOUNDARY_FINE_CHANNELS],
+    _in_lc: &mut [f32],
+    _x_slice: &mut [f32],
+    _y_slice: &mut [f32],
     _tss_out: &mut [f32],
     _tes_out: &mut [f32],
     _split_out: &mut [f32],

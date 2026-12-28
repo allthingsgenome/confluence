@@ -291,6 +291,20 @@ fn pack_pw(w: &[f32], out_c: usize, in_c: usize) -> Vec<f32> {
     dst
 }
 
+fn pack_stem_const_sums(stem_k_ic_oc: &[f32], k: usize, in_c: usize, out_c: usize) -> Vec<f32> {
+    let mut dst = vec![0.0_f32; in_c * out_c];
+    for kk in 0..k {
+        for ic in 0..in_c {
+            let src = &stem_k_ic_oc[(kk * in_c + ic) * out_c..(kk * in_c + ic + 1) * out_c];
+            let out = &mut dst[ic * out_c..(ic + 1) * out_c];
+            for oc in 0..out_c {
+                out[oc] += src[oc];
+            }
+        }
+    }
+    dst
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn heads_c_to_8_lc(
@@ -347,6 +361,7 @@ fn heads_c_to_8_lc(
 pub struct BoundaryNet {
     pub(crate) coarse_channels: usize,
     pub(crate) coarse_stem_weight: Vec<f32>,
+    pub(crate) coarse_stem_const_sums: Vec<f32>,
     pub(crate) coarse_stem_ln_weight: Vec<f32>,
     pub(crate) coarse_stem_ln_bias: Vec<f32>,
     pub(crate) coarse_blocks: Vec<PackedDWResBlockLN>,
@@ -356,6 +371,7 @@ pub struct BoundaryNet {
     pub(crate) coarse_heads_bias: [f32; 8],
 
     pub(crate) fine_stem_weight: Vec<f32>,
+    pub(crate) fine_stem_const_sums: Vec<f32>,
     pub(crate) fine_stem_ln_weight: Vec<f32>,
     pub(crate) fine_stem_ln_bias: Vec<f32>,
     pub(crate) fine_ctx_proj: Linear,
@@ -383,6 +399,8 @@ impl BoundaryNet {
             &[c_coarse, NUM_BOUNDARY_CHANNELS, 7],
         )?;
         let coarse_stem_weight = pack_stem(&coarse_stem_raw, c_coarse, NUM_BOUNDARY_CHANNELS, 7);
+        let coarse_stem_const_sums =
+            pack_stem_const_sums(&coarse_stem_weight, 7, NUM_BOUNDARY_CHANNELS, c_coarse);
         let coarse_stem_ln_weight = w.get_tensor("coarse.stem.ln.weight", &[c_coarse])?;
         let coarse_stem_ln_bias = w.get_tensor("coarse.stem.ln.bias", &[c_coarse])?;
 
@@ -439,6 +457,8 @@ impl BoundaryNet {
         let fine_stem_raw =
             w.get_tensor("fine.stem.conv.weight", &[c_fine, NUM_BOUNDARY_CHANNELS, 5])?;
         let fine_stem_weight = pack_stem(&fine_stem_raw, c_fine, NUM_BOUNDARY_CHANNELS, 5);
+        let fine_stem_const_sums =
+            pack_stem_const_sums(&fine_stem_weight, 5, NUM_BOUNDARY_CHANNELS, c_fine);
         let fine_stem_ln_weight = w.get_tensor("fine.stem.ln.weight", &[c_fine])?;
         let fine_stem_ln_bias = w.get_tensor("fine.stem.ln.bias", &[c_fine])?;
         let fine_ctx_proj = Linear::from_cflw(w, "fine.ctx_proj", c_coarse, 2 * c_fine)?;
@@ -467,6 +487,7 @@ impl BoundaryNet {
         Ok(Self {
             coarse_channels: c_coarse,
             coarse_stem_weight,
+            coarse_stem_const_sums,
             coarse_stem_ln_weight,
             coarse_stem_ln_bias,
             coarse_blocks,
@@ -475,6 +496,7 @@ impl BoundaryNet {
             coarse_heads_weight,
             coarse_heads_bias,
             fine_stem_weight,
+            fine_stem_const_sums,
             fine_stem_ln_weight,
             fine_stem_ln_bias,
             fine_ctx_proj,
@@ -868,6 +890,20 @@ impl BoundaryNet {
         len: usize,
         out: &mut CoarseInferBuf,
     ) {
+        self.forward_coarse_infer_masked_into(features_24xl, len, None, out);
+    }
+
+    /// Allocation-reusing coarse 10-bp inference with an optional boolean query mask (`len` bytes,
+    /// non-zero = output required). Outputs are mathematically equivalent (`< 1e-5`) to dense
+    /// `forward_coarse` at every queried position while skipping backward-unreachable dilated
+    /// positions and forward-identical constant-input runs.
+    pub fn forward_coarse_infer_masked_into(
+        &self,
+        features_24xl: &[f32],
+        len: usize,
+        query_mask: Option<&[u8]>,
+        out: &mut CoarseInferBuf,
+    ) {
         assert_eq!(
             features_24xl.len(),
             NUM_BOUNDARY_CHANNELS * len,
@@ -875,6 +911,9 @@ impl BoundaryNet {
             NUM_BOUNDARY_CHANNELS * len,
             features_24xl.len()
         );
+        if let Some(q) = query_mask {
+            assert_eq!(q.len(), len, "query_mask length mismatch");
+        }
         out.resize_for_channels(len, self.coarse_channels);
         if len == 0 {
             return;
@@ -896,6 +935,26 @@ impl BoundaryNet {
             let x_slice = &mut x[..total];
             let y_slice = &mut y[..total];
             let skip_slice = &mut skip_sum[..total];
+
+            if crate::nn::boundary_simd::try_coarse_forward_and_heads_masked_avx512(
+                self,
+                features_24xl,
+                len,
+                query_mask,
+                in_lc,
+                x_slice,
+                y_slice,
+                skip_slice,
+                &mut out.fused_lc[..total],
+                &mut out.tss_probs[..len],
+                &mut out.tes_probs[..len],
+                &mut out.ttz_probs[..len],
+                &mut out.split_probs[..len],
+                &mut out.state_probs[..len],
+            ) {
+                ws.trim_if_oversized();
+                return;
+            }
 
             if !crate::nn::boundary_simd::try_coarse_forward_avx512(
                 self,
@@ -1023,6 +1082,18 @@ impl BoundaryNet {
                 }
             }
 
+            if let Some(q) = query_mask {
+                for (t, &qv) in q.iter().enumerate() {
+                    if qv == 0 {
+                        out.tss_probs[t] = 0.0;
+                        out.tes_probs[t] = 0.0;
+                        out.ttz_probs[t] = 0.0;
+                        out.split_probs[t] = 0.0;
+                        out.state_probs[t] = [1.0, 0.0, 0.0, 0.0];
+                    }
+                }
+            }
+
             ws.trim_if_oversized();
         });
     }
@@ -1034,6 +1105,20 @@ impl BoundaryNet {
         coarse_ctx: Option<&[f32]>,
         out: &mut FineInferBuf,
     ) {
+        self.forward_fine_infer_range_into(features_24x513, coarse_ctx, 0, FINE_WINDOW_LEN, out);
+    }
+
+    /// Allocation-reusing 1-bp fine refiner evaluating exact outputs over `[q_lo, q_hi)`
+    /// (zero outside `[q_lo, q_hi)`), pruning backward-unreachable receptive-field wings
+    /// with 0-ULP equivalence on `[q_lo, q_hi)`.
+    pub fn forward_fine_infer_range_into(
+        &self,
+        features_24x513: &[f32],
+        coarse_ctx: Option<&[f32]>,
+        q_lo: usize,
+        q_hi: usize,
+        out: &mut FineInferBuf,
+    ) {
         let len = FINE_WINDOW_LEN;
         assert_eq!(
             features_24x513.len(),
@@ -1043,6 +1128,14 @@ impl BoundaryNet {
             features_24x513.len()
         );
         out.resize_for(len);
+        let q_lo = q_lo.min(len);
+        let q_hi = q_hi.min(len);
+        if q_lo >= q_hi {
+            out.tss_probs[..len].fill(0.0);
+            out.tes_probs[..len].fill(0.0);
+            out.split_probs[..len].fill(0.0);
+            return;
+        }
 
         let zeros_ctx = [0.0_f32; BOUNDARY_COARSE_CHANNELS];
         let ctx = coarse_ctx.unwrap_or(&zeros_ctx[..self.coarse_channels]);
@@ -1076,6 +1169,25 @@ impl BoundaryNet {
 
             let x_slice = &mut x[..total];
             let y_slice = &mut y[..total];
+
+            if crate::nn::boundary_simd::try_fine_forward_and_heads_range_avx512(
+                self,
+                features_24x513,
+                len,
+                q_lo,
+                q_hi,
+                &film_scale,
+                &film_shift,
+                in_lc,
+                x_slice,
+                y_slice,
+                &mut out.tss_probs[..len],
+                &mut out.tes_probs[..len],
+                &mut out.split_probs[..len],
+            ) {
+                ws.trim_if_oversized();
+                return;
+            }
 
             let x_is_primary = if let Some(xp) = crate::nn::boundary_simd::try_fine_forward_avx512(
                 self,
@@ -1164,6 +1276,17 @@ impl BoundaryNet {
                 sigmoid_into(tss_l, &mut out.tss_probs[..len]);
                 sigmoid_into(tes_l, &mut out.tes_probs[..len]);
                 sigmoid_into(split_l, &mut out.split_probs[..len]);
+            }
+
+            if q_lo > 0 {
+                out.tss_probs[..q_lo].fill(0.0);
+                out.tes_probs[..q_lo].fill(0.0);
+                out.split_probs[..q_lo].fill(0.0);
+            }
+            if q_hi < len {
+                out.tss_probs[q_hi..len].fill(0.0);
+                out.tes_probs[q_hi..len].fill(0.0);
+                out.split_probs[q_hi..len].fill(0.0);
             }
 
             ws.trim_if_oversized();
@@ -1788,6 +1911,139 @@ mod tests {
                     i += 5;
                 }
                 other => panic!("unexpected directive {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_masked_coarse_matches_dense_within_1e_5() {
+        let net = synthetic_boundary_net();
+        for &len in &[220usize, 512, 1024] {
+            let mut feats = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * len];
+            // Constant metadata channels (identical across chunk, matching real BoundaryNet inputs)
+            for t in 0..len {
+                feats[13 * len + t] = 0.0;
+                feats[14 * len + t] = 0.5;
+                feats[15 * len + t] = 0.25;
+                feats[22 * len + t] = 0.02;
+                feats[23 * len + t] = 0.6;
+            }
+            // Isolated exon signal islands surrounded by long constant empty deserts
+            let islands: &[(usize, usize)] = if len >= 512 {
+                &[(100, 125), (380, 410)]
+            } else {
+                &[(95, 125)]
+            };
+            for &(a, b) in islands {
+                for t in a..b.min(len) {
+                    feats[t] = 2.0 + 0.1 * ((t - a) as f32).sin();
+                    feats[len + t] = 1.5;
+                    feats[3 * len + t] = if t == a { 1.2 } else { 0.0 };
+                    feats[4 * len + t] = if t + 1 == b { 1.4 } else { 0.0 };
+                    feats[20 * len + t] = 0.5 * ((t as f32) * 0.2).cos();
+                }
+            }
+
+            let dense = net.forward_coarse(&feats, len);
+
+            // 1. Unmasked (forward constant-run deduplication only): MUST match at EVERY bin 0..len
+            let mut unmasked = CoarseInferBuf::default();
+            net.forward_coarse_infer_masked_into(&feats, len, None, &mut unmasked);
+            for t in 0..len {
+                assert!(
+                    (dense.tss_probs[t] - unmasked.tss_probs[t]).abs() < 1e-5,
+                    "unmasked tss mismatch at len={len} t={t}: dense={} sparse={}",
+                    dense.tss_probs[t],
+                    unmasked.tss_probs[t]
+                );
+                assert!((dense.tes_probs[t] - unmasked.tes_probs[t]).abs() < 1e-5);
+                assert!((dense.ttz_probs[t] - unmasked.ttz_probs[t]).abs() < 1e-5);
+                assert!((dense.split_probs[t] - unmasked.split_probs[t]).abs() < 1e-5);
+                for k in 0..4 {
+                    assert!((dense.state_probs[t][k] - unmasked.state_probs[t][k]).abs() < 1e-5);
+                }
+                for c in 0..BOUNDARY_COARSE_CHANNELS {
+                    let df = dense.fused_lc[t * 64 + c];
+                    let sf = unmasked.fused_lc[t * 64 + c];
+                    assert!(
+                        (df - sf).abs() < 1e-4,
+                        "unmasked fused_lc mismatch at len={len} t={t} c={c}: {df} vs {sf}"
+                    );
+                }
+            }
+
+            // 2. Masked (forward constant-run + backward light-cone): MUST match at EVERY queried bin
+            let mut q = vec![0u8; len];
+            for &(a, b) in islands {
+                let lo = a.saturating_sub(10);
+                let hi = (b + 10).min(len);
+                q[lo..hi].fill(1);
+            }
+            let mut masked = CoarseInferBuf::default();
+            net.forward_coarse_infer_masked_into(&feats, len, Some(&q), &mut masked);
+            for t in 0..len {
+                if q[t] != 0 {
+                    assert!(
+                        (dense.tss_probs[t] - masked.tss_probs[t]).abs() < 1e-5,
+                        "masked tss mismatch at len={len} t={t}: dense={} sparse={}",
+                        dense.tss_probs[t],
+                        masked.tss_probs[t]
+                    );
+                    assert!((dense.tes_probs[t] - masked.tes_probs[t]).abs() < 1e-5);
+                    assert!((dense.ttz_probs[t] - masked.ttz_probs[t]).abs() < 1e-5);
+                    assert!((dense.split_probs[t] - masked.split_probs[t]).abs() < 1e-5);
+                    for k in 0..4 {
+                        assert!((dense.state_probs[t][k] - masked.state_probs[t][k]).abs() < 1e-5);
+                    }
+                    for c in 0..BOUNDARY_COARSE_CHANNELS {
+                        let df = dense.fused_lc[t * 64 + c];
+                        let sf = masked.fused_lc[t * 64 + c];
+                        assert!(
+                            (df - sf).abs() < 1e-4,
+                            "masked fused_lc mismatch at len={len} t={t} c={c}: {df} vs {sf}"
+                        );
+                    }
+                } else {
+                    assert_eq!(masked.tss_probs[t], 0.0);
+                    assert_eq!(masked.tes_probs[t], 0.0);
+                    assert_eq!(masked.state_probs[t], [1.0, 0.0, 0.0, 0.0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fine_range_light_cone_matches_dense_within_1e_5() {
+        let net = synthetic_boundary_net();
+        let len = FINE_WINDOW_LEN;
+        let mut feats = vec![0.0_f32; NUM_BOUNDARY_CHANNELS * len];
+        for c in 0..NUM_BOUNDARY_CHANNELS {
+            for t in 0..len {
+                feats[c * len + t] = ((c * 31 + t) as f32 * 0.07).sin() * 0.5;
+            }
+        }
+        let ctx: Vec<f32> = (0..BOUNDARY_COARSE_CHANNELS)
+            .map(|i| (i as f32 * 0.13).cos() * 0.4)
+            .collect();
+        let dense = net.forward_fine(&feats, Some(&ctx));
+        let mut buf = FineInferBuf::default();
+        for &(q_lo, q_hi) in &[(0, 280), (230, 513), (160, 340), (1, 512)] {
+            net.forward_fine_infer_range_into(&feats, Some(&ctx), q_lo, q_hi, &mut buf);
+            for t in 0..len {
+                if (q_lo..q_hi).contains(&t) {
+                    assert!(
+                        (dense.tss_probs[t] - buf.tss_probs[t]).abs() < 1e-5,
+                        "fine range [{q_lo},{q_hi}) tss mismatch at t={t}: {} vs {}",
+                        dense.tss_probs[t],
+                        buf.tss_probs[t]
+                    );
+                    assert!((dense.tes_probs[t] - buf.tes_probs[t]).abs() < 1e-5);
+                    assert!((dense.split_probs[t] - buf.split_probs[t]).abs() < 1e-5);
+                } else {
+                    assert_eq!(buf.tss_probs[t], 0.0);
+                    assert_eq!(buf.tes_probs[t], 0.0);
+                    assert_eq!(buf.split_probs[t], 0.0);
+                }
             }
         }
     }

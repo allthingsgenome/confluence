@@ -100,6 +100,7 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    configure_allocator_for_low_rss();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -108,6 +109,43 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator_for_low_rss() {
+    extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+    // SAFETY: Standard glibc mallopt calls invoked once at process startup before spawning threads.
+    unsafe {
+        let _ = mallopt(M_ARENA_MAX, 4);
+        // Only direct large >=4 MiB allocations (TileGroups, BoundaryStrandPreds) straight to
+        // mmap/munmap so Pass-1/Pass-2 small/medium Vecs stay fast without mmap page-fault churn.
+        let _ = mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
+        let _ = mallopt(M_TRIM_THRESHOLD, 1024 * 1024);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator_for_low_rss() {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline]
+fn trim_allocator_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: Standard thread-safe glibc malloc_trim returning freed arena pages to the OS.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[inline]
+fn trim_allocator_heap() {}
 
 #[derive(Default)]
 struct PipelineProfile {
@@ -280,7 +318,7 @@ fn run() -> Result<()> {
     // -----------------------------------------------------------------------
     let t_p1_start = Instant::now();
     let store = Arc::new(
-        SketchStore::with_spill_limit(n_rna, n_nascent, 256 * 1024 * 1024)?.with_long_reads(n_long),
+        SketchStore::with_spill_limit(n_rna, n_nascent, 128 * 1024 * 1024)?.with_long_reads(n_long),
     );
     store.register_chrom_lengths(&chrom_reg);
 
@@ -657,7 +695,11 @@ fn run() -> Result<()> {
     }
 
     let tile_groups = store.build_tile_groups(&chrom_reg);
-    store.flush_spill_to_budget(256 * 1024 * 1024)?;
+    let mem_p1_pre_spill = read_proc_mem_kb();
+    const PASS1_SPILL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+    store.flush_spill_to_budget(PASS1_SPILL_BUDGET_BYTES)?;
+    trim_allocator_heap();
+    let mem_p1_post_spill = read_proc_mem_kb();
     let p1_merge_spill_wall_ns = t_p1_merge_start.elapsed().as_nanos() as u64;
     let p1_wall_ns = t_p1_start.elapsed().as_nanos() as u64;
 
@@ -686,21 +728,42 @@ fn run() -> Result<()> {
         .context("Failed to initialize Pass-2 worker thread pool")?;
 
     let n_sched = scheduled_groups.len();
-    let max_tg_conc = if pass2_threads <= 1 || n_sched == 0 {
+    let max_active_tgs = if pass2_threads <= 1 || n_sched == 0 {
         n_sched
-    } else if n_rna >= 8 {
-        6.min(n_sched).min(pass2_threads)
-    } else {
+    } else if !has_transcript_inputs {
+        // Nascent-only TileGroups are compact (~20-30 MB); allow 8 concurrent groups so HSMM
+        // and coarse BoundaryNet saturate all worker threads while staying >2x below v1 RSS.
         8.min(n_sched).min(pass2_threads)
+    } else if n_rna + n_nascent >= 8 {
+        3.min(n_sched).min(pass2_threads)
+    } else {
+        4.min(n_sched).min(pass2_threads)
     };
+    // Decouple outer flow-solving concurrency from active materialized TileGroup RAM:
+    // workers release their TileGroup permit immediately after `drop(tg)` so straggler
+    // `solve_nmf_flow` loci never block the remaining CPU threads from starting the next group.
+    // Waiting workers call `rayon::yield_now()` to steal work globally from active groups.
+    let outer_tg_workers = if pass2_threads <= 1 || n_sched == 0 || !has_transcript_inputs {
+        max_active_tgs
+    } else {
+        (max_active_tgs * 2).min(8).min(n_sched).min(pass2_threads)
+    };
+
+    struct TgPermit<'a>(&'a std::sync::atomic::AtomicUsize);
+    impl Drop for TgPermit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
 
     let t_p2_start = Instant::now();
     let next_tg = std::sync::atomic::AtomicUsize::new(0);
-    let mut group_outputs: Vec<GroupOutput> = if max_tg_conc == 0 {
+    let active_tgs = std::sync::atomic::AtomicUsize::new(0);
+    let mut group_outputs: Vec<GroupOutput> = if outer_tg_workers == 0 {
         Vec::new()
     } else {
         let nested_res: Vec<Vec<GroupOutput>> = pass2_pool.install(|| {
-            (0..max_tg_conc)
+            (0..outer_tg_workers)
                 .into_par_iter()
                 .map(|_| -> Result<Vec<GroupOutput>> {
                     let mut local_out = Vec::new();
@@ -709,6 +772,24 @@ fn run() -> Result<()> {
                         if s_idx >= n_sched {
                             break;
                         }
+                        let tg_permit = loop {
+                            let cur = active_tgs.load(Ordering::Acquire);
+                            if cur < max_active_tgs {
+                                if active_tgs
+                                    .compare_exchange_weak(
+                                        cur,
+                                        cur + 1,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                                {
+                                    break TgPermit(&active_tgs);
+                                }
+                            } else if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                                std::thread::sleep(std::time::Duration::from_micros(50));
+                            }
+                        };
                         let (orig_tg_idx, chrom_id, tile_indices, _span, _work) =
                             &scheduled_groups[s_idx];
                         let t_mat = Instant::now();
@@ -835,6 +916,10 @@ fn run() -> Result<()> {
                             let nascent_tus = std::mem::take(&mut boundary_out.nascent_tus);
                             drop(boundary_out);
                             drop(tg);
+                            if n_tiles >= 2 {
+                                trim_allocator_heap();
+                            }
+                            drop(tg_permit);
 
                             let n_loci = graphs.len();
                             let sum_loci_bp: u64 = graphs
@@ -1001,6 +1086,10 @@ fn run() -> Result<()> {
                             prof.p2_n_tus.fetch_add(tus.len() as u64, Ordering::Relaxed);
                             drop(boundary_out);
                             drop(tg);
+                            if n_tiles >= 2 {
+                                trim_allocator_heap();
+                            }
+                            drop(tg_permit);
 
                             let tg_boundary_ns = tg_bnet_ns + tg_hsmm_ns;
                             let tg_prof = TileGroupProfile {
@@ -1033,6 +1122,7 @@ fn run() -> Result<()> {
         nested_res.into_iter().flatten().collect()
     };
     let p2_wall_ns = t_p2_start.elapsed().as_nanos() as u64;
+    let mem_p2_done = read_proc_mem_kb();
 
     drop(pass2_pool);
     drop(scheduled_groups);
@@ -1202,6 +1292,7 @@ fn run() -> Result<()> {
     };
     let p3_wall_ns = t_p3_start.elapsed().as_nanos() as u64;
     let total_wall_ns = t_pipeline_start.elapsed().as_nanos() as u64;
+    let mem_p3_done = read_proc_mem_kb();
 
     print_pipeline_profile(
         effective_threads,
@@ -1222,11 +1313,45 @@ fn run() -> Result<()> {
         p3_scorer_wall_ns,
         p3_output_wall_ns,
         total_wall_ns,
+        [
+            mem_p1_pre_spill,
+            mem_p1_post_spill,
+            mem_p2_done,
+            mem_p3_done,
+        ],
         &top_tile_groups,
         &top_loci,
     );
 
     Ok(())
+}
+
+#[inline]
+fn read_proc_mem_kb() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+            let mut rss = 0u64;
+            let mut hwm = 0u64;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    rss = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    hwm = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                }
+            }
+            return (rss, hwm);
+        }
+    }
+    (0, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1249,6 +1374,7 @@ fn print_pipeline_profile(
     p3_scorer_wall_ns: u64,
     p3_output_wall_ns: u64,
     total_wall_ns: u64,
+    mem_phases_kb: [(u64, u64); 4],
     top_tile_groups: &[TileGroupProfile],
     top_loci: &[LocusProfile],
 ) {
@@ -1327,6 +1453,17 @@ fn print_pipeline_profile(
         ns_to_ms(p2_graph),
         ns_to_ms(p2_flow),
         ns_to_ms(p2_sc_feat),
+    );
+    eprintln!(
+        "[confluence::profile] mem_mb (rss/hwm): p1_stream={:.1}/{:.1} p1_spill={:.1}/{:.1} p2_done={:.1}/{:.1} p3_done={:.1}/{:.1}",
+        (mem_phases_kb[0].0 as f64) / 1024.0,
+        (mem_phases_kb[0].1 as f64) / 1024.0,
+        (mem_phases_kb[1].0 as f64) / 1024.0,
+        (mem_phases_kb[1].1 as f64) / 1024.0,
+        (mem_phases_kb[2].0 as f64) / 1024.0,
+        (mem_phases_kb[2].1 as f64) / 1024.0,
+        (mem_phases_kb[3].0 as f64) / 1024.0,
+        (mem_phases_kb[3].1 as f64) / 1024.0,
     );
     eprintln!(
         "[confluence::profile] pass3_wall_ms: path_scorer_net={:.1} output_write={:.1}",
@@ -1548,7 +1685,7 @@ fn stream_rna_sample(
 
             let tile_err_ref = &tile_err;
             let (tx_fin, rx_fin) =
-                std::sync::mpsc::channel::<confluence::sketch::rna::RawRnaTile>();
+                std::sync::mpsc::sync_channel::<confluence::sketch::rna::RawRnaTile>(1);
             let fin_handle = p_scope.spawn(move || -> u64 {
                 let mut f_ns: u64 = 0;
                 while let Ok(raw_tile) = rx_fin.recv() {
