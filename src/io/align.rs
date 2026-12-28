@@ -727,6 +727,7 @@ impl AlignmentStream {
                             xs: None,
                             ts: None,
                             nm: None,
+                            star_nm: None,
                         })
                     } else {
                         Some(parse_bam_aux(record, true))
@@ -853,6 +854,7 @@ struct ParsedAux {
     xs: Option<Strand>,
     ts: Option<Strand>,
     nm: Option<u16>,
+    star_nm: Option<u16>,
 }
 
 impl Default for ParsedAux {
@@ -862,6 +864,7 @@ impl Default for ParsedAux {
             xs: None,
             ts: None,
             nm: None,
+            star_nm: None,
         }
     }
 }
@@ -979,6 +982,13 @@ fn scan_bam_aux_raw(bytes: &[u8], nh_only: bool, parse_nm: bool) -> Option<Parse
             } else {
                 pos += skip_bam_aux_val(vtype, rest)?;
             }
+        } else if !nh_only && parse_nm && t0 == b'n' && t1 == b'M' {
+            if let Some((n, adv)) = read_bam_aux_int(vtype, rest) {
+                aux.star_nm = Some(n.clamp(0, u16::MAX as i64) as u16);
+                pos += adv;
+            } else {
+                pos += skip_bam_aux_val(vtype, rest)?;
+            }
         } else {
             pos += skip_bam_aux_val(vtype, rest)?;
         }
@@ -1012,7 +1022,7 @@ fn parse_bam_aux_nh_nm(record: &bam::Record) -> (u16, Option<u16>, Option<u16>) 
                 nh = n.clamp(1, u16::MAX as i64) as u16;
                 seen_nh = true;
                 pos += adv;
-                if seen_nh && nm.is_some() {
+                if seen_nh && (nm.is_some() || star_nm == Some(0)) {
                     return (nh, nm, star_nm);
                 }
                 continue;
@@ -1027,7 +1037,7 @@ fn parse_bam_aux_nh_nm(record: &bam::Record) -> (u16, Option<u16>, Option<u16>) 
             if let Some((n, adv)) = read_bam_aux_int(vtype, rest) {
                 nm = Some(n.clamp(0, u16::MAX as i64) as u16);
                 pos += adv;
-                if seen_nh && nm.is_some() {
+                if seen_nh {
                     return (nh, nm, star_nm);
                 }
                 continue;
@@ -1042,6 +1052,9 @@ fn parse_bam_aux_nh_nm(record: &bam::Record) -> (u16, Option<u16>, Option<u16>) 
             if let Some((n, adv)) = read_bam_aux_int(vtype, rest) {
                 star_nm = Some(n.clamp(0, u16::MAX as i64) as u16);
                 pos += adv;
+                if seen_nh && star_nm == Some(0) {
+                    return (nh, nm, star_nm);
+                }
                 continue;
             }
             if let Some(adv) = skip_bam_aux_val(vtype, rest) {
@@ -1114,6 +1127,7 @@ fn parse_bam_aux(record: &bam::Record, parse_nm: bool) -> ParsedAux {
     let mut aux = ParsedAux::default();
     let xs_tag = Tag::new(b'X', b'S');
     let ts_tag = Tag::new(b't', b's');
+    let star_nm_tag = Tag::new(b'n', b'M');
     for item in record.data().iter() {
         let Ok((tag, val)) = item else {
             break;
@@ -1130,6 +1144,10 @@ fn parse_bam_aux(record: &bam::Record, parse_nm: bool) -> ParsedAux {
             if let Some(n) = val.as_int() {
                 aux.nm = Some(n.clamp(0, u16::MAX as i64) as u16);
             }
+        } else if parse_nm && tag == star_nm_tag {
+            if let Some(n) = val.as_int() {
+                aux.star_nm = Some(n.clamp(0, u16::MAX as i64) as u16);
+            }
         }
     }
     aux
@@ -1142,6 +1160,7 @@ fn parse_cram_aux(record: &sam::alignment::RecordBuf, parse_nm: bool) -> ParsedA
     let mut aux = ParsedAux::default();
     let xs_tag = Tag::new(b'X', b'S');
     let ts_tag = Tag::new(b't', b's');
+    let star_nm_tag = Tag::new(b'n', b'M');
 
     let parse_buf_int = |v: &BufVal| -> Option<i64> {
         match v {
@@ -1176,6 +1195,10 @@ fn parse_cram_aux(record: &sam::alignment::RecordBuf, parse_nm: bool) -> ParsedA
         } else if parse_nm && tag == Tag::EDIT_DISTANCE {
             if let Some(n) = parse_buf_int(val) {
                 aux.nm = Some(n.clamp(0, u16::MAX as i64) as u16);
+            }
+        } else if parse_nm && tag == star_nm_tag {
+            if let Some(n) = parse_buf_int(val) {
+                aux.star_nm = Some(n.clamp(0, u16::MAX as i64) as u16);
             }
         }
     }
@@ -2186,7 +2209,7 @@ fn extract_bam_aligned_read_into(
         } else {
             x_mismatches.min(u16::MAX as u32) as u16
         };
-        (aux.nh, xs, mm, aux.nm, None)
+        (aux.nh, xs, mm, aux.nm, aux.star_nm)
     };
 
     out.snv_calls.clear();
@@ -2347,7 +2370,7 @@ fn extract_cram_aligned_read_inner(
     let mut snv_eligible = false;
     if let Some(fasta) = snv_fasta {
         if !long_read_mode && !flags.is_secondary() && nh == 1 && mapq >= SNV_MIN_MAPQ {
-            if aux.nm == Some(0) {
+            if aux.nm == Some(0) || (aux.nm.is_none() && aux.star_nm == Some(0)) {
                 snv_eligible = true;
             } else if aux.nm.is_none_or(|nm| nm <= SNV_MAX_READ_MISMATCHES) {
                 snv_eligible = extract_cram_snv_calls(

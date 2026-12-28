@@ -1558,7 +1558,7 @@ fn stream_rna_sample(
 
             let tile_err_ref = &tile_err;
             let (tx_fin, rx_fin) =
-                std::sync::mpsc::channel::<confluence::sketch::rna::RawRnaTile>();
+                std::sync::mpsc::sync_channel::<confluence::sketch::rna::RawRnaTile>(1);
             let fin_handle = p_scope.spawn(move || -> u64 {
                 let mut f_ns: u64 = 0;
                 while let Ok(raw_tile) = rx_fin.recv() {

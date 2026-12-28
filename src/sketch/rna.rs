@@ -124,10 +124,10 @@ struct SnvFragRecord {
     min_pos: u32,
     max_pos: u32,
     block_off: u32,
-    block_len: u16,
     junc_off: u32,
-    junc_len: u16,
     call_off: u32,
+    block_len: u16,
+    junc_len: u16,
     call_len: u16,
 }
 
@@ -136,7 +136,8 @@ struct SnvFragArena {
     frags: Vec<SnvFragRecord>,
     blocks: Vec<(u32, u32)>,
     juncs: Vec<RawJunctionKey>,
-    calls: Vec<(u32, u8)>,
+    call_pos: Vec<u32>,
+    call_code: Vec<u8>,
 }
 
 impl SnvFragArena {
@@ -153,7 +154,7 @@ impl SnvFragArena {
         let Ok(junc_off) = u32::try_from(self.juncs.len()) else {
             return;
         };
-        let Ok(call_off) = u32::try_from(self.calls.len()) else {
+        let Ok(call_off) = u32::try_from(self.call_pos.len()) else {
             return;
         };
         let block_len = blocks.len().min(u16::MAX as usize) as u16;
@@ -161,15 +162,18 @@ impl SnvFragArena {
         let call_len = calls.len().min(u16::MAX as usize) as u16;
         self.blocks.extend_from_slice(&blocks[..block_len as usize]);
         self.juncs.extend_from_slice(&juncs[..junc_len as usize]);
-        self.calls.extend_from_slice(&calls[..call_len as usize]);
+        for &(p, c) in &calls[..call_len as usize] {
+            self.call_pos.push(p);
+            self.call_code.push(c);
+        }
         self.frags.push(SnvFragRecord {
             min_pos,
             max_pos,
             block_off,
-            block_len,
             junc_off,
-            junc_len,
             call_off,
+            block_len,
+            junc_len,
             call_len,
         });
     }
@@ -232,6 +236,7 @@ pub struct RnaTileBuilder {
     pending_snv_mates: FastHashMap<(usize, u64), PendingSnvMate>,
     /// O(1) coordinate-ordered FIFO queue `(chrom_id, start, qname_hash)` with lazy deletion.
     pending_snv_mates_order: VecDeque<(usize, u32, u64)>,
+    pending_snv_prune_at: usize,
     min_pending_snv: Option<(usize, u32)>,
     flushed_before: Option<(usize, u32)>,
     last_pos: Option<(usize, u32)>,
@@ -253,6 +258,7 @@ impl RnaTileBuilder {
             pending_mates_coord: BTreeMap::new(),
             pending_snv_mates: FastHashMap::default(),
             pending_snv_mates_order: VecDeque::new(),
+            pending_snv_prune_at: MAX_PENDING_MATES * 2,
             min_pending_snv: None,
             flushed_before: None,
             last_pos: None,
@@ -544,31 +550,50 @@ impl RnaTileBuilder {
                 return;
             }
             let hkey = (chrom_id, read.qname_hash);
-            if let std::collections::hash_map::Entry::Occupied(occ) =
-                self.pending_snv_mates.entry(hkey)
-            {
-                let existing = occ.get();
-                let orient_compat = existing.is_r1 != is_r1
-                    && (existing.is_proper || read.is_proper_pair || existing.is_rev != is_rev);
-                if orient_compat {
-                    let mate = occ.remove();
-                    match mate.payload {
-                        PendingSnvPayload::UnsplicedRef(_, _) => {
-                            // Both mates unspliced REF-only: drop immediately with zero merge work!
-                            return;
+            let can_fast_insert =
+                read.start <= mate_start && self.pending_snv_mates.len() < MAX_PENDING_MATES;
+            match self.pending_snv_mates.entry(hkey) {
+                std::collections::hash_map::Entry::Occupied(occ) => {
+                    let existing = occ.get();
+                    let orient_compat = existing.is_r1 != is_r1
+                        && (existing.is_proper || read.is_proper_pair || existing.is_rev != is_rev);
+                    if orient_compat {
+                        let mate = occ.remove();
+                        match mate.payload {
+                            PendingSnvPayload::UnsplicedRef(_, _) => {
+                                // Both mates unspliced REF-only: drop immediately with zero merge work!
+                                return;
+                            }
+                            PendingSnvPayload::Rich(rich) => {
+                                self.merge_and_record_snv_pair(
+                                    chrom_id,
+                                    &rich.blocks,
+                                    &rich.juncs,
+                                    &rich.calls,
+                                    &[ib],
+                                    &[],
+                                    &[],
+                                );
+                                return;
+                            }
                         }
-                        PendingSnvPayload::Rich(rich) => {
-                            self.merge_and_record_snv_pair(
-                                chrom_id,
-                                &rich.blocks,
-                                &rich.juncs,
-                                &rich.calls,
-                                &[ib],
-                                &[],
-                                &[],
-                            );
-                            return;
-                        }
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    if can_fast_insert {
+                        vac.insert(PendingSnvMate {
+                            start: read.start,
+                            mate_start,
+                            is_r1,
+                            is_rev,
+                            is_proper: read.is_proper_pair,
+                            payload: PendingSnvPayload::UnsplicedRef(ib.0, ib.1),
+                        });
+                        self.push_pending_snv_order(chrom_id, read.start, hkey.1);
+                        return;
+                    }
+                    if read.start > mate_start {
+                        return;
                     }
                 }
             }
@@ -627,39 +652,63 @@ impl RnaTileBuilder {
                 read.is_proper_pair || is_convergent_mate_candidate(read.start, mate_start, is_rev);
             if convergent_ok {
                 let hkey = (chrom_id, read.qname_hash);
-                if let std::collections::hash_map::Entry::Occupied(occ) =
-                    self.pending_snv_mates.entry(hkey)
-                {
-                    let existing = occ.get();
-                    let orient_compat = existing.is_r1 != is_r1
-                        && (existing.is_proper || read.is_proper_pair || existing.is_rev != is_rev);
-                    if orient_compat {
-                        let mate = occ.remove();
-                        match mate.payload {
-                            PendingSnvPayload::UnsplicedRef(ms, me) => {
-                                self.merge_and_record_snv_pair(
-                                    chrom_id,
-                                    &[(ms, me)],
-                                    &[],
-                                    &[],
-                                    &blocks,
-                                    chain,
-                                    &calls,
-                                );
+                let can_fast_insert =
+                    read.start <= mate_start && self.pending_snv_mates.len() < MAX_PENDING_MATES;
+                match self.pending_snv_mates.entry(hkey) {
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        let existing = occ.get();
+                        let orient_compat = existing.is_r1 != is_r1
+                            && (existing.is_proper
+                                || read.is_proper_pair
+                                || existing.is_rev != is_rev);
+                        if orient_compat {
+                            let mate = occ.remove();
+                            match mate.payload {
+                                PendingSnvPayload::UnsplicedRef(ms, me) => {
+                                    self.merge_and_record_snv_pair(
+                                        chrom_id,
+                                        &[(ms, me)],
+                                        &[],
+                                        &[],
+                                        &blocks,
+                                        chain,
+                                        &calls,
+                                    );
+                                }
+                                PendingSnvPayload::Rich(rich) => {
+                                    self.merge_and_record_snv_pair(
+                                        chrom_id,
+                                        &rich.blocks,
+                                        &rich.juncs,
+                                        &rich.calls,
+                                        &blocks,
+                                        chain,
+                                        &calls,
+                                    );
+                                }
                             }
-                            PendingSnvPayload::Rich(rich) => {
-                                self.merge_and_record_snv_pair(
-                                    chrom_id,
-                                    &rich.blocks,
-                                    &rich.juncs,
-                                    &rich.calls,
-                                    &blocks,
-                                    chain,
-                                    &calls,
-                                );
-                            }
+                            return;
                         }
-                        return;
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        if can_fast_insert {
+                            let mut juncs_sv: SmallVec<[RawJunctionKey; 2]> = SmallVec::new();
+                            juncs_sv.extend_from_slice(chain);
+                            vac.insert(PendingSnvMate {
+                                start: read.start,
+                                mate_start,
+                                is_r1,
+                                is_rev,
+                                is_proper: read.is_proper_pair,
+                                payload: PendingSnvPayload::Rich(Box::new(RichPendingSnvMate {
+                                    blocks,
+                                    juncs: juncs_sv,
+                                    calls,
+                                })),
+                            });
+                            self.push_pending_snv_order(chrom_id, read.start, hkey.1);
+                            return;
+                        }
                     }
                 }
 
@@ -697,6 +746,34 @@ impl RnaTileBuilder {
         }
     }
 
+    #[inline]
+    fn push_pending_snv_order(&mut self, chrom_id: usize, start: u32, qhash: u64) {
+        self.pending_snv_mates_order
+            .push_back((chrom_id, start, qhash));
+        let key_cs = (chrom_id, start);
+        if self.min_pending_snv.is_none_or(|m| key_cs < m) {
+            self.min_pending_snv = Some(key_cs);
+        }
+        if self.pending_snv_mates_order.len() >= self.pending_snv_prune_at {
+            while let Some(&(oc, ostart, ohash)) = self.pending_snv_mates_order.front() {
+                let is_live = self
+                    .pending_snv_mates
+                    .get(&(oc, ohash))
+                    .is_some_and(|m| m.start == ostart);
+                if is_live {
+                    break;
+                }
+                self.pending_snv_mates_order.pop_front();
+            }
+            self.pending_snv_prune_at =
+                (self.pending_snv_mates_order.len() + 4096).max(MAX_PENDING_MATES * 2);
+            self.min_pending_snv = self
+                .pending_snv_mates_order
+                .front()
+                .map(|&(c, s, _)| (c, s));
+        }
+    }
+
     fn insert_pending_snv_mate(
         &mut self,
         chrom_id: usize,
@@ -716,29 +793,13 @@ impl RnaTileBuilder {
                     break;
                 }
             }
-        } else if self.pending_snv_mates_order.len() > MAX_PENDING_MATES * 2 {
-            while let Some(&(oc, ostart, ohash)) = self.pending_snv_mates_order.front() {
-                let is_live = self
-                    .pending_snv_mates
-                    .get(&(oc, ohash))
-                    .is_some_and(|m| m.start == ostart);
-                if is_live {
-                    break;
-                }
-                self.pending_snv_mates_order.pop_front();
-            }
         }
         let start = entry.start;
         let qhash = hkey.1;
         if let Some(prev) = self.pending_snv_mates.insert(hkey, entry) {
             self.emit_evicted_snv_mate(chrom_id, prev);
         }
-        self.pending_snv_mates_order
-            .push_back((chrom_id, start, qhash));
-        let key_cs = (chrom_id, start);
-        if self.min_pending_snv.is_none_or(|m| key_cs < m) {
-            self.min_pending_snv = Some(key_cs);
-        }
+        self.push_pending_snv_order(chrom_id, start, qhash);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -887,6 +948,8 @@ impl RnaTileBuilder {
                 }
                 self.pending_snv_mates_order.pop_front();
             }
+            self.pending_snv_prune_at =
+                (self.pending_snv_mates_order.len() + 4096).max(MAX_PENDING_MATES * 2);
             self.min_pending_snv = self
                 .pending_snv_mates_order
                 .front()
@@ -1649,27 +1712,35 @@ fn finalize_tile_snvs(
     // 3. Single fragment scan over retained (spliced or alt-carrying) fragments against verified
     //    het SNVs to build exact SNV-junction links and SNV-SNV pair co-occurrence links.
     let n_sites = snv_sites.len();
+    let first_snv_pos = snv_sites[0].pos;
+    let last_snv_pos = snv_sites[n_sites - 1].pos;
     let mut junc_links: FastHashMap<(usize, u32), (u32, u32)> = FastHashMap::default();
     let mut pair_links: FastHashMap<(usize, usize), [u32; 4]> = FastHashMap::default();
     let mut obs: SmallVec<[(usize, u8); 4]> = SmallVec::new();
 
     for f in &frags.frags {
+        if f.max_pos <= first_snv_pos || f.min_pos > last_snv_pos {
+            continue;
+        }
         let start_idx = snv_sites.partition_point(|s| s.pos < f.min_pos);
         if start_idx >= n_sites || snv_sites[start_idx].pos >= f.max_pos {
             continue;
         }
         let f_blocks =
             &frags.blocks[f.block_off as usize..f.block_off as usize + f.block_len as usize];
-        let f_calls = &frags.calls[f.call_off as usize..f.call_off as usize + f.call_len as usize];
+        let c_start = f.call_off as usize;
+        let c_end = c_start + f.call_len as usize;
+        let f_call_pos = &frags.call_pos[c_start..c_end];
+        let f_call_code = &frags.call_code[c_start..c_end];
         obs.clear();
         let mut ci = start_idx;
         while ci < n_sites && snv_sites[ci].pos < f.max_pos {
             let site = &snv_sites[ci];
             if pos_in_sorted_blocks(f_blocks, site.pos) {
-                match f_calls.iter().find(|&&(p, _)| p == site.pos) {
-                    None => obs.push((ci, 0)),                                // REF
-                    Some(&(_, c)) if c == site.alt_base => obs.push((ci, 1)), // ALT
-                    _ => {}                                                   // 3rd / AMBIG
+                match f_call_pos.iter().position(|&p| p == site.pos) {
+                    None => obs.push((ci, 0)),                                       // REF
+                    Some(k) if f_call_code[k] == site.alt_base => obs.push((ci, 1)), // ALT
+                    _ => {}                                                          // 3rd / AMBIG
                 }
             }
             ci += 1;
