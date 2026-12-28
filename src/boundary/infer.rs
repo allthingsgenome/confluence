@@ -3,7 +3,7 @@
 
 use crate::boundary::features::{
     reverse_features_time_axis_inplace, BoundaryFeatureExtractor, ClusterFineCache, FeatureScratch,
-    BIN_FLAG_NASC_SENSE, BIN_FLAG_RNA_JUNC, BIN_FLAG_RNA_MULTI, BIN_FLAG_RNA_SENSE,
+    BIN_FLAG_NASC_SENSE, BIN_FLAG_RNA_SENSE,
 };
 use crate::boundary::priors::{
     FastaPriors, TOTAL_RNA_PRE_MRNA_MIN, TTZ_CLEAVAGE_SUPPORT_DIST_BP, TTZ_MIN_DROPOFF,
@@ -72,16 +72,14 @@ fn prof_now() -> Option<Instant> {
 const COARSE_CHUNK_BINS: usize = 1024;
 const COARSE_CHUNK_OVERLAP: usize = 256;
 const COARSE_QUERY_RADIUS_BINS: usize = 26; // ±260 bp covers split.rs ±250 bp tandem-gap + ±1 local-max
-const FINE_QUERY_RADIUS_BP: usize = 40;
+const FINE_QUERY_RADIUS_BP: usize = 100; // ±100 bp covers builder.rs ±100 bp peaks & split.rs ≤200 bp valleys
 const FINE_COVER_HALF_BINS: usize = 20; // ±200 bp, leaving 56 bp margin inside ±256 bp window
 const FINE_COARSE_LOCAL_MAX_MIN_PROB: f32 = 0.25;
 const FINE_COARSE_HIGH_PROB: f32 = 0.40;
-const FINE_COARSE_SPLIT_MIN_PROB: f32 = 0.45;
 const FINE_NMS_RADIUS_BP: u32 = 25;
 const COARSE_TES_FASTA_MIN_PROB: f32 = 0.05;
 const FINE_SENSE_RADIUS_BINS: usize = 25; // ±250 bp matches ±256 bp fine window
 const FINE_NASC_TSS_RADIUS_BINS: usize = 32; // ±320 bp matches HSMM TSS lookback
-const FINE_JUNC_PROTECT_RADIUS_BINS: usize = 200; // ±2 kb protects 1-read multi-exon terminal UTRs
 
 #[derive(Default)]
 struct ChunkWorkerState {
@@ -265,8 +263,77 @@ pub fn predict_strand_boundaries_with_fine(
 
     let run_chunk = |task: &CoarseChunkTask, st: &mut ChunkWorkerState| -> ChunkTaskOut {
         let chunk_len = task.chunk_b1 - task.chunk_b0;
+        let valid_len = task.valid_end - task.left_trim;
         let chunk_s = task.reg_start + (task.chunk_b0 as u32) * COARSE_BIN_SIZE;
         let chunk_e = (task.reg_start + (task.chunk_b1 as u32) * COARSE_BIN_SIZE).min(task.reg_end);
+
+        if run_fine {
+            extractor.fill_chunk_bin_flags(chunk_s, chunk_len, &mut st.bin_flags);
+        }
+        let use_masked_coarse = chunk_len <= 1024;
+        if use_masked_coarse {
+            st.coarse_query_mask.resize(chunk_len, 0);
+            st.coarse_query_mask[..chunk_len].fill(0);
+            let ttz_lookahead = if task.has_nasc && fasta.is_some() {
+                (TTZ_CLEAVAGE_SUPPORT_DIST_BP / COARSE_BIN_SIZE) as usize
+            } else {
+                0
+            };
+            // Include ±1 neighbor around [left_trim, valid_end) for coarse local-max parity
+            // plus TTZ lookahead when nascent tracks are active.
+            let win_lo = task.left_trim.saturating_sub(1);
+            let win_hi = (task.valid_end + 1).min(chunk_len);
+            let mut any_query = false;
+            if !task.has_nasc && run_fine {
+                // Pure-RNA chunk: restrict queried output positions to within ±COARSE_QUERY_RADIUS_BINS
+                // of any RNA sense signal inside [win_lo, win_hi), skipping empty outer/intronic/antisense
+                // desert in backward light-cone without altering any queried bin's exact value.
+                let flags = &st.bin_flags[..chunk_len];
+                for (b, &fl) in flags.iter().enumerate() {
+                    if (fl & BIN_FLAG_RNA_SENSE) != 0 {
+                        let lo = b.saturating_sub(COARSE_QUERY_RADIUS_BINS).max(win_lo);
+                        let hi = (b + COARSE_QUERY_RADIUS_BINS + 1).min(win_hi);
+                        if lo < hi {
+                            st.coarse_query_mask[lo..hi].fill(1);
+                            any_query = true;
+                        }
+                    }
+                }
+                if !any_query {
+                    return ChunkTaskOut {
+                        dst_offset: task.dst_reg_off + task.chunk_b0 + task.left_trim,
+                        valid_len,
+                        tss: vec![0.0_f32; valid_len],
+                        tes: vec![0.0_f32; valid_len],
+                        ttz: vec![0.0_f32; valid_len],
+                        split: vec![0.0_f32; valid_len],
+                        state: vec![[1.0_f32, 0.0, 0.0, 0.0]; valid_len],
+                        refined_tss: Vec::new(),
+                        refined_tes: Vec::new(),
+                        refined_split: Vec::new(),
+                    };
+                }
+            } else {
+                // Nascent-active chunk: keep all bins inside the chunk's valid non-overlap core
+                // (plus TTZ lookahead) while skipping discarded chunk-overlap margins.
+                let lo = if strand == Strand::Minus {
+                    win_lo.saturating_sub(ttz_lookahead)
+                } else {
+                    win_lo
+                };
+                let hi = if strand == Strand::Plus {
+                    (win_hi + ttz_lookahead).min(chunk_len)
+                } else {
+                    win_hi
+                };
+                if lo < hi {
+                    st.coarse_query_mask[lo..hi].fill(1);
+                }
+            }
+            if strand == Strand::Minus {
+                st.coarse_query_mask[..chunk_len].reverse();
+            }
+        }
 
         let tc0 = prof_now();
         extractor.extract_coarse_with_nascent_override_into(
@@ -293,55 +360,7 @@ pub fn predict_strand_boundaries_with_fine(
         }
 
         let tc1 = prof_now();
-        if run_fine {
-            extractor.fill_chunk_bin_flags(chunk_s, chunk_len, &mut st.bin_flags);
-        }
-        if chunk_len <= 1024 {
-            st.coarse_query_mask.resize(chunk_len, 0);
-            st.coarse_query_mask[..chunk_len].fill(0);
-            let ttz_lookahead = if task.has_nasc && fasta.is_some() {
-                (TTZ_CLEAVAGE_SUPPORT_DIST_BP / COARSE_BIN_SIZE) as usize
-            } else {
-                0
-            };
-            // Include ±1 neighbor around [left_trim, valid_end) for coarse local-max parity
-            // plus TTZ lookahead when nascent tracks are active.
-            let win_lo = task.left_trim.saturating_sub(1);
-            let win_hi = (task.valid_end + 1).min(chunk_len);
-            if !task.has_nasc && run_fine {
-                // Pure-RNA chunk: restrict queried output positions to within ±COARSE_QUERY_RADIUS_BINS
-                // of any RNA sense signal inside [win_lo, win_hi), skipping empty outer/intronic desert
-                // in backward light-cone without altering any queried bin's exact value.
-                let flags = &st.bin_flags[..chunk_len];
-                for (b, &fl) in flags.iter().enumerate() {
-                    if (fl & BIN_FLAG_RNA_SENSE) != 0 {
-                        let lo = b.saturating_sub(COARSE_QUERY_RADIUS_BINS).max(win_lo);
-                        let hi = (b + COARSE_QUERY_RADIUS_BINS + 1).min(win_hi);
-                        if lo < hi {
-                            st.coarse_query_mask[lo..hi].fill(1);
-                        }
-                    }
-                }
-            } else {
-                // Nascent-active chunk: keep all bins inside the chunk's valid non-overlap core
-                // (plus TTZ lookahead) while skipping discarded chunk-overlap margins.
-                let lo = if strand == Strand::Minus {
-                    win_lo.saturating_sub(ttz_lookahead)
-                } else {
-                    win_lo
-                };
-                let hi = if strand == Strand::Plus {
-                    (win_hi + ttz_lookahead).min(chunk_len)
-                } else {
-                    win_hi
-                };
-                if lo < hi {
-                    st.coarse_query_mask[lo..hi].fill(1);
-                }
-            }
-            if strand == Strand::Minus {
-                st.coarse_query_mask[..chunk_len].reverse();
-            }
+        if use_masked_coarse {
             net.forward_coarse_infer_masked_into(
                 &st.coarse_feats,
                 chunk_len,
@@ -402,7 +421,6 @@ pub fn predict_strand_boundaries_with_fine(
             }
         }
 
-        let valid_len = task.valid_end - task.left_trim;
         let out_tss = st.coarse_out.tss_probs[task.left_trim..task.valid_end].to_vec();
         let out_tes = st.coarse_out.tes_probs[task.left_trim..task.valid_end].to_vec();
         let out_ttz = st.coarse_out.ttz_probs[task.left_trim..task.valid_end].to_vec();
@@ -845,45 +863,10 @@ fn select_fine_window_centers_into(
                 0.0
             };
             let tes_g = if has_rna_sense { tes[b] } else { 0.0 };
-            // Downstream `split.rs` only consumes `refined_split` at >= 0.65 (and > 0.50
-            // pre-check) strictly in the interior between left & right coverage flanks.
-            let spl_g = if has_rna_sense && split[b] >= FINE_COARSE_SPLIT_MIN_PROB {
-                let lo_l = b.saturating_sub(FINE_SENSE_RADIUS_BINS);
-                let hi_r = (b + FINE_SENSE_RADIUS_BINS + 1).min(n_bins);
-                let has_left = bin_flags[lo_l..b]
-                    .iter()
-                    .any(|&f| (f & BIN_FLAG_RNA_SENSE) != 0);
-                let has_right = b + 1 < hi_r
-                    && bin_flags[b + 1..hi_r]
-                        .iter()
-                        .any(|&f| (f & BIN_FLAG_RNA_SENSE) != 0);
-                if has_left && has_right {
-                    split[b]
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
+            let spl_g = if has_rna_sense { split[b] } else { 0.0 };
             let gated_m = tss_g.max(tes_g).max(spl_g);
             if gated_m < FINE_COARSE_LOCAL_MAX_MIN_PROB {
                 continue;
-            }
-            if !has_nasc_sense {
-                // Skip fine 1-bp refinement on low-SNR single-read unspliced bumps while
-                // protecting all multi-exon loci (splice junction within ±2 kb, covering long
-                // terminal UTRs) and all >=2x pooled coverage exons (±250 bp).
-                let has_multi_near =
-                    any_flag_in_radius(bin_flags, b, FINE_SENSE_RADIUS_BINS, BIN_FLAG_RNA_MULTI);
-                let has_junc_locus = any_flag_in_radius(
-                    bin_flags,
-                    b,
-                    FINE_JUNC_PROTECT_RADIUS_BINS,
-                    BIN_FLAG_RNA_JUNC,
-                );
-                if !has_multi_near && !has_junc_locus {
-                    continue;
-                }
             }
             gated_m
         };

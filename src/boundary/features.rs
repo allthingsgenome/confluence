@@ -18,14 +18,10 @@ const SAMPLE_DISSIM_COARSE_W: usize = 50;
 const SAMPLE_DISSIM_FINE_W: usize = 200;
 const SAMPLE_DISSIM_MIN_NORM: f64 = 1e-3;
 const ACTIVE_REGION_PAD_BP: u32 = 1000;
-const ANTI_CTX_RADIUS_BP: u32 = 3000;
 const NASC_NEIGHBOR_MAX_DIST_BP: u32 = 200;
 
 pub(crate) const BIN_FLAG_RNA_SENSE: u8 = 1 << 0;
-pub(crate) const BIN_FLAG_RNA_JUNC: u8 = 1 << 1;
-pub(crate) const BIN_FLAG_RNA_MULTI: u8 = 1 << 2;
-pub(crate) const BIN_FLAG_NASC_SENSE: u8 = 1 << 3;
-const BIN_FLAG_CUR_SAMPLE: u8 = 1 << 7;
+pub(crate) const BIN_FLAG_NASC_SENSE: u8 = 1 << 1;
 
 /// Reusable scratch buffers for allocation-free coarse and fine feature extraction.
 #[derive(Default)]
@@ -363,9 +359,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
     }
 
     /// Finds active padded `[start, end)` sub-regions within `[tg.start, tg.end)` so silent
-    /// intergenic deserts, distant opposite-strand ghost loci, and isolated single-fragment
-    /// unspliced noise blips are skipped while retaining full flanking and divergent/convergent
-    /// antisense context (`±3 kb` around sense cores).
+    /// intergenic deserts and disconnected pure-antisense ghost islands are skipped while keeping
+    /// exact flanking and antisense context boundaries for every sense-active gene.
     pub fn find_active_regions(&self) -> Vec<(u32, u32)> {
         let tg_start = self.tg.start;
         let tg_end = self.tg.end;
@@ -399,67 +394,64 @@ impl<'a> BoundaryFeatureExtractor<'a> {
         };
 
         let mut padded: Vec<(u32, u32)> = Vec::new();
-        let mut sense_cores: Vec<(u32, u32)> = Vec::new();
 
         for s in 0..self.n_rna {
             let mu_bg = self.calib.rna.get(s).map(|c| c.mu_bg).unwrap_or(0.05);
             let cov_thresh = (1.5 * mu_bg).max(0.25);
 
             let idx0 = padded.len();
-            let c0 = sense_cores.len();
             for &(a, b, w) in &self.rna_sense_cov[s] {
                 if w >= cov_thresh && a < b {
                     if let Some((ps, pe)) = pad_span(a, b) {
                         push_sorted(&mut padded, idx0, ps, pe);
                     }
-                    push_sorted(&mut sense_cores, c0, a, b);
                 }
             }
             let idx0 = padded.len();
-            let c0 = sense_cores.len();
+            for &(a, b, w) in &self.rna_anti_cov[s] {
+                if w >= cov_thresh && a < b {
+                    if let Some((ps, pe)) = pad_span(a, b) {
+                        push_sorted(&mut padded, idx0, ps, pe);
+                    }
+                }
+            }
+            let idx0 = padded.len();
             for &(p, w) in &self.rna_starts_5p[s] {
                 if w >= 1.0 {
                     if let Some((ps, pe)) = pad_span(p, p.saturating_add(1)) {
                         push_sorted(&mut padded, idx0, ps, pe);
                     }
-                    push_sorted(&mut sense_cores, c0, p, p.saturating_add(1));
                 }
             }
             let idx0 = padded.len();
-            let c0 = sense_cores.len();
             for &(p, w) in &self.rna_ends_3p[s] {
                 if w >= 1.0 {
                     if let Some((ps, pe)) = pad_span(p, p.saturating_add(1)) {
                         push_sorted(&mut padded, idx0, ps, pe);
                     }
-                    push_sorted(&mut sense_cores, c0, p, p.saturating_add(1));
                 }
             }
             let idx0 = padded.len();
-            let c0 = sense_cores.len();
             for &(p, w) in &self.rna_donors[s] {
                 if w >= 1.0 {
                     if let Some((ps, pe)) = pad_span(p, p.saturating_add(1)) {
                         push_sorted(&mut padded, idx0, ps, pe);
                     }
-                    push_sorted(&mut sense_cores, c0, p, p.saturating_add(1));
                 }
             }
             let idx0 = padded.len();
-            let c0 = sense_cores.len();
             for &(p, w) in &self.rna_acceptors[s] {
                 if w >= 1.0 {
                     if let Some((ps, pe)) = pad_span(p, p.saturating_add(1)) {
                         push_sorted(&mut padded, idx0, ps, pe);
                     }
-                    push_sorted(&mut sense_cores, c0, p, p.saturating_add(1));
                 }
             }
         }
 
         // Collect active sense and opposite-strand nascent bins so faint divergent PROMPT/eRNA
         // pairs near strong opposite-strand nascent genes keep full Ch 10 context; post-merge
-        // filtering still drops pure-antisense deserts with zero sense signal.
+        // filtering still drops disconnected pure-antisense islands with zero sense signal.
         for m in 0..self.n_nasc {
             let (nf, uq, res) = self
                 .calib
@@ -472,12 +464,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 NascentResolution::FragmentBody => (2.0 * nf).max(0.16 * uq).max(0.5),
                 NascentResolution::SingleNt3Prime => strong_thresh,
             };
-            let push_nasc_bins = |bins: &[(u32, f32)],
-                                  out: &mut Vec<(u32, u32)>,
-                                  add_core: bool,
-                                  cores: &mut Vec<(u32, u32)>| {
+            let push_nasc_bins = |bins: &[(u32, f32)], out: &mut Vec<(u32, u32)>| {
                 let idx0 = out.len();
-                let c0 = cores.len();
                 for (i, &(b, v)) in bins.iter().enumerate() {
                     if v <= 0.0 {
                         continue;
@@ -522,88 +510,10 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                     if let Some((ps, pe)) = pad_span(b, be) {
                         push_sorted(out, idx0, ps, pe);
                     }
-                    if add_core {
-                        push_sorted(cores, c0, b, be);
-                    }
                 }
             };
-            push_nasc_bins(
-                &self.nasc_sense_10bp[m],
-                &mut padded,
-                true,
-                &mut sense_cores,
-            );
-            push_nasc_bins(
-                &self.nasc_anti_10bp[m],
-                &mut padded,
-                false,
-                &mut sense_cores,
-            );
-        }
-
-        let mut merged_sc: Vec<(u32, u32)> = Vec::new();
-        if !sense_cores.is_empty() {
-            sense_cores.sort_unstable();
-            merged_sc.reserve(sense_cores.len());
-            for (s, e) in sense_cores {
-                if let Some(last) = merged_sc.last_mut() {
-                    if s <= last.1 {
-                        last.1 = last.1.max(e);
-                        continue;
-                    }
-                }
-                merged_sc.push((s, e));
-            }
-        }
-
-        if self.n_nasc > 0 {
-            // In joint RNA+nascent cohorts, preserve full antisense RNA spans so antisense TUs
-            // and divergent PROMPTs sitting inside opposite-strand genes retain exact coarse
-            // active-region boundaries.
-            for s in 0..self.n_rna {
-                let mu_bg = self.calib.rna.get(s).map(|c| c.mu_bg).unwrap_or(0.05);
-                let cov_thresh = (1.5 * mu_bg).max(0.25);
-                let idx0 = padded.len();
-                for &(a, b, w) in &self.rna_anti_cov[s] {
-                    if w >= cov_thresh && a < b {
-                        if let Some((ps, pe)) = pad_span(a, b) {
-                            push_sorted(&mut padded, idx0, ps, pe);
-                        }
-                    }
-                }
-            }
-        } else if !merged_sc.is_empty() {
-            // In pure-RNA cohorts, preserve divergent TSS / convergent TES antisense Ch 2 context
-            // within ±ANTI_CTX_RADIUS_BP of any sense core without evaluating distant
-            // opposite-strand gene bodies.
-            for s in 0..self.n_rna {
-                let mu_bg = self.calib.rna.get(s).map(|c| c.mu_bg).unwrap_or(0.05);
-                let cov_thresh = (1.5 * mu_bg).max(0.25);
-                let idx0 = padded.len();
-                let mut sc_idx = 0usize;
-                for &(a, b, w) in &self.rna_anti_cov[s] {
-                    if w < cov_thresh || a >= b {
-                        continue;
-                    }
-                    while sc_idx < merged_sc.len()
-                        && merged_sc[sc_idx].1.saturating_add(ANTI_CTX_RADIUS_BP) < a
-                    {
-                        sc_idx += 1;
-                    }
-                    if sc_idx < merged_sc.len() {
-                        let (cs, ce) = merged_sc[sc_idx];
-                        if cs.saturating_sub(ANTI_CTX_RADIUS_BP) <= b {
-                            let ca = a.max(cs.saturating_sub(ANTI_CTX_RADIUS_BP));
-                            let cb = b.min(ce.saturating_add(ANTI_CTX_RADIUS_BP));
-                            if ca < cb {
-                                if let Some((ps, pe)) = pad_span(ca, cb) {
-                                    push_sorted(&mut padded, idx0, ps, pe);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            push_nasc_bins(&self.nasc_sense_10bp[m], &mut padded);
+            push_nasc_bins(&self.nasc_anti_10bp[m], &mut padded);
         }
 
         if padded.is_empty() {
@@ -622,22 +532,19 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             merged.push((s, e));
         }
 
-        // Post-merge standalone region filter: never splits or shifts any real gene's active
-        // region boundary; skips disconnected pure-antisense ghosts and isolated <= 1 PE-fragment
-        // unspliced noise blips.
-        merged.retain(|&(rs, re)| self.is_standalone_region_worthy(rs, re));
+        // Post-merge filter: skips disconnected pure-antisense islands with zero sense signal
+        // without altering active-region boundaries or total-RNA classification for any
+        // sense-active gene.
+        merged.retain(|&(rs, re)| self.has_any_sense_signal(rs, re));
         merged
     }
 
-    fn is_standalone_region_worthy(&self, rs: u32, re: u32) -> bool {
-        // Any sense nascent signal keeps the region unconditionally.
+    fn has_any_sense_signal(&self, rs: u32, re: u32) -> bool {
         for bins in self.nasc_sense_10bp.iter().take(self.n_nasc) {
-            let sl = slice_points(bins, rs, re);
-            if sl.iter().any(|&(_, v)| v > 0.0) {
+            if slice_points(bins, rs, re).iter().any(|&(_, v)| v > 0.0) {
                 return true;
             }
         }
-        // Any splice junction (including multimappers w > 0) keeps the region unconditionally.
         for s in 0..self.n_rna {
             if slice_points(&self.rna_donors[s], rs, re)
                 .iter()
@@ -649,48 +556,30 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 return true;
             }
         }
-        // Check sense RNA coverage presence and peak depth across all samples.
-        let mut any_sense = false;
-        let mut max_single_w = 0.0_f32;
         for rle in self.rna_sense_cov.iter().take(self.n_rna) {
             for &(a, b, w) in slice_rle(rle, rs, re) {
-                if w <= 0.0 || a >= b {
-                    continue;
-                }
-                let ca = a.max(rs);
-                let cb = b.min(re);
-                if ca < cb {
-                    any_sense = true;
-                    max_single_w = max_single_w.max(w);
-                    if max_single_w >= 3.0 {
-                        return true;
-                    }
+                if w > 0.0 && a < b && a.max(rs) < b.min(re) {
+                    return true;
                 }
             }
         }
-        if !any_sense {
-            return false;
-        }
-        let mut sum_starts = 0.0_f32;
-        let mut sum_ends = 0.0_f32;
         for s in 0..self.n_rna {
-            for &(_, w) in slice_points(&self.rna_starts_5p[s], rs, re) {
-                if w > 0.0 {
-                    sum_starts += w;
-                }
-            }
-            for &(_, w) in slice_points(&self.rna_ends_3p[s], rs, re) {
-                if w > 0.0 {
-                    sum_ends += w;
-                }
+            if slice_points(&self.rna_starts_5p[s], rs, re)
+                .iter()
+                .any(|&(_, w)| w >= 1.0)
+                || slice_points(&self.rna_ends_3p[s], rs, re)
+                    .iter()
+                    .any(|&(_, w)| w >= 1.0)
+            {
+                return true;
             }
         }
-        // Skip isolated <= 1 PE fragment (<= 2 read alignments, max depth <= 2x).
-        !(sum_starts <= 2.0 && sum_ends <= 2.0 && max_single_w <= 2.0)
+        false
     }
 
-    /// Populates a compact per-coarse-bin signal bitmask over `[chunk_s, chunk_s + chunk_len * 10)`
-    /// for sense-gated and SNR-gated fine 1-bp window selection.
+    /// Populates a compact per-coarse-bin sense signal bitmask over
+    /// `[chunk_s, chunk_s + chunk_len * 10)` for sparse coarse light-cone masking and
+    /// sense-gated fine 1-bp window selection.
     pub(crate) fn fill_chunk_bin_flags(&self, chunk_s: u32, chunk_len: usize, out: &mut Vec<u8>) {
         out.resize(chunk_len, 0);
         out[..chunk_len].fill(0);
@@ -698,7 +587,6 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             return;
         }
         let chunk_e = chunk_s.saturating_add((chunk_len as u32) * COARSE_BIN_SIZE);
-        let multi_sample = self.n_rna > 1;
 
         for s in 0..self.n_rna {
             let rle = slice_rle(&self.rna_sense_cov[s], chunk_s, chunk_e);
@@ -713,19 +601,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 }
                 let b0 = ((cs - chunk_s) / COARSE_BIN_SIZE) as usize;
                 let b1 = ((ce - chunk_s).div_ceil(COARSE_BIN_SIZE) as usize).min(chunk_len);
-                let mask = if multi_sample {
-                    if w >= 2.0 {
-                        BIN_FLAG_CUR_SAMPLE | BIN_FLAG_RNA_MULTI
-                    } else {
-                        BIN_FLAG_CUR_SAMPLE
-                    }
-                } else if w >= 2.0 {
-                    BIN_FLAG_RNA_SENSE | BIN_FLAG_RNA_MULTI
-                } else {
-                    BIN_FLAG_RNA_SENSE
-                };
                 for slot in &mut out[b0..b1] {
-                    *slot |= mask;
+                    *slot |= BIN_FLAG_RNA_SENSE;
                 }
             }
             for pts in [&self.rna_starts_5p[s], &self.rna_ends_3p[s]] {
@@ -734,14 +611,7 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                     if w >= 1.0 {
                         let b = ((p - chunk_s) / COARSE_BIN_SIZE) as usize;
                         if b < chunk_len {
-                            out[b] |= if multi_sample {
-                                BIN_FLAG_CUR_SAMPLE
-                            } else {
-                                BIN_FLAG_RNA_SENSE
-                            };
-                            if w >= 2.0 {
-                                out[b] |= BIN_FLAG_RNA_MULTI;
-                            }
+                            out[b] |= BIN_FLAG_RNA_SENSE;
                         }
                     }
                 }
@@ -752,21 +622,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                     if w > 0.0 {
                         let b = ((p - chunk_s) / COARSE_BIN_SIZE) as usize;
                         if b < chunk_len {
-                            out[b] |= BIN_FLAG_RNA_SENSE | BIN_FLAG_RNA_JUNC;
+                            out[b] |= BIN_FLAG_RNA_SENSE;
                         }
-                    }
-                }
-            }
-            if multi_sample {
-                for slot in &mut out[..chunk_len] {
-                    let v = *slot;
-                    if (v & BIN_FLAG_CUR_SAMPLE) != 0 {
-                        let upgraded = if (v & BIN_FLAG_RNA_SENSE) != 0 {
-                            BIN_FLAG_RNA_SENSE | BIN_FLAG_RNA_MULTI
-                        } else {
-                            BIN_FLAG_RNA_SENSE
-                        };
-                        *slot = (v & !BIN_FLAG_CUR_SAMPLE) | upgraded;
                     }
                 }
             }
