@@ -909,7 +909,64 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
     }
 
     // Add BoundaryNet TSS / TES peaks (avoiding < 5 bp slivers next to splice/guide anchors,
-    // and guarding continuous exons against spurious internal cuts lacking a real coverage drop-off)
+    // and guarding continuous exons against spurious internal cuts lacking a real coverage drop-off).
+    // For internal TES gentle-override suppression, require absence of any substantial splice
+    // intron (PSI >= 0.25 and w >= 2% of local depth, e.g. excluding MALAT1 cryptic exitrons
+    // PSI <= 0.13 and trace 5'-tip splices < 2% of body depth while preserving NEAT1_1's 5'
+    // spliced isoform at PSI ~ 0.30-0.38).
+    let substantial_cut_introns: Vec<(u32, u32, f32)> = {
+        let req_stranded = strand != Strand::Unstranded
+            && calib
+                .rna
+                .iter()
+                .any(|r| r.strand_mode != StrandMode::Unstranded);
+        let mut out = Vec::new();
+        for &(d, a) in &unique_introns {
+            if a <= d || constitutive_exitrons.contains(&(d, a)) {
+                continue;
+            }
+            let mut tot_w = 0.0_f32;
+            let mut tot_ic = 0.0_f32;
+            let ilen = a - d;
+            let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
+            for (s, slice) in sense_slices.iter().enumerate() {
+                if req_stranded
+                    && calib
+                        .rna
+                        .get(s)
+                        .map(|r| r.strand_mode)
+                        .unwrap_or(StrandMode::Unstranded)
+                        == StrandMode::Unstranded
+                {
+                    continue;
+                }
+                let w = junc_cov_map
+                    .get(&(d, a))
+                    .and_then(|v| v.get(s))
+                    .copied()
+                    .unwrap_or(0.0);
+                if w.is_finite() && w > 0.0 {
+                    tot_w += w;
+                }
+                tot_ic += rle_mean(slice, ic_s, ic_e);
+            }
+            if tot_w > 0.0 && (tot_w / (tot_w + tot_ic)) >= 0.25 {
+                out.push((d, a, tot_w));
+            }
+        }
+        out
+    };
+    let is_unspliced_at_cut_pos = |pos: u32, local_cov: f32| -> bool {
+        if substantial_cut_introns.is_empty() {
+            return true;
+        }
+        let w_lo = pos.saturating_sub(12_000);
+        let w_hi = pos.saturating_add(12_000);
+        let min_w = 0.02 * local_cov;
+        !substantial_cut_introns
+            .iter()
+            .any(|&(d, a, tot_w)| d < w_hi && a > w_lo && tot_w >= min_w)
+    };
     let mut kept_tss_cuts: BTreeSet<u32> = BTreeSet::new();
     let mut kept_tes_cuts: BTreeSet<u32> = BTreeSet::new();
     for pk in &tss_peaks {
@@ -928,6 +985,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 pk.pos,
                 pk.prob,
                 true,
+                false,
                 strand,
                 has_nascent_locus,
                 0.0,
@@ -963,10 +1021,20 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 0.0
             };
             let strong_pas = has_strong_pas_at_tes(fasta, chrom_id, pk.pos, strand);
+            let local_in_cov: f32 = {
+                let (is_s, is_e) = if strand == Strand::Minus {
+                    (pk.pos, pk.pos.saturating_add(50).min(eff_end))
+                } else {
+                    (pk.pos.saturating_sub(50).max(eff_start), pk.pos)
+                };
+                sense_slices.iter().map(|sl| rle_mean(sl, is_s, is_e)).sum()
+            };
+            let unspliced_at_cut = is_unspliced_at_cut_pos(pk.pos, local_in_cov);
             should_keep_internal_boundary_cut(
                 pk.pos,
                 pk.prob,
                 false,
+                unspliced_at_cut,
                 strand,
                 has_nascent_locus,
                 local_ttz_drop,
@@ -3400,6 +3468,48 @@ pub(crate) fn is_polya_sample_active(cov_s: f32, rc: &RnaCalibration) -> bool {
     cov_s > 2.0 * mu_bg.max(0.5) && (cov_s / norm) >= 0.15
 }
 
+/// Returns `true` iff polyA-like sample `s` is genuinely active in a mixed `polyA + total`
+/// cohort — requiring BOTH individual activity (`is_polya_sample_active`) AND non-trace
+/// normalized depth relative to the cohort's max non-polyA (total-RNA) sample (`>= 5%`).
+/// Prevents trace oligo-dT leakage (`0.2%–2%`, e.g. `2–3x` on `1,500x` total-RNA `MALAT1` /
+/// `NEAT1_2`) from down-weighting dominant total-RNA libraries or mis-trimming non-polyA lncRNAs.
+#[inline]
+pub(crate) fn is_polya_sample_active_in_cohort(
+    covs: &[f32],
+    s: usize,
+    calib: &CohortCalibration,
+    polya_ctx: &CohortPolyaWeights,
+) -> bool {
+    let default_rc = RnaCalibration::default();
+    let rc = calib.rna.get(s).unwrap_or(&default_rc);
+    let cov_s = covs.get(s).copied().unwrap_or(0.0);
+    if !is_polya_sample_active(cov_s, rc) {
+        return false;
+    }
+    let norm_s = if rc.norm_factor.is_finite() {
+        rc.norm_factor.max(1e-3)
+    } else {
+        1.0
+    };
+    let n_rna = covs.len().min(polya_ctx.is_polya_like.len());
+    let mut max_total_norm = 0.0_f32;
+    for t in 0..n_rna {
+        if !polya_ctx.is_polya_like[t] {
+            let rc_t = calib.rna.get(t).unwrap_or(&default_rc);
+            let norm_t = if rc_t.norm_factor.is_finite() {
+                rc_t.norm_factor.max(1e-3)
+            } else {
+                1.0
+            };
+            let ct = covs[t];
+            if ct.is_finite() && ct > 0.0 {
+                max_total_norm = max_total_norm.max(ct / norm_t);
+            }
+        }
+    }
+    max_total_norm <= 0.0 || (cov_s / norm_s) >= 0.05 * max_total_norm
+}
+
 fn fill_sample_eff_weights_for_covs(
     covs: &[f32],
     n_rna: usize,
@@ -3419,18 +3529,15 @@ fn fill_sample_eff_weights_for_covs(
     let mut active_polya_norm_sum = 0.0f32;
     let mut active_polya_cnt = 0usize;
     for (s, &is_pa) in polya_ctx.is_polya_like.iter().enumerate().take(n_rna) {
-        if is_pa {
+        if is_pa && is_polya_sample_active_in_cohort(covs, s, calib, polya_ctx) {
             let rc = calib.rna.get(s).unwrap_or(&default_rc);
-            let cov_s = covs.get(s).copied().unwrap_or(0.0);
-            if is_polya_sample_active(cov_s, rc) {
-                let norm = if rc.norm_factor.is_finite() {
-                    rc.norm_factor.max(1e-3)
-                } else {
-                    1.0
-                };
-                active_polya_norm_sum += norm;
-                active_polya_cnt += 1;
-            }
+            let norm = if rc.norm_factor.is_finite() {
+                rc.norm_factor.max(1e-3)
+            } else {
+                1.0
+            };
+            active_polya_norm_sum += norm;
+            active_polya_cnt += 1;
         }
     }
     if active_polya_cnt == 0 {
@@ -3641,7 +3748,7 @@ fn trim_one_outer_flank(
             let wp = 1.0 / norm;
             w_polya[s] = wp;
             polya_anchor_cov += wp * ac;
-            if is_polya_sample_active(ac, rc) {
+            if is_polya_sample_active_in_cohort(anchor_covs, s, calib, polya_ctx) {
                 active_polya_samples.push(s);
             }
         }
@@ -3879,7 +3986,7 @@ fn trim_outer_flanks_polya(
             .collect();
         let has_active_core = (0..n_rna).any(|s| {
             polya_ctx.is_polya_like[s]
-                && is_polya_sample_active(core_covs[s], calib.rna.get(s).unwrap_or(&default_rc))
+                && is_polya_sample_active_in_cohort(&core_covs, s, calib, polya_ctx)
         });
         if !has_active_core {
             return (eff_start, eff_end);
@@ -4210,6 +4317,7 @@ fn should_keep_internal_boundary_cut(
     pos: u32,
     prob: f32,
     is_tss: bool,
+    is_unspliced_at_cut: bool,
     strand: Strand,
     has_nascent_locus: bool,
     local_ttz_drop: f32,
@@ -4284,7 +4392,7 @@ fn should_keep_internal_boundary_cut(
     let use_polya = polya_ctx.is_mixed_cohort
         && (0..n_rna).any(|s| {
             polya_ctx.is_polya_like[s]
-                && is_polya_sample_active(in_covs[s], calib.rna.get(s).unwrap_or(&default_rc))
+                && is_polya_sample_active_in_cohort(&in_covs, s, calib, polya_ctx)
         });
 
     let mut pooled_in = 0.0f32;
@@ -4336,9 +4444,41 @@ fn should_keep_internal_boundary_cut(
             return true;
         }
     }
+    // Protect continuous high-depth unspliced lncRNA bodies (e.g. MALAT1 1,551x -> 1,002x = 65%
+    // across its internal ATTAAA motif at chr11:65501850) from gentle <= 0.78 cleavage overrides
+    // (`local_cleavage_override` and `sustained_apa_step`) when downstream coverage stays
+    // continuous at >= 55% of upstream (50 bp) and >= 50% (50-250 bp) with >= 50x raw depth and
+    // no nascent TTZ cleavage. Steeper (> 45%) drops and all spliced 3'-UTR APA remain untouched.
+    let raw_out_50: f32 = out_covs.iter().copied().sum();
+    let suppress_gentle_unspliced_override = if !is_tss
+        && is_unspliced_at_cut
+        && !(has_nascent_locus && local_ttz_drop >= 0.55)
+        && pooled_in > 0.0
+        && raw_out_50 >= 50.0
+        && pooled_out >= 0.55 * pooled_in
+    {
+        let cont = eval_downstream_polya_continuation(
+            pos,
+            is_left_outside,
+            prev_anchor,
+            next_anchor,
+            pooled_in,
+            sense_slices,
+            &eff_w,
+            tss_peaks,
+            starts_5p,
+        );
+        !cont.has_downstream_promoter_or_trough
+            && (cont.out_50_250_len < 20 || cont.out_50_250_cov >= 0.50 * pooled_in)
+    } else {
+        false
+    };
     let local_cleavage_override = !is_tss
         && ((has_nascent_locus && local_ttz_drop >= 0.55)
-            || (has_strong_pas && prob >= 0.60 && pooled_out <= 0.78 * pooled_in));
+            || (!suppress_gentle_unspliced_override
+                && has_strong_pas
+                && prob >= 0.60
+                && pooled_out <= 0.78 * pooled_in));
     if !is_tss && !local_cleavage_override && pooled_in > 0.0 {
         let cont = eval_downstream_polya_continuation(
             pos,
@@ -4355,7 +4495,8 @@ fn should_keep_internal_boundary_cut(
             && cont.out_50_len > 0
             && cont.out_50_cov <= 0.30 * pooled_in
             && (cont.out_50_250_len < 20 || cont.out_50_250_cov <= 0.45 * pooled_in);
-        let sustained_apa_step = (has_nascent_locus || has_strong_pas)
+        let sustained_apa_step = !suppress_gentle_unspliced_override
+            && (has_nascent_locus || has_strong_pas)
             && prob >= 0.68
             && inside_anchor_dist > 60
             && cont.out_50_len >= 20
@@ -4851,26 +4992,33 @@ fn bridge_mappability_dips(
             }
         })
         .collect();
+    let mut prefix_max_a: Vec<u32> = Vec::with_capacity(real_spliced_juncs.len());
+    let mut run_max_a = 0u32;
+    for &(_, a, _) in &real_spliced_juncs {
+        run_max_a = run_max_a.max(a);
+        prefix_max_a.push(run_max_a);
+    }
+    // Check splice-boundary adjacency (within ±250 bp of [span_s, span_e]) with exact
+    // prefix_max_a pruning (no truncation!) so terminal 3'-UTR exons whose incoming splice
+    // intron terminates right at `a == span_s` (on +) or `d == span_e` (on -) are NEVER
+    // mistaken for unspliced spans and extended into downstream genes!
     let span_is_predominantly_unspliced = |span_s: u32, span_e: u32| -> bool {
         if real_spliced_juncs.is_empty() {
             return true;
         }
-        let start_idx = real_spliced_juncs.partition_point(|&(d, _, _)| d < span_s);
+        let lo = span_s.saturating_sub(250);
+        let hi = span_e.saturating_add(250);
+        let end_idx = real_spliced_juncs.partition_point(|&(d, _, _)| d <= hi);
         let mut ov_spans: Vec<(u32, u32)> = Vec::new();
         let mut max_psi = 0.0_f32;
-        for &(d, a, psi) in real_spliced_juncs[..start_idx].iter().rev().take(32) {
-            if a > span_s {
-                ov_spans.push((d, a));
-                if psi > max_psi {
-                    max_psi = psi;
-                }
-            }
-        }
-        for &(d, a, psi) in &real_spliced_juncs[start_idx..] {
-            if d >= span_e {
+        let mut i = end_idx;
+        while i > 0 {
+            i -= 1;
+            if prefix_max_a[i] < lo {
                 break;
             }
-            if a > span_s {
+            let (d, a, psi) = real_spliced_juncs[i];
+            if a >= lo && d <= hi {
                 ov_spans.push((d, a));
                 if psi > max_psi {
                     max_psi = psi;
@@ -4942,6 +5090,16 @@ fn bridge_mappability_dips(
                 let pe_bridged = both_unspliced
                     && frag_br >= 2.0
                     && !bio_cleavage
+                    && !has_opposing_boundary_pair_across_gap(
+                        bpreds,
+                        &proj.sorted_refined_tss,
+                        &proj.sorted_refined_tes,
+                        proj.strand,
+                        gap_l,
+                        gap_r,
+                        100,
+                        0.65,
+                    )
                     && has_balanced(2.0, 5.0, 0.20);
 
                 let micro_gap_bridged = both_unspliced
@@ -5082,6 +5240,16 @@ fn bridge_pooled_cov_mappability_dips(
                 let pe_bridged = is_unspliced_locus
                     && frag_br >= 2.0
                     && !bio_cleavage
+                    && !has_opposing_boundary_pair_across_gap(
+                        bpreds,
+                        sorted_refined_tss,
+                        sorted_refined_tes,
+                        strand,
+                        gap_l,
+                        gap_r,
+                        100,
+                        0.65,
+                    )
                     && has_balanced_stranded(2.0, 5.0, 0.20);
 
                 let micro_gap_bridged = is_unspliced_locus
@@ -6288,8 +6456,8 @@ fn detect_tandem_readthrough_contig_breaks(
         if real_spliced_juncs.is_empty() {
             return true;
         }
-        let w_lo = b_start.saturating_sub(10_000);
-        let w_hi = b_end.saturating_add(10_000);
+        let w_lo = b_start.saturating_sub(12_000);
+        let w_hi = b_end.saturating_add(12_000);
         let min_w = 0.02 * flank_min;
         let mut local_spans: Vec<(u32, u32)> = Vec::new();
         let mut max_psi = 0.0_f32;
@@ -8471,6 +8639,7 @@ mod tests {
                 10_300,
                 0.70,
                 true,
+                false,
                 Strand::Plus,
                 false,
                 0.0,
@@ -8484,6 +8653,106 @@ mod tests {
                 &polya_ctx,
             ),
             "1-of-6 tissue sharp internal TSS cut must survive despite 5 continuous tissues"
+        );
+
+        // Regression test (#95 Blocker 2): mixed polyA + total cohort on a non-polyA unspliced
+        // lncRNA (MALAT1-class) with trace 2.5x polyA oligo-dT leakage (0.17% of 1,500x total RNA)
+        // dropping to 0x at an internal ATTAAA motif while total RNA stays continuous 1,550x -> 1,000x.
+        let mut calib_mixed = CohortCalibration::default();
+        calib_mixed.rna.push(RnaCalibration {
+            sample_name: "polya".into(),
+            strand_mode: StrandMode::Rf,
+            pre_mrna_ratio: 0.01,
+            mu_bg: 0.05,
+            norm_factor: 1.0,
+            ..Default::default()
+        });
+        calib_mixed.rna.push(RnaCalibration {
+            sample_name: "total".into(),
+            strand_mode: StrandMode::Rf,
+            pre_mrna_ratio: 0.30,
+            mu_bg: 0.05,
+            norm_factor: 1.0,
+            ..Default::default()
+        });
+        let polya_ctx_mixed = compute_cohort_polya_weights(&calib_mixed, 2);
+        assert!(
+            !is_polya_sample_active_in_cohort(&[2.5, 1550.0], 0, &calib_mixed, &polya_ctx_mixed),
+            "trace 2.5x polyA leakage (0.16% of 1,550x total RNA) must NOT mark polyA active"
+        );
+        assert!(
+            is_polya_sample_active_in_cohort(&[100.0, 100.0], 0, &calib_mixed, &polya_ctx_mixed),
+            "normal polyA+ mRNA (100x vs 100x total) must mark polyA active"
+        );
+
+        let malat1_polya = vec![(10_000, 14_000, 2.5_f32)];
+        let malat1_total = vec![(10_000, 14_000, 1550.0_f32), (14_000, 18_000, 1000.0_f32)];
+        let malat1_slices: Vec<&[(u32, u32, f32)]> = vec![&malat1_polya, &malat1_total];
+        let malat1_anchors: BTreeSet<u32> = [10_000, 18_000].into_iter().collect();
+        let empty_5p: Vec<Vec<(u32, f32)>> = vec![Vec::new(); 2];
+        assert!(
+            !should_keep_internal_boundary_cut(
+                14_000,
+                0.80,
+                false,
+                true, // unspliced continuous lncRNA body
+                Strand::Plus,
+                false,
+                0.0,
+                false,
+                true, // strong ATTAAA hexamer present
+                &malat1_anchors,
+                &malat1_slices,
+                &[],
+                &empty_5p,
+                &calib_mixed,
+                &polya_ctx_mixed,
+            ),
+            "gentle 1,550x->1,000x internal ATTAAA modulation inside unspliced lncRNA must NOT sever contig"
+        );
+        // Same cut inside a spliced multi-exon 3' UTR (is_unspliced_at_cut = false) STILL keeps APA cut!
+        assert!(
+            should_keep_internal_boundary_cut(
+                14_000,
+                0.80,
+                false,
+                false, // spliced multi-exon 3' UTR APA
+                Strand::Plus,
+                false,
+                0.0,
+                false,
+                true,
+                &malat1_anchors,
+                &malat1_slices,
+                &[],
+                &empty_5p,
+                &calib_mixed,
+                &polya_ctx_mixed,
+            ),
+            "spliced multi-exon 3' UTR APA cleavage must remain preserved"
+        );
+        // Sharp proximal cleavage inside unspliced lncRNA (NEAT1_1: 1,550x -> 100x = 6.5%) STILL keeps cut!
+        let neat1_total = vec![(10_000, 14_000, 1550.0_f32), (14_000, 18_000, 100.0_f32)];
+        let neat1_slices: Vec<&[(u32, u32, f32)]> = vec![&malat1_polya, &neat1_total];
+        assert!(
+            should_keep_internal_boundary_cut(
+                14_000,
+                0.80,
+                false,
+                true,
+                Strand::Plus,
+                false,
+                0.0,
+                false,
+                true,
+                &malat1_anchors,
+                &neat1_slices,
+                &[],
+                &empty_5p,
+                &calib_mixed,
+                &polya_ctx_mixed,
+            ),
+            "sharp proximal cleavage (NEAT1_1: 1,550x -> 100x) must remain preserved"
         );
     }
 
@@ -8726,6 +8995,88 @@ mod tests {
             g_nested.locus_bg_per_sample[1] < 0.01,
             "stranded locus_bg should stay near mu_bg, got {}",
             g_nested.locus_bg_per_sample[1]
+        );
+    }
+
+    #[test]
+    fn bridge_mappability_dips_blocks_splice_boundary_adjacent_3p_utr_extension() {
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 50_000);
+        let mut store = SketchStore::new(1, 0).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        // Stranded PE sample with:
+        //  - Multi-exon Plus gene intron (2_000, 5_000) terminating right AT span_s = 5_000
+        //    (terminal 3' UTR exon [5_000, 8_000)) + downstream island [8_100, 9_500) bridged by
+        //    5 stray PE fragments across the 100 bp intergenic gap [8_000, 8_100).
+        //  - Truly unspliced Plus lncRNA [20_000, 23_000) + [23_100, 26_000) bridged by 5 PE
+        //    fragments across a 100 bp mappability dip [23_000, 23_100).
+        let mut s0 = RnaTileBuilder::new(0);
+        for _ in 0..20 {
+            let mut r = test_read(
+                chr1,
+                vec![(1_500, 2_000), (5_000, 5_500)],
+                vec![(2_000, 5_000)],
+                vec![20],
+                vec![20],
+            );
+            r.raw_orient = RawOrient::R1Rev;
+            s0.ingest_read(&r);
+        }
+        for (a, b) in [
+            (5_000, 8_000),
+            (8_100, 9_500),
+            (20_000, 23_000),
+            (23_100, 26_000),
+        ] {
+            for _ in 0..20 {
+                let mut r = test_read(chr1, vec![(a, b)], vec![], vec![], vec![]);
+                r.raw_orient = RawOrient::R1Rev;
+                s0.ingest_read(&r);
+            }
+        }
+        for (p_l, p_r) in [(7_900, 8_150), (22_900, 23_150)] {
+            for _ in 0..5 {
+                let mut left = test_read(chr1, vec![(p_l, p_l + 50)], vec![], vec![], vec![]);
+                left.raw_orient = RawOrient::R1Rev;
+                left.is_paired = true;
+                left.is_proper_pair = true;
+                left.mate_chrom_id = Some(chr1);
+                left.mate_start = Some(p_r);
+                left.tlen = (p_r + 50 - p_l) as i32;
+                s0.ingest_read(&left);
+            }
+        }
+        s0.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "rf_pe".to_string(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            norm_factor: 1.0,
+            ..Default::default()
+        });
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+        let pp = ProjectedStrandSignals::build(&tg, Strand::Plus, &calib, None);
+
+        // Simulate terminal 3' UTR span [5_000, 8_000) separated from downstream [8_100, 9_500),
+        // alongside unspliced lncRNA [20_000, 23_000) + [23_100, 26_000).
+        let mut spans = vec![
+            (5_000, 8_000),
+            (8_100, 9_500),
+            (20_000, 23_000),
+            (23_100, 26_000),
+        ];
+        bridge_mappability_dips(&pp, None, &calib, None, &mut spans);
+
+        assert!(
+            spans.contains(&(5_000, 8_000)) && spans.contains(&(8_100, 9_500)),
+            "splice-boundary-adjacent 3' UTR [5_000, 8_000) must NOT PE-bridge into [8_100, 9_500): {spans:?}"
+        );
+        assert!(
+            spans.contains(&(20_000, 26_000)),
+            "truly unspliced lncRNA PE-bridged 100 bp mappability dip must merge to (20_000, 26_000): {spans:?}"
         );
     }
 }
