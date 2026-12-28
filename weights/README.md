@@ -8,11 +8,11 @@ This directory contains all compile-time embedded binary weight archives include
 | `boundary_patch_main.bin` | `CFLW` v1 (`f16`) | `BoundaryNet` RNA/Joint weight-souped calibration patch | 120 tensors / 69,675 `f16` | 143,398 |
 | `boundary_patch_nasc.bin` | `CFLW` v1 (`f16`) | `BoundaryNet` nascent-mode calibration patch | 120 tensors / 69,675 `f16` | 143,398 |
 | `boundary_patch_nasc_frag.bin` | `CFLW` v1 (`f16`) | `BoundaryNet` nascent-fragment-mode calibration patch | 120 tensors / 69,675 `f16` | 143,398 |
-| `path_scorer_net.bin` | `CFLW` v1 (`f16`) | `PathScorerNet` base checkpoint (Pre-LN Transformer exon-chain encoder, Set-Transformer locus context with 4-dim pairwise relation bias, dual ME/SE heads, temperature scalars) | 73 tensors / 289,429 `f16` | 580,735 |
-| `scorer_patch.bin` | `CFLW` v1 (`f16`) | `PathScorerNet` weight-souped calibration patch | 73 tensors / 289,429 `f16` | 580,735 |
-| `residual_cal.bin` | `CFRC` v1 (`f32`) | Residual calibration MLP ensemble (`me_99` 4x[99->128->128->1], `se_99` 3x[99->64->64->1], `me_115` 4x[115->144->144->1], `se_115` 4x[115->80->80->1]) | 15 MLPs / 364,775 `f32` | 1,459,112 |
+| `path_scorer_net.bin` | `CFLW` v1 (`f16`) | Unified 48-dim `PathScorerNet` checkpoint (Pre-LN Transformer exon-chain encoder, `MultiViewPool` with masked internal-junction min-pool, 2-layer pairwise-biased Locus Set-Transformer, end-to-end ME/SE `LocusCompHead` & calibrated temperatures) | 106 tensors / 458,145 `f16` | 919,174 |
+| `scorer_patch.bin` | `CFLW` v1 (`f16`) | Empty (0 B) — unified `path_scorer_net.bin` is calibrated end-to-end without a separate delta patch | 0 tensors | 0 |
+| `residual_cal.bin` | `CFRC` v1 (`f32`) | Legacy residual calibration MLP ensemble (bypassed at runtime for unified 106-tensor checkpoints; retained only for legacy 36-dim checkpoint compatibility) | 15 MLPs / 364,775 `f32` | 1,459,112 |
 
-Base checkpoints (`boundary_net.bin`, `path_scorer_net.bin`) are loaded directly by `load_embedded_*()` and validated against PyTorch parity fixtures. Mode-specific calibration patches (`*_patch*.bin`) are loaded in `src/nn/calib_patch.rs` and applied via `apply_cflw_patch()` in `src/nn/mod.rs`. The residual calibration MLP ensemble (`residual_cal.bin`) is loaded once into a `OnceLock<ResidualCalWeights>` in `src/score/residual_cal.rs`.
+Base checkpoints (`boundary_net.bin`, `path_scorer_net.bin`) are loaded directly by `load_embedded_*()` and validated against PyTorch parity fixtures. Mode-specific calibration patches (`*_patch*.bin`, when non-empty) are loaded in `src/nn/calib_patch.rs` and applied via `apply_cflw_patch()` in `src/nn/mod.rs`. The legacy residual calibration MLP ensemble (`residual_cal.bin`) is skipped at runtime whenever `PathScorerNet::is_unified()` is true.
 
 ## Binary Format: `CFLW` v1 (Little-Endian `f16`)
 
