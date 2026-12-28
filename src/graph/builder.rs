@@ -52,6 +52,8 @@ pub struct ProjectedStrandSignals {
     pub n_nasc: usize,
     pub sense_covs: Vec<Vec<(u32, u32, f32)>>,
     pub anti_covs: Vec<Vec<(u32, u32, f32)>>,
+    pub frag_spans: Vec<Vec<(u32, u32, f32)>>,
+    pub polya_clips_3p: Vec<Vec<(u32, f32)>>,
     pub starts_5p: Vec<Vec<(u32, f32)>>,
     pub ends_3p: Vec<Vec<(u32, f32)>>,
     /// Sorted by `JunctionKey` (`donor`, `acceptor`, `strand`) per sample.
@@ -79,6 +81,8 @@ impl ProjectedStrandSignals {
 
         let mut sense_covs = Vec::with_capacity(n_rna);
         let mut anti_covs = Vec::with_capacity(n_rna);
+        let mut frag_spans = Vec::with_capacity(n_rna);
+        let mut polya_clips_3p = Vec::with_capacity(n_rna);
         let mut starts_5p = Vec::with_capacity(n_rna);
         let mut ends_3p = Vec::with_capacity(n_rna);
         let mut juncs_per_sample = Vec::with_capacity(n_rna);
@@ -87,6 +91,8 @@ impl ProjectedStrandSignals {
         for s in 0..n_rna {
             if s < tile_group.rna_samples.len() {
                 let (sc, ac) = tile_group.rna_sense_antisense_cov(s, strand, calib);
+                let fs = tile_group.rna_sense_frag_span(s, strand, calib);
+                let pc3 = tile_group.rna_resolved_polya_clips_3p(s, strand, calib);
                 let s5 = tile_group.rna_resolved_starts_5p(s, strand, calib);
                 let e3 = tile_group.rna_resolved_ends_3p(s, strand, calib);
                 let juncs = tile_group.rna_resolved_junctions(s, calib);
@@ -139,12 +145,16 @@ impl ProjectedStrandSignals {
 
                 sense_covs.push(sc);
                 anti_covs.push(ac);
+                frag_spans.push(fs);
+                polya_clips_3p.push(pc3);
                 starts_5p.push(s5);
                 ends_3p.push(e3);
                 juncs_per_sample.push(juncs);
             } else {
                 sense_covs.push(Vec::new());
                 anti_covs.push(Vec::new());
+                frag_spans.push(Vec::new());
+                polya_clips_3p.push(Vec::new());
                 starts_5p.push(Vec::new());
                 ends_3p.push(Vec::new());
                 juncs_per_sample.push(Vec::new());
@@ -203,6 +213,8 @@ impl ProjectedStrandSignals {
             n_nasc,
             sense_covs,
             anti_covs,
+            frag_spans,
+            polya_clips_3p,
             starts_5p,
             ends_3p,
             juncs_per_sample,
@@ -492,36 +504,9 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         }
     }
 
-    // 4. Compute locus_bg_per_sample (never mistaking pre-mRNA or opposite-strand genes for decoy bg)
-    let mut locus_bg_per_sample = Vec::with_capacity(n_rna);
-    for (s, sense_cov) in proj.sense_covs.iter().enumerate().take(n_rna) {
-        let rc = calib.rna.get(s).unwrap_or(&default_rna_calib);
-        let left_opt = rle_mean_excluding(
-            sense_cov,
-            eff_start.saturating_sub(2000),
-            eff_start,
-            excluded_spans,
-        );
-        let right_opt = rle_mean_excluding(
-            sense_cov,
-            eff_end,
-            eff_end.saturating_add(2000),
-            excluded_spans,
-        );
-        let bg_opt = match (left_opt, right_opt) {
-            (Some(l), Some(r)) => Some(l.min(r)),
-            (Some(l), None) => Some(l),
-            (None, Some(r)) => Some(r),
-            (None, None) => None,
-        };
-        let locus_bg = match bg_opt {
-            Some(bg_est) if bg_est > 2.0 * rc.mu_bg => bg_est.max(rc.mu_bg),
-            _ => rc.mu_bg,
-        };
-        locus_bg_per_sample.push(locus_bg);
-    }
-
-    // 5. Filter splice junctions via exact Bayes LLR
+    // 4. Filter splice junctions via exact Bayes LLR (computed before locus_bg so nested-antisense
+    //    locus_bg de-contamination applies strictly to unspliced single-exon loci and never alters
+    //    spliced multi-exon parent loci or intronic smear islands inside spliced genes).
     let sense_slices: Vec<&[(u32, u32, f32)]> =
         proj.sense_covs.iter().map(|v| v.as_slice()).collect();
     let locus_active_samples = (0..n_rna)
@@ -549,6 +534,124 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         .collect();
     unique_introns.sort_unstable();
     unique_introns.dedup();
+
+    // 5. Compute locus_bg_per_sample (never mistaking pre-mRNA or opposite-strand genes for decoy bg).
+    //    For unspliced stranded loci (>=500 bp) nested antisense inside an expressed opposite-strand
+    //    host gene (e.g. KCNQ1OT1 inside KCNQ1):
+    //    (a) In stranded libraries with genuine sense expression and >=20x opposite-strand flank
+    //        dominance (true ~1% library strand leakage), deduct conservative 2% leakage from flanks.
+    //    (b) In mixed stranded+unstranded cohorts, prevent unstranded samples from measuring the
+    //        spanning opposite-strand host gene as `locus_bg`, scaling stranded `locus_bg` by each
+    //        sample's depth `norm_factor` (invariant to `mu_bg`).
+    let allow_nested_antisense_bg_fix = strand != Strand::Unstranded
+        && unique_introns.is_empty()
+        && eff_end.saturating_sub(eff_start) >= 500;
+    let mut locus_bg_per_sample = vec![0.0_f32; n_rna];
+    let mut stranded_bg_norms: Vec<f32> = Vec::new();
+    let mut any_stranded_nested_antisense = false;
+    let win_l_s = eff_start.saturating_sub(2000);
+    let win_r_e = eff_end.saturating_add(2000);
+
+    for (s, sense_cov) in proj.sense_covs.iter().enumerate().take(n_rna) {
+        let rc = calib.rna.get(s).unwrap_or(&default_rna_calib);
+        let is_stranded_sample =
+            strand != Strand::Unstranded && rc.strand_mode != StrandMode::Unstranded;
+        if !is_stranded_sample {
+            continue;
+        }
+        let mut left_opt = rle_mean_excluding(sense_cov, win_l_s, eff_start, excluded_spans);
+        let mut right_opt = rle_mean_excluding(sense_cov, eff_end, win_r_e, excluded_spans);
+
+        if allow_nested_antisense_bg_fix {
+            let body_sense = rna_locus_cov[s];
+            let body_anti = rle_mean(&proj.anti_covs[s], eff_start, eff_end);
+            let genuine_sense =
+                body_sense > (2.0 * rc.mu_bg).max(0.5) && body_sense > 0.10 * body_anti;
+            let dominant_sense =
+                body_sense >= (5.0 * rc.mu_bg).max(3.0) && body_sense > 0.50 * body_anti;
+            let left_anti = rle_mean(&proj.anti_covs[s], win_l_s, eff_start);
+            let right_anti = rle_mean(&proj.anti_covs[s], eff_end, win_r_e);
+            let raw_l = left_opt.unwrap_or(0.0);
+            let raw_r = right_opt.unwrap_or(0.0);
+            let anti_floor = (2.0 * rc.mu_bg).max(1.0);
+            if dominant_sense
+                && body_anti >= anti_floor
+                && left_anti >= anti_floor
+                && right_anti >= anti_floor
+                && (left_anti > 2.0 * raw_l || right_anti > 2.0 * raw_r)
+            {
+                any_stranded_nested_antisense = true;
+            }
+            if genuine_sense {
+                if let Some(l) = left_opt.as_mut() {
+                    if left_anti >= 20.0 * (*l) {
+                        *l = (*l - 0.02 * left_anti).max(0.0);
+                    }
+                }
+                if let Some(r) = right_opt.as_mut() {
+                    if right_anti >= 20.0 * (*r) {
+                        *r = (*r - 0.02 * right_anti).max(0.0);
+                    }
+                }
+            }
+        }
+        let bg_opt = match (left_opt, right_opt) {
+            (Some(l), Some(r)) => Some(l.min(r)),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        };
+        let locus_bg = match bg_opt {
+            Some(bg_est) if bg_est > 2.0 * rc.mu_bg => bg_est.max(rc.mu_bg),
+            _ => rc.mu_bg,
+        };
+        locus_bg_per_sample[s] = locus_bg;
+        stranded_bg_norms.push(locus_bg / rc.norm_factor.max(1.0));
+    }
+
+    let median_stranded_bg_norm = if stranded_bg_norms.is_empty() {
+        0.0_f32
+    } else {
+        stranded_bg_norms.sort_by(|a, b| a.total_cmp(b));
+        let m = stranded_bg_norms.len();
+        if m % 2 == 1 {
+            stranded_bg_norms[m / 2]
+        } else {
+            0.5 * (stranded_bg_norms[m / 2 - 1] + stranded_bg_norms[m / 2])
+        }
+    };
+
+    for (s, sense_cov) in proj.sense_covs.iter().enumerate().take(n_rna) {
+        let rc = calib.rna.get(s).unwrap_or(&default_rna_calib);
+        let is_stranded_sample =
+            strand != Strand::Unstranded && rc.strand_mode != StrandMode::Unstranded;
+        if is_stranded_sample {
+            continue;
+        }
+        let left_opt = rle_mean_excluding(sense_cov, win_l_s, eff_start, excluded_spans);
+        let right_opt = rle_mean_excluding(sense_cov, eff_end, win_r_e, excluded_spans);
+        let bg_opt = match (left_opt, right_opt) {
+            (Some(l), Some(r)) => Some(l.min(r)),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        };
+        let raw_bg = match bg_opt {
+            Some(bg_est) if bg_est > 2.0 * rc.mu_bg => bg_est.max(rc.mu_bg),
+            _ => rc.mu_bg,
+        };
+        let locus_bg = if allow_nested_antisense_bg_fix
+            && !stranded_bg_norms.is_empty()
+            && any_stranded_nested_antisense
+        {
+            (median_stranded_bg_norm * rc.norm_factor.max(1.0))
+                .min(raw_bg)
+                .max(rc.mu_bg)
+        } else {
+            raw_bg
+        };
+        locus_bg_per_sample[s] = locus_bg;
+    }
 
     // 6. Filter retained introns via nascent-calibrated NB LLR (single pass also yields unretained baselines + intron cov cache)
     let nasc_10_slices: Vec<&[(u32, f32)]> = proj.nasc_10bp.iter().map(|v| v.as_slice()).collect();
@@ -636,13 +739,90 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         }
     }
 
+    let frag_slices: Vec<&[(u32, u32, f32)]> =
+        proj.frag_spans.iter().map(|v| v.as_slice()).collect();
+
+    let mut junc_cov_map: FastHashMap<(u32, u32), Vec<f32>> = FastHashMap::default();
+    let mut donor_max_cov: FastHashMap<u32, Vec<f32>> = FastHashMap::default();
+    let mut acceptor_max_cov: FastHashMap<u32, Vec<f32>> = FastHashMap::default();
+    if !unique_introns.is_empty() {
+        junc_cov_map.reserve(filtered_juncs.len());
+        for fj in &filtered_juncs {
+            junc_cov_map
+                .entry((fj.key.donor, fj.key.acceptor))
+                .and_modify(|v| {
+                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
+                        if s < v.len() {
+                            v[s] = v[s].max(c);
+                        }
+                    }
+                })
+                .or_insert_with(|| fj.cov_per_sample.clone());
+            donor_max_cov
+                .entry(fj.key.donor)
+                .and_modify(|v| {
+                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
+                        if s < v.len() {
+                            v[s] = v[s].max(c);
+                        }
+                    }
+                })
+                .or_insert_with(|| fj.cov_per_sample.clone());
+            acceptor_max_cov
+                .entry(fj.key.acceptor)
+                .and_modify(|v| {
+                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
+                        if s < v.len() {
+                            v[s] = v[s].max(c);
+                        }
+                    }
+                })
+                .or_insert_with(|| fj.cov_per_sample.clone());
+        }
+    }
+
+    // Pre-identify overwhelmingly unspliced minor cryptic exitrons (deep >=20x continuous exon
+    // bodies where unspliced coverage is >=5-10x total spliced support, e.g. MALAT1/NEAT1) so
+    // BOTH segment retention (`is_pure_intronic_gap`) AND contiguous edge traversal
+    // (`contiguous_crosses_unretained_safely`) keep the unspliced body intact without affecting
+    // normal multi-exon introns.
+    let mut constitutive_exitrons: FastHashSet<(u32, u32)> = FastHashSet::default();
+    let mut effective_retained_set = retained_set.clone();
+    if !unique_introns.is_empty() {
+        for &(d, a) in &unique_introns {
+            if is_minor_cryptic_exitron_interval(
+                d,
+                a,
+                strand,
+                &unique_introns,
+                &retained_set,
+                &junc_cov_map,
+                &sense_slices,
+                &frag_slices,
+                calib,
+            ) {
+                constitutive_exitrons.insert((d, a));
+                effective_retained_set.insert((d, a));
+            }
+        }
+    }
+    let is_unspliced_locus = unique_introns
+        .iter()
+        .all(|intr| constitutive_exitrons.contains(intr));
+
     // Coverage island start/end boundaries inside locus (where pooled coverage > 0),
-    // bridging narrow (<= 50 bp) mappability dips inside deep continuous exons lacking boundary peaks.
+    // bridging narrow (<= 50 bp), PE-bridged (<= 150 bp), and (for unspliced loci)
+    // micro-gap / low-complexity repeat dips inside continuous exons.
     let mut pooled_cov = build_pooled_cov(&sense_slices, eff_start, eff_end);
     bridge_pooled_cov_mappability_dips(
         &mut pooled_cov,
         &fixed_anchors,
         &sense_slices,
+        &frag_slices,
+        strand,
+        is_unspliced_locus,
+        chrom_id,
+        fasta,
         boundary_preds,
         &proj.sorted_refined_tss,
         &proj.sorted_refined_tes,
@@ -736,45 +916,6 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
 
     let cut_vec: Vec<(u32, CutpointFlags)> = cutpoints.into_iter().collect();
 
-    let mut junc_cov_map: FastHashMap<(u32, u32), Vec<f32>> = FastHashMap::default();
-    let mut donor_max_cov: FastHashMap<u32, Vec<f32>> = FastHashMap::default();
-    let mut acceptor_max_cov: FastHashMap<u32, Vec<f32>> = FastHashMap::default();
-    if !unique_introns.is_empty() {
-        junc_cov_map.reserve(filtered_juncs.len());
-        for fj in &filtered_juncs {
-            junc_cov_map
-                .entry((fj.key.donor, fj.key.acceptor))
-                .and_modify(|v| {
-                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
-                        if s < v.len() {
-                            v[s] = v[s].max(c);
-                        }
-                    }
-                })
-                .or_insert_with(|| fj.cov_per_sample.clone());
-            donor_max_cov
-                .entry(fj.key.donor)
-                .and_modify(|v| {
-                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
-                        if s < v.len() {
-                            v[s] = v[s].max(c);
-                        }
-                    }
-                })
-                .or_insert_with(|| fj.cov_per_sample.clone());
-            acceptor_max_cov
-                .entry(fj.key.acceptor)
-                .and_modify(|v| {
-                    for (s, &c) in fj.cov_per_sample.iter().enumerate() {
-                        if s < v.len() {
-                            v[s] = v[s].max(c);
-                        }
-                    }
-                })
-                .or_insert_with(|| fj.cov_per_sample.clone());
-        }
-    }
-
     // Identify which elementary segments [c_i, c_{i+1}) are exonic ExonNodes
     let mut exon_intervals: Vec<(u32, u32)> = Vec::new();
     for w in cut_vec.windows(2) {
@@ -800,15 +941,18 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
             && is_pure_intronic_gap(
                 a,
                 b,
+                strand,
                 fl,
                 fr,
                 &unique_introns,
-                &retained_set,
+                &effective_retained_set,
+                &constitutive_exitrons,
                 &unretained_baselines,
                 &junc_cov_map,
                 &donor_max_cov,
                 &acceptor_max_cov,
                 &sense_slices,
+                &frag_slices,
                 calib,
             )
         {
@@ -830,6 +974,9 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
     // Build ExonNode structs with per-sample coverage stats
     let num_exons = exon_intervals.len();
     let mut exons: Vec<ExonNode> = Vec::with_capacity(num_exons);
+    let mut exon_upstream_5p_cov: Vec<Vec<f32>> = Vec::with_capacity(num_exons);
+    let mut exon_first100_5p_cov: Vec<Vec<f32>> = Vec::with_capacity(num_exons);
+    let mut exon_polya_clip_3p: Vec<Vec<f32>> = Vec::with_capacity(num_exons);
     let mut start_to_node: FastHashMap<u32, usize> = FastHashMap::default();
     start_to_node.reserve(num_exons);
     let mut end_to_node: FastHashMap<u32, usize> = FastHashMap::default();
@@ -839,13 +986,51 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         start_to_node.insert(es, idx);
         end_to_node.insert(ee, idx);
 
+        let (tss_pos, tes_pos) = match strand {
+            Strand::Minus => (ee, es),
+            Strand::Plus | Strand::Unstranded => (es, ee),
+        };
+        let in_len = ee.saturating_sub(es).min(100);
+        let (up_s, up_e, in_s, in_e) = match strand {
+            Strand::Minus => (ee, ee.saturating_add(100), ee.saturating_sub(in_len), ee),
+            Strand::Plus | Strand::Unstranded => {
+                (es.saturating_sub(100), es, es, es.saturating_add(in_len))
+            }
+        };
+
         let mut cov_per_sample = Vec::with_capacity(n_rna);
         let mut cov_cv_per_sample = Vec::with_capacity(n_rna);
-        for sense_cov in proj.sense_covs.iter().take(n_rna) {
+        let mut up_cov_s = Vec::with_capacity(n_rna);
+        let mut in_cov_s = Vec::with_capacity(n_rna);
+        let mut clip_3p_s = Vec::with_capacity(n_rna);
+        for (s, sense_cov) in proj.sense_covs.iter().enumerate().take(n_rna) {
             let (m, cv) = rle_mean_and_cv(sense_cov, es, ee);
             cov_per_sample.push(m);
             cov_cv_per_sample.push(cv);
+            up_cov_s.push(rle_mean(sense_cov, up_s, up_e));
+            in_cov_s.push(rle_mean(sense_cov, in_s, in_e));
+            let clip_w = if strand == Strand::Unstranded {
+                0.0
+            } else {
+                proj.polya_clips_3p
+                    .get(s)
+                    .map(|v| {
+                        let lo = tes_pos.saturating_sub(15);
+                        let hi = tes_pos.saturating_add(15);
+                        let i0 = v.partition_point(|&(p, _)| p < lo);
+                        v[i0..]
+                            .iter()
+                            .take_while(|&&(p, _)| p <= hi)
+                            .map(|&(_, c)| c)
+                            .sum()
+                    })
+                    .unwrap_or(0.0)
+            };
+            clip_3p_s.push(clip_w);
         }
+        exon_upstream_5p_cov.push(up_cov_s);
+        exon_first100_5p_cov.push(in_cov_s);
+        exon_polya_clip_3p.push(clip_3p_s);
 
         let adj_intron_cov_per_sample = if unique_introns.is_empty() {
             locus_bg_per_sample.clone()
@@ -870,11 +1055,6 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                     })
                     .collect()
             }
-        };
-
-        let (tss_pos, tes_pos) = match strand {
-            Strand::Minus => (ee, es),
-            Strand::Plus | Strand::Unstranded => (es, ee),
         };
 
         let p_tss = eval_boundary_prob(
@@ -952,8 +1132,10 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         &proj.nasc_10bp,
         &nascent_ttz_drop_per_node,
         &unique_introns,
+        &effective_retained_set,
         &local_guides,
         &sense_slices,
+        &frag_slices,
         calib,
         fasta,
     );
@@ -981,7 +1163,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                         &exons[i],
                         &exons[i + 1],
                         &unique_introns,
-                        &retained_set,
+                        &effective_retained_set,
                         &unretained_baselines,
                         &sense_slices,
                         calib,
@@ -1688,6 +1870,9 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         nascent_intron_rate_per_edge,
         nascent_tss_pause_per_node,
         nascent_ttz_drop_per_node,
+        exon_upstream_5p_cov,
+        exon_first100_5p_cov,
+        exon_polya_clip_3p,
         ..Default::default()
     }
 }
@@ -2152,7 +2337,7 @@ pub fn build_tile_group_splice_graphs(
             continue;
         }
         if strand != Strand::Unstranded {
-            bridge_mappability_dips(proj, bpreds, calib, &mut raw_spans);
+            bridge_mappability_dips(proj, bpreds, calib, fasta, &mut raw_spans);
         }
 
         let strand_guides: Vec<GuideTranscript> = chrom_guides
@@ -2460,6 +2645,21 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
         } else {
             Vec::new()
         };
+        let mut exon_upstream_5p_cov = if g.exon_upstream_5p_cov.len() == n {
+            Vec::with_capacity(cn)
+        } else {
+            Vec::new()
+        };
+        let mut exon_first100_5p_cov = if g.exon_first100_5p_cov.len() == n {
+            Vec::with_capacity(cn)
+        } else {
+            Vec::new()
+        };
+        let mut exon_polya_clip_3p = if g.exon_polya_clip_3p.len() == n {
+            Vec::with_capacity(cn)
+        } else {
+            Vec::new()
+        };
         let mut c_start = u32::MAX;
         let mut c_end = 0u32;
         for (new_idx, &old_idx) in nodes.iter().enumerate() {
@@ -2474,6 +2674,15 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
             }
             if g.nascent_ttz_drop_per_node.len() == n {
                 nascent_ttz_drop_per_node.push(g.nascent_ttz_drop_per_node[old_idx]);
+            }
+            if g.exon_upstream_5p_cov.len() == n {
+                exon_upstream_5p_cov.push(g.exon_upstream_5p_cov[old_idx].clone());
+            }
+            if g.exon_first100_5p_cov.len() == n {
+                exon_first100_5p_cov.push(g.exon_first100_5p_cov[old_idx].clone());
+            }
+            if g.exon_polya_clip_3p.len() == n {
+                exon_polya_clip_3p.push(g.exon_polya_clip_3p[old_idx].clone());
             }
         }
 
@@ -2570,6 +2779,9 @@ fn split_graph_into_components(g: SpliceGraph) -> Vec<SpliceGraph> {
             nascent_intron_rate_per_edge,
             nascent_tss_pause_per_node,
             nascent_ttz_drop_per_node,
+            exon_upstream_5p_cov,
+            exon_first100_5p_cov,
+            exon_polya_clip_3p,
             ..Default::default()
         });
     }
@@ -4177,9 +4389,263 @@ fn build_pooled_cov(
 }
 
 const MAX_MAPPABILITY_DIP_BP: u32 = 50;
+const MAX_PE_BRIDGED_DIP_BP: u32 = 150;
+const MAX_REPEAT_DIP_BP: u32 = 120;
 const MAPPABILITY_DIP_MIN_FLANK_COV: f32 = 5.0;
 const MAPPABILITY_DIP_MIN_BALANCE: f32 = 0.25;
 const MAPPABILITY_DIP_PEAK_VETO: f32 = 0.35;
+
+/// Returns `true` iff `[gap_l, gap_r)` in the reference FASTA is (or contains within its
+/// read-length unmappability shadow) a low-complexity homopolymer, dinucleotide/short tandem
+/// microsatellite (e.g. `(AT)_n`, poly-C/pyrimidine run), or N-masked tract that short reads
+/// cannot uniquely map across.
+fn is_low_complexity_repeat_gap(
+    fasta: Option<&FastaStore>,
+    chrom_id: usize,
+    gap_l: u32,
+    gap_r: u32,
+) -> bool {
+    let Some(fa) = fasta else {
+        return false;
+    };
+    let len = gap_r.saturating_sub(gap_l) as usize;
+    if !(12..=(MAX_REPEAT_DIP_BP as usize)).contains(&len) {
+        return false;
+    }
+    // Include up to 12 bp into gap edges to capture repeats starting right at the coverage dropoff.
+    let fetch_l = gap_l.saturating_sub(12);
+    let fetch_r = gap_r.saturating_add(12);
+    let Some(seq) = fa.get_seq(chrom_id, fetch_l, fetch_r) else {
+        return false;
+    };
+    if seq.len() < 12 {
+        return false;
+    }
+
+    let check_window = |w: &[u8]| -> bool {
+        let n = w.len();
+        if n < 12 {
+            return false;
+        }
+        let mut counts = [0usize; 5]; // A, C, G, T, N/other
+        for &b in w {
+            match b.to_ascii_uppercase() {
+                b'A' => counts[0] += 1,
+                b'C' => counts[1] += 1,
+                b'G' => counts[2] += 1,
+                b'T' => counts[3] += 1,
+                _ => counts[4] += 1,
+            }
+        }
+        // >= 50% N-masked
+        if counts[4] * 2 >= n {
+            return true;
+        }
+        // >= 75% single-base homopolymer / C-run / A-run
+        let mut sorted = [counts[0], counts[1], counts[2], counts[3]];
+        sorted.sort_unstable();
+        if sorted[3] * 4 >= n * 3 {
+            return true;
+        }
+        // >= 90% 2-base low-complexity tract on >= 28 bp window (e.g. (AT)_n or polypyrimidine C/T)
+        if n >= 28 && (sorted[3] + sorted[2]) * 10 >= n * 9 {
+            return true;
+        }
+        // >= 80% 2-bp periodic microsatellite (e.g. (AT)_n, (CA)_n, (GT)_n)
+        if n >= 16 {
+            let p2 = (2..n)
+                .filter(|&i| w[i].eq_ignore_ascii_case(&w[i - 2]))
+                .count();
+            if p2 * 5 >= (n - 2) * 4 {
+                return true;
+            }
+        }
+        // >= 85% 3-bp or 4-bp simple tandem repeat
+        for period in [3usize, 4usize] {
+            if n >= period * 4 {
+                let matches = (period..n)
+                    .filter(|&i| w[i].eq_ignore_ascii_case(&w[i - period]))
+                    .count();
+                if matches * 20 >= (n - period) * 17 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    // Check core gap slice directly first
+    let core_off = (gap_l - fetch_l) as usize;
+    let core_end = (core_off + len).min(seq.len());
+    if check_window(&seq[core_off..core_end]) {
+        return true;
+    }
+
+    // Slide 24-bp (homopolymer/period-2/3/4) and 30-bp (2-base composition) windows across the
+    // gap + edge shadow so a 30-60 bp microsatellite surrounded by 30-40 bp of read-length shadow
+    // is still accurately identified.
+    for win_len in [24usize, 30usize] {
+        if seq.len() >= win_len {
+            let mut pos = 0usize;
+            while pos + win_len <= seq.len() {
+                if check_window(&seq[pos..pos + win_len]) {
+                    return true;
+                }
+                pos += 4;
+            }
+            if check_window(&seq[seq.len() - win_len..]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff any coarse or refined peak `>= thresh` in `refined`/`coarse` lies in `[win_start, win_end]`.
+fn has_specific_peak_in_window(
+    bpreds: Option<&BoundaryStrandPreds>,
+    sorted_refined: &[(u32, f32)],
+    is_tss: bool,
+    win_start: u32,
+    win_end: u32,
+    thresh: f32,
+) -> bool {
+    if win_start > win_end {
+        return false;
+    }
+    let lo = sorted_refined.partition_point(|&(p, _)| p < win_start);
+    if sorted_refined[lo..]
+        .iter()
+        .take_while(|&&(p, _)| p <= win_end)
+        .any(|&(_, prob)| prob >= thresh)
+    {
+        return true;
+    }
+    let Some(bp) = bpreds else {
+        return false;
+    };
+    let coarse = if is_tss {
+        &bp.p_tss_coarse
+    } else {
+        &bp.p_tes_coarse
+    };
+    let bin_sz = bp.bin_size.max(1);
+    if coarse.is_empty() || win_end < bp.start {
+        return false;
+    }
+    let b_lo = (win_start.saturating_sub(bp.start) / bin_sz) as usize;
+    let b_hi = (win_end.saturating_sub(bp.start) / bin_sz) as usize;
+    if b_lo >= coarse.len() {
+        return false;
+    }
+    let hi = b_hi.min(coarse.len() - 1);
+    coarse[b_lo..=hi].iter().any(|&p| p >= thresh)
+}
+
+/// Returns `true` iff strand-ordered opposing cleavage + initiation peaks (`>= min_prob`)
+/// straddle `[gap_l, gap_r)` within `pad` bp (upstream TES + downstream TSS on Plus;
+/// upstream TSS + downstream TES on Minus).
+#[allow(clippy::too_many_arguments)]
+fn has_opposing_boundary_pair_across_gap(
+    bpreds: Option<&BoundaryStrandPreds>,
+    sorted_refined_tss: &[(u32, f32)],
+    sorted_refined_tes: &[(u32, f32)],
+    strand: Strand,
+    gap_l: u32,
+    gap_r: u32,
+    pad: u32,
+    min_prob: f32,
+) -> bool {
+    let l_lo = gap_l.saturating_sub(pad);
+    let l_hi = gap_l.saturating_add(10).min(gap_r);
+    let r_lo = gap_r.saturating_sub(10).max(gap_l);
+    let r_hi = gap_r.saturating_add(pad);
+    match strand {
+        Strand::Minus => {
+            has_specific_peak_in_window(bpreds, sorted_refined_tss, true, l_lo, l_hi, min_prob)
+                && has_specific_peak_in_window(
+                    bpreds,
+                    sorted_refined_tes,
+                    false,
+                    r_lo,
+                    r_hi,
+                    min_prob,
+                )
+        }
+        Strand::Plus | Strand::Unstranded => {
+            has_specific_peak_in_window(bpreds, sorted_refined_tes, false, l_lo, l_hi, min_prob)
+                && has_specific_peak_in_window(
+                    bpreds,
+                    sorted_refined_tss,
+                    true,
+                    r_lo,
+                    r_hi,
+                    min_prob,
+                )
+        }
+    }
+}
+
+/// Returns `true` iff non-cliff biological cleavage evidence (canonical upstream `AATAAA`/`ATTAAA`
+/// PAS at the upstream gap wall OR nascent TTZ cleavage `p_ttz_coarse >= 0.50` across the gap)
+/// indicates a genuine transcript termination site rather than a short-read mappability/repeat dip.
+fn has_biological_cleavage_at_gap(
+    fasta: Option<&FastaStore>,
+    chrom_id: usize,
+    bpreds: Option<&BoundaryStrandPreds>,
+    strand: Strand,
+    gap_l: u32,
+    gap_r: u32,
+) -> bool {
+    let tes_pos = match strand {
+        Strand::Minus => gap_r,
+        Strand::Plus | Strand::Unstranded => gap_l,
+    };
+    if has_strong_pas_at_tes(fasta, chrom_id, tes_pos, strand) {
+        return true;
+    }
+    if let Some(bp) = bpreds {
+        let bin_sz = bp.bin_size.max(1);
+        if !bp.p_ttz_coarse.is_empty() && gap_r >= bp.start {
+            let b_lo = (gap_l.saturating_sub(150).saturating_sub(bp.start) / bin_sz) as usize;
+            let b_hi = ((gap_r.saturating_add(150).saturating_sub(bp.start) / bin_sz) as usize)
+                .min(bp.p_ttz_coarse.len().saturating_sub(1));
+            if b_lo <= b_hi && bp.p_ttz_coarse[b_lo..=b_hi].iter().any(|&p| p >= 0.50) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Sums proper-pair unspliced fragment coverage bridging `[gap_l, gap_r)` across stranded samples
+/// (or all samples when `require_stranded == false`).
+fn sum_frag_bridge_across_gap(
+    frag_slices: &[&[(u32, u32, f32)]],
+    gap_l: u32,
+    gap_r: u32,
+    calib: &CohortCalibration,
+    require_stranded: bool,
+) -> f32 {
+    if gap_r <= gap_l || frag_slices.is_empty() {
+        return 0.0;
+    }
+    let default_rc = RnaCalibration::default();
+    let mut sum = 0.0_f32;
+    for (si, slice) in frag_slices.iter().enumerate() {
+        if slice.is_empty() {
+            continue;
+        }
+        if require_stranded {
+            let rc = calib.rna.get(si).unwrap_or(&default_rc);
+            if rc.strand_mode == StrandMode::Unstranded {
+                continue;
+            }
+        }
+        sum += rle_mean(slice, gap_l, gap_r);
+    }
+    sum
+}
 
 /// Returns `true` iff any coarse or refined `BoundaryNet` TSS, TES, or split peak `>= thresh`
 /// lies within `[win_start, win_end]`.
@@ -4229,60 +4695,171 @@ fn has_boundary_peak_in_window(
         || check_coarse(&bp.p_split_coarse)
 }
 
-/// Bridges narrow (`1..=50 bp`) single-end mappability dips between adjacent substantial
-/// stranded coverage islands (`>= 200 bp` each, `>= 5x` balanced flanks) whenever no
-/// `BoundaryNet` TSS/TES/split peak (`>= 0.35`) occurs near the gap.
+/// Bridges mappability dips between adjacent substantial stranded coverage islands (`>= 200 bp`
+/// each) when:
+/// 1. Proper PE fragments bridge a `<= 150 bp` gap (`>= 2` fragments, balanced flanks, no opposing
+///    TES+TSS pair); OR
+/// 2. An ultra-narrow `1..=15 bp` gap sits between balanced flanks without a `±25 bp` peak (or
+///    deep `>= 20x` balanced flanks without opposing TES+TSS); OR
+/// 3. A `16..=50 bp` gap sits between `>= 5x` balanced flanks without a `±100 bp` peak; OR
+/// 4. A `12..=120 bp` FASTA low-complexity / microsatellite repeat gap sits between balanced
+///    flanks without opposing TES+TSS peaks.
 fn bridge_mappability_dips(
     proj: &ProjectedStrandSignals,
     bpreds: Option<&BoundaryStrandPreds>,
     calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
     spans: &mut Vec<(u32, u32)>,
 ) {
     if spans.len() < 2 {
         return;
     }
     let default_rc = RnaCalibration::default();
+    let frag_slices: Vec<&[(u32, u32, f32)]> =
+        proj.frag_spans.iter().map(|v| v.as_slice()).collect();
+    // Collect substantial STRICT same-strand splice junctions (>=2 reads from stranded samples
+    // when available) so aggressive micro-gap / repeat-dip bridging never merges two adjacent
+    // spliced multi-exon genes while never mistaking opposite-strand unstranded host introns
+    // (e.g. + KCNQ1 introns over - KCNQ1OT1) for sense splice junctions.
+    let has_any_stranded_rna = calib
+        .rna
+        .iter()
+        .any(|r| r.strand_mode != StrandMode::Unstranded);
+    let mut junc_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for s in 0..proj.n_rna {
+        if has_any_stranded_rna
+            && calib
+                .rna
+                .get(s)
+                .map(|r| r.strand_mode)
+                .unwrap_or(StrandMode::Unstranded)
+                == StrandMode::Unstranded
+        {
+            continue;
+        }
+        for (jk, st) in &proj.juncs_per_sample[s] {
+            if jk.donor < jk.acceptor && st.read_count > 0 && jk.strand == proj.strand {
+                let e = junc_counts.entry((jk.donor, jk.acceptor)).or_insert(0);
+                *e = e.saturating_add(st.read_count);
+            }
+        }
+    }
+    let spliced_juncs: Vec<(u32, u32)> = junc_counts
+        .into_iter()
+        .filter_map(|(iv, cnt)| if cnt >= 2 { Some(iv) } else { None })
+        .collect();
+    let has_spliced_junc_near_gap = |gap_l: u32, gap_r: u32| -> bool {
+        if spliced_juncs.is_empty() {
+            return false;
+        }
+        let lo = gap_l.saturating_sub(3_000);
+        let hi = gap_r.saturating_add(3_000);
+        let start_idx = spliced_juncs.partition_point(|&(d, _)| d < lo);
+        // Also check junctions starting before `lo` whose acceptor reaches past `lo`
+        spliced_juncs[..start_idx]
+            .iter()
+            .rev()
+            .take(16)
+            .any(|&(_, a)| a > lo)
+            || spliced_juncs[start_idx..]
+                .iter()
+                .take_while(|&&(d, _)| d < hi)
+                .any(|&(_, a)| a > lo)
+    };
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
     for &(s, e) in spans.iter() {
         if let Some(last) = merged.last_mut() {
             let gap = s.saturating_sub(last.1);
             let left_len = last.1.saturating_sub(last.0);
             let right_len = e.saturating_sub(s);
-            if (1..=MAX_MAPPABILITY_DIP_BP).contains(&gap)
-                && left_len >= 200
-                && right_len >= 200
-                && !has_boundary_peak_in_window(
-                    bpreds,
-                    &proj.sorted_refined_tss,
-                    &proj.sorted_refined_tes,
-                    last.1.saturating_sub(100),
-                    s.saturating_add(100),
-                    MAPPABILITY_DIP_PEAK_VETO,
-                )
-            {
+            if (1..=MAX_PE_BRIDGED_DIP_BP).contains(&gap) && left_len >= 200 && right_len >= 200 {
                 let gap_l = last.1;
                 let gap_r = s;
-                let strong_balanced = (0..proj.n_rna).any(|si| {
-                    let rc = calib.rna.get(si).unwrap_or(&default_rc);
-                    if rc.strand_mode == StrandMode::Unstranded {
-                        return false;
-                    }
-                    let min_cov = (10.0 * rc.mu_bg).max(MAPPABILITY_DIP_MIN_FLANK_COV);
-                    let lc = rle_mean(
-                        &proj.sense_covs[si],
-                        gap_l.saturating_sub(200).max(last.0),
-                        gap_l,
+                let unspliced_near = !has_spliced_junc_near_gap(gap_l, gap_r);
+                let has_balanced = |min_floor: f32, mu_mult: f32, min_bal: f32| -> bool {
+                    (0..proj.n_rna).any(|si| {
+                        let rc = calib.rna.get(si).unwrap_or(&default_rc);
+                        if rc.strand_mode == StrandMode::Unstranded {
+                            return false;
+                        }
+                        let min_cov = (mu_mult * rc.mu_bg).max(min_floor);
+                        let lc = rle_mean(
+                            &proj.sense_covs[si],
+                            gap_l.saturating_sub(200).max(last.0),
+                            gap_l,
+                        );
+                        let rc_cov = rle_mean(
+                            &proj.sense_covs[si],
+                            gap_r,
+                            gap_r.saturating_add(200).min(e),
+                        );
+                        lc >= min_cov
+                            && rc_cov >= min_cov
+                            && lc.min(rc_cov) >= min_bal * lc.max(rc_cov)
+                    })
+                };
+
+                let frag_br = sum_frag_bridge_across_gap(&frag_slices, gap_l, gap_r, calib, true);
+                let bio_cleavage = has_biological_cleavage_at_gap(
+                    fasta,
+                    proj.chrom_id,
+                    bpreds,
+                    proj.strand,
+                    gap_l,
+                    gap_r,
+                );
+                let pe_bridged = frag_br >= 2.0 && !bio_cleavage && has_balanced(2.0, 5.0, 0.20);
+
+                let micro_gap_bridged = unspliced_near
+                    && !pe_bridged
+                    && gap <= 15
+                    && ((!has_boundary_peak_in_window(
+                        bpreds,
+                        &proj.sorted_refined_tss,
+                        &proj.sorted_refined_tes,
+                        gap_l.saturating_sub(25),
+                        gap_r.saturating_add(25),
+                        MAPPABILITY_DIP_PEAK_VETO,
+                    ) && has_balanced(3.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE))
+                        || (!has_opposing_boundary_pair_across_gap(
+                            bpreds,
+                            &proj.sorted_refined_tss,
+                            &proj.sorted_refined_tes,
+                            proj.strand,
+                            gap_l,
+                            gap_r,
+                            35,
+                            0.65,
+                        ) && has_balanced(5.0, 15.0, 0.30)));
+
+                let std_dip_bridged = !pe_bridged
+                    && !micro_gap_bridged
+                    && gap <= MAX_MAPPABILITY_DIP_BP
+                    && !has_boundary_peak_in_window(
+                        bpreds,
+                        &proj.sorted_refined_tss,
+                        &proj.sorted_refined_tes,
+                        gap_l.saturating_sub(100),
+                        gap_r.saturating_add(100),
+                        MAPPABILITY_DIP_PEAK_VETO,
+                    )
+                    && has_balanced(
+                        MAPPABILITY_DIP_MIN_FLANK_COV,
+                        10.0,
+                        MAPPABILITY_DIP_MIN_BALANCE,
                     );
-                    let rc_cov = rle_mean(
-                        &proj.sense_covs[si],
-                        gap_r,
-                        gap_r.saturating_add(200).min(e),
-                    );
-                    lc >= min_cov
-                        && rc_cov >= min_cov
-                        && lc.min(rc_cov) >= MAPPABILITY_DIP_MIN_BALANCE * lc.max(rc_cov)
-                });
-                if strong_balanced {
+
+                let repeat_dip_bridged = unspliced_near
+                    && !pe_bridged
+                    && !micro_gap_bridged
+                    && !std_dip_bridged
+                    && gap <= MAX_REPEAT_DIP_BP
+                    && !bio_cleavage
+                    && is_low_complexity_repeat_gap(fasta, proj.chrom_id, gap_l, gap_r)
+                    && (has_balanced(4.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE)
+                        || (frag_br >= 0.5 && has_balanced(2.5, 5.0, 0.20)));
+
+                if pe_bridged || micro_gap_bridged || std_dip_bridged || repeat_dip_bridged {
                     last.1 = last.1.max(e);
                     continue;
                 }
@@ -4293,13 +4870,18 @@ fn bridge_mappability_dips(
     *spans = merged;
 }
 
-/// Bridges narrow (`1..=50 bp`) internal zero-coverage mappability dips in `pooled_cov`
-/// (away from splice/guide anchors and boundary peaks) so deep single-exon bodies stay continuous.
+/// Bridges internal zero-coverage mappability/repeat dips in `pooled_cov` (away from splice/guide
+/// anchors) so continuous exon bodies are not shattered into disconnected graph islands.
 #[allow(clippy::too_many_arguments)]
 fn bridge_pooled_cov_mappability_dips(
     pooled_cov: &mut Vec<(u32, u32, f32)>,
     fixed_anchors: &BTreeSet<u32>,
     sense_slices: &[&[(u32, u32, f32)]],
+    frag_slices: &[&[(u32, u32, f32)]],
+    strand: Strand,
+    is_unspliced_locus: bool,
+    chrom_id: usize,
+    fasta: Option<&FastaStore>,
     bpreds: Option<&BoundaryStrandPreds>,
     sorted_refined_tss: &[(u32, f32)],
     sorted_refined_tes: &[(u32, f32)],
@@ -4313,30 +4895,103 @@ fn bridge_pooled_cov_mappability_dips(
     for &(s, e, d) in pooled_cov.iter() {
         if let Some(last) = merged.last_mut() {
             let gap = s.saturating_sub(last.1);
-            if (1..=MAX_MAPPABILITY_DIP_BP).contains(&gap)
+            if (1..=MAX_PE_BRIDGED_DIP_BP).contains(&gap)
                 && !fixed_anchors.contains(&last.1)
                 && !fixed_anchors.contains(&s)
-                && !has_boundary_peak_in_window(
-                    bpreds,
-                    sorted_refined_tss,
-                    sorted_refined_tes,
-                    last.1.saturating_sub(50),
-                    s.saturating_add(50),
-                    MAPPABILITY_DIP_PEAK_VETO,
-                )
             {
                 let gap_l = last.1;
                 let gap_r = s;
-                let strong_balanced = sense_slices.iter().enumerate().any(|(si, slice)| {
-                    let rc = calib.rna.get(si).unwrap_or(&default_rc);
-                    let min_cov = (10.0 * rc.mu_bg).max(MAPPABILITY_DIP_MIN_FLANK_COV);
-                    let lc = rle_mean(slice, gap_l.saturating_sub(100).max(last.0), gap_l);
-                    let rc_cov = rle_mean(slice, gap_r, gap_r.saturating_add(100).min(e));
-                    lc >= min_cov
-                        && rc_cov >= min_cov
-                        && lc.min(rc_cov) >= MAPPABILITY_DIP_MIN_BALANCE * lc.max(rc_cov)
-                });
-                if strong_balanced {
+                let req_stranded = strand != Strand::Unstranded
+                    && calib
+                        .rna
+                        .iter()
+                        .any(|r| r.strand_mode != StrandMode::Unstranded);
+                let has_balanced_stranded = |min_floor: f32, mu_mult: f32, min_bal: f32| -> bool {
+                    sense_slices.iter().enumerate().any(|(si, slice)| {
+                        let rc = calib.rna.get(si).unwrap_or(&default_rc);
+                        if req_stranded && rc.strand_mode == StrandMode::Unstranded {
+                            return false;
+                        }
+                        let min_cov = (mu_mult * rc.mu_bg).max(min_floor);
+                        let lc = rle_mean(slice, gap_l.saturating_sub(100).max(last.0), gap_l);
+                        let rc_cov = rle_mean(slice, gap_r, gap_r.saturating_add(100).min(e));
+                        lc >= min_cov
+                            && rc_cov >= min_cov
+                            && lc.min(rc_cov) >= min_bal * lc.max(rc_cov)
+                    })
+                };
+                // Preserve v1 standard <=50 bp mappability-dip bridging across all active samples
+                // (including deep polyA unstranded libraries in mixed cohorts) when no boundary peak
+                // is within ±50 bp, while keeping aggressive new bridges strictly stranded.
+                let has_balanced_any = |min_floor: f32, mu_mult: f32, min_bal: f32| -> bool {
+                    sense_slices.iter().enumerate().any(|(si, slice)| {
+                        let rc = calib.rna.get(si).unwrap_or(&default_rc);
+                        let min_cov = (mu_mult * rc.mu_bg).max(min_floor);
+                        let lc = rle_mean(slice, gap_l.saturating_sub(100).max(last.0), gap_l);
+                        let rc_cov = rle_mean(slice, gap_r, gap_r.saturating_add(100).min(e));
+                        lc >= min_cov
+                            && rc_cov >= min_cov
+                            && lc.min(rc_cov) >= min_bal * lc.max(rc_cov)
+                    })
+                };
+
+                let frag_br =
+                    sum_frag_bridge_across_gap(frag_slices, gap_l, gap_r, calib, req_stranded);
+                let bio_cleavage =
+                    has_biological_cleavage_at_gap(fasta, chrom_id, bpreds, strand, gap_l, gap_r);
+                let pe_bridged =
+                    frag_br >= 2.0 && !bio_cleavage && has_balanced_stranded(2.0, 5.0, 0.20);
+
+                let micro_gap_bridged = is_unspliced_locus
+                    && !pe_bridged
+                    && gap <= 15
+                    && ((!has_boundary_peak_in_window(
+                        bpreds,
+                        sorted_refined_tss,
+                        sorted_refined_tes,
+                        gap_l.saturating_sub(25),
+                        gap_r.saturating_add(25),
+                        MAPPABILITY_DIP_PEAK_VETO,
+                    ) && has_balanced_stranded(3.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE))
+                        || (!has_opposing_boundary_pair_across_gap(
+                            bpreds,
+                            sorted_refined_tss,
+                            sorted_refined_tes,
+                            strand,
+                            gap_l,
+                            gap_r,
+                            35,
+                            0.65,
+                        ) && has_balanced_stranded(5.0, 15.0, 0.30)));
+
+                let std_dip_bridged = !pe_bridged
+                    && !micro_gap_bridged
+                    && gap <= MAX_MAPPABILITY_DIP_BP
+                    && !has_boundary_peak_in_window(
+                        bpreds,
+                        sorted_refined_tss,
+                        sorted_refined_tes,
+                        gap_l.saturating_sub(50),
+                        gap_r.saturating_add(50),
+                        MAPPABILITY_DIP_PEAK_VETO,
+                    )
+                    && has_balanced_any(
+                        MAPPABILITY_DIP_MIN_FLANK_COV,
+                        10.0,
+                        MAPPABILITY_DIP_MIN_BALANCE,
+                    );
+
+                let repeat_dip_bridged = is_unspliced_locus
+                    && !pe_bridged
+                    && !micro_gap_bridged
+                    && !std_dip_bridged
+                    && gap <= MAX_REPEAT_DIP_BP
+                    && !bio_cleavage
+                    && is_low_complexity_repeat_gap(fasta, chrom_id, gap_l, gap_r)
+                    && (has_balanced_stranded(4.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE)
+                        || (frag_br >= 0.5 && has_balanced_stranded(2.5, 5.0, 0.20)));
+
+                if pe_bridged || micro_gap_bridged || std_dip_bridged || repeat_dip_bridged {
                     last.1 = last.1.max(e);
                     last.2 = last.2.max(d);
                     continue;
@@ -4348,17 +5003,205 @@ fn bridge_pooled_cov_mappability_dips(
     *pooled_cov = merged;
 }
 
+/// Returns `true` iff `[start, end)` contains a contiguous zero-coverage gap `>= min_gap_bp`.
+fn rle_has_zero_gap(rle: &[(u32, u32, f32)], start: u32, end: u32, min_gap_bp: u32) -> bool {
+    if end.saturating_sub(start) < min_gap_bp {
+        return false;
+    }
+    let mut cur = start;
+    let idx = rle.partition_point(|&(_, e, _)| e <= start);
+    for &(s, e, d) in &rle[idx..] {
+        if s >= end {
+            break;
+        }
+        if d <= 0.0 {
+            continue;
+        }
+        if s > cur && s - cur >= min_gap_bp {
+            return true;
+        }
+        cur = cur.max(e);
+        if cur >= end {
+            return false;
+        }
+    }
+    end.saturating_sub(cur) >= min_gap_bp
+}
+
+/// Returns `true` iff splice-bounded interval `[a, b)` is an overwhelmingly unspliced minor
+/// cryptic exitron inside a deep (`>= 20x`) continuous exon body (`cohort_seg_mean >= 5-10x`
+/// of BOTH this junction AND the maximum overlapping splice junction in `[a, b)`, zero gaps
+/// `>= 10 bp`, and `>= 25%` flank ratio or strong PE bridging).
+/// Never triggers on low-coverage normal multi-exon introns, opposite-strand exons in unstranded
+/// samples of a mixed cohort, or minor exon-skipping junctions spanning dominant spliced introns.
+#[allow(clippy::too_many_arguments)]
+fn is_minor_cryptic_exitron_interval(
+    a: u32,
+    b: u32,
+    strand: Strand,
+    unique_introns: &[(u32, u32)],
+    retained_set: &FastHashSet<(u32, u32)>,
+    junc_cov_map: &FastHashMap<(u32, u32), Vec<f32>>,
+    sense_slices: &[&[(u32, u32, f32)]],
+    frag_slices: &[&[(u32, u32, f32)]],
+    calib: &CohortCalibration,
+) -> bool {
+    let intron_len = b.saturating_sub(a);
+    if intron_len == 0 || intron_len > 10_000 {
+        return false;
+    }
+    let default_rc = RnaCalibration::default();
+    let req_stranded = strand != Strand::Unstranded
+        && calib
+            .rna
+            .iter()
+            .any(|r| r.strand_mode != StrandMode::Unstranded);
+    let sample_eligible = |s: usize| -> bool {
+        !req_stranded
+            || calib
+                .rna
+                .get(s)
+                .map(|r| r.strand_mode)
+                .unwrap_or(StrandMode::Unstranded)
+                != StrandMode::Unstranded
+    };
+    let junc_vec = junc_cov_map.get(&(a, b));
+    let mut total_junc_all = 0.0_f32;
+    let mut total_junc_elig = 0.0_f32;
+    if let Some(v) = junc_vec {
+        for (s, &c) in v.iter().enumerate() {
+            if c.is_finite() && c > 0.0 {
+                total_junc_all += c;
+                if sample_eligible(s) {
+                    total_junc_elig += c;
+                }
+            }
+        }
+    }
+    if total_junc_all <= 0.0 {
+        return false;
+    }
+    let n_rna = sense_slices.len();
+    let mut max_blocking_junc_elig = total_junc_elig;
+    let mut max_blocking_junc_per_sample = vec![0.0_f32; n_rna];
+    if let Some(v) = junc_vec {
+        for (s, &c) in v.iter().enumerate() {
+            if s < n_rna && c.is_finite() && c > 0.0 {
+                max_blocking_junc_per_sample[s] = c;
+            }
+        }
+    }
+    // Check overlapping spliced-out constitutive introns (NOT already retained / predominantly
+    // unspliced exitrons): if a minor exon-skipping junction spans a genuinely spliced-out intron
+    // (intron_cov < 2 * junc), [a, b) is a multi-exon skipping event rather than an exitron body.
+    for &(d2, a2) in unique_introns {
+        if d2 >= b {
+            break;
+        }
+        if a2 <= a || (d2 == a && a2 == b) || retained_set.contains(&(d2, a2)) {
+            continue;
+        }
+        if let Some(v) = junc_cov_map.get(&(d2, a2)) {
+            let mut tot_elig = 0.0_f32;
+            for (s, &c) in v.iter().enumerate() {
+                if c.is_finite() && c > 0.0 && sample_eligible(s) {
+                    tot_elig += c;
+                }
+            }
+            if tot_elig <= 0.0 {
+                continue;
+            }
+            let cov2_elig: f32 = sense_slices
+                .iter()
+                .enumerate()
+                .filter(|&(s, _)| sample_eligible(s))
+                .map(|(_, sl)| rle_mean(sl, d2, a2))
+                .sum();
+            if cov2_elig < 2.0 * tot_elig {
+                max_blocking_junc_elig = max_blocking_junc_elig.max(tot_elig);
+                for (s, &c) in v.iter().enumerate() {
+                    if s < n_rna && c.is_finite() && c > 0.0 {
+                        max_blocking_junc_per_sample[s] = max_blocking_junc_per_sample[s].max(c);
+                    }
+                }
+            }
+        }
+    }
+    let min_junc_mult = if intron_len <= 3_000 { 5.0 } else { 10.0 };
+    let cohort_seg_mean: f32 = sense_slices
+        .iter()
+        .enumerate()
+        .filter(|&(s, _)| sample_eligible(s))
+        .map(|(_, sl)| rle_mean(sl, a, b))
+        .sum();
+    if cohort_seg_mean < min_junc_mult * max_blocking_junc_elig {
+        return false;
+    }
+    sense_slices.iter().enumerate().any(|(s, slice)| {
+        let rc = calib.rna.get(s).unwrap_or(&default_rc);
+        if req_stranded && rc.strand_mode == StrandMode::Unstranded {
+            return false;
+        }
+        let seg_mean = rle_mean(slice, a, b);
+        let lf = rle_mean(slice, a.saturating_sub(40), a);
+        let rf = rle_mean(slice, b, b.saturating_add(40));
+        let flank_min = lf.min(rf);
+        let junc_s = max_blocking_junc_per_sample.get(s).copied().unwrap_or(0.0);
+        if flank_min <= (2.0 * rc.mu_bg).max(1.0)
+            || seg_mean < (10.0 * rc.mu_bg).max(20.0)
+            || seg_mean < 0.15 * flank_min
+            || seg_mean < min_junc_mult * junc_s
+            || rle_has_zero_gap(slice, a, b, 10)
+        {
+            return false;
+        }
+        if seg_mean >= 0.25 * flank_min {
+            return true;
+        }
+        if intron_len <= 3_000 {
+            if let Some(fslice) = frag_slices.get(s) {
+                if !fslice.is_empty() {
+                    let fa = rle_mean(fslice, a.saturating_sub(10), a.saturating_add(10));
+                    let fb = rle_mean(fslice, b.saturating_sub(10), b.saturating_add(10));
+                    let fmin = 5.0 * junc_s.max(1.0);
+                    if fa >= fmin && fb >= fmin {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
+}
+
 /// Returns `true` iff splice-bounded interval `[a, b)` is actually a constitutive exon body
 /// traversed by a minor exitron (either high uniform coverage `>= 55%` of flanks with `CV <= 0.60`,
-/// or a short `<= 2,500 bp` dominantly unspliced `>= 50%` of flanks with `CV <= 1.0`, `>= 50x` depth,
-/// and `>= 20x` the cohort-wide spliced junction support).
+/// or a minor cryptic exitron verified by `is_minor_cryptic_exitron_interval`).
+#[allow(clippy::too_many_arguments)]
 fn is_constitutive_exitron_interval(
     a: u32,
     b: u32,
+    strand: Strand,
+    unique_introns: &[(u32, u32)],
+    retained_set: &FastHashSet<(u32, u32)>,
     junc_cov_map: &FastHashMap<(u32, u32), Vec<f32>>,
     sense_slices: &[&[(u32, u32, f32)]],
+    frag_slices: &[&[(u32, u32, f32)]],
     calib: &CohortCalibration,
 ) -> bool {
+    if is_minor_cryptic_exitron_interval(
+        a,
+        b,
+        strand,
+        unique_introns,
+        retained_set,
+        junc_cov_map,
+        sense_slices,
+        frag_slices,
+        calib,
+    ) {
+        return true;
+    }
     let default_rc = RnaCalibration::default();
     let total_junc: f32 = junc_cov_map
         .get(&(a, b))
@@ -4397,15 +5240,18 @@ type IntronBaselineMap = UnretainedBaselineMap;
 fn is_pure_intronic_gap(
     a: u32,
     b: u32,
+    strand: Strand,
     fl: CutpointFlags,
     fr: CutpointFlags,
     unique_introns: &[(u32, u32)],
     retained_set: &FastHashSet<(u32, u32)>,
+    constitutive_exitrons: &FastHashSet<(u32, u32)>,
     unretained_baselines: &IntronBaselineMap,
     junc_cov_map: &FastHashMap<(u32, u32), Vec<f32>>,
     donor_max_cov: &FastHashMap<u32, Vec<f32>>,
     acceptor_max_cov: &FastHashMap<u32, Vec<f32>>,
     sense_slices: &[&[(u32, u32, f32)]],
+    frag_slices: &[&[(u32, u32, f32)]],
     calib: &CohortCalibration,
 ) -> bool {
     let fl_is_splice = fl.is_acceptor || fl.is_donor;
@@ -4416,13 +5262,24 @@ fn is_pure_intronic_gap(
     let intron_hi = unique_introns.partition_point(|&(d, _)| d <= a);
     let mut containing_unretained: SmallVec<[(u32, u32); 4]> = SmallVec::new();
     let mut inside_any_intron = false;
+    let mut inside_constitutive_exitron = false;
     for &(d, acc) in &unique_introns[..intron_hi] {
         if b <= acc {
             inside_any_intron = true;
+            if constitutive_exitrons.contains(&(d, acc)) {
+                inside_constitutive_exitron = true;
+            }
             if !retained_set.contains(&(d, acc)) {
                 containing_unretained.push((d, acc));
             }
         }
+    }
+
+    // Any covered sub-interval inside a verified constitutive exitron body (even bounded by an
+    // internal TES/TSS cutpoint and the exitron's donor/acceptor) is constitutive exonic sequence,
+    // never an intronic gap to delete.
+    if inside_constitutive_exitron && containing_unretained.is_empty() {
+        return false;
     }
 
     if containing_unretained.is_empty() {
@@ -4450,7 +5307,17 @@ fn is_pure_intronic_gap(
             if fl.is_donor
                 && fr.is_acceptor
                 && b > a
-                && is_constitutive_exitron_interval(a, b, junc_cov_map, sense_slices, calib)
+                && is_constitutive_exitron_interval(
+                    a,
+                    b,
+                    strand,
+                    unique_introns,
+                    retained_set,
+                    junc_cov_map,
+                    sense_slices,
+                    frag_slices,
+                    calib,
+                )
             {
                 return false;
             }
@@ -4466,7 +5333,17 @@ fn is_pure_intronic_gap(
         && unique_introns.binary_search(&(a, b)).is_ok()
         && !retained_set.contains(&(a, b))
     {
-        return !is_constitutive_exitron_interval(a, b, junc_cov_map, sense_slices, calib);
+        return !is_constitutive_exitron_interval(
+            a,
+            b,
+            strand,
+            unique_introns,
+            retained_set,
+            junc_cov_map,
+            sense_slices,
+            frag_slices,
+            calib,
+        );
     }
 
     // Both endpoints are splice anchors (exempt from cov_start/cov_end & distant-flank deletion):
@@ -5251,8 +6128,10 @@ fn detect_tandem_readthrough_contig_breaks(
     nasc_10bp: &[Vec<(u32, f32)>],
     nascent_ttz_drop_per_node: &[f32],
     unique_introns: &[(u32, u32)],
+    effective_retained_set: &FastHashSet<(u32, u32)>,
     local_guides: &[GuideTranscript],
     sense_slices: &[&[(u32, u32, f32)]],
+    frag_slices: &[&[(u32, u32, f32)]],
     calib: &CohortCalibration,
     fasta: Option<&FastaStore>,
 ) -> Vec<bool> {
@@ -5262,6 +6141,9 @@ fn detect_tandem_readthrough_contig_breaks(
         return broken;
     }
 
+    let has_non_exitron_introns = unique_introns
+        .iter()
+        .any(|intr| !effective_retained_set.contains(intr));
     let exon_tot: Vec<f32> = exons
         .iter()
         .map(|ex| ex.cov_per_sample.iter().copied().sum::<f32>().max(0.0))
@@ -5271,6 +6153,31 @@ fn detect_tandem_readthrough_contig_breaks(
             return 0.0;
         }
         sense_slices.iter().map(|s| rle_mean(s, a, b)).sum()
+    };
+    let req_stranded_frags = strand != Strand::Unstranded
+        && calib
+            .rna
+            .iter()
+            .any(|r| r.strand_mode != StrandMode::Unstranded);
+    let pooled_frag_mean = |a: u32, b: u32| -> f32 {
+        if b <= a {
+            return 0.0;
+        }
+        frag_slices
+            .iter()
+            .enumerate()
+            .filter(|&(si, s)| {
+                !s.is_empty()
+                    && (!req_stranded_frags
+                        || calib
+                            .rna
+                            .get(si)
+                            .map(|r| r.strand_mode)
+                            .unwrap_or(StrandMode::Unstranded)
+                            != StrandMode::Unstranded)
+            })
+            .map(|(_, s)| rle_mean(s, a, b))
+            .sum()
     };
 
     for u in 0..(n - 2) {
@@ -5303,15 +6210,55 @@ fn detect_tandem_readthrough_contig_breaks(
                     if !spanned_by_intron && !spanned_by_guide {
                         // Compute minimum 20-bp trough depth inside the bridge
                         let mut min_20 = f32::INFINITY;
+                        let mut min_20_pos = bridge_start;
                         let mut p = bridge_start;
                         while p + 20 <= bridge_end {
-                            min_20 = min_20.min(pooled_mean(p, p + 20));
+                            let v = pooled_mean(p, p + 20);
+                            if v < min_20 {
+                                min_20 = v;
+                                min_20_pos = p + 10;
+                            }
                             if p + 20 == bridge_end {
                                 break;
                             }
                             p = (p + 20).min(bridge_end - 20);
                         }
-                        if min_20 <= 0.15 * flank_min {
+
+                        // Check if this bridge sits in an unspliced gene body (no non-exitron
+                        // splice junction within ±3 kb) so normal 10-20% continuous coverage
+                        // wiggles inside >5 kb single-exon lncRNAs do not sever Contiguous edges.
+                        let unspliced_local = !has_non_exitron_introns
+                            || !unique_introns.iter().any(|&(d, a)| {
+                                !effective_retained_set.contains(&(d, a))
+                                    && d < bridge_end.saturating_add(3_000)
+                                    && a > bridge_start.saturating_sub(3_000)
+                            });
+
+                        // Spanning PE fragment veto on Contiguous bridge breaks.
+                        let f_mid = pooled_frag_mean(
+                            min_20_pos.saturating_sub(10),
+                            min_20_pos.saturating_add(10),
+                        );
+                        let f_flank_min = pooled_frag_mean(
+                            bridge_start.saturating_sub(200).max(exons[u].start),
+                            bridge_start,
+                        )
+                        .min(pooled_frag_mean(
+                            bridge_end,
+                            bridge_end.saturating_add(200).min(exons[dn].end),
+                        ));
+                        let pe_veto = if f_flank_min > 0.0 {
+                            if unspliced_local {
+                                f_mid >= 3.0 && f_mid >= 0.20 * f_flank_min
+                            } else {
+                                f_mid >= 5.0 && f_mid >= 0.35 * f_flank_min
+                            }
+                        } else {
+                            false
+                        };
+
+                        let max_trough_ratio = if unspliced_local { 0.05 } else { 0.15 };
+                        if !pe_veto && min_20 <= max_trough_ratio * flank_min {
                             let (tes_node, tss_node, tes_pos, tss_pos) = match strand {
                                 Strand::Minus => (dn, u, exons[dn].start, exons[u].end),
                                 Strand::Plus | Strand::Unstranded => {
@@ -5319,16 +6266,31 @@ fn detect_tandem_readthrough_contig_breaks(
                                 }
                             };
                             let deep_trough = min_20 <= 0.10 * flank_min;
-                            let has_cleavage =
-                                has_strong_pas_at_tes(fasta, chrom_id, tes_pos, strand)
-                                    || exons[tes_node].p_tes
-                                        >= if deep_trough { 0.30 } else { 0.40 }
-                                    || (has_nascent_locus
-                                        && nascent_ttz_drop_per_node
-                                            .get(tes_node)
-                                            .copied()
-                                            .unwrap_or(0.0)
-                                            >= if deep_trough { 0.35 } else { 0.45 });
+                            let ttz_cleavage = has_nascent_locus
+                                && nascent_ttz_drop_per_node
+                                    .get(tes_node)
+                                    .copied()
+                                    .unwrap_or(0.0)
+                                    >= if deep_trough { 0.35 } else { 0.45 };
+                            let pas_cleavage =
+                                has_strong_pas_at_tes(fasta, chrom_id, tes_pos, strand);
+                            if unspliced_local
+                                && !ttz_cleavage
+                                && !pas_cleavage
+                                && bridge_len <= MAX_REPEAT_DIP_BP
+                                && is_low_complexity_repeat_gap(
+                                    fasta,
+                                    chrom_id,
+                                    bridge_start,
+                                    bridge_end,
+                                )
+                            {
+                                w += 1;
+                                continue;
+                            }
+                            let has_cleavage = pas_cleavage
+                                || exons[tes_node].p_tes >= if deep_trough { 0.30 } else { 0.40 }
+                                || ttz_cleavage;
                             let has_promoter = exons[tss_node].p_tss >= 0.55
                                 || (has_nascent_locus
                                     && exons[tss_node].p_tss >= 0.25
@@ -5341,7 +6303,12 @@ fn detect_tandem_readthrough_contig_breaks(
                                         nasc_10bp,
                                         calib,
                                     ));
-                            if has_cleavage || has_promoter {
+                            let break_ok = if unspliced_local {
+                                (has_cleavage && has_promoter) || ttz_cleavage
+                            } else {
+                                has_cleavage || has_promoter
+                            };
+                            if break_ok {
                                 for slot in broken.iter_mut().take(w + 1).skip(u) {
                                     *slot = true;
                                 }
@@ -7212,15 +8179,18 @@ mod tests {
         let is_gap = is_pure_intronic_gap(
             10_500,
             10_650,
+            Strand::Plus,
             fl,
             fr,
             &[(10_000, 12_000), (10_650, 12_000)],
+            &FastHashSet::default(),
             &FastHashSet::default(),
             &unretained_baselines,
             &junc_cov_map,
             &donor_max_cov,
             &acceptor_max_cov,
             &sense_slices,
+            &[],
             &calib,
         );
         assert!(
@@ -7438,6 +8408,164 @@ mod tests {
         assert!(
             graphs.iter().any(|g| g.strand == Strand::Minus),
             "pooled 2-read unstranded Minus junction must resolve Minus locus"
+        );
+    }
+
+    #[test]
+    fn low_complexity_repeat_gap_detector_and_minor_exitron_blocking_rules() {
+        let mut chrom_reg = ChromRegistry::new();
+        let chr1 = chrom_reg.get_or_insert("chr1", 5_000);
+        // Build a synthetic sequence with:
+        //  [1000..1060): (AT)_30 microsatellite repeat
+        //  [2000..2050): high-complexity unique sequence
+        //  [3000..3030): 30 bp poly-C homopolymer
+        let mut seq = vec![b'G'; 5_000];
+        let pat = b"ACGTTGCACTGATGCAATCG";
+        for (i, b) in seq.iter_mut().enumerate() {
+            *b = pat[i % pat.len()];
+        }
+        for (i, b) in seq.iter_mut().enumerate().take(1060).skip(1000) {
+            *b = if i % 2 == 0 { b'A' } else { b'T' };
+        }
+        for b in &mut seq[3000..3030] {
+            *b = b'C';
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("rep.fa");
+        let fai_path = dir.path().join("rep.fa.fai");
+        let seq_str = String::from_utf8(seq).unwrap();
+        std::fs::write(&fa_path, format!(">chr1\n{seq_str}\n")).unwrap();
+        std::fs::write(&fai_path, "chr1\t5000\t6\t5000\t5001\n").unwrap();
+        let fasta = FastaStore::open(&fa_path).unwrap();
+        fasta.bind_registry(&chrom_reg);
+
+        assert!(is_low_complexity_repeat_gap(Some(&fasta), chr1, 1000, 1060));
+        assert!(is_low_complexity_repeat_gap(Some(&fasta), chr1, 3000, 3030));
+        assert!(!is_low_complexity_repeat_gap(
+            Some(&fasta),
+            chr1,
+            2000,
+            2050
+        ));
+
+        // Minor cryptic exitron inside 100x continuous unspliced exon body vs skipping junction
+        // spanning a genuinely spliced-out constitutive intron.
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.05,
+            norm_factor: 10.0,
+            ..Default::default()
+        });
+        let cov_cont: Vec<(u32, u32, f32)> = vec![(500, 2500, 100.0)];
+        let sense_slices = [cov_cont.as_slice()];
+        let mut jmap: FastHashMap<(u32, u32), Vec<f32>> = FastHashMap::default();
+        jmap.insert((1000, 1400), vec![5.0]);
+        assert!(is_minor_cryptic_exitron_interval(
+            1000,
+            1400,
+            Strand::Plus,
+            &[(1000, 1400)],
+            &FastHashSet::default(),
+            &jmap,
+            &sense_slices,
+            &[],
+            &calib,
+        ));
+
+        // Now add a dominant spliced-out constitutive intron (1000, 1200) with 500x junction
+        // (intron cov 100 < 2 * 500): skipping junction (1000, 1400) must NOT be called exitron!
+        jmap.insert((1000, 1200), vec![500.0]);
+        assert!(!is_minor_cryptic_exitron_interval(
+            1000,
+            1400,
+            Strand::Plus,
+            &[(1000, 1200), (1000, 1400)],
+            &FastHashSet::default(),
+            &jmap,
+            &sense_slices,
+            &[],
+            &calib,
+        ));
+    }
+
+    #[test]
+    fn nested_antisense_se_locus_bg_decontaminates_unstranded_without_touching_divergent_or_spliced(
+    ) {
+        let mut chrom_reg = ChromRegistry::new();
+        let chr1 = chrom_reg.get_or_insert("chr1", 100_000);
+        let mut store = SketchStore::new(2, 0).unwrap();
+        store.register_chrom_lengths(&chrom_reg);
+
+        // Sample 0 (Unstranded, norm=50): deep 100x host coverage across [5_000, 25_000)
+        // Sample 1 (Rf stranded, norm=10):
+        //   - Plus host gene (R1Rev -> Plus) at 20x across [5_000, 25_000)
+        //   - Nested Minus SE lncRNA (R1Fwd -> Minus) at 15x strictly inside [10_000, 12_000)
+        let mut s0 = RnaTileBuilder::new(0);
+        for _ in 0..100 {
+            s0.ingest_read(&test_read(
+                chr1,
+                vec![(5_000, 25_000)],
+                vec![],
+                vec![],
+                vec![],
+            ));
+        }
+        s0.finish_into_store(&mut store).unwrap();
+
+        let mut s1 = RnaTileBuilder::new(1);
+        for _ in 0..20 {
+            let mut host = test_read(chr1, vec![(5_000, 25_000)], vec![], vec![], vec![]);
+            host.raw_orient = RawOrient::R1Rev; // Rf -> Plus
+            s1.ingest_read(&host);
+        }
+        for _ in 0..15 {
+            let mut lnc = test_read(chr1, vec![(10_000, 12_000)], vec![], vec![], vec![]);
+            lnc.raw_orient = RawOrient::R1Fwd; // Rf -> Minus
+            s1.ingest_read(&lnc);
+        }
+        s1.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "unstr".to_string(),
+            strand_mode: StrandMode::Unstranded,
+            mu_bg: 0.0001,
+            norm_factor: 50.0,
+            ..Default::default()
+        });
+        calib.rna.push(RnaCalibration {
+            sample_name: "rf".to_string(),
+            strand_mode: StrandMode::Rf,
+            mu_bg: 0.0001,
+            norm_factor: 10.0,
+            ..Default::default()
+        });
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+        let pm = ProjectedStrandSignals::build(&tg, Strand::Minus, &calib, None);
+
+        // Nested Minus SE [10_000, 12_000) must NOT inherit 100x Plus host as unstranded locus_bg!
+        let g_nested = build_splice_graph_from_projected_with_excluded_bg(
+            &pm,
+            chr1,
+            10_000,
+            12_000,
+            None,
+            &[],
+            &[],
+            &calib,
+            None,
+            &[],
+        );
+        assert!(
+            g_nested.locus_bg_per_sample[0] < 1.0,
+            "nested antisense SE unstranded locus_bg should be de-contaminated, got {}",
+            g_nested.locus_bg_per_sample[0]
+        );
+        assert!(
+            g_nested.locus_bg_per_sample[1] < 0.01,
+            "stranded locus_bg should stay near mu_bg, got {}",
+            g_nested.locus_bg_per_sample[1]
         );
     }
 }

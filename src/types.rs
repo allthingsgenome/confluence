@@ -626,6 +626,15 @@ impl CohortCalibration {
 pub struct SampleTileSketch {
     /// 4 orientation-raw RLE coverage intervals `[start, end, depth)` indexed by `RawOrient as usize`.
     pub cov_rle: [Vec<(u32, u32, f32)>; 4],
+    /// 10-bp quantized, 20-bp end-trimmed proper-pair unspliced fragment-span RLE per `RawOrient`.
+    #[serde(default)]
+    pub frag_span_rle: [Vec<(u32, u32, f32)>; 4],
+    /// Sparse aggregated 3' trailing poly(A) soft-clip positions (`>= 6 bp, >= 80% A`) for `+` strand.
+    #[serde(default)]
+    pub polya_clips_plus: Vec<(u32, RawOrient, f32)>,
+    /// Sparse aggregated 5' leading poly(T) soft-clip positions (`>= 6 bp, >= 80% T`) for `-` strand.
+    #[serde(default)]
+    pub polya_clips_minus: Vec<(u32, RawOrient, f32)>,
     /// Aggregated sorted 5'-end read counts `(pos, raw_orient, count)`.
     pub starts_5p: Vec<(u32, RawOrient, f32)>,
     /// Aggregated sorted 3'-end read counts `(pos, raw_orient, count)`.
@@ -909,6 +918,18 @@ pub struct SpliceGraph {
     /// Snapped, nascent-filtered long-read chains overlapping this locus.
     #[serde(default)]
     pub long_read_chains: Vec<LongReadChain>,
+    /// Per-exon-node x per-RNA-sample mean sense coverage in the 100 bp immediately upstream
+    /// of each exon's biological 5' end (Stage 2 `g[44]` `cov_rise_steepness_5p`).
+    #[serde(default)]
+    pub exon_upstream_5p_cov: Vec<Vec<f32>>,
+    /// Per-exon-node x per-RNA-sample mean sense coverage in the first `min(100, exon_len)` bp
+    /// inside each exon's biological 5' end (Stage 2 `g[44]` `cov_rise_steepness_5p`).
+    #[serde(default)]
+    pub exon_first100_5p_cov: Vec<Vec<f32>>,
+    /// Per-exon-node x per-RNA-sample strand-resolved 3' poly(A)/poly(T) soft-clip weight
+    /// within `±15 bp` of each exon's biological 3' end (Stage 2 `g[42]` `polya_clip_density_3p`).
+    #[serde(default)]
+    pub exon_polya_clip_3p: Vec<Vec<f32>>,
 }
 
 /// Isoform-resolved coupled nascent-mature kinetic metrics (Track C Pillar 1).

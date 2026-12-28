@@ -11,6 +11,10 @@ use std::collections::BTreeMap;
 
 const MAX_MATE_BRIDGE_SPAN: u32 = 100_000;
 const MAX_PENDING_MATES: usize = 32_768;
+const MAX_UNSPLICED_FRAG_SPAN: u32 = 1_500;
+const FRAG_SPAN_END_TRIM_BP: u32 = 20;
+const FRAG_SPAN_BIN_BP: u32 = 10;
+const MIN_RNA_POLYA_SOFTCLIP_BP: u16 = 6;
 
 pub type RleSeg = (u32, u32, f32);
 pub type RlePair = (Vec<RleSeg>, Vec<RleSeg>);
@@ -111,6 +115,9 @@ struct PendingHashedMate {
 #[derive(Default)]
 struct RnaTileAccum {
     cov_intervals: [Vec<(u32, u32, f32)>; 4],
+    frag_span_intervals: [Vec<(u32, u32, f32)>; 4],
+    polya_clips_plus: Vec<(u32, RawOrient, f32)>,
+    polya_clips_minus: Vec<(u32, RawOrient, f32)>,
     starts_5p: Vec<(u32, RawOrient, f32)>,
     ends_3p: Vec<(u32, RawOrient, f32)>,
     junctions: FastHashMap<RawJunctionKey, JunctionStats>,
@@ -269,6 +276,14 @@ impl RnaTileBuilder {
                 } else {
                     tile.ends_3p.push((right_base, orient, w));
                 }
+                if !read.is_secondary {
+                    if read.polya_softclip_3p >= MIN_RNA_POLYA_SOFTCLIP_BP {
+                        tile.polya_clips_plus.push((right_base, orient, w));
+                    }
+                    if read.polya_softclip_5p >= MIN_RNA_POLYA_SOFTCLIP_BP {
+                        tile.polya_clips_minus.push((read.start, orient, w));
+                    }
+                }
             } else {
                 // Split alignment blocks across TILE_SIZE boundaries.
                 if read.blocks.is_empty() {
@@ -288,6 +303,18 @@ impl RnaTileBuilder {
                 self.tile_mut(chrom_id, t_right)
                     .ends_3p
                     .push((right_base, orient, w));
+                if !read.is_secondary {
+                    if read.polya_softclip_3p >= MIN_RNA_POLYA_SOFTCLIP_BP {
+                        self.tile_mut(chrom_id, t_right)
+                            .polya_clips_plus
+                            .push((right_base, orient, w));
+                    }
+                    if read.polya_softclip_5p >= MIN_RNA_POLYA_SOFTCLIP_BP {
+                        self.tile_mut(chrom_id, t_left)
+                            .polya_clips_minus
+                            .push((read.start, orient, w));
+                    }
+                }
             }
 
             // Record coverage bridges across tile boundaries and within BOUNDARY_BRIDGE_MARGIN.
@@ -308,6 +335,62 @@ impl RnaTileBuilder {
 
         // Record splice junctions into the donor's tile and track multi-junction chains.
         if read.introns.is_empty() {
+            // Record proper unique paired-end unspliced fragment-span coverage (counted once on the
+            // leftmost mate with tlen > 0, trimmed 20 bp from each end and quantized inward to 10-bp bins)
+            // for spanning-pair split veto and mappability-dip bridging.
+            if !read.is_secondary
+                && read.is_paired
+                && read.is_proper_pair
+                && read.nh <= 1
+                && read.mate_chrom_id == Some(chrom_id)
+                && read.tlen > 0
+            {
+                if let Some(mate_start) = read.mate_start {
+                    let tlen_u = read.tlen as u32;
+                    let read_span = read.end.saturating_sub(read.start);
+                    if tlen_u <= MAX_UNSPLICED_FRAG_SPAN
+                        && mate_start >= read.start
+                        && tlen_u
+                            <= mate_start
+                                .saturating_sub(read.start)
+                                .saturating_add(read_span)
+                                .saturating_add(40)
+                    {
+                        let frag_e = read.start.saturating_add(tlen_u);
+                        let in_s = read
+                            .start
+                            .saturating_add(FRAG_SPAN_END_TRIM_BP)
+                            .div_ceil(FRAG_SPAN_BIN_BP)
+                            .saturating_mul(FRAG_SPAN_BIN_BP);
+                        let in_e = (frag_e.saturating_sub(FRAG_SPAN_END_TRIM_BP)
+                            / FRAG_SPAN_BIN_BP)
+                            .saturating_mul(FRAG_SPAN_BIN_BP);
+                        if in_s < in_e {
+                            let ft_left = in_s / TILE_SIZE;
+                            let ft_right = (in_e - 1) / TILE_SIZE;
+                            if ft_left == ft_right {
+                                let fvec = &mut self
+                                    .tile_mut(chrom_id, ft_left)
+                                    .frag_span_intervals[orient_idx];
+                                if (w - 1.0).abs() == 0.0
+                                    && fvec.last().is_some_and(|l| {
+                                        l.0 == in_s && l.1 == in_e && l.2 < 16_000_000.0
+                                    })
+                                {
+                                    fvec.last_mut().unwrap().2 += 1.0;
+                                } else {
+                                    fvec.push((in_s, in_e, w));
+                                }
+                            } else {
+                                self.push_frag_span_interval(chrom_id, in_s, in_e, orient_idx, w);
+                                for t in (ft_left + 1)..=ft_right {
+                                    self.record_bridge(chrom_id, t * TILE_SIZE, false, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !read.is_secondary
                 && read.is_paired
                 && read.mate_chrom_id == Some(read.chrom_id)
@@ -641,6 +724,28 @@ impl RnaTileBuilder {
     }
 
     #[inline]
+    fn push_frag_span_interval(
+        &mut self,
+        chrom_id: usize,
+        start: u32,
+        end: u32,
+        orient_idx: usize,
+        weight: f32,
+    ) {
+        let t_start = start / TILE_SIZE;
+        let t_end = (end - 1) / TILE_SIZE;
+        for t in t_start..=t_end {
+            let ts = t * TILE_SIZE;
+            let te = ts.saturating_add(TILE_SIZE);
+            let s = start.max(ts);
+            let e = end.min(te);
+            if s < e {
+                self.tile_mut(chrom_id, t).frag_span_intervals[orient_idx].push((s, e, weight));
+            }
+        }
+    }
+
+    #[inline]
     fn record_bridge(
         &mut self,
         chrom_id: usize,
@@ -908,11 +1013,25 @@ fn finalize_rna_tile(accum: RnaTileAccum) -> SampleTileSketch {
         shrink_if_oversized(&mut cov_rle[idx]);
     }
 
+    let mut frag_span_rle: [Vec<(u32, u32, f32)>; 4] = Default::default();
+    for (idx, intervals) in accum.frag_span_intervals.into_iter().enumerate() {
+        if !intervals.is_empty() {
+            frag_span_rle[idx] = compress_intervals_to_rle_owned(intervals);
+            shrink_if_oversized(&mut frag_span_rle[idx]);
+        }
+    }
+
     let mut starts_5p = aggregate_read_ends(accum.starts_5p);
     shrink_if_oversized(&mut starts_5p);
 
     let mut ends_3p = aggregate_read_ends(accum.ends_3p);
     shrink_if_oversized(&mut ends_3p);
+
+    let mut polya_clips_plus = aggregate_read_ends(accum.polya_clips_plus);
+    shrink_if_oversized(&mut polya_clips_plus);
+
+    let mut polya_clips_minus = aggregate_read_ends(accum.polya_clips_minus);
+    shrink_if_oversized(&mut polya_clips_minus);
 
     let mut junctions: Vec<(RawJunctionKey, JunctionStats)> = accum.junctions.into_iter().collect();
     junctions.sort_unstable_by_key(|a| a.0);
@@ -956,6 +1075,9 @@ fn finalize_rna_tile(accum: RnaTileAccum) -> SampleTileSketch {
 
     SampleTileSketch {
         cov_rle,
+        frag_span_rle,
+        polya_clips_plus,
+        polya_clips_minus,
         starts_5p,
         ends_3p,
         junctions,
@@ -1450,6 +1572,32 @@ impl SampleTileSketch {
         sum_rle_slices(&slices)
     }
 
+    /// Projects proper-pair unspliced `frag_span_rle` for a single target `strand` under `mode`.
+    pub fn sense_frag_span_rle(&self, strand: Strand, mode: StrandMode) -> Vec<(u32, u32, f32)> {
+        if self.frag_span_rle.iter().all(|v| v.is_empty()) {
+            return Vec::new();
+        }
+        if mode == StrandMode::Unstranded || strand == Strand::Unstranded {
+            return sum_rle_slices(&[
+                &self.frag_span_rle[0],
+                &self.frag_span_rle[1],
+                &self.frag_span_rle[2],
+                &self.frag_span_rle[3],
+            ]);
+        }
+        let mut slices: SmallVec<[&[RleSeg]; 4]> = SmallVec::new();
+        for (idx, rle) in self.frag_span_rle.iter().enumerate() {
+            if rle.is_empty() {
+                continue;
+            }
+            let orient = RawOrient::from_index(idx).unwrap();
+            if orient.resolve_strand(mode) == strand {
+                slices.push(rle);
+            }
+        }
+        sum_rle_slices(&slices)
+    }
+
     /// Projects raw read-start / read-end positions into biological 5'-start positions `(pos, count)`
     /// on `strand` under `mode`.
     pub fn resolved_starts_5p(&self, strand: Strand, mode: StrandMode) -> Vec<(u32, f32)> {
@@ -1468,6 +1616,16 @@ impl SampleTileSketch {
             Strand::Minus => &self.starts_5p,
         };
         project_read_ends(src, strand, mode)
+    }
+
+    /// Projects sparse 3' poly(A)/poly(T) soft-clip positions `(pos, count)` for biological 3'
+    /// TES on `strand` under `mode`. Returns empty for `Strand::Unstranded`.
+    pub fn resolved_polya_clips_3p(&self, strand: Strand, mode: StrandMode) -> Vec<(u32, f32)> {
+        match strand {
+            Strand::Plus => project_read_ends(&self.polya_clips_plus, Strand::Plus, mode),
+            Strand::Minus => project_read_ends(&self.polya_clips_minus, Strand::Minus, mode),
+            Strand::Unstranded => Vec::new(),
+        }
     }
 
     /// Projects raw splice junctions into strand-resolved `JunctionKey` entries, merging any
