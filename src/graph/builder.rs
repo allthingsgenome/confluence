@@ -2495,13 +2495,14 @@ pub fn build_tile_group_splice_graphs(
                         }
                     }
                     for ((d, a, code), (cnt, max_ov)) in raw_junc_cnt {
-                        let min_c =
-                            if shallow_alpha >= 0.10 && a.saturating_sub(d) <= 50_000 && max_ov >= 8
-                            {
-                                1
-                            } else {
-                                2
-                            };
+                        let min_c = if shallow_alpha >= 0.10
+                            && a.saturating_sub(d) <= 50_000
+                            && max_ov >= 8
+                        {
+                            1
+                        } else {
+                            2
+                        };
                         if cnt >= min_c {
                             if code == 1 {
                                 plus_juncs.push((d, a));
