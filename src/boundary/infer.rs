@@ -8,7 +8,8 @@ use crate::boundary::priors::{
     FastaPriors, TOTAL_RNA_PRE_MRNA_MIN, TTZ_CLEAVAGE_SUPPORT_DIST_BP, TTZ_MIN_DROPOFF,
 };
 use crate::io::FastaStore;
-use crate::nn::{BoundaryNet, CoarseInferBuf, FineInferBuf};
+use crate::nn::{sigmoid, BoundaryNet, CoarseInferBuf, FineInferBuf};
+use crate::sketch::extract_verified_lr_tes_clusters;
 use crate::types::{
     BoundaryOutput, BoundaryStrandPreds, CohortCalibration, Strand, TileGroup,
     BOUNDARY_PEAK_THRESHOLD, COARSE_BIN_SIZE, FINE_HALF_WINDOW, FINE_WINDOW_LEN,
@@ -602,6 +603,120 @@ pub fn predict_strand_boundaries_with_fine(
         refined_tes,
         refined_split,
     })
+}
+
+/// Applies the calibrated post-`BoundaryNet` verified long-read 3' TES Bayes log-odds prior to
+/// `boundary_out` strictly AFTER locus splitting (`partition_and_split_loci_mut`) and nascent
+/// TU decoding (`decode_nascent_tus_with_loci`) so neither gene splitting nor nascent TUs are
+/// perturbed, and short-read-only runs (`tg.long_read_samples.is_empty()`) are a 0-byte no-op.
+pub fn apply_long_read_tes_bayes_prior_to_output(
+    tg: &TileGroup,
+    calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
+    boundary_out: &mut BoundaryOutput,
+) {
+    if tg.long_read_samples.is_empty() {
+        return;
+    }
+    for strand_preds in [boundary_out.plus.as_mut(), boundary_out.minus.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        if strand_preds.strand == Strand::Unstranded {
+            continue;
+        }
+        let total_bins = strand_preds.p_tes_coarse.len();
+        apply_long_read_tes_bayes_prior(
+            tg,
+            strand_preds.strand,
+            calib,
+            fasta,
+            strand_preds.start,
+            strand_preds.end,
+            total_bins,
+            &mut strand_preds.p_tes_coarse,
+            &strand_preds.p_ttz_coarse,
+            &strand_preds.state_probs_coarse,
+            &mut strand_preds.refined_tes,
+        );
+    }
+}
+
+#[inline]
+fn bayes_update_prob(p: f32, delta_logodds: f32) -> f32 {
+    let pc = p.clamp(1e-6, 1.0 - 1e-6);
+    let logit = (pc / (1.0 - pc)).ln();
+    sigmoid(logit + delta_logodds)
+}
+
+/// Applies calibrated post-`BoundaryNet` 3' TES Bayes log-odds updates from verified
+/// long-read 3' termini (passing the genomic A-tract internal-priming veto unless rescued by
+/// nascent TTZ cleavage drop) ONLY onto already-detected TES peaks (`all_refined_tes` within
+/// `±40 bp` or `p_tes_coarse >= 0.40`), preserving splice-graph exon partitioning 100%.
+#[allow(clippy::too_many_arguments)]
+fn apply_long_read_tes_bayes_prior(
+    tg: &TileGroup,
+    strand: Strand,
+    calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
+    preds_start: u32,
+    preds_end: u32,
+    total_bins: usize,
+    p_tes_coarse: &mut [f32],
+    p_ttz_coarse: &[f32],
+    state_probs_coarse: &[[f32; 4]],
+    all_refined_tes: &mut [(u32, f32)],
+) {
+    let clusters = extract_verified_lr_tes_clusters(tg, strand, calib, fasta);
+    if clusters.is_empty() || total_bins == 0 {
+        return;
+    }
+
+    // Sort existing refined TES peaks once for deterministic O(log P) proximity lookup.
+    all_refined_tes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+
+    const REFINE_MATCH_RAD: u32 = 40;
+
+    for cl in &clusters {
+        if cl.pos < preds_start || cl.pos >= preds_end || cl.log_odds_delta <= 0.0 {
+            continue;
+        }
+        // Strict genomic A-tract internal-priming veto unless rescued by nascent TTZ drop.
+        let has_ttz = has_ttz_support_fine(p_ttz_coarse, total_bins, preds_start, cl.pos, strand);
+        if cl.is_atract_no_pas && !has_ttz {
+            continue;
+        }
+
+        let b = ((cl.pos - preds_start) / COARSE_BIN_SIZE) as usize;
+        if b >= total_bins {
+            continue;
+        }
+        let bin_active = state_probs_coarse[b][0] < 0.995 || p_tes_coarse[b] > 0.0;
+        if !bin_active {
+            continue;
+        }
+
+        let delta = cl.log_odds_delta;
+        let orig_coarse = p_tes_coarse[b];
+        let lo =
+            all_refined_tes.partition_point(|&(p, _)| p < cl.pos.saturating_sub(REFINE_MATCH_RAD));
+        let hi =
+            all_refined_tes.partition_point(|&(p, _)| p <= cl.pos.saturating_add(REFINE_MATCH_RAD));
+        let has_refined_near = lo < hi;
+
+        // Probability-only calibration on already-detected BoundaryNet TES peaks/bins
+        // (never creates new internal exon cuts or splits inside `builder.rs`!).
+        if has_refined_near {
+            for item in &mut all_refined_tes[lo..hi] {
+                item.1 = bayes_update_prob(item.1, delta);
+            }
+            if orig_coarse >= BOUNDARY_PEAK_THRESHOLD {
+                p_tes_coarse[b] = bayes_update_prob(orig_coarse, delta);
+            }
+        } else if orig_coarse >= BOUNDARY_PEAK_THRESHOLD {
+            p_tes_coarse[b] = bayes_update_prob(orig_coarse, delta);
+        }
+    }
 }
 
 #[inline]
@@ -1204,5 +1319,143 @@ mod tests {
         calib_mix.rna[0].norm_factor = 10.0;
         let ext_mix_tot = BoundaryFeatureExtractor::new(&tg_mix, Strand::Plus, &calib_mix);
         assert!(ext_mix_tot.is_total_rna_dominated(5_000, 5_600, TOTAL_RNA_PRE_MRNA_MIN));
+    }
+
+    #[test]
+    fn long_read_tes_bayes_prior_boosts_verified_vetoes_atract_and_rescues_with_ttz() {
+        use crate::types::{LongReadCalibration, LongReadTileSketch};
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        // Reference (4000 bp):
+        // - Site A at 1000 (+): canonical AATAAA at 975..981, clean downstream -> BOOSTED!
+        // - Site B at 2000 (+): genomic A-tract [2000..2010), no PAS, NO TTZ -> VETOED!
+        // - Site C at 3000 (+): genomic A-tract [3000..3010), no PAS, WITH TTZ >= 0.45 -> RESCUED!
+        let mut seq = vec![b'C'; 4000];
+        seq[975..981].copy_from_slice(b"AATAAA");
+        seq[2000..2010].copy_from_slice(b"AAAAAAAAAA");
+        seq[3000..3010].copy_from_slice(b"AAAAAAAAAA");
+        let dir = TempDir::new().unwrap();
+        let fa_path = dir.path().join("ref.fa");
+        let fai_path = dir.path().join("ref.fa.fai");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(
+                f,
+                "chr1\t{}\t6\t{}\t{}",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            )
+            .unwrap();
+        }
+        let mut reg = ChromRegistry::new();
+        reg.get_or_insert("chr1", seq.len() as u32);
+        let fa = FastaStore::open_with_registry(&fa_path, &reg).unwrap();
+
+        let tg = TileGroup {
+            chrom_id: 0,
+            start: 0,
+            end: 4000,
+            tile_indices: vec![0],
+            long_read_samples: vec![LongReadTileSketch {
+                tes_ends: vec![
+                    (999, Strand::Plus, 5.0),
+                    (1999, Strand::Plus, 6.0),
+                    (2999, Strand::Plus, 6.0),
+                ],
+                polya_tes_ends: vec![
+                    (999, Strand::Plus, 3.0),
+                    (1999, Strand::Plus, 4.0),
+                    (2999, Strand::Plus, 4.0),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut calib = CohortCalibration::default();
+        calib.long_reads.push(LongReadCalibration::default());
+
+        let total_bins = 400usize; // [0, 4000) at 10 bp bins
+        let mut p_tes_coarse = vec![0.0f32; total_bins];
+        p_tes_coarse[100] = 0.40;
+        p_tes_coarse[200] = 0.40;
+        p_tes_coarse[300] = 0.40;
+        let mut p_ttz_coarse = vec![0.0f32; total_bins];
+        p_ttz_coarse[310] = 0.65; // downstream nascent TTZ cleavage drop for Site C!
+        let state_probs_coarse = vec![[0.10, 0.90, 0.0, 0.0]; total_bins];
+        let mut refined_tes = vec![(1002, 0.45), (2002, 0.45), (3002, 0.45)];
+
+        apply_long_read_tes_bayes_prior(
+            &tg,
+            Strand::Plus,
+            &calib,
+            Some(&fa),
+            0,
+            4000,
+            total_bins,
+            &mut p_tes_coarse,
+            &p_ttz_coarse,
+            &state_probs_coarse,
+            &mut refined_tes,
+        );
+
+        // Site A boosted cleanly!
+        assert!(
+            p_tes_coarse[100] > 0.85,
+            "Site A coarse should boost: {}",
+            p_tes_coarse[100]
+        );
+        assert!(
+            refined_tes[0].1 > 0.85,
+            "Site A refined should boost: {}",
+            refined_tes[0].1
+        );
+        // Site B (A-tract without PAS or TTZ) strictly vetoed (bit-unchanged)!
+        assert_eq!(p_tes_coarse[200], 0.40);
+        assert_eq!(refined_tes[1].1, 0.45);
+        // Site C (A-tract rescued by nascent TTZ drop) boosted!
+        assert!(
+            p_tes_coarse[300] > 0.85,
+            "Site C rescued by TTZ should boost: {}",
+            p_tes_coarse[300]
+        );
+        assert!(
+            refined_tes[2].1 > 0.85,
+            "Site C refined should boost: {}",
+            refined_tes[2].1
+        );
+
+        // Short-read-only TileGroup (`long_read_samples` empty): 0-byte invariant!
+        let empty_tg = TileGroup {
+            chrom_id: 0,
+            start: 0,
+            end: 4000,
+            tile_indices: vec![0],
+            ..Default::default()
+        };
+        let mut p_sr = vec![0.40f32; total_bins];
+        let mut r_sr = vec![(1002, 0.45)];
+        apply_long_read_tes_bayes_prior(
+            &empty_tg,
+            Strand::Plus,
+            &calib,
+            Some(&fa),
+            0,
+            4000,
+            total_bins,
+            &mut p_sr,
+            &p_ttz_coarse,
+            &state_probs_coarse,
+            &mut r_sr,
+        );
+        assert_eq!(p_sr, vec![0.40f32; total_bins]);
+        assert_eq!(r_sr, vec![(1002, 0.45)]);
     }
 }

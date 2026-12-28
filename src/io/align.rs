@@ -1230,6 +1230,7 @@ struct CigarParsed {
     x_mismatches: u32,
     leading_softclip: u32,
     trailing_softclip: u32,
+    indel_bp: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1242,7 +1243,7 @@ fn parse_cigar_ops_into(
     introns: &mut SmallVec<[(u32, u32); 3]>,
     left_overhangs: &mut SmallVec<[u16; 3]>,
     right_overhangs: &mut SmallVec<[u16; 3]>,
-) -> Result<(u32, u32, u32, u32)> {
+) -> Result<(u32, u32, u32, u32, u32)> {
     blocks.clear();
     introns.clear();
     left_overhangs.clear();
@@ -1256,6 +1257,7 @@ fn parse_cigar_ops_into(
     let mut seen_aligned_op = false;
     let mut leading_softclip: u32 = 0;
     let mut trailing_softclip: u32 = 0;
+    let mut indel_bp: u32 = 0;
 
     for op_res in ops {
         let op = op_res?;
@@ -1297,6 +1299,7 @@ fn parse_cigar_ops_into(
                     cur_block_start = Some(cur);
                 }
                 cur = cur.saturating_add(len);
+                indel_bp = indel_bp.saturating_add(len);
             }
             Kind::Skip => {
                 if need_softclips {
@@ -1323,6 +1326,7 @@ fn parse_cigar_ops_into(
                     seen_aligned_op = true;
                     trailing_softclip = 0;
                 }
+                indel_bp = indel_bp.saturating_add(len);
             }
             Kind::SoftClip => {
                 if need_softclips {
@@ -1352,7 +1356,13 @@ fn parse_cigar_ops_into(
         }
     }
 
-    Ok((cur, x_mismatches, leading_softclip, trailing_softclip))
+    Ok((
+        cur,
+        x_mismatches,
+        leading_softclip,
+        trailing_softclip,
+        indel_bp,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1365,7 +1375,7 @@ fn parse_cigar_raw_bytes_into(
     introns: &mut SmallVec<[(u32, u32); 3]>,
     left_overhangs: &mut SmallVec<[u16; 3]>,
     right_overhangs: &mut SmallVec<[u16; 3]>,
-) -> Result<(u32, u32, u32, u32)> {
+) -> Result<(u32, u32, u32, u32, u32)> {
     blocks.clear();
     introns.clear();
     left_overhangs.clear();
@@ -1379,6 +1389,7 @@ fn parse_cigar_raw_bytes_into(
     let mut seen_aligned_op = false;
     let mut leading_softclip: u32 = 0;
     let mut trailing_softclip: u32 = 0;
+    let mut indel_bp: u32 = 0;
 
     for &chunk in cigar_bytes.as_chunks::<4>().0 {
         let raw = u32::from_le_bytes(chunk);
@@ -1424,6 +1435,7 @@ fn parse_cigar_raw_bytes_into(
                     cur_block_start = Some(cur);
                 }
                 cur = cur.saturating_add(len);
+                indel_bp = indel_bp.saturating_add(len);
             }
             3 => {
                 // N
@@ -1452,6 +1464,7 @@ fn parse_cigar_raw_bytes_into(
                     seen_aligned_op = true;
                     trailing_softclip = 0;
                 }
+                indel_bp = indel_bp.saturating_add(len);
             }
             4 => {
                 // S
@@ -1483,7 +1496,13 @@ fn parse_cigar_raw_bytes_into(
         }
     }
 
-    Ok((cur, x_mismatches, leading_softclip, trailing_softclip))
+    Ok((
+        cur,
+        x_mismatches,
+        leading_softclip,
+        trailing_softclip,
+        indel_bp,
+    ))
 }
 
 fn parse_cigar_ops(start: u32, ops: impl Iterator<Item = io::Result<Op>>) -> Result<CigarParsed> {
@@ -1491,7 +1510,7 @@ fn parse_cigar_ops(start: u32, ops: impl Iterator<Item = io::Result<Op>>) -> Res
     let mut introns = SmallVec::new();
     let mut left_overhangs = SmallVec::new();
     let mut right_overhangs = SmallVec::new();
-    let (end, x_mismatches, leading_softclip, trailing_softclip) = parse_cigar_ops_into(
+    let (end, x_mismatches, leading_softclip, trailing_softclip, indel_bp) = parse_cigar_ops_into(
         start,
         ops,
         true,
@@ -1510,6 +1529,7 @@ fn parse_cigar_ops(start: u32, ops: impl Iterator<Item = io::Result<Op>>) -> Res
         x_mismatches,
         leading_softclip,
         trailing_softclip,
+        indel_bp,
     })
 }
 
@@ -2111,24 +2131,37 @@ fn extract_bam_aligned_read_into(
     let need_softclips = long_read_mode || (!nascent_mode && !rna_fast_mode);
     let cigar = record.cigar();
     let cigar_bytes: &[u8] = cigar.as_ref();
-    let (end, x_mismatches, leading_softclip, trailing_softclip) = if cigar_bytes.len() == 4 {
-        let raw = u32::from_le_bytes([
-            cigar_bytes[0],
-            cigar_bytes[1],
-            cigar_bytes[2],
-            cigar_bytes[3],
-        ]);
-        let op_code = raw & 0x0f;
-        let len = raw >> 4;
-        if (op_code == 0 || op_code == 7) && len > 0 {
-            out.blocks.clear();
-            out.introns.clear();
-            out.left_overhangs.clear();
-            out.right_overhangs.clear();
-            let end = start.saturating_add(len);
-            out.blocks.push((start, end));
-            (end, 0, 0, 0)
-        } else {
+    let (end, x_mismatches, leading_softclip, trailing_softclip, indel_bp) =
+        if cigar_bytes.len() == 4 {
+            let raw = u32::from_le_bytes([
+                cigar_bytes[0],
+                cigar_bytes[1],
+                cigar_bytes[2],
+                cigar_bytes[3],
+            ]);
+            let op_code = raw & 0x0f;
+            let len = raw >> 4;
+            if (op_code == 0 || op_code == 7) && len > 0 {
+                out.blocks.clear();
+                out.introns.clear();
+                out.left_overhangs.clear();
+                out.right_overhangs.clear();
+                let end = start.saturating_add(len);
+                out.blocks.push((start, end));
+                (end, 0, 0, 0, 0)
+            } else {
+                parse_cigar_raw_bytes_into(
+                    start,
+                    cigar_bytes,
+                    !nascent_mode,
+                    need_softclips,
+                    &mut out.blocks,
+                    &mut out.introns,
+                    &mut out.left_overhangs,
+                    &mut out.right_overhangs,
+                )?
+            }
+        } else if cigar_bytes.len().is_multiple_of(4) {
             parse_cigar_raw_bytes_into(
                 start,
                 cigar_bytes,
@@ -2139,30 +2172,18 @@ fn extract_bam_aligned_read_into(
                 &mut out.left_overhangs,
                 &mut out.right_overhangs,
             )?
-        }
-    } else if cigar_bytes.len().is_multiple_of(4) {
-        parse_cigar_raw_bytes_into(
-            start,
-            cigar_bytes,
-            !nascent_mode,
-            need_softclips,
-            &mut out.blocks,
-            &mut out.introns,
-            &mut out.left_overhangs,
-            &mut out.right_overhangs,
-        )?
-    } else {
-        parse_cigar_ops_into(
-            start,
-            cigar.iter(),
-            !nascent_mode,
-            need_softclips,
-            &mut out.blocks,
-            &mut out.introns,
-            &mut out.left_overhangs,
-            &mut out.right_overhangs,
-        )?
-    };
+        } else {
+            parse_cigar_ops_into(
+                start,
+                cigar.iter(),
+                !nascent_mode,
+                need_softclips,
+                &mut out.blocks,
+                &mut out.introns,
+                &mut out.left_overhangs,
+                &mut out.right_overhangs,
+            )?
+        };
     if out.blocks.is_empty() || end <= start {
         return Ok(false);
     }
@@ -2307,6 +2328,7 @@ fn extract_bam_aligned_read_into(
     out.qname_hash = qname_hash;
     out.polya_softclip_3p = polya_softclip_3p;
     out.polya_softclip_5p = polya_softclip_5p;
+    out.indel_bp = if long_read_mode { indel_bp } else { 0 };
 
     Ok(true)
 }
@@ -2435,6 +2457,7 @@ fn extract_cram_aligned_read_inner(
         polya_softclip_5p,
         snv_calls,
         snv_eligible,
+        indel_bp: if long_read_mode { parsed.indel_bp } else { 0 },
     }))
 }
 
