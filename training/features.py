@@ -66,6 +66,8 @@ PATH_TOKEN_DIM = 12
 PATH_GLOBAL_BASE_DIM = 22
 PATH_GLOBAL_LOCUS_DIM = 29
 PATH_GLOBAL_DIM = 36
+PATH_DEPTH_NORM_DIM = 4
+PATH_GLOBAL_DEPTH_SLICE = slice(36, 40)
 PAIR_REL_DIM = 4
 INTRON_CONTRAST_EPS = 0.05
 MAX_TTZ_DOWNSTREAM_DIST = 100_000
@@ -1064,6 +1066,112 @@ def extract_path_scorer_features(
             g[35] = math.log1p(max(0.0, float(relative_half_life)))
 
     return tokens, g
+
+
+def compute_depth_normalized_features(
+    *,
+    num_exons: int,
+    junc_supports: Sequence[float],
+    weights_per_sample: Sequence[float],
+    present_prob_per_sample: Sequence[float],
+    rna_norms: Sequence[float],
+    locus_bg_per_sample: Sequence[float],
+    rna_mu_bgs: Optional[Sequence[float]] = None,
+    rna_mapped_bps: Optional[Sequence[float]] = None,
+    rna_active_chrom_bps: Optional[Sequence[float]] = None,
+) -> np.ndarray:
+    """Exact Python mirror of `src/score/features.rs::compute_depth_normalized_features`.
+
+    Computes the 4 library-depth-normalized global feature slots (`g[36..40]` in the
+    v2.0 48-dim `PathScorerNet` schema) as `float32` shape `(4,)`:
+      - `[0]` (`log1p_active_depth`): `ln(1 + active_depth)`
+      - `[1]` (`log1p_min_junc_depth_norm`): `ln(1 + min_junc / max(0.10, 10 * active_depth))`
+      - `[2]` (`log1p_med_junc_depth_norm`): `ln(1 + med_junc / max(0.10, 10 * active_depth))`
+      - `[3]` (`log1p_cov_snr`): `ln(1 + max_{s in active}(w_s / max(locus_bg_s, mu_bg_s, 0.05)))`
+    """
+    k = int(num_exons)
+    n_rna = len(rna_norms)
+    out = np.zeros(PATH_DEPTH_NORM_DIM, dtype=np.float32)
+    if k <= 0 or n_rna == 0:
+        return out
+
+    depth_samples = [
+        s
+        for s in range(n_rna)
+        if (float(present_prob_per_sample[s]) if s < len(present_prob_per_sample) else 0.0) >= 0.5
+    ]
+    if not depth_samples:
+        depth_samples = [
+            s
+            for s in range(n_rna)
+            if (float(weights_per_sample[s]) if s < len(weights_per_sample) else 0.0) > 0.0
+        ]
+    if not depth_samples and n_rna > 0:
+        depth_samples = list(range(n_rna))
+
+    if n_rna == 0:
+        active_depth = 0.0
+    else:
+        sum_d = 0.0
+        for s in depth_samples:
+            mbp = (
+                float(rna_mapped_bps[s])
+                if (rna_mapped_bps is not None and s < len(rna_mapped_bps))
+                else 0.0
+            )
+            acbp = (
+                float(rna_active_chrom_bps[s])
+                if (rna_active_chrom_bps is not None and s < len(rna_active_chrom_bps))
+                else 0.0
+            )
+            if math.isfinite(acbp) and acbp > 0.0 and math.isfinite(mbp) and mbp > 0.0:
+                d_s = float(np.float32(mbp / acbp))
+            else:
+                nf = float(rna_norms[s]) if s < len(rna_norms) else 0.0
+                d_s = max(0.05, nf / 10.0) if math.isfinite(nf) else 0.05
+            if math.isfinite(d_s) and d_s > 0.0:
+                sum_d += float(d_s)
+        active_depth = float(np.float32(sum_d))
+
+    junc_scale = max(0.10, float(np.float32(10.0 * active_depth)))
+    out[0] = np.float32(0.0 if n_rna == 0 else math.log1p(max(0.0, active_depth)))
+
+    if k >= 2:
+        supports: List[float] = []
+        for ei in range(k - 1):
+            raw_s = float(junc_supports[ei]) if ei < len(junc_supports) else 0.0
+            supports.append(max(0.0, raw_s) if math.isfinite(raw_s) else 0.0)
+        supports.sort()
+        min_sup = supports[0]
+        n_sup = len(supports)
+        med_sup = (
+            supports[n_sup // 2]
+            if (n_sup % 2 == 1)
+            else 0.5 * (supports[n_sup // 2 - 1] + supports[n_sup // 2])
+        )
+        out[1] = np.float32(math.log1p(min_sup / junc_scale))
+        out[2] = np.float32(math.log1p(med_sup / junc_scale))
+
+    if n_rna > 0:
+        max_snr = 0.0
+        for s in depth_samples:
+            w_raw = float(weights_per_sample[s]) if s < len(weights_per_sample) else 0.0
+            w_s = max(0.0, w_raw) if math.isfinite(w_raw) else 0.0
+            loc_raw = float(locus_bg_per_sample[s]) if s < len(locus_bg_per_sample) else 0.0
+            loc_bg = max(0.0, loc_raw) if math.isfinite(loc_raw) else 0.0
+            mu_raw = (
+                float(rna_mu_bgs[s])
+                if (rna_mu_bgs is not None and s < len(rna_mu_bgs))
+                else 0.0
+            )
+            mu_bg = max(0.0, mu_raw) if math.isfinite(mu_raw) else 0.0
+            denom = max(0.05, max(loc_bg, mu_bg))
+            snr = w_s / denom
+            if snr > max_snr:
+                max_snr = snr
+        out[3] = np.float32(math.log1p(max(0.0, max_snr)))
+
+    return out
 
 
 def partition_loci_sweepline(

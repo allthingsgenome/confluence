@@ -12,6 +12,9 @@ const ISOFORM_TSS_PAUSE_WINDOW_BP: u32 = 150;
 const TOTAL_RNA_PRE_MRNA_MIN: f32 = 0.08;
 const TTZ_CLEAVAGE_SUPPORT_DIST_BP: u32 = 500;
 
+/// Number of depth-normalized global feature slots (`g[36..40]` in extended 48-dim schema).
+pub const PATH_DEPTH_NORM_DIM: usize = 4;
+
 // Conserved mammalian/eukaryotic polyA hexamers (Beaudoing et al. / Tian et al.)
 const TOP_POLYA_VARIANTS: [&[u8; 6]; 11] = [
     b"TATAAA", b"AGTAAA", b"AAGAAA", b"AATATA", b"AATACA", b"CATAAA", b"GATAAA", b"AATGAA",
@@ -591,6 +594,127 @@ pub fn compute_snv_phasing_features(cert: &IdentifiabilityCert) -> [f32; 2] {
         0.0
     };
     [frac, log_sup]
+}
+
+/// Compute the 4 library-depth-normalized global features (`g[36..40]` in the v2.0 48-dim
+/// unified `PathScorerNet` global schema) with bit-exact parity to
+/// `training/features.py::compute_depth_normalized_features`:
+/// - `[0]` (`g[36]`): `log1p_active_depth = ln(1 + active_depth)` where `active_depth = sum_{s in active} d_s`
+///   and `d_s = mapped_bp_s / active_chrom_bp_s` (fallback `max(0.05, norm_factor_s / 10.0)`).
+/// - `[1]` (`g[37]`): `log1p_min_junc_depth_norm = ln(1 + min_junc_support / max(0.10, 10 * active_depth))` (`0.0` if `k < 2`).
+/// - `[2]` (`g[38]`): `log1p_med_junc_depth_norm = ln(1 + med_junc_support / max(0.10, 10 * active_depth))` (`0.0` if `k < 2`).
+/// - `[3]` (`g[39]`): `log1p_cov_snr = ln(1 + max_{s in active}(w_s / max(locus_bg_s, mu_bg_s, 0.05)))`.
+pub fn compute_depth_normalized_features(
+    graph: &SpliceGraph,
+    candidate: &CandidateTranscript,
+    calib: &CohortCalibration,
+) -> [f32; PATH_DEPTH_NORM_DIM] {
+    let k = candidate.exons.len();
+    let n_rna = calib.num_rna();
+    if k == 0 || n_rna == 0 {
+        return [0.0; PATH_DEPTH_NORM_DIM];
+    }
+
+    let mut depth_samples = select_active_samples(candidate, n_rna);
+    if depth_samples.is_empty() && n_rna > 0 {
+        depth_samples = (0..n_rna).collect();
+    }
+
+    let active_depth: f32 = if n_rna == 0 {
+        0.0
+    } else {
+        let mut sum = 0.0_f64;
+        for &s in &depth_samples {
+            let d_s = calib
+                .rna
+                .get(s)
+                .map(|rc| {
+                    rc.effective_active_depth().unwrap_or_else(|| {
+                        if rc.norm_factor.is_finite() {
+                            (rc.norm_factor / 10.0).max(0.05)
+                        } else {
+                            0.05
+                        }
+                    })
+                })
+                .unwrap_or(0.05);
+            if d_s.is_finite() && d_s > 0.0 {
+                sum += d_s as f64;
+            }
+        }
+        sum as f32
+    };
+
+    let junc_scale = (10.0_f32 * active_depth).max(0.10);
+    let g36 = if n_rna == 0 {
+        0.0
+    } else {
+        active_depth.max(0.0).ln_1p()
+    };
+
+    let (g37, g38) = if k < 2 {
+        (0.0, 0.0)
+    } else {
+        let mut supports = Vec::with_capacity(k - 1);
+        for ei in 0..(k - 1) {
+            let donor = candidate.exons[ei].1;
+            let acceptor = candidate.exons[ei + 1].0;
+            let sup = find_junction_edge(graph, donor, acceptor)
+                .map(|e| {
+                    if e.junc_support.is_finite() {
+                        e.junc_support.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            supports.push(sup);
+        }
+        let min_sup = supports
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min)
+            .max(0.0);
+        let med_sup = median_f32(&mut supports).max(0.0);
+        (
+            (min_sup / junc_scale).ln_1p(),
+            (med_sup / junc_scale).ln_1p(),
+        )
+    };
+
+    let g39 = if n_rna == 0 {
+        0.0
+    } else {
+        let mut max_snr = 0.0_f32;
+        for &s in &depth_samples {
+            let w_raw = candidate.weights_per_sample.get(s).copied().unwrap_or(0.0);
+            let w_s = if w_raw.is_finite() {
+                w_raw.max(0.0)
+            } else {
+                0.0
+            };
+            let loc_raw = graph.locus_bg_per_sample.get(s).copied().unwrap_or(0.0);
+            let loc_bg = if loc_raw.is_finite() {
+                loc_raw.max(0.0)
+            } else {
+                0.0
+            };
+            let mu_raw = calib.rna.get(s).map(|r| r.mu_bg).unwrap_or(0.0);
+            let mu_bg = if mu_raw.is_finite() {
+                mu_raw.max(0.0)
+            } else {
+                0.0
+            };
+            let denom = loc_bg.max(mu_bg).max(0.05);
+            let snr = w_s / denom;
+            if snr > max_snr {
+                max_snr = snr;
+            }
+        }
+        max_snr.max(0.0).ln_1p()
+    };
+
+    [g36, g37, g38, g39]
 }
 
 /// Convenience helper to populate features for all candidates in a locus `SpliceGraph`.
@@ -2483,5 +2607,169 @@ mod tests {
             assert_eq!(pr_sub[i * 2], pr[i * 4 + 3]);
             assert_eq!(pr_sub[i * 2 + 1], pr[i * 4]);
         }
+    }
+
+    #[test]
+    fn depth_normalized_features_exact_parity_vectors() {
+        // Exact mirror of `tests/py/test_low_depth_pipeline.py::test_depth_normalized_features_exact_parity_vectors`
+        let make_me_case = |j_sups: [f32; 2],
+                            weights: Vec<f32>,
+                            probs: Vec<f32>,
+                            norms: [f32; 2],
+                            loc_bg: Vec<f32>,
+                            mu_bgs: [f32; 2],
+                            mapped_bps: [f64; 2],
+                            active_chrom_bps: [f64; 2]| {
+            let mk_exon = |id: usize, start: u32, end: u32| ExonNode {
+                id,
+                start,
+                end,
+                is_tss_candidate: id == 0,
+                is_tes_candidate: id == 2,
+                p_tss: 0.5,
+                p_tes: 0.5,
+                cov_per_sample: vec![1.0, 1.0],
+                cov_cv_per_sample: vec![0.1, 0.1],
+                adj_intron_cov_per_sample: vec![0.05, 0.05],
+            };
+            let mk_edge = |id: usize, from: usize, to: usize, sup: f32| GraphEdge {
+                id,
+                from,
+                to,
+                kind: EdgeKind::Splice,
+                cov_per_sample: vec![sup, 0.0],
+                eff_len: 1.0,
+                overhang_entropy: 0.8,
+                junc_canonical_logodds: 2.5,
+                junc_active_sample_frac: 1.0,
+                junc_support: sup,
+                junc_phasing_ratio: 0.5,
+            };
+            let exons = vec![
+                mk_exon(0, 1000, 1200),
+                mk_exon(1, 2000, 2200),
+                mk_exon(2, 3000, 3200),
+            ];
+            let edges = vec![mk_edge(0, 0, 1, j_sups[0]), mk_edge(1, 1, 2, j_sups[1])];
+            let graph = SpliceGraph {
+                chrom_id: 0,
+                start: 1000,
+                end: 3200,
+                strand: Strand::Plus,
+                exons,
+                edges,
+                locus_bg_per_sample: loc_bg,
+                ..Default::default()
+            };
+            let cand = CandidateTranscript {
+                chrom_id: 0,
+                start: 1000,
+                end: 3200,
+                strand: Strand::Plus,
+                exons: vec![(1000, 1200), (2000, 2200), (3000, 3200)],
+                introns: vec![(1200, 2000), (2200, 3000)],
+                weights_per_sample: weights,
+                present_prob_per_sample: probs,
+                ..Default::default()
+            };
+            let calib = CohortCalibration {
+                rna: vec![
+                    RnaCalibration {
+                        sample_name: "s0".into(),
+                        norm_factor: norms[0],
+                        mu_bg: mu_bgs[0],
+                        mapped_bp: mapped_bps[0],
+                        active_chrom_bp: active_chrom_bps[0],
+                        ..Default::default()
+                    },
+                    RnaCalibration {
+                        sample_name: "s1".into(),
+                        norm_factor: norms[1],
+                        mu_bg: mu_bgs[1],
+                        mapped_bp: mapped_bps[1],
+                        active_chrom_bp: active_chrom_bps[1],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            (graph, cand, calib)
+        };
+
+        // Case A: Deep 2-sample cohort
+        let (ga, ca, cala) = make_me_case(
+            [30.0, 90.0],
+            vec![45.0, 20.0],
+            vec![0.9, 0.8],
+            [20.0, 10.0],
+            vec![0.5, 0.2],
+            [0.1, 0.3],
+            [1_000_000_000.0, 500_000_000.0],
+            [100_000_000.0, 100_000_000.0],
+        );
+        let dn_a = compute_depth_normalized_features(&ga, &ca, &cala);
+        let exp_a = [
+            15.0_f32.ln_1p(),
+            (30.0_f32 / 150.0).ln_1p(),
+            (60.0_f32 / 150.0).ln_1p(),
+            90.0_f32.ln_1p(),
+        ];
+        for i in 0..PATH_DEPTH_NORM_DIM {
+            assert!(
+                (dn_a[i] - exp_a[i]).abs() < 1e-6,
+                "Case A slot {i}: {} vs {}",
+                dn_a[i],
+                exp_a[i]
+            );
+        }
+
+        // Case B: Exact 2% downsampled version -> g37/g38 strictly invariant to Case A!
+        let (gb, cb, calb) = make_me_case(
+            [0.6, 1.8],
+            vec![0.9, 0.4],
+            vec![0.9, 0.8],
+            [1.0, 1.0],
+            vec![0.01, 0.004],
+            [0.002, 0.006],
+            [20_000_000.0, 10_000_000.0],
+            [100_000_000.0, 100_000_000.0],
+        );
+        let dn_b = compute_depth_normalized_features(&gb, &cb, &calb);
+        assert!((dn_b[0] - 0.30_f32.ln_1p()).abs() < 1e-6);
+        assert!((dn_b[1] - dn_a[1]).abs() < 1e-6);
+        assert!((dn_b[2] - dn_a[2]).abs() < 1e-6);
+        assert!((dn_b[3] - (0.9_f32 / 0.05).ln_1p()).abs() < 1e-6);
+
+        // Case C: Single-exon (k=1) with fallback norm_factor/10 and only sample 1 active
+        let (mut gc, cc, mut calc) = make_single_exon_graph_and_cand(
+            Strand::Plus,
+            1000,
+            1500,
+            &[0.02, 0.02],
+            &[0.0, 12.0],
+            &[0.1, 0.85],
+            false,
+            false,
+            None,
+        );
+        gc.locus_bg_per_sample = vec![0.1, 0.4];
+        calc.rna[0].norm_factor = 30.0;
+        calc.rna[1].norm_factor = 15.0;
+        calc.rna[0].mu_bg = 0.1;
+        calc.rna[1].mu_bg = 0.2;
+        let dn_c = compute_depth_normalized_features(&gc, &cc, &calc);
+        let exp_c = [1.5_f32.ln_1p(), 0.0, 0.0, 30.0_f32.ln_1p()];
+        for i in 0..PATH_DEPTH_NORM_DIM {
+            assert!(
+                (dn_c[i] - exp_c[i]).abs() < 1e-6,
+                "Case C slot {i}: {} vs {}",
+                dn_c[i],
+                exp_c[i]
+            );
+        }
+
+        // Case D: Zero RNA samples -> strictly zeros
+        let dn_d = compute_depth_normalized_features(&ga, &ca, &CohortCalibration::default());
+        assert_eq!(dn_d, [0.0; PATH_DEPTH_NORM_DIM]);
     }
 }

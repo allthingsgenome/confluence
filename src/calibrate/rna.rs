@@ -76,6 +76,7 @@ pub struct RnaCalibAccumulator {
     total_reads: u64,
     paired_reads: u64,
     mapped_bp: f64,
+    mapped_bp_by_chrom: FastHashMap<usize, u64>,
     insert_hist: Vec<u64>,
     bin_50bp_fwd: FastHashMap<u64, f32>,
     bin_50bp_rev: FastHashMap<u64, f32>,
@@ -96,6 +97,7 @@ impl RnaCalibAccumulator {
             total_reads: 0,
             paired_reads: 0,
             mapped_bp: 0.0,
+            mapped_bp_by_chrom: FastHashMap::default(),
             insert_hist: vec![0u64; 2001],
             bin_50bp_fwd: FastHashMap::default(),
             bin_50bp_rev: FastHashMap::default(),
@@ -251,6 +253,9 @@ impl RnaCalibAccumulator {
             }
         }
         self.mapped_bp += aligned_bp as f64;
+        if aligned_bp > 0 {
+            *self.mapped_bp_by_chrom.entry(read.chrom_id).or_insert(0) += aligned_bp;
+        }
 
         if read.is_proper_pair && read.introns.is_empty() && read.tlen != 0 {
             let abs_tlen = read.tlen.unsigned_abs();
@@ -306,9 +311,18 @@ impl RnaCalibAccumulator {
         let is_paired_end = self.paired_reads > 0
             && (self.paired_reads as f64 / self.total_reads.max(1) as f64) >= 0.05;
 
+        let active_chrom_bp =
+            compute_active_chrom_bp(&self.mapped_bp_by_chrom, self.mapped_bp, chrom_registry);
+        let sample_depth = if active_chrom_bp > 0.0 && self.mapped_bp > 0.0 {
+            Some((self.mapped_bp / active_chrom_bp) as f32)
+        } else {
+            None
+        };
+
         let (insert_median, insert_mad, insert_p99) = compute_insert_stats(&self.insert_hist);
         let strand_mode = infer_strand_mode(&self.junctions, chrom_registry, fasta);
-        let junction_error_model = fit_junction_error_model(&self.junctions);
+        let junction_error_model =
+            fit_junction_error_model(&self.junctions, chrom_registry, fasta, sample_depth);
 
         self.flush_active_tile();
         self.tile_fwd = Vec::new();
@@ -365,6 +379,7 @@ impl RnaCalibAccumulator {
             junction_error_model,
             norm_factor,
             mapped_bp: self.mapped_bp,
+            active_chrom_bp,
         };
 
         RnaCalibSummary {
@@ -807,32 +822,127 @@ fn lgamma_approx(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + a.ln()
 }
 
+fn compute_active_chrom_bp(
+    mapped_bp_by_chrom: &FastHashMap<usize, u64>,
+    total_mapped_bp: f64,
+    chrom_registry: &ChromRegistry,
+) -> f64 {
+    if mapped_bp_by_chrom.is_empty() || total_mapped_bp <= 0.0 {
+        return 0.0;
+    }
+    let mut entries: Vec<(usize, u64)> = mapped_bp_by_chrom
+        .iter()
+        .filter_map(|(&cid, &bp)| (bp > 0).then_some((cid, bp)))
+        .collect();
+    entries.sort_unstable_by_key(|&(cid, _)| cid);
+    let min_bp = (total_mapped_bp * 1e-4).max(1.0);
+    let mut sum_bp = 0.0_f64;
+    for &(cid, bp) in &entries {
+        if (bp as f64) >= min_bp {
+            if let Some(len) = chrom_registry.len_of(cid) {
+                sum_bp += len as f64;
+            }
+        }
+    }
+    if sum_bp > 0.0 {
+        return sum_bp;
+    }
+    for &(cid, _) in &entries {
+        if let Some(len) = chrom_registry.len_of(cid) {
+            sum_bp += len as f64;
+        }
+    }
+    sum_bp
+}
+
 fn fit_junction_error_model(
     junctions: &FastHashMap<(usize, u32, u32), CalibJuncStats>,
+    chrom_registry: &ChromRegistry,
+    fasta: Option<&FastaStore>,
+    sample_depth: Option<f32>,
 ) -> JunctionErrorModel {
-    let mut total_by_ov = [0.0f64; 16];
-    let mut err_by_ov = [0.0f64; 16];
+    // At normal/deep sequencing depth (>= 1.5 bp/bp), virtually all true splice junctions have >= 2 reads,
+    // so read_count == 1 accurately proxies alignment error rate. At shallow depth (< 1.5 bp/bp),
+    // clean canonical 1-read junctions with >= 5 bp overhangs are overwhelmingly true low-depth introns,
+    // so downweight their error contribution smoothly with depth while retaining full error weight
+    // on non-canonical, short-overhang (<= 4 bp), and multi-mismatch singletons.
+    let shallow_singleton_w: f64 = match sample_depth {
+        Some(d)
+            if d.is_finite() && d < crate::types::CohortCalibration::LOW_DEPTH_REF_BP_PER_BP =>
+        {
+            ((d as f64) / (crate::types::CohortCalibration::LOW_DEPTH_REF_BP_PER_BP as f64))
+                .clamp(0.02, 1.0)
+        }
+        _ => 1.0,
+    };
+    let is_shallow = shallow_singleton_w < 1.0;
+
+    let mut total_by_ov = [0u64; 16];
+    let mut strict_err_by_ov = [0u64; 16];
+    let mut soft_err_by_ov = [0u64; 16];
 
     let mut err_mm_sum = 0.0f64;
     let mut err_reads = 0.0f64;
     let mut true_mm_sum = 0.0f64;
     let mut true_reads = 0.0f64;
 
-    for st in junctions.values() {
-        let is_putative_err =
-            st.read_count == 1 || (st.read_count <= 2 && st.max_min_overhang <= 4);
+    // Sort keys deterministically when inspecting FASTA/mismatch sums so f64 accumulation is order-invariant.
+    let mut keys: Vec<(usize, u32, u32)> = junctions.keys().copied().collect();
+    keys.sort_unstable();
+
+    for key in keys {
+        let st = &junctions[&key];
+        let is_short_ov_err = st.read_count <= 2 && st.max_min_overhang <= 4;
+        let is_singleton = st.read_count == 1;
         let is_high_conf = st.read_count >= 5 && st.max_min_overhang >= 8;
 
+        let (is_strict_err, is_soft_err) = if is_short_ov_err {
+            (true, false)
+        } else if is_singleton {
+            if !is_shallow || st.mismatch_sum >= 2.0 {
+                (true, false)
+            } else if let Some(fa) = fasta {
+                let (chrom_id, donor, acceptor) = key;
+                let is_canon = chrom_registry.name(chrom_id).is_some()
+                    && fasta_splice_motif_strand(fa, chrom_id, donor, acceptor).is_some();
+                if is_canon {
+                    (false, true)
+                } else {
+                    (true, false)
+                }
+            } else if st.max_min_overhang >= 8 {
+                (false, true)
+            } else {
+                (true, false)
+            }
+        } else if is_shallow && st.read_count == 2 {
+            if let Some(fa) = fasta {
+                let (chrom_id, donor, acceptor) = key;
+                let is_canon = chrom_registry.name(chrom_id).is_some()
+                    && fasta_splice_motif_strand(fa, chrom_id, donor, acceptor).is_some();
+                (!is_canon, false)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+
         for (b, &cnt) in st.min_overhang_hist.iter().enumerate() {
-            let c = cnt as f64;
+            let c = cnt as u64;
             total_by_ov[b] += c;
-            if is_putative_err {
-                err_by_ov[b] += c;
+            if is_strict_err {
+                strict_err_by_ov[b] += c;
+            } else if is_soft_err {
+                soft_err_by_ov[b] += c;
             }
         }
-        if is_putative_err {
+        if is_strict_err {
             err_mm_sum += st.mismatch_sum as f64;
             err_reads += st.read_count as f64;
+        } else if is_soft_err {
+            err_mm_sum += shallow_singleton_w * (st.mismatch_sum as f64);
+            err_reads += shallow_singleton_w * (st.read_count as f64);
         } else if is_high_conf {
             true_mm_sum += st.mismatch_sum as f64;
             true_reads += st.read_count as f64;
@@ -840,10 +950,12 @@ fn fit_junction_error_model(
     }
 
     let mut fpr = [0.01f32; 16];
-    let total_all: f64 = total_by_ov.iter().sum();
-    if total_all > 0.0 {
+    let total_all: u64 = total_by_ov.iter().sum();
+    if total_all > 0 {
         for o in 0..16 {
-            let raw = (err_by_ov[o] + 0.5) / (total_by_ov[o] + 5.0);
+            let err_o =
+                (strict_err_by_ov[o] as f64) + shallow_singleton_w * (soft_err_by_ov[o] as f64);
+            let raw = (err_o + 0.5) / ((total_by_ov[o] as f64) + 5.0);
             fpr[o] = (raw as f32).clamp(1e-5, 0.9);
         }
         // Enforce monotonic non-increasing FPR with overhang length
@@ -1180,5 +1292,150 @@ pub(crate) fn median_f32(vals: &mut [f32]) -> f32 {
         vals[n / 2]
     } else {
         0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::CohortCalibration;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn make_calib_fasta(seq: &[u8]) -> (TempDir, ChromRegistry, FastaStore) {
+        let dir = TempDir::new().unwrap();
+        let fa_path = dir.path().join("test.fa");
+        let fai_path = dir.path().join("test.fa.fai");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr2").unwrap();
+            f.write_all(seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(
+                f,
+                "chr2\t{}\t6\t{}\t{}",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            )
+            .unwrap();
+        }
+        let mut reg = ChromRegistry::new();
+        reg.get_or_insert("chr2", seq.len() as u32);
+        let store = FastaStore::open_with_registry(&fa_path, &reg).unwrap();
+        (dir, reg, store)
+    }
+
+    #[test]
+    fn shallow_depth_junction_error_model_does_not_poison_canonical_singletons() {
+        let mut seq = vec![b'C'; 40_000];
+        let mut junctions: FastHashMap<(usize, u32, u32), CalibJuncStats> = FastHashMap::default();
+
+        // 100 clean canonical (GT-AG) 1-read junctions with long overhang (ov=15)
+        for i in 0..100u32 {
+            let d = 500 + i * 300;
+            let a = d + 150;
+            seq[d as usize..(d + 2) as usize].copy_from_slice(b"GT");
+            seq[(a - 2) as usize..a as usize].copy_from_slice(b"AG");
+            let mut st = CalibJuncStats {
+                read_count: 1,
+                max_min_overhang: 15,
+                ..Default::default()
+            };
+            st.min_overhang_hist[15] = 1;
+            junctions.insert((0, d, a), st);
+        }
+        // 50 high-confidence canonical junctions (read_count=5, ov=15)
+        for i in 0..50u32 {
+            let d = 31_000 + i * 150;
+            let a = d + 100;
+            seq[d as usize..(d + 2) as usize].copy_from_slice(b"GT");
+            seq[(a - 2) as usize..a as usize].copy_from_slice(b"AG");
+            let mut st = CalibJuncStats {
+                read_count: 5,
+                max_min_overhang: 15,
+                ..Default::default()
+            };
+            st.min_overhang_hist[15] = 5;
+            junctions.insert((0, d, a), st);
+        }
+        // Non-canonical short-overhang error singletons (CC-CC, ov=0..=2)
+        for ov in 0..=2usize {
+            for i in 0..5u32 {
+                let d = 50 + (ov as u32) * 140 + i * 25;
+                let a = d + 15;
+                let mut st = CalibJuncStats {
+                    read_count: 1,
+                    max_min_overhang: ov as u16,
+                    ..Default::default()
+                };
+                st.min_overhang_hist[ov] = 1;
+                junctions.insert((0, d, a), st);
+            }
+        }
+
+        let (_dir, reg, fasta) = make_calib_fasta(&seq);
+
+        // At deep/normal depth (>= 1.50 bp/bp) or None, legacy behavior treats all 1-read as error
+        let m_none = fit_junction_error_model(&junctions, &reg, Some(&fasta), None);
+        let m_deep = fit_junction_error_model(&junctions, &reg, Some(&fasta), Some(5.0));
+        assert_eq!(
+            m_none, m_deep,
+            "deep depth >= 1.50 must match legacy None bit-for-bit"
+        );
+        assert!(
+            m_deep.fpr_by_overhang[15] >= 0.08,
+            "deep model treats 100/350 singletons as putative errors, got {}",
+            m_deep.fpr_by_overhang[15]
+        );
+
+        // At shallow depth (0.05 bp/bp), canonical singletons must NOT poison long-overhang FPR,
+        // while short-overhang non-canonical artifacts keep high FPR!
+        let m_shallow = fit_junction_error_model(&junctions, &reg, Some(&fasta), Some(0.05));
+        assert!(
+            m_shallow.fpr_by_overhang[15] < 0.02
+                && m_deep.fpr_by_overhang[15] > 5.0 * m_shallow.fpr_by_overhang[15],
+            "shallow long-overhang FPR must remain clean (<0.02 and >5x lower than deep {}), got {}",
+            m_deep.fpr_by_overhang[15],
+            m_shallow.fpr_by_overhang[15]
+        );
+        assert!(
+            m_shallow.fpr_by_overhang[2] > 0.40,
+            "short-overhang non-canonical errors must remain strongly penalized, got {}",
+            m_shallow.fpr_by_overhang[2]
+        );
+    }
+
+    #[test]
+    fn cohort_low_depth_helpers_are_zero_at_standard_depth_and_monotonic_shallow() {
+        let mut cal = CohortCalibration::default();
+        assert_eq!(cal.effective_cohort_depth(), None);
+        assert_eq!(cal.low_depth_deficit(), 0.0);
+        assert_eq!(cal.low_depth_alpha(), 0.0);
+
+        // Deep sample (d = 2.0 >= 1.50) -> strictly 0.0
+        cal.rna.push(RnaCalibration {
+            mapped_bp: 200_000_000.0,
+            active_chrom_bp: 100_000_000.0,
+            ..Default::default()
+        });
+        assert!((cal.effective_cohort_depth().unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(cal.low_depth_deficit(), 0.0);
+        assert_eq!(cal.low_depth_alpha(), 0.0);
+
+        // Shallow 0.5x vs 0.05x -> strictly increasing deficit and alpha
+        cal.rna[0].mapped_bp = 50_000_000.0;
+        let def_mid = cal.low_depth_deficit();
+        let alpha_mid = cal.low_depth_alpha();
+        assert!(def_mid > 0.0 && alpha_mid > 0.0 && alpha_mid < 1.0);
+
+        cal.rna[0].mapped_bp = 5_000_000.0;
+        let def_low = cal.low_depth_deficit();
+        let alpha_low = cal.low_depth_alpha();
+        assert!(def_low > def_mid);
+        assert!(alpha_low > alpha_mid && alpha_low <= 1.0);
     }
 }

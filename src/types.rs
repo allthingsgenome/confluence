@@ -484,6 +484,10 @@ pub struct RnaCalibration {
     pub junction_error_model: JunctionErrorModel,
     pub norm_factor: f32,
     pub mapped_bp: f64,
+    /// Sum of reference lengths (bp) of active chromosomes observing aligned primary reads in Pass 1.
+    /// Zero in legacy serialized JSONs or synthetic unit tests lacking genomic contig calibration.
+    #[serde(default)]
+    pub active_chrom_bp: f64,
 }
 
 impl Default for RnaCalibration {
@@ -501,6 +505,25 @@ impl Default for RnaCalibration {
             junction_error_model: JunctionErrorModel::default(),
             norm_factor: 1.0,
             mapped_bp: 0.0,
+            active_chrom_bp: 0.0,
+        }
+    }
+}
+
+impl RnaCalibration {
+    /// Unbiased per-sample sequencing depth (`mapped_bp / active_chrom_bp`, in genomic bp/bp)
+    /// when Pass-1 observed aligned reads across known active chromosomes.
+    /// Invariant to chromosome slicing (`chr12` vs `chr1,10,X` vs whole genome) and genome size.
+    #[inline]
+    pub fn effective_active_depth(&self) -> Option<f32> {
+        if self.active_chrom_bp.is_finite()
+            && self.active_chrom_bp > 0.0
+            && self.mapped_bp.is_finite()
+            && self.mapped_bp > 0.0
+        {
+            Some((self.mapped_bp / self.active_chrom_bp) as f32)
+        } else {
+            None
         }
     }
 }
@@ -625,6 +648,54 @@ impl CohortCalibration {
     #[inline]
     pub fn num_long_reads(&self) -> usize {
         self.long_reads.len()
+    }
+
+    /// Reference sequencing depth (`mapped_bp / active_chrom_bp`) above which low-depth
+    /// adaptive relaxation is strictly zero (~45–50M human reads -> ~1.50 bp/bp).
+    pub const LOW_DEPTH_REF_BP_PER_BP: f32 = 1.50;
+
+    /// Total cohort active-chromosome sequencing depth (`sum_s mapped_bp_s / active_chrom_bp_s`)
+    /// when Pass-1 calibration populated `active_chrom_bp > 0` for at least one RNA sample.
+    #[inline]
+    pub fn effective_cohort_depth(&self) -> Option<f32> {
+        let mut sum = 0.0_f64;
+        let mut any = false;
+        for rc in &self.rna {
+            if let Some(d) = rc.effective_active_depth() {
+                sum += d as f64;
+                any = true;
+            }
+        }
+        if any {
+            Some(sum as f32)
+        } else {
+            None
+        }
+    }
+
+    /// Logarithmic depth deficit `ln(LOW_DEPTH_REF / cohort_depth).max(0.0)`:
+    /// strictly `0.0` at normal/deep cohorts (`>= 1.50` bp/bp) and in synthetic tests without
+    /// `active_chrom_bp`, rising smoothly as `ln(1.50 / d)` for shallow/downsampled cohorts.
+    #[inline]
+    pub fn low_depth_deficit(&self) -> f32 {
+        match self.effective_cohort_depth() {
+            Some(d) if d.is_finite() && d < Self::LOW_DEPTH_REF_BP_PER_BP => {
+                (Self::LOW_DEPTH_REF_BP_PER_BP / d.max(0.01)).ln().max(0.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Smooth normalized low-depth weight in `[0.0, 1.0]` (`0.0` at `>= 1.50` bp/bp,
+    /// saturating smoothly at `1.0` near `0.05` bp/bp ~ 1–2% depth).
+    #[inline]
+    pub fn low_depth_alpha(&self) -> f32 {
+        let deficit = self.low_depth_deficit();
+        if deficit <= 0.0 {
+            return 0.0;
+        }
+        // ln(1.50 / 0.05) = ln(30) ≈ 3.4012
+        (deficit / 30.0_f32.ln()).clamp(0.0, 1.0)
     }
 
     /// Returns true iff at least one RNA sample `s` with expression > 2 * mu_bg_s

@@ -41,6 +41,7 @@ from training.features import (
     EXCLUDED_CELL_LINES,
     FINE_HALF_WINDOW,
     FINE_WINDOW_LEN,
+    PATH_DEPTH_NORM_DIM,
     PATH_GLOBAL_DIM,
     PATH_TOKEN_DIM,
     TRAIN_CHROMS,
@@ -48,6 +49,7 @@ from training.features import (
     assert_allowed_cell_line,
     assert_not_test_chrom,
     classify_chrom_split,
+    compute_depth_normalized_features,
     extract_boundary_coarse_features,
     extract_boundary_fine_features,
     extract_path_scorer_features,
@@ -55,6 +57,8 @@ from training.features import (
     populate_locus_relative_features,
 )
 from training.real_data import (
+    DEFAULT_DOWNSAMPLE_SEED,
+    DOWNSAMPLE_FRACS,
     FastaProvider,
     HandleCache,
     _sample_calib_loci,
@@ -62,9 +66,11 @@ from training.real_data import (
     calibrate_nascent_source,
     calibrate_rna_bam,
     expand_boundary_total_rna_groups,
+    expand_downsampled_cohorts,
     extract_real_boundary_samples,
     extract_real_scorer_samples,
     parse_bed_sites,
+    parse_downsample_fracs,
     parse_gtf_transcripts,
     resolve_calibs_from_rust_json,
 )
@@ -789,9 +795,19 @@ def _build_scorer_record(
     )
 
     ex_tuples = [(int(s), int(e)) for s, e in exons]
+    depth_norm_feats = compute_depth_normalized_features(
+        num_exons=k,
+        junc_supports=j_sup,
+        weights_per_sample=weights,
+        present_prob_per_sample=probs,
+        rna_norms=rna_norms,
+        locus_bg_per_sample=rna_mu_bgs,
+        rna_mu_bgs=rna_mu_bgs,
+    )
     return {
         "tokens": tokens,
         "global_feats": global_feats,
+        "depth_norm_feats": depth_norm_feats,
         "locus_bg_ratio": np.float32(1.0 if is_positive else rng.uniform(1.0, 3.0)),
         "label": np.float32(1.0 if is_positive else 0.0),
         "sample_weight": np.float32(1.0),
@@ -908,6 +924,11 @@ def process_real_cohorts(
     max_loci: Optional[int] = None,
     max_candidates: Optional[int] = None,
     augment_hard_negatives: bool = True,
+    downsample_fracs: Optional[Sequence[float] | str] = None,
+    downsample_seed: int = DEFAULT_DOWNSAMPLE_SEED,
+    downsample_cache_dir: Optional[Path | str] = None,
+    confluence_bin: Optional[Path | str] = None,
+    threads: int = 4,
 ) -> Tuple[
     Dict[str, List[Dict[str, np.ndarray]]],
     Dict[str, List[Dict[str, np.ndarray]]],
@@ -918,8 +939,17 @@ def process_real_cohorts(
     scorer_by_split: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": []}
     locus_offset = 0
 
+    cohorts_with_ds = expand_downsampled_cohorts(
+        cohorts,
+        downsample_fracs=downsample_fracs,
+        downsample_seed=downsample_seed,
+        downsample_cache_dir=downsample_cache_dir,
+        confluence_bin=confluence_bin,
+        threads=threads,
+    )
+
     expanded_cohorts: List[Dict[str, Any]] = []
-    for raw_cohort in cohorts:
+    for raw_cohort in cohorts_with_ds:
         _validate_cohort_anti_leakage(raw_cohort, context="prepare_shards cohort")
         c_work = dict(raw_cohort)
         if c_work.get("rust_calib_json") and not c_work.get("rna_calibs") and c_work.get("rna_bams"):
@@ -953,8 +983,14 @@ def process_real_cohorts(
         cands_gtf = Path(cohort["candidates_gtf"]) if cohort.get("candidates_gtf") else None
         pacbio_gtfs = cohort.get("pacbio_gtfs") or cohort.get("pacbio_gtf")
         rust_calib_json = cohort.get("rust_calib_json")
+        ds_frac = float(cohort.get("downsample_frac", 1.0))
+        already_ds_bams = bool(cohort.get("already_downsampled_bams", False))
+        needs_in_memory_ds = ds_frac < 1.0 and not already_ds_bams
         skip_boundary_and_calib = (
-            max_loci == 0 and cands_gtf is not None and _gtf_has_feat_comments(cands_gtf)
+            max_loci == 0
+            and not needs_in_memory_ds
+            and cands_gtf is not None
+            and _gtf_has_feat_comments(cands_gtf)
         )
 
         if skip_boundary_and_calib:
@@ -1312,10 +1348,10 @@ def write_scorer_shards(
         sample_weights = np.asarray([float(r.get("sample_weight", 1.0)) for r in sl], dtype=np.float32)
         chroms = np.asarray([str(r["chrom"]) for r in sl])
         locus_ids = np.asarray([int(r.get("locus_id", i)) for i, r in enumerate(sl)], dtype=np.int32)
+        has_dn = any("depth_norm_feats" in r and r["depth_norm_feats"] is not None for r in sl)
 
         spath = out_dir / f"scorer_{split}_{si:03d}.npz"
-        np.savez_compressed(
-            spath,
+        save_kwargs: Dict[str, Any] = dict(
             tokens=tokens,
             token_mask=mask,
             exon_coords=exon_coords,
@@ -1326,6 +1362,17 @@ def write_scorer_shards(
             chroms=chroms,
             locus_ids=locus_ids,
         )
+        if has_dn:
+            save_kwargs["depth_norm_feats"] = np.stack(
+                [
+                    np.asarray(r["depth_norm_feats"], dtype=np.float32)
+                    if ("depth_norm_feats" in r and r["depth_norm_feats"] is not None)
+                    else np.zeros(PATH_DEPTH_NORM_DIM, dtype=np.float32)
+                    for r in sl
+                ],
+                axis=0,
+            ).astype(np.float32)
+        np.savez_compressed(spath, **save_kwargs)
         metas.append(
             {
                 "task": "scorer",
@@ -1362,6 +1409,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-real-candidates", type=int, default=None, help="Optional cap on real scorer candidates per cohort")
     parser.add_argument("--no-calibration", action="store_true", help="Skip auto Pass-1 BAM calibration")
     parser.add_argument("--no-hard-neg-aug", action="store_true", help="Disable structured hard-negative augmentation on real candidates")
+    parser.add_argument(
+        "--downsample-fracs",
+        type=str,
+        default=None,
+        help="Optional comma-separated read-downsampling augmentation fractions in (0,1), e.g. '0.01,0.02,0.05,0.10,0.25' (strictly TRAIN_CHROMS/VAL_CHROMS)",
+    )
+    parser.add_argument(
+        "--downsample-seed",
+        type=int,
+        default=DEFAULT_DOWNSAMPLE_SEED,
+        help="Deterministic QNAME-hash seed for paired-end-safe nested read downsampling (default: 42)",
+    )
+    parser.add_argument(
+        "--downsample-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional cache directory for materialized TRAIN/VAL-only downsampled BAMs & candidate GTFs",
+    )
+    parser.add_argument(
+        "--confluence-bin",
+        type=Path,
+        default=None,
+        help="Optional confluence release binary used with --downsample-cache-dir to emit downsampled --write-candidates GTFs & --dump-calib JSONs",
+    )
+    parser.add_argument("--threads", type=int, default=4, help="Worker threads for on-demand confluence candidate generation")
     parser.add_argument("--sim-dir", type=Path, help="Optional sim/ directory for synthetic cohort augmentation")
     parser.add_argument("--synthetic-loci", type=int, default=0, help="Number of built-in synthetic loci to generate (train+val)")
     parser.add_argument("--seed", type=int, default=20261216)
@@ -1397,6 +1469,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     next_locus_offset = 0
+    ds_fracs = parse_downsample_fracs(args.downsample_fracs)
     if cohorts:
         rc, rf, rs = process_real_cohorts(
             cohorts,
@@ -1405,6 +1478,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_loci=args.max_real_loci,
             max_candidates=args.max_real_candidates,
             augment_hard_negatives=not args.no_hard_neg_aug,
+            downsample_fracs=ds_fracs,
+            downsample_seed=args.downsample_seed,
+            downsample_cache_dir=args.downsample_cache_dir,
+            confluence_bin=args.confluence_bin,
+            threads=args.threads,
         )
         for sp in ("train", "val"):
             base_c = len(coarse_by_split[sp])
@@ -1506,6 +1584,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "excluded_cell_lines": sorted(EXCLUDED_CELL_LINES),
         },
         "global_dim": PATH_GLOBAL_DIM,
+        "depth_norm_dim": PATH_DEPTH_NORM_DIM,
+        "downsample_fracs": ds_fracs,
+        "downsample_seed": int(args.downsample_seed),
         "total_bytes": total_bytes,
         "max_bytes": args.max_bytes,
         "shards": shard_metas,

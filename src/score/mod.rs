@@ -7,11 +7,11 @@ pub mod residual_cal;
 pub mod scorer;
 
 pub use features::{
-    compute_locus_pair_relations, compute_locus_pair_relations_subset,
-    compute_snv_phasing_features, fasta_atract_penalty, fasta_polya_logodds,
-    fasta_splice_dinuc_logodds, is_contiguous_intron_subchain, partition_candidates_loci,
-    populate_locus_path_features, populate_locus_relative_features,
-    populate_locus_relative_features_group, populate_path_features,
+    compute_depth_normalized_features, compute_locus_pair_relations,
+    compute_locus_pair_relations_subset, compute_snv_phasing_features, fasta_atract_penalty,
+    fasta_polya_logodds, fasta_splice_dinuc_logodds, is_contiguous_intron_subchain,
+    partition_candidates_loci, populate_locus_path_features, populate_locus_relative_features,
+    populate_locus_relative_features_group, populate_path_features, PATH_DEPTH_NORM_DIM,
 };
 pub use scorer::{
     bayes_expected_f1_threshold, bayes_expected_f1_threshold_with_alpha,
@@ -1928,5 +1928,49 @@ mod tests {
             ..IdentifiabilityCert::default()
         };
         assert_eq!(compute_snv_phasing_features(&weird), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn shallow_legacy_scorer_projection_preserves_exact_raw_token_features() {
+        let net = load_embedded_path_scorer_net().unwrap();
+        let mut calib = make_base_calib(1);
+        calib.rna[0].mapped_bp = 5_000_000.0;
+        calib.rna[0].active_chrom_bp = 100_000_000.0; // depth = 0.05 bp/bp (shallow!)
+        assert!(calib.low_depth_deficit() > 2.0);
+
+        let mut cand = make_base_candidate(
+            0,
+            1_000,
+            3_200,
+            Strand::Plus,
+            vec![(1_000, 1_200), (2_000, 2_200), (3_000, 3_200)],
+            vec![1.5],
+            vec![0.85],
+        );
+        let mut tok0 = [0.0_f32; PATH_TOKEN_DIM];
+        tok0[0] = 200.0_f32.ln_1p();
+        tok0[1] = 0.5_f32.ln_1p();
+        tok0[3] = 5.0_f32.ln_1p();
+        tok0[4] = 1.0;
+        tok0[6] = 1.0;
+        tok0[7] = 1.0_f32.ln_1p(); // 1-read canonical junction
+        tok0[8] = 0.0; // zero overhang entropy on 1 read
+        tok0[9] = 2.5; // GT-AG canonical
+        let mut tok1 = tok0;
+        tok1[4] = 0.0;
+        let mut tok2 = [0.0_f32; PATH_TOKEN_DIM];
+        tok2[0] = 200.0_f32.ln_1p();
+        tok2[1] = 0.5_f32.ln_1p();
+        tok2[5] = 1.0;
+        let orig_tokens = vec![tok0, tok1, tok2];
+        cand.token_features = orig_tokens.clone();
+        cand.global_features[18] = 1.0; // has_fasta
+
+        let scored = score_candidates(vec![cand], &net, &calib);
+        assert_eq!(scored.len(), 1);
+        assert_eq!(
+            scored[0].candidate.token_features, orig_tokens,
+            "legacy low-depth projection must restore exact raw token_features after inference"
+        );
     }
 }
