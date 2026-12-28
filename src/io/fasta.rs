@@ -421,6 +421,32 @@ impl FastaStore {
         self.load_slot_arc(fai_idx).map(Arc::clone)
     }
 
+    /// Return `(window_start_0based, Arc<Vec<u8>>)` covering `pos` on `chrom_id` for lock-free
+    /// sequential Pass-1 streaming (1 MiB pread block or full contig fallback).
+    pub fn get_seq_window_arc(&self, chrom_id: usize, pos: u32) -> Option<(u32, Arc<Vec<u8>>)> {
+        let fai_idx = self.fai_idx_for_chrom(chrom_id)?;
+        let layout = self.fai_layouts.get(fai_idx)?;
+        let p = pos as u64;
+        if p >= layout.len {
+            return None;
+        }
+        if let Some(arc) = self
+            .slots
+            .get(fai_idx)
+            .and_then(|sl| sl.get())
+            .and_then(|o| o.as_ref())
+        {
+            return Some((0, Arc::clone(arc)));
+        }
+        if self.can_pread && layout.line_bases > 0 && layout.line_width >= layout.line_bases {
+            let b_idx = p / FASTA_BLOCK_SIZE;
+            if let Some(blk) = self.load_block(fai_idx, b_idx, layout) {
+                return Some(((b_idx * FASTA_BLOCK_SIZE) as u32, blk));
+            }
+        }
+        self.load_slot_arc(fai_idx).map(|arc| (0, Arc::clone(arc)))
+    }
+
     /// Return a shared `Arc<Vec<u8>>` for the full uppercase contig sequence by contig name.
     pub fn get_contig_arc_by_name(&self, chrom_name: &str) -> Option<Arc<Vec<u8>>> {
         let fai_idx = *self.name_to_fai.get(chrom_name)?;

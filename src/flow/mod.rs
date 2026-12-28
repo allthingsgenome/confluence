@@ -1,6 +1,7 @@
 //! Multi-sample covariation NMF-Flow (phased DAG column generation, IRLS-NNLS, exact MDL, canonical collapse).
 
 pub mod collapse;
+pub mod haplotype;
 pub mod irls;
 pub mod kinetics;
 pub mod pricing;
@@ -58,6 +59,12 @@ pub struct FlowSolveProfile {
     pub n_prune_loo_calls: AtomicU64,
     pub n_prune_prot_calls: AtomicU64,
     pub n_cert_irls_calls: AtomicU64,
+    pub n_snv_loci: AtomicU64,
+    pub n_snv_sites_used: AtomicU64,
+    pub n_snv_cis_emitted: AtomicU64,
+    pub n_snv_trans_emitted: AtomicU64,
+    pub n_snv_cert_paths: AtomicU64,
+    pub n_snv_cert_bubbles: AtomicU64,
 }
 
 pub static FLOW_SOLVE_PROFILE: FlowSolveProfile = FlowSolveProfile {
@@ -82,6 +89,12 @@ pub static FLOW_SOLVE_PROFILE: FlowSolveProfile = FlowSolveProfile {
     n_prune_loo_calls: AtomicU64::new(0),
     n_prune_prot_calls: AtomicU64::new(0),
     n_cert_irls_calls: AtomicU64::new(0),
+    n_snv_loci: AtomicU64::new(0),
+    n_snv_sites_used: AtomicU64::new(0),
+    n_snv_cis_emitted: AtomicU64::new(0),
+    n_snv_trans_emitted: AtomicU64::new(0),
+    n_snv_cert_paths: AtomicU64::new(0),
+    n_snv_cert_bubbles: AtomicU64::new(0),
 };
 
 #[inline]
@@ -578,6 +591,20 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
                 break;
             }
         }
+
+        // Budgeted 2-for-2 bubble-crossover swap refinement on mega-loci (where exact FDSC was skipped):
+        // escapes greedy column-generation chimera traps while strictly lowering exact NB+MDL objective J.
+        if paths.len() >= 2 && paths.len() <= 48 {
+            refine_colgen_2for2_swaps(
+                &problem,
+                graph,
+                &mut irls_ws,
+                &mut paths,
+                &mut w,
+                &mut j_cur,
+                &mut nb_cur,
+            );
+        }
     }
 
     // Post-ColGen Uncovered Splice Edge Rescue (batched IRLS):
@@ -670,6 +697,211 @@ pub fn solve_nmf_flow(graph: &SpliceGraph, calib: &CohortCalibration) -> Vec<Can
             .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     res
+}
+
+/// Strictly budgeted 2-for-2 bubble-crossover swap refinement for column-generation loci
+/// (`|V| > EXACT_FDSC_MAX_EXONS` or path count `> EXACT_FDSC_MAX_PATHS`).
+/// Evaluates at most 12 IRLS solves per locus and accepts only moves with `swap_j < j_cur - 1e-6`.
+fn refine_colgen_2for2_swaps(
+    problem: &FlowProblem,
+    graph: &SpliceGraph,
+    ws: &mut IrlsWorkspace,
+    paths: &mut Vec<FlowPath>,
+    w: &mut Vec<Vec<f64>>,
+    j_cur: &mut f64,
+    nb_cur: &mut f64,
+) {
+    const MAX_2FOR2_IRLS: usize = 12;
+    let n = problem.n_samples;
+    if n == 0 || paths.len() < 2 {
+        return;
+    }
+
+    let mut irls_used = 0usize;
+    for _round in 0..2 {
+        if irls_used >= MAX_2FOR2_IRLS || paths.len() < 2 {
+            break;
+        }
+        let mut ranked: Vec<(f64, usize)> = (0..paths.len())
+            .filter_map(|i| {
+                let p = &paths[i];
+                if p.is_guide_seeded || p.non_contig_edges.len() < 2 || p.nodes.len() < 3 {
+                    return None;
+                }
+                let mw = w[i].iter().copied().fold(0.0f64, f64::max);
+                if mw >= 0.5 {
+                    Some((mw, i))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if ranked.len() < 2 {
+            break;
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.truncate(10);
+
+        let existing_set: HashSet<&[usize]> = paths.iter().map(|p| p.edges.as_slice()).collect();
+        let mut tested: HashSet<(usize, usize, Vec<usize>, Vec<usize>)> = HashSet::new();
+        let mut best_move: BestFlowMove = None;
+
+        'outer: for ra in 0..ranked.len() {
+            let a = ranked[ra].1;
+            let pa = &paths[a];
+            let pa_has_ri = pa
+                .non_contig_edges
+                .iter()
+                .any(|&eid| graph.edges[eid].kind == EdgeKind::RetainedIntron);
+            if pa_has_ri {
+                continue;
+            }
+            for &(_, b) in ranked.iter().skip(ra + 1) {
+                let pb = &paths[b];
+                // Restrict colgen 2-for-2 swaps strictly to same-endpoint (TSS & TES) internal AS
+                // crossovers without retained introns so full-length transcripts are never truncated
+                // or swapped into intron-retaining fragments (e.g. CRY1, CNPY2-AS1).
+                if pa.nodes[0] != pb.nodes[0] || pa.nodes.last() != pb.nodes.last() {
+                    continue;
+                }
+                if pb
+                    .non_contig_edges
+                    .iter()
+                    .any(|&eid| graph.edges[eid].kind == EdgeKind::RetainedIntron)
+                {
+                    continue;
+                }
+                let co_expr = (0..n).any(|s| w[a][s] >= 0.5 && w[b][s] >= 0.5);
+                if !co_expr {
+                    continue;
+                }
+                for idx_a in 1..pa.nodes.len().saturating_sub(1) {
+                    let v = pa.nodes[idx_a];
+                    for idx_b in 1..pb.nodes.len().saturating_sub(1) {
+                        if pb.nodes[idx_b] != v {
+                            continue;
+                        }
+                        if irls_used >= MAX_2FOR2_IRLS {
+                            break 'outer;
+                        }
+                        if pa.edges[..=idx_a] == pb.edges[..=idx_b]
+                            || pa.edges[idx_a + 1..] == pb.edges[idx_b + 1..]
+                        {
+                            continue;
+                        }
+                        let mut c1_edges =
+                            Vec::with_capacity(idx_a + 1 + pb.edges.len() - (idx_b + 1));
+                        c1_edges.extend_from_slice(&pa.edges[..=idx_a]);
+                        c1_edges.extend_from_slice(&pb.edges[idx_b + 1..]);
+
+                        let mut c2_edges =
+                            Vec::with_capacity(idx_b + 1 + pa.edges.len() - (idx_a + 1));
+                        c2_edges.extend_from_slice(&pb.edges[..=idx_b]);
+                        c2_edges.extend_from_slice(&pa.edges[idx_a + 1..]);
+
+                        if c1_edges == c2_edges
+                            || existing_set.contains(c1_edges.as_slice())
+                            || existing_set.contains(c2_edges.as_slice())
+                        {
+                            continue;
+                        }
+                        let (lo_e, hi_e) = if c1_edges <= c2_edges {
+                            (c1_edges, c2_edges)
+                        } else {
+                            (c2_edges, c1_edges)
+                        };
+                        if !tested.insert((a, b, lo_e.clone(), hi_e.clone())) {
+                            continue;
+                        }
+                        let (Some(c1), Some(c2)) = (
+                            problem.build_flow_path(graph, lo_e, false, None),
+                            problem.build_flow_path(graph, hi_e, false, None),
+                        ) else {
+                            continue;
+                        };
+                        // Never allow a 2-for-2 crossover to chop a full-length transcript into two
+                        // truncated fragments across a weak internal boundary.
+                        if collapse::path_pair_splits_weak_internal(graph, pa, &c1, &c2)
+                            || collapse::path_pair_splits_weak_internal(graph, pb, &c1, &c2)
+                        {
+                            continue;
+                        }
+                        // Also require both crossovers to preserve full span or share genuine boundaries
+                        let p_start_of = |p: &FlowPath| -> f32 {
+                            let fv = p.nodes[0];
+                            match graph.strand {
+                                crate::types::Strand::Minus => graph.exons[fv].p_tes,
+                                _ => graph.exons[fv].p_tss,
+                            }
+                        };
+                        let p_end_of = |p: &FlowPath| -> f32 {
+                            let lv = *p.nodes.last().unwrap();
+                            match graph.strand {
+                                crate::types::Strand::Minus => graph.exons[lv].p_tss,
+                                _ => graph.exons[lv].p_tes,
+                            }
+                        };
+                        let a_is_longer = pa.nodes[0] < pb.nodes[0]
+                            && *pa.nodes.last().unwrap() > *pb.nodes.last().unwrap();
+                        let b_is_longer = pb.nodes[0] < pa.nodes[0]
+                            && *pb.nodes.last().unwrap() > *pa.nodes.last().unwrap();
+                        if (a_is_longer && (p_start_of(pb) < 0.55 || p_end_of(pb) < 0.55))
+                            || (b_is_longer && (p_start_of(pa) < 0.55 || p_end_of(pa) < 0.55))
+                        {
+                            continue;
+                        }
+                        let mut trial_paths = Vec::with_capacity(paths.len());
+                        let mut trial_w_init = Vec::with_capacity(paths.len());
+                        for i in 0..paths.len() {
+                            if i != a && i != b {
+                                trial_paths.push(paths[i].clone());
+                                trial_w_init.push(w[i].clone());
+                            }
+                        }
+                        let avg_w: Vec<f64> = (0..n).map(|s| 0.5 * (w[a][s] + w[b][s])).collect();
+                        trial_paths.push(c1);
+                        trial_w_init.push(avg_w.clone());
+                        trial_paths.push(c2);
+                        trial_w_init.push(avg_w);
+
+                        if flow_prof_enabled() {
+                            FLOW_SOLVE_PROFILE
+                                .n_irls_calls
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        let trial_w = solve_irls_nnls_ws(
+                            ws,
+                            problem,
+                            graph,
+                            &trial_paths,
+                            Some(&trial_w_init),
+                        );
+                        let (trial_j, trial_nb) =
+                            evaluate_objective_parts_indexed(ws, problem, &trial_paths, &trial_w);
+                        irls_used += 1;
+
+                        if trial_j < *j_cur - 2.0
+                            && best_move
+                                .as_ref()
+                                .map(|(bj, _, _, _)| trial_j < *bj)
+                                .unwrap_or(true)
+                        {
+                            best_move = Some((trial_j, trial_nb, trial_paths, trial_w));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((new_j, new_nb, new_paths, new_w)) = best_move {
+            *paths = new_paths;
+            *w = new_w;
+            *j_cur = new_j;
+            *nb_cur = new_nb;
+        } else {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]

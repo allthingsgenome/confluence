@@ -13,7 +13,7 @@ use crate::sketch::rna::{concat_coalesce_rle, merge_sorted_read_ends, sum_rle_sl
 use crate::types::{
     ChromRegistry, CohortCalibration, CrossTileBridge, JunctionKey, JunctionStats,
     LongReadTileSketch, NascentTileSketch, RawJunctionKey, SampleTileSketch, Strand, StrandMode,
-    TileGroup, TileSketch, TILE_SIZE,
+    TileGroup, TileSketch, TileSnvJuncLink, TileSnvPairLink, TileSnvSite, TILE_SIZE,
 };
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -37,7 +37,7 @@ pub const DEFAULT_SPILL_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
 enum StoredSampleTile {
     InMemory {
-        sketch: SampleTileSketch,
+        sketch: Box<SampleTileSketch>,
         est_bytes: usize,
     },
     Spilled {
@@ -205,7 +205,7 @@ impl SketchStore {
         enum PoppedTile {
             Rna {
                 key: (usize, u32, usize),
-                sketch: SampleTileSketch,
+                sketch: Box<SampleTileSketch>,
                 est_bytes: usize,
             },
             Nascent {
@@ -538,7 +538,7 @@ impl SketchStore {
                     est_bytes,
                 } => {
                     self.in_memory_bytes.fetch_sub(est_bytes, Ordering::Relaxed);
-                    s
+                    *s
                 }
                 StoredSampleTile::Spilled { path, .. } => {
                     let bytes = std::fs::read(&path)?;
@@ -558,7 +558,7 @@ impl SketchStore {
         self.rna_tiles.lock().unwrap().insert(
             key,
             StoredSampleTile::InMemory {
-                sketch: merged,
+                sketch: Box::new(merged),
                 est_bytes,
             },
         );
@@ -931,7 +931,7 @@ impl SketchStore {
         let guard = self.rna_tiles.lock().unwrap();
         match guard.get(&(chrom_id, tile_idx, sample_idx)) {
             None => Ok(None),
-            Some(StoredSampleTile::InMemory { sketch, .. }) => Ok(Some(sketch.clone())),
+            Some(StoredSampleTile::InMemory { sketch, .. }) => Ok(Some(sketch.as_ref().clone())),
             Some(StoredSampleTile::Spilled { path, .. }) => {
                 let p = path.clone();
                 drop(guard);
@@ -958,7 +958,7 @@ impl SketchStore {
             None => Ok(None),
             Some(StoredSampleTile::InMemory { sketch, est_bytes }) => {
                 self.in_memory_bytes.fetch_sub(est_bytes, Ordering::Relaxed);
-                Ok(Some(sketch))
+                Ok(Some(*sketch))
             }
             Some(StoredSampleTile::Spilled { path, .. }) => {
                 let bytes = std::fs::read(&path)
@@ -1331,6 +1331,9 @@ impl SketchStore {
                         merged.starts_5p = tile_s.starts_5p;
                         merged.ends_3p = tile_s.ends_3p;
                         merged.junctions = tile_s.junctions;
+                        merged.snv_sites = tile_s.snv_sites;
+                        merged.snv_junc_links = tile_s.snv_junc_links;
+                        merged.snv_pair_links = tile_s.snv_pair_links;
                         if single_tile {
                             merged.phased_subpaths = tile_s.phased_subpaths;
                         } else {
@@ -1345,6 +1348,8 @@ impl SketchStore {
                     }
                     merge_sorted_read_ends(&mut merged.starts_5p, &tile_s.starts_5p);
                     merge_sorted_read_ends(&mut merged.ends_3p, &tile_s.ends_3p);
+                    merge_snv_sites_into(&mut merged.snv_sites, &tile_s.snv_sites);
+                    merge_snv_pair_links_into(&mut merged.snv_pair_links, &tile_s.snv_pair_links);
 
                     let junc_offset = merged.junctions.len() as u32;
                     let can_append_direct = merged
@@ -1360,6 +1365,17 @@ impl SketchStore {
                             let shifted: SmallVec<[u32; 4]> =
                                 chain.into_iter().map(|idx| idx + junc_offset).collect();
                             *subpath_agg.entry(shifted).or_insert(0) += cnt;
+                        }
+                        if !tile_s.snv_junc_links.is_empty() {
+                            let shifted: Vec<TileSnvJuncLink> = tile_s
+                                .snv_junc_links
+                                .into_iter()
+                                .map(|mut l| {
+                                    l.junc_idx = l.junc_idx.saturating_add(junc_offset);
+                                    l
+                                })
+                                .collect();
+                            merge_snv_junc_links_into(&mut merged.snv_junc_links, &shifted);
                         }
                     } else {
                         // Fallback when tiles aren't strictly disjoint in junction donor space:
@@ -1377,6 +1393,14 @@ impl SketchStore {
                                 raw_existing.push((rk_chain, cnt));
                             }
                         }
+                        let raw_existing_snv_links: Vec<(u32, RawJunctionKey, u32, u32)> =
+                            std::mem::take(&mut merged.snv_junc_links)
+                                .into_iter()
+                                .filter_map(|l| {
+                                    let rk = *old_keys.get(l.junc_idx as usize)?;
+                                    Some((l.snv_pos, rk, l.ref_cnt, l.alt_cnt))
+                                })
+                                .collect();
 
                         let mut jmap: BTreeMap<RawJunctionKey, JunctionStats> =
                             merged.junctions.into_iter().collect();
@@ -1417,6 +1441,41 @@ impl SketchStore {
                             if remapped.len() >= 2 {
                                 *subpath_agg.entry(remapped).or_insert(0) += cnt;
                             }
+                        }
+                        if !raw_existing_snv_links.is_empty() || !tile_s.snv_junc_links.is_empty() {
+                            let mut lmap: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+                            for (snv_pos, rk, rc, ac) in raw_existing_snv_links {
+                                if let Ok(ni) =
+                                    merged.junctions.binary_search_by(|(mk, _)| mk.cmp(&rk))
+                                {
+                                    let e = lmap.entry((snv_pos, ni as u32)).or_insert((0, 0));
+                                    e.0 = e.0.saturating_add(rc);
+                                    e.1 = e.1.saturating_add(ac);
+                                }
+                            }
+                            for l in tile_s.snv_junc_links {
+                                if let Some((rk, _)) = tile_s.junctions.get(l.junc_idx as usize) {
+                                    if let Ok(ni) =
+                                        merged.junctions.binary_search_by(|(mk, _)| mk.cmp(rk))
+                                    {
+                                        let e =
+                                            lmap.entry((l.snv_pos, ni as u32)).or_insert((0, 0));
+                                        e.0 = e.0.saturating_add(l.ref_cnt);
+                                        e.1 = e.1.saturating_add(l.alt_cnt);
+                                    }
+                                }
+                            }
+                            merged.snv_junc_links = lmap
+                                .into_iter()
+                                .map(
+                                    |((snv_pos, junc_idx), (ref_cnt, alt_cnt))| TileSnvJuncLink {
+                                        snv_pos,
+                                        junc_idx,
+                                        ref_cnt,
+                                        alt_cnt,
+                                    },
+                                )
+                                .collect();
                         }
                     }
                 }
@@ -1526,6 +1585,102 @@ fn is_rna_tile_empty(s: &SampleTileSketch) -> bool {
         && s.ends_3p.is_empty()
         && s.junctions.is_empty()
         && s.phased_subpaths.is_empty()
+        && s.snv_sites.is_empty()
+        && s.snv_junc_links.is_empty()
+        && s.snv_pair_links.is_empty()
+}
+
+fn merge_snv_sites_into(dst: &mut Vec<TileSnvSite>, src: &[TileSnvSite]) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.is_empty() || dst.last().unwrap().pos < src.first().unwrap().pos {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let mut map: BTreeMap<u32, TileSnvSite> = dst.iter().map(|s| (s.pos, *s)).collect();
+    for s in src {
+        map.entry(s.pos)
+            .and_modify(|e| {
+                if e.alt_base == s.alt_base && e.ref_base == s.ref_base {
+                    e.ref_cnt = e.ref_cnt.saturating_add(s.ref_cnt);
+                    e.alt_cnt = e.alt_cnt.saturating_add(s.alt_cnt);
+                } else if s.ref_cnt.saturating_add(s.alt_cnt) > e.ref_cnt.saturating_add(e.alt_cnt)
+                {
+                    *e = *s;
+                }
+            })
+            .or_insert(*s);
+    }
+    *dst = map.into_values().collect();
+}
+
+fn merge_snv_junc_links_into(dst: &mut Vec<TileSnvJuncLink>, src: &[TileSnvJuncLink]) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.is_empty()
+        || (dst.last().unwrap().snv_pos, dst.last().unwrap().junc_idx)
+            < (src.first().unwrap().snv_pos, src.first().unwrap().junc_idx)
+    {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let mut map: BTreeMap<(u32, u32), (u32, u32)> = dst
+        .iter()
+        .map(|l| ((l.snv_pos, l.junc_idx), (l.ref_cnt, l.alt_cnt)))
+        .collect();
+    for l in src {
+        let e = map.entry((l.snv_pos, l.junc_idx)).or_insert((0, 0));
+        e.0 = e.0.saturating_add(l.ref_cnt);
+        e.1 = e.1.saturating_add(l.alt_cnt);
+    }
+    *dst = map
+        .into_iter()
+        .map(
+            |((snv_pos, junc_idx), (ref_cnt, alt_cnt))| TileSnvJuncLink {
+                snv_pos,
+                junc_idx,
+                ref_cnt,
+                alt_cnt,
+            },
+        )
+        .collect();
+}
+
+fn merge_snv_pair_links_into(dst: &mut Vec<TileSnvPairLink>, src: &[TileSnvPairLink]) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.is_empty()
+        || (dst.last().unwrap().pos1, dst.last().unwrap().pos2)
+            < (src.first().unwrap().pos1, src.first().unwrap().pos2)
+    {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let mut map: BTreeMap<(u32, u32), [u32; 4]> = dst
+        .iter()
+        .map(|p| ((p.pos1, p.pos2), [p.c00, p.c01, p.c10, p.c11]))
+        .collect();
+    for p in src {
+        let e = map.entry((p.pos1, p.pos2)).or_insert([0; 4]);
+        e[0] = e[0].saturating_add(p.c00);
+        e[1] = e[1].saturating_add(p.c01);
+        e[2] = e[2].saturating_add(p.c10);
+        e[3] = e[3].saturating_add(p.c11);
+    }
+    *dst = map
+        .into_iter()
+        .map(|((pos1, pos2), c)| TileSnvPairLink {
+            pos1,
+            pos2,
+            c00: c[0],
+            c01: c[1],
+            c10: c[2],
+            c11: c[3],
+        })
+        .collect();
 }
 
 fn is_nascent_tile_empty(n: &NascentTileSketch) -> bool {
@@ -1553,8 +1708,13 @@ fn merge_two_sample_tiles(dst: &mut SampleTileSketch, src: SampleTileSketch) {
     }
     merge_sorted_read_ends(&mut dst.starts_5p, &src.starts_5p);
     merge_sorted_read_ends(&mut dst.ends_3p, &src.ends_3p);
+    merge_snv_sites_into(&mut dst.snv_sites, &src.snv_sites);
+    merge_snv_pair_links_into(&mut dst.snv_pair_links, &src.snv_pair_links);
 
-    if !src.junctions.is_empty() || !src.phased_subpaths.is_empty() {
+    if !src.junctions.is_empty()
+        || !src.phased_subpaths.is_empty()
+        || !src.snv_junc_links.is_empty()
+    {
         let old_dst_junctions = std::mem::take(&mut dst.junctions);
         let mut jmap: BTreeMap<RawJunctionKey, JunctionStats> =
             old_dst_junctions.iter().cloned().collect();
@@ -1597,6 +1757,39 @@ fn merge_two_sample_tiles(dst: &mut SampleTileSketch, src: SampleTileSketch) {
             }
         }
         dst.phased_subpaths = subpath_agg.into_iter().collect();
+
+        if !dst.snv_junc_links.is_empty() || !src.snv_junc_links.is_empty() {
+            let mut lmap: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+            for l in std::mem::take(&mut dst.snv_junc_links) {
+                if let Some((k, _)) = old_dst_junctions.get(l.junc_idx as usize) {
+                    if let Ok(ni) = dst.junctions.binary_search_by(|(mk, _)| mk.cmp(k)) {
+                        let e = lmap.entry((l.snv_pos, ni as u32)).or_insert((0, 0));
+                        e.0 = e.0.saturating_add(l.ref_cnt);
+                        e.1 = e.1.saturating_add(l.alt_cnt);
+                    }
+                }
+            }
+            for l in src.snv_junc_links {
+                if let Some((k, _)) = src.junctions.get(l.junc_idx as usize) {
+                    if let Ok(ni) = dst.junctions.binary_search_by(|(mk, _)| mk.cmp(k)) {
+                        let e = lmap.entry((l.snv_pos, ni as u32)).or_insert((0, 0));
+                        e.0 = e.0.saturating_add(l.ref_cnt);
+                        e.1 = e.1.saturating_add(l.alt_cnt);
+                    }
+                }
+            }
+            dst.snv_junc_links = lmap
+                .into_iter()
+                .map(
+                    |((snv_pos, junc_idx), (ref_cnt, alt_cnt))| TileSnvJuncLink {
+                        snv_pos,
+                        junc_idx,
+                        ref_cnt,
+                        alt_cnt,
+                    },
+                )
+                .collect();
+        }
     }
 }
 

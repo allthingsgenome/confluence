@@ -2423,6 +2423,7 @@ fn emit_long_read_phased_subpaths(
             counts_per_sample,
             is_gapped: false,
             is_long_read: true,
+            is_snv_phased: false,
             expected_span_bp,
         });
     }

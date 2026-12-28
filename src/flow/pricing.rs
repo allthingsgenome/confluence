@@ -13,6 +13,7 @@ pub struct PhasingCommitment {
     pub expected_out_eid: usize,
     pub q_idx: usize,
     pub is_long_read: bool,
+    pub is_snv_phased: bool,
     pub is_gapped: bool,
     pub max_gap_bp: u32,
     pub q_total: f64,
@@ -182,6 +183,9 @@ pub struct CsrGraph {
     pub phased_pair_support: FlatPairMap,
     pub phased_commit_at_node: Vec<Vec<PhasingCommitment>>,
     pub phased_upstream_for_edge: Vec<Vec<PhasingCommitment>>,
+    /// Per-edge SNV trans-haplotype incompatibilities indexed by `edge_b`: `(edge_a, total_cnt, tc_idx)`.
+    pub snv_trans_for_edge: Vec<Vec<(usize, f64, usize)>>,
+    pub snv_trans_counts_flat: Vec<f64>,
     pub splice_eids: Vec<usize>,
     pub splice_rows: Vec<usize>,
 }
@@ -372,7 +376,11 @@ impl CsrGraph {
                 continue;
             }
             let max_gap_bp = problem.phased_max_gap_bp[q_idx];
-            let strong = (q.is_long_read && q_total >= 1.0) || (!q.is_long_read && q_total >= 2.0);
+            // SNV cis-phased subpaths provide POSITIVE support & certification ONLY (a biallelic
+            // alternative branch expressed from both haplotypes is NOT incompatible with an H0 branch;
+            // explicit negative exclusion is enforced strictly via `graph.snv_trans_conflicts`).
+            let strong = !q.is_snv_phased
+                && ((q.is_long_read && q_total >= 1.0) || (!q.is_long_read && q_total >= 2.0));
             for i in 0..q.edge_seq.len() {
                 let a = q.edge_seq[i];
                 let Some(ea) = graph.edges.get(a) else {
@@ -396,6 +404,7 @@ impl CsrGraph {
                             expected_out_eid: b,
                             q_idx,
                             is_long_read: q.is_long_read,
+                            is_snv_phased: q.is_snv_phased,
                             is_gapped: q.is_gapped,
                             max_gap_bp,
                             q_total,
@@ -414,6 +423,21 @@ impl CsrGraph {
                         }
                     }
                 }
+            }
+        }
+
+        let n_tc = graph.snv_trans_conflicts.len();
+        let mut snv_trans_for_edge: Vec<Vec<(usize, f64, usize)>> = vec![Vec::new(); num_edges];
+        let mut snv_trans_counts_flat = vec![0.0f64; n_tc * n_samples];
+        for (tc_idx, tc) in graph.snv_trans_conflicts.iter().enumerate() {
+            let mut tot = 0.0f64;
+            for s in 0..n_samples {
+                let c = tc.counts_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
+                snv_trans_counts_flat[tc_idx * n_samples + s] = c;
+                tot += c;
+            }
+            if tot > 0.0 && tc.edge_a < num_edges && tc.edge_b < num_edges {
+                snv_trans_for_edge[tc.edge_b].push((tc.edge_a, tot, tc_idx));
             }
         }
 
@@ -499,6 +523,8 @@ impl CsrGraph {
             phased_pair_support: FlatPairMap::from_map(phased_pair_support),
             phased_commit_at_node,
             phased_upstream_for_edge,
+            snv_trans_for_edge,
+            snv_trans_counts_flat,
             splice_eids,
             splice_rows,
         }
@@ -1278,8 +1304,9 @@ fn dag_beam_dp_ws(
                 } else {
                     q_proj
                 };
-                let strong_dir =
-                    (c.is_long_read && q_eff >= 1.0) || (!c.is_long_read && q_eff >= 1.5);
+                let strong_dir = (c.is_long_read && q_eff >= 1.0)
+                    || (c.is_snv_phased && q_eff >= 2.5)
+                    || (!c.is_long_read && !c.is_snv_phased && q_eff >= 1.5);
                 if !strong_dir {
                     continue;
                 }
@@ -1312,12 +1339,22 @@ fn dag_beam_dp_ws(
                     } else {
                         (4.0 * q_eff.ln_1p() * scale_fac).max(0.5 * q_gain)
                     }
+                } else if c.is_snv_phased {
+                    if exp_res_u > 0.25 {
+                        (10.0 * q_eff.ln_1p() * scale_fac).max(1.25 * q_gain + 0.5 * exp_gain)
+                    } else {
+                        (2.0 * q_eff.ln_1p() * scale_fac).max(0.35 * q_gain)
+                    }
                 } else if exp_res_u > 0.25 {
                     (5.0 * q_eff.ln_1p() * scale_fac).max(1.0 * q_gain + 0.35 * exp_gain)
                 } else {
                     (0.75 * q_eff.ln_1p() * scale_fac).max(0.25 * q_gain)
                 };
-                let max_gap = if c.is_gapped { c.max_gap_bp } else { u32::MAX };
+                let max_gap = if c.is_gapped && !c.is_snv_phased {
+                    c.max_gap_bp
+                } else {
+                    u32::MAX
+                };
                 dn_node_checks.push((c.anchor_eid, c.expected_out_eid, max_gap, base));
             }
             dn_node_checks.sort_by(|a, b| b.3.total_cmp(&a.3));
@@ -1378,6 +1415,33 @@ fn dag_beam_dp_ws(
                     // Hoist direction-invariant phasing contradiction terms out of the beam loop
                     let mut dn_checks: SmallVec<[(usize, u32, f64); 4]> = SmallVec::new();
                     let mut up_checks: SmallVec<[(usize, u32, bool, f64); 4]> = SmallVec::new();
+                    let mut trans_checks: SmallVec<[(usize, f64); 4]> = SmallVec::new();
+                    if kind != EdgeKind::Contiguous && !csr.snv_trans_for_edge[eid].is_empty() {
+                        let n_s = csr.n_samples;
+                        let scale_fac = step_scale.clamp(1.0, 20.0);
+                        for &(edge_a, _tot, tc_idx) in &csr.snv_trans_for_edge[eid] {
+                            if csr
+                                .phased_pair_support
+                                .get(&(edge_a, eid))
+                                .copied()
+                                .unwrap_or(0.0)
+                                >= 1.0
+                            {
+                                continue;
+                            }
+                            let c_proj = dir_proj(
+                                u_dir,
+                                basis_s,
+                                &csr.snv_trans_counts_flat[tc_idx * n_s..(tc_idx + 1) * n_s],
+                            );
+                            if c_proj >= 3.0 {
+                                trans_checks.push((edge_a, 12.0 * c_proj.ln_1p() * scale_fac));
+                            }
+                        }
+                        if trans_checks.len() > 1 {
+                            trans_checks.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        }
+                    }
                     if check_contra {
                         let n_s = csr.n_samples;
                         let scale_fac = step_scale.clamp(1.0, 20.0);
@@ -1419,7 +1483,8 @@ fn dag_beam_dp_ws(
                                     q_proj
                                 };
                                 let strong_dir = (c.is_long_read && q_eff >= 1.0)
-                                    || (!c.is_long_read && q_eff >= 1.5);
+                                    || (c.is_snv_phased && q_eff >= 2.5)
+                                    || (!c.is_long_read && !c.is_snv_phased && q_eff >= 1.5);
                                 if !strong_dir {
                                     continue;
                                 }
@@ -1454,14 +1519,30 @@ fn dag_beam_dp_ws(
                                     } else {
                                         (4.0 * q_eff.ln_1p() * scale_fac).max(0.5 * q_gain)
                                     }
+                                } else if c.is_snv_phased {
+                                    if anc_res_u > 0.25 {
+                                        (10.0 * q_eff.ln_1p() * scale_fac)
+                                            .max(1.25 * q_gain + 0.5 * anc_gain)
+                                    } else {
+                                        (2.0 * q_eff.ln_1p() * scale_fac).max(0.35 * q_gain)
+                                    }
                                 } else if anc_res_u > 0.25 {
                                     (5.0 * q_eff.ln_1p() * scale_fac)
                                         .max(1.0 * q_gain + 0.35 * anc_gain)
                                 } else {
                                     (0.75 * q_eff.ln_1p() * scale_fac).max(0.25 * q_gain)
                                 };
-                                let max_gap = if c.is_gapped { c.max_gap_bp } else { u32::MAX };
-                                up_checks.push((c.anchor_eid, max_gap, c.is_long_read, base));
+                                let max_gap = if c.is_gapped && !c.is_snv_phased {
+                                    c.max_gap_bp
+                                } else {
+                                    u32::MAX
+                                };
+                                up_checks.push((
+                                    c.anchor_eid,
+                                    max_gap,
+                                    c.is_long_read || c.is_snv_phased,
+                                    base,
+                                ));
                             }
                         }
                     }
@@ -1475,6 +1556,8 @@ fn dag_beam_dp_ws(
                     for (b_idx, st) in ws.beams[v].iter().enumerate() {
                         let mut new_recent = st.recent_non_contig.clone();
                         let mut phased_bonus = 0.0f64;
+                        let mut best_gapped_bonus = 0.0f64;
+                        let mut best_snv_bonus = 0.0f64;
 
                         if kind != EdgeKind::Contiguous {
                             new_recent.push(eid as u32);
@@ -1500,11 +1583,39 @@ fn dag_beam_dp_ws(
                                     q_idx,
                                 )
                             {
-                                phased_bonus += q_gain;
+                                let q = &graph.phased_subpaths[q_idx];
+                                if q.is_snv_phased {
+                                    best_snv_bonus = best_snv_bonus.max(q_gain);
+                                } else if q.is_gapped && !q.is_long_read {
+                                    best_gapped_bonus = best_gapped_bonus.max(q_gain);
+                                } else {
+                                    phased_bonus += q_gain;
+                                }
                             }
                         }
+                        phased_bonus += best_gapped_bonus + best_snv_bonus;
 
                         let mut contra_pen = 0.0f64;
+                        for &(edge_a, base) in &trans_checks {
+                            if base <= contra_pen {
+                                break;
+                            }
+                            if (st.edge_bloom & (1u64 << (edge_a & 63))) != 0
+                                && beam_has_anchor_within_gap(
+                                    graph,
+                                    &ws.beams,
+                                    csr.source_node,
+                                    v,
+                                    b_idx,
+                                    &st.recent_non_contig,
+                                    edge_a,
+                                    u32::MAX,
+                                )
+                            {
+                                contra_pen = base;
+                                break;
+                            }
+                        }
                         for &(anchor_eid, max_gap, base) in &dn_checks {
                             if base <= contra_pen {
                                 break;
@@ -2040,13 +2151,68 @@ fn constrained_edge_dp_ws(
     let n = csr.n_samples;
     let num_exons = csr.num_exons;
 
+    let cov_u0 = dot_f64(&ws.u_dir, &csr.exon_cov_per_sample[u0 * n..(u0 + 1) * n]);
+    let cov_v0 = dot_f64(&ws.u_dir, &csr.exon_cov_per_sample[v0 * n..(v0 + 1) * n]);
+    let min_end_cov = cov_u0.min(cov_v0);
+    // Reject cross-gene readthrough bridges: an unbridged strong TES (`p_end[w] >= 0.55` with no
+    // canonical splice exiting `<= w` to `> w`) or strong TSS (`p_start[w] >= 0.55` with no
+    // canonical splice entering `< w` to `>= w`) strictly between `u0` and `v0`. Intragenic
+    // PRO-seq pause peaks or >25 kb introns inside one gene remain bridged by canonical introns.
+    let mut crosses_unbridged_gene_split = false;
+    if v0 > u0 + 1 {
+        let canon_thr = (0.20 * min_end_cov).max(5.0 * ref_cov);
+        for w in (u0 + 1)..v0 {
+            if csr.node_p_end[w] >= 0.55 {
+                let bridged_out = graph.edges.iter().any(|e| {
+                    e.id != target_eid
+                        && e.kind == EdgeKind::Splice
+                        && e.from <= w
+                        && e.to > w
+                        && dot_f64(
+                            &ws.u_dir,
+                            &csr.edge_cov_per_sample_by_eid[e.id * n..(e.id + 1) * n],
+                        ) >= canon_thr
+                });
+                if !bridged_out {
+                    crosses_unbridged_gene_split = true;
+                    break;
+                }
+            }
+            if csr.node_p_start[w] >= 0.55 {
+                let bridged_in = graph.edges.iter().any(|e| {
+                    e.id != target_eid
+                        && e.kind == EdgeKind::Splice
+                        && e.from < w
+                        && e.to >= w
+                        && dot_f64(
+                            &ws.u_dir,
+                            &csr.edge_cov_per_sample_by_eid[e.id * n..(e.id + 1) * n],
+                        ) >= canon_thr
+                });
+                if !bridged_in {
+                    crosses_unbridged_gene_split = true;
+                    break;
+                }
+            }
+        }
+    }
+    let same_gene_minor = !crosses_unbridged_gene_split
+        && csr.node_p_end[u0] < 0.45
+        && csr.node_p_start[v0] < 0.45
+        && min_end_cov >= 0.25 * cov_u0.max(cov_v0).max(1.0);
+    let cap_cov = if same_gene_minor {
+        ref_cov.max(min_end_cov)
+    } else {
+        ref_cov
+    };
+
     // Precompute node_scores & edge_scores ONCE for this u_dir
     for v in 0..num_exons {
         let res_v = dot_f64(&ws.u_dir, &ws.resid_flat[v * n..(v + 1) * n]);
         let cov_v = dot_f64(&ws.u_dir, &csr.exon_cov_per_sample[v * n..(v + 1) * n]);
         let mut sc = 0.1 * res_v.min(ref_cov) + 0.02 * cov_v.min(ref_cov);
-        if cov_v > 10.0 * ref_cov {
-            sc -= 25.0 * (cov_v / ref_cov).ln();
+        if cov_v > 10.0 * cap_cov {
+            sc -= 25.0 * (cov_v / cap_cov).ln();
         }
         ws.node_scores[v] = sc;
     }
@@ -2086,8 +2252,8 @@ fn constrained_edge_dp_ws(
                 EdgeKind::Contiguous => 0.25 * res_e.min(ref_cov) + 0.02 * cov_e.min(ref_cov),
                 _ => 0.0,
             };
-            if cov_e > 10.0 * ref_cov {
-                sc -= 50.0 * (cov_e / ref_cov).ln();
+            if cov_e > 10.0 * cap_cov {
+                sc -= 50.0 * (cov_e / cap_cov).ln();
             } else if kind == EdgeKind::Splice && cov_e < 0.1 * ref_cov {
                 sc -= 20.0;
             }
@@ -2176,12 +2342,15 @@ fn constrained_edge_dp_ws(
             let matching_qs = &csr.phased_list[ph_s..ph_e];
             let check_contra = kind != EdgeKind::Contiguous
                 && (!csr.phased_commit_at_node[v].is_empty()
-                    || !csr.phased_upstream_for_edge[eid].is_empty());
+                    || !csr.phased_upstream_for_edge[eid].is_empty()
+                    || !csr.snv_trans_for_edge[eid].is_empty());
 
             ws.to_push.clear();
             for (b_idx, st) in ws.beams[v].iter().enumerate() {
                 let mut new_recent = st.recent_non_contig.clone();
                 let mut phased_bonus = 0.0f64;
+                let mut best_gapped_bonus = 0.0f64;
+                let mut best_snv_bonus = 0.0f64;
                 if kind != EdgeKind::Contiguous {
                     new_recent.push(eid as u32);
                     if new_recent.len() > MAX_PHASING_SPAN_EXONS {
@@ -2203,15 +2372,23 @@ fn constrained_edge_dp_ws(
                             q_idx,
                         );
                     if matched {
+                        let q = &graph.phased_subpaths[q_idx];
                         let q_res = ws.phased_res_u[q_idx];
-                        let q_bonus = if graph.phased_subpaths[q_idx].is_long_read {
+                        let q_bonus = if q.is_long_read {
                             q_res.max(0.5 * ref_cov).min(2.0 * ref_cov)
                         } else {
                             q_res.min(ref_cov)
                         };
-                        phased_bonus += q_bonus;
+                        if q.is_snv_phased {
+                            best_snv_bonus = best_snv_bonus.max(q_bonus);
+                        } else if q.is_gapped && !q.is_long_read {
+                            best_gapped_bonus = best_gapped_bonus.max(q_bonus);
+                        } else {
+                            phased_bonus += q_bonus;
+                        }
                     }
                 }
+                phased_bonus += best_gapped_bonus + best_snv_bonus;
                 let contra_pen = if check_contra {
                     phasing_contradiction_penalty_beam(
                         problem,
@@ -2256,7 +2433,8 @@ fn constrained_edge_dp_ws(
     let ph_e = csr.phased_head[target_eid + 1];
     let matching_qs_target = &csr.phased_list[ph_s..ph_e];
     let check_contra_target = !csr.phased_commit_at_node[u0].is_empty()
-        || !csr.phased_upstream_for_edge[target_eid].is_empty();
+        || !csr.phased_upstream_for_edge[target_eid].is_empty()
+        || !csr.snv_trans_for_edge[target_eid].is_empty();
 
     ws.to_push.clear();
     for (b_idx, st) in ws.beams[u0].iter().enumerate() {
@@ -2266,6 +2444,8 @@ fn constrained_edge_dp_ws(
             new_recent.remove(0);
         }
         let mut phased_bonus = 0.0f64;
+        let mut best_gapped_bonus = 0.0f64;
+        let mut best_snv_bonus = 0.0f64;
         for &q_idx in matching_qs_target {
             let mask = csr.phased_bloom_mask[q_idx];
             let matched = (st.edge_bloom & mask) == mask
@@ -2281,15 +2461,23 @@ fn constrained_edge_dp_ws(
                     q_idx,
                 );
             if matched {
+                let q = &graph.phased_subpaths[q_idx];
                 let q_res = ws.phased_res_u[q_idx];
-                let q_bonus = if graph.phased_subpaths[q_idx].is_long_read {
+                let q_bonus = if q.is_long_read {
                     q_res.max(0.5 * ref_cov).min(2.0 * ref_cov)
                 } else {
                     q_res.min(ref_cov)
                 };
-                phased_bonus += q_bonus;
+                if q.is_snv_phased {
+                    best_snv_bonus = best_snv_bonus.max(q_bonus);
+                } else if q.is_gapped && !q.is_long_read {
+                    best_gapped_bonus = best_gapped_bonus.max(q_bonus);
+                } else {
+                    phased_bonus += q_bonus;
+                }
             }
         }
+        phased_bonus += best_gapped_bonus + best_snv_bonus;
         let contra_pen = if check_contra_target {
             phasing_contradiction_penalty_beam(
                 problem,
@@ -2371,6 +2559,7 @@ fn constrained_edge_dp_ws(
                     let matching_qs = &csr.phased_list[ph_s..ph_e];
                     let check_contra = kind != EdgeKind::Contiguous
                         && (!csr.phased_commit_at_node[v].is_empty()
+                            || !csr.snv_trans_for_edge[eid].is_empty()
                             || (!csr.phased_upstream_for_edge[eid].is_empty()
                                 && ws.beams[v]
                                     .iter()
@@ -2380,6 +2569,8 @@ fn constrained_edge_dp_ws(
                     for (b_idx, st) in ws.beams[v].iter().enumerate() {
                         let mut new_recent = st.recent_non_contig.clone();
                         let mut phased_bonus = 0.0f64;
+                        let mut best_gapped_bonus = 0.0f64;
+                        let mut best_snv_bonus = 0.0f64;
                         if kind != EdgeKind::Contiguous {
                             new_recent.push(eid as u32);
                             if new_recent.len() > MAX_PHASING_SPAN_EXONS {
@@ -2401,15 +2592,23 @@ fn constrained_edge_dp_ws(
                                     q_idx,
                                 );
                             if matched {
+                                let q = &graph.phased_subpaths[q_idx];
                                 let q_res = ws.phased_res_u[q_idx];
-                                let q_bonus = if graph.phased_subpaths[q_idx].is_long_read {
+                                let q_bonus = if q.is_long_read {
                                     q_res.max(0.5 * ref_cov).min(2.0 * ref_cov)
                                 } else {
                                     q_res.min(ref_cov)
                                 };
-                                phased_bonus += q_bonus;
+                                if q.is_snv_phased {
+                                    best_snv_bonus = best_snv_bonus.max(q_bonus);
+                                } else if q.is_gapped && !q.is_long_read {
+                                    best_gapped_bonus = best_gapped_bonus.max(q_bonus);
+                                } else {
+                                    phased_bonus += q_bonus;
+                                }
                             }
                         }
+                        phased_bonus += best_gapped_bonus + best_snv_bonus;
                         let contra_pen = if check_contra {
                             phasing_contradiction_penalty_beam(
                                 problem,
@@ -2769,7 +2968,9 @@ fn phasing_contradiction_penalty_beam(
         } else {
             q_proj
         };
-        let strong_dir = (c.is_long_read && q_eff >= 1.0) || (!c.is_long_read && q_eff >= 1.5);
+        let strong_dir = (c.is_long_read && q_eff >= 1.0)
+            || (c.is_snv_phased && q_eff >= 2.5)
+            || (!c.is_long_read && !c.is_snv_phased && q_eff >= 1.5);
         if !strong_dir {
             continue;
         }
@@ -2790,6 +2991,12 @@ fn phasing_contradiction_penalty_beam(
             } else {
                 (4.0 * q_eff.ln_1p() * scale_fac).max(0.5 * q_gain)
             }
+        } else if c.is_snv_phased {
+            if exp_res_u > 0.25 {
+                (10.0 * q_eff.ln_1p() * scale_fac).max(1.25 * q_gain + 0.5 * exp_gain)
+            } else {
+                (2.0 * q_eff.ln_1p() * scale_fac).max(0.35 * q_gain)
+            }
         } else if exp_res_u > 0.25 {
             (5.0 * q_eff.ln_1p() * scale_fac).max(1.0 * q_gain + 0.35 * exp_gain)
         } else {
@@ -2807,7 +3014,11 @@ fn phasing_contradiction_penalty_beam(
         {
             continue;
         }
-        let max_gap = if c.is_gapped { c.max_gap_bp } else { u32::MAX };
+        let max_gap = if c.is_gapped && !c.is_snv_phased {
+            c.max_gap_bp
+        } else {
+            u32::MAX
+        };
         if !beam_has_anchor_within_gap(
             graph,
             beams,
@@ -2837,7 +3048,9 @@ fn phasing_contradiction_penalty_beam(
             } else {
                 q_proj
             };
-            let strong_dir = (c.is_long_read && q_eff >= 1.0) || (!c.is_long_read && q_eff >= 1.5);
+            let strong_dir = (c.is_long_read && q_eff >= 1.0)
+                || (c.is_snv_phased && q_eff >= 2.5)
+                || (!c.is_long_read && !c.is_snv_phased && q_eff >= 1.5);
             if !strong_dir {
                 continue;
             }
@@ -2856,6 +3069,12 @@ fn phasing_contradiction_penalty_beam(
                 } else {
                     (4.0 * q_eff.ln_1p() * scale_fac).max(0.5 * q_gain)
                 }
+            } else if c.is_snv_phased {
+                if anc_res_u > 0.25 {
+                    (10.0 * q_eff.ln_1p() * scale_fac).max(1.25 * q_gain + 0.5 * anc_gain)
+                } else {
+                    (2.0 * q_eff.ln_1p() * scale_fac).max(0.35 * q_gain)
+                }
             } else if anc_res_u > 0.25 {
                 (5.0 * q_eff.ln_1p() * scale_fac).max(1.0 * q_gain + 0.35 * anc_gain)
             } else {
@@ -2864,7 +3083,11 @@ fn phasing_contradiction_penalty_beam(
             if base <= max_pen {
                 continue;
             }
-            let max_gap = if c.is_gapped { c.max_gap_bp } else { u32::MAX };
+            let max_gap = if c.is_gapped && !c.is_snv_phased {
+                c.max_gap_bp
+            } else {
+                u32::MAX
+            };
             if beam_has_anchor_within_gap(
                 graph,
                 beams,
@@ -2893,12 +3116,47 @@ fn phasing_contradiction_penalty_beam(
                         < 1.0
             });
             let has_competing = has_competing_recent
-                || (c.is_long_read
+                || ((c.is_long_read || c.is_snv_phased)
                     && beam_has_competing_upstream(graph, csr, beams, v, b_idx, c.anchor_eid, eid));
             if !has_competing {
                 continue;
             }
             max_pen = base;
+        }
+    }
+
+    // 3. Explicit SNV trans-haplotype incompatibility between an upstream edge_a and eid
+    if !csr.snv_trans_for_edge[eid].is_empty() {
+        let st_bloom = beams[v][b_idx].edge_bloom;
+        for &(edge_a, tot, _) in &csr.snv_trans_for_edge[eid] {
+            if tot < 3.0
+                || csr
+                    .phased_pair_support
+                    .get(&(edge_a, eid))
+                    .copied()
+                    .unwrap_or(0.0)
+                    >= 1.0
+            {
+                continue;
+            }
+            let base = 12.0 * tot.ln_1p() * scale_fac;
+            if base <= max_pen {
+                continue;
+            }
+            if (st_bloom & (1u64 << (edge_a & 63))) != 0
+                && beam_has_anchor_within_gap(
+                    graph,
+                    beams,
+                    csr.source_node,
+                    v,
+                    b_idx,
+                    recent_non_contig,
+                    edge_a,
+                    u32::MAX,
+                )
+            {
+                max_pen = base;
+            }
         }
     }
 
@@ -3302,13 +3560,16 @@ fn peel_bottleneck_with_caps(
                         let ph_e = csr.phased_head[eid + 1];
                         let matching_qs = &csr.phased_list[ph_s..ph_e];
                         let check_contra = kind != EdgeKind::Contiguous
-                            && !csr.phased_commit_at_node[v].is_empty();
+                            && (!csr.phased_commit_at_node[v].is_empty()
+                                || !csr.snv_trans_for_edge[eid].is_empty());
 
                         to_push.clear();
                         for (b_idx, st) in beams[v].iter().enumerate() {
                             let new_raw_bn = st.raw_bn.min(step_cap);
                             let mut new_recent = st.recent_non_contig.clone();
                             let mut new_phased = st.phased_cnt;
+                            let mut gapped_inc = 0u32;
+                            let mut snv_inc = 0u32;
                             if kind != EdgeKind::Contiguous {
                                 new_recent.push(eid as u32);
                                 if new_recent.len() > MAX_PHASING_SPAN_EXONS {
@@ -3374,9 +3635,18 @@ fn peel_bottleneck_with_caps(
                                     ok
                                 };
                                 if matched {
-                                    new_phased += if q.is_long_read { 3 } else { 1 };
+                                    if q.is_long_read {
+                                        new_phased += 3;
+                                    } else if q.is_snv_phased {
+                                        snv_inc = snv_inc.max(2);
+                                    } else if q.is_gapped {
+                                        gapped_inc = gapped_inc.max(1);
+                                    } else {
+                                        new_phased += 1;
+                                    }
                                 }
                             }
+                            new_phased += gapped_inc + snv_inc;
 
                             let mut contra_discount = 1.0f64;
                             if check_contra {
@@ -3395,7 +3665,11 @@ fn peel_bottleneck_with_caps(
                                     {
                                         continue;
                                     }
-                                    let max_gap = if c.is_gapped { c.max_gap_bp } else { u32::MAX };
+                                    let max_gap = if c.is_gapped && !c.is_snv_phased {
+                                        c.max_gap_bp
+                                    } else {
+                                        u32::MAX
+                                    };
                                     if bn_has_anchor_within_gap(
                                         graph,
                                         beams,
@@ -3406,8 +3680,38 @@ fn peel_bottleneck_with_caps(
                                         c.anchor_eid,
                                         max_gap,
                                     ) {
-                                        let disc = if c.is_long_read { 0.15 } else { 0.35 };
+                                        let disc = if c.is_long_read {
+                                            0.15
+                                        } else if c.is_snv_phased {
+                                            0.22
+                                        } else {
+                                            0.35
+                                        };
                                         contra_discount = contra_discount.min(disc);
+                                    }
+                                }
+                                for &(edge_a, tot, _) in &csr.snv_trans_for_edge[eid] {
+                                    if tot < 3.0
+                                        || csr
+                                            .phased_pair_support
+                                            .get(&(edge_a, eid))
+                                            .copied()
+                                            .unwrap_or(0.0)
+                                            >= 1.0
+                                    {
+                                        continue;
+                                    }
+                                    if bn_has_anchor_within_gap(
+                                        graph,
+                                        beams,
+                                        csr.source_node,
+                                        v,
+                                        b_idx,
+                                        &st.recent_non_contig,
+                                        edge_a,
+                                        u32::MAX,
+                                    ) {
+                                        contra_discount = contra_discount.min(0.20);
                                     }
                                 }
                             }

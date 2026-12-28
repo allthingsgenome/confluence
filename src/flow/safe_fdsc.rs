@@ -22,7 +22,7 @@ use crate::flow::irls::{
 use crate::flow::pricing::CsrGraph;
 use crate::types::{EdgeKind, IdentifiabilityCert, SpliceGraph, Strand, MAX_LOCUS_PATHS_CAP};
 
-pub const EXACT_FDSC_MAX_EXONS: usize = 24;
+pub const EXACT_FDSC_MAX_EXONS: usize = 40;
 pub const EXACT_FDSC_MAX_PATHS: usize = 48;
 pub const EXACT_FDSC_IRLS_BUDGET: usize = 32;
 const IDENTIFIABILITY_SWAP_DELTA: f64 = 1.0;
@@ -1196,11 +1196,15 @@ pub fn compute_identifiability_certs(
                 phased_bubbles: b_cnt as u16,
                 total_bubbles: b_cnt as u16,
                 solver_exact,
+                snv_phased_bubbles: 0,
+                snv_haplotype_support: 0.0,
             });
             continue;
         }
 
         let mut trans_resolved = vec![false; b_cnt - 1];
+        let mut trans_snv_resolved = vec![false; b_cnt - 1];
+        let mut snv_haplotype_support = 0.0f32;
 
         for j in 0..(b_cnt - 1) {
             let b1 = bubbles[j];
@@ -1210,23 +1214,40 @@ pub fn compute_identifiability_certs(
             let b1_nc = bubble_non_contig_edges(graph, p, b1);
             let b2_nc = bubble_non_contig_edges(graph, p, b2);
 
-            // Criterion (a): Direct spanning PhasedSubpath (including is_gapped & is_long_read)
-            let direct_subpath = !b1_nc.is_empty()
-                && !b2_nc.is_empty()
-                && (0..graph.phased_subpaths.len()).any(|q_idx| {
+            // Criterion (a): Direct spanning PhasedSubpath (including is_gapped, is_long_read, is_snv_phased)
+            let mut direct_subpath = false;
+            let mut best_snv_sup = 0.0f32;
+            if !b1_nc.is_empty() && !b2_nc.is_empty() {
+                for q_idx in 0..graph.phased_subpaths.len() {
                     let q = &graph.phased_subpaths[q_idx];
                     let q_sup: f32 = q.counts_per_sample.iter().sum();
-                    let min_sup = if q.is_long_read { 1.0 } else { 2.0 };
+                    let min_sup = if q.is_long_read {
+                        1.0
+                    } else if q.is_snv_phased {
+                        3.0
+                    } else {
+                        2.0
+                    };
                     if q_sup < min_sup {
-                        return false;
+                        continue;
                     }
                     if !problem.subpath_matches_path(graph, q_idx, p) {
-                        return false;
+                        continue;
                     }
                     let hits_b1 = q.edge_seq.iter().any(|eid| b1_nc.contains(eid));
                     let hits_b2 = q.edge_seq.iter().any(|eid| b2_nc.contains(eid));
-                    hits_b1 && hits_b2
-                });
+                    if hits_b1 && hits_b2 {
+                        direct_subpath = true;
+                        if q.is_snv_phased && q_sup > best_snv_sup {
+                            best_snv_sup = q_sup;
+                        }
+                    }
+                }
+            }
+            if best_snv_sup >= 3.0 {
+                trans_snv_resolved[j] = true;
+                snv_haplotype_support += best_snv_sup;
+            }
 
             if direct_subpath {
                 trans_resolved[j] = true;
@@ -1434,11 +1455,17 @@ pub fn compute_identifiability_certs(
 
         let resolved_transitions = trans_resolved.iter().filter(|&&ok| ok).count();
         let mut phased_bubbles = 0u16;
+        let mut snv_phased_bubbles = 0u16;
         for b_idx in 0..b_cnt {
             let left_ok = b_idx > 0 && trans_resolved[b_idx - 1];
             let right_ok = b_idx + 1 < b_cnt && trans_resolved[b_idx];
             if left_ok || right_ok {
                 phased_bubbles += 1;
+            }
+            let left_snv = b_idx > 0 && trans_snv_resolved[b_idx - 1];
+            let right_snv = b_idx + 1 < b_cnt && trans_snv_resolved[b_idx];
+            if left_snv || right_snv {
+                snv_phased_bubbles += 1;
             }
         }
 
@@ -1492,12 +1519,24 @@ pub fn compute_identifiability_certs(
         let phase_score = ((1 + resolved_transitions) as f32) / (b_cnt as f32);
         let identifiability_score = (0.5 * phase_score + 0.5 * safe_core_frac).clamp(0.0, 1.0);
 
+        if snv_phased_bubbles > 0 && crate::flow::flow_prof_enabled() {
+            use std::sync::atomic::Ordering;
+            crate::flow::FLOW_SOLVE_PROFILE
+                .n_snv_cert_paths
+                .fetch_add(1, Ordering::Relaxed);
+            crate::flow::FLOW_SOLVE_PROFILE
+                .n_snv_cert_bubbles
+                .fetch_add(snv_phased_bubbles as u64, Ordering::Relaxed);
+        }
+
         certs.push(IdentifiabilityCert {
             identifiability_score,
             safe_core_frac,
             phased_bubbles,
             total_bubbles: b_cnt as u16,
             solver_exact,
+            snv_phased_bubbles,
+            snv_haplotype_support,
         });
     }
 
@@ -1786,7 +1825,13 @@ pub(crate) fn path_contradicts_spanning_phasing(
     let self_phased = (0..graph.phased_subpaths.len()).any(|q_idx| {
         let q = &graph.phased_subpaths[q_idx];
         let q_sup: f32 = q.counts_per_sample.iter().sum();
-        let min_sup = if q.is_long_read { 1.0 } else { 2.0 };
+        let min_sup = if q.is_long_read {
+            1.0
+        } else if q.is_snv_phased {
+            3.0
+        } else {
+            2.0
+        };
         q_sup >= min_sup
             && problem.subpath_matches_path(graph, q_idx, p)
             && q.edge_seq.iter().any(|e| left_nc.contains(e))
@@ -1794,6 +1839,33 @@ pub(crate) fn path_contradicts_spanning_phasing(
     });
     if self_phased || long_read_chain_spans_bubbles(graph, valid_lr_chains, p, left_nc, right_nc) {
         return false;
+    }
+
+    // 0. Check explicit SNV trans-haplotype incompatibilities
+    for tc in &graph.snv_trans_conflicts {
+        if left_nc.contains(&tc.edge_a) && right_nc.contains(&tc.edge_b) {
+            let n_samp = problem.n_samples;
+            let tc_tot: f32 = tc.counts_per_sample.iter().sum();
+            let all_active_trans = tc_tot >= 4.0
+                && (n_samp <= 1
+                    || (0..n_samp).all(|s| {
+                        let ca = graph.edges[tc.edge_a]
+                            .cov_per_sample
+                            .get(s)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let cb = graph.edges[tc.edge_b]
+                            .cov_per_sample
+                            .get(s)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ct = tc.counts_per_sample.get(s).copied().unwrap_or(0.0);
+                        ca < 1.0 || cb < 1.0 || ct >= 3.0
+                    }));
+            if all_active_trans {
+                return true;
+            }
+        }
     }
 
     let left_nodes: HashSet<usize> = left_nc
@@ -1807,13 +1879,62 @@ pub(crate) fn path_contradicts_spanning_phasing(
         .flat_map(|e| [e.from, e.to])
         .collect();
 
-    // 1. Check PhasedSubpath commitments (especially is_long_read)
-    for q in &graph.phased_subpaths {
+    // 1. Check PhasedSubpath commitments (especially is_long_read; skip is_snv_phased since
+    //    cis SNV phasing is positive-only and trans conflicts are already checked strictly in step 0)
+    for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
+        if q.is_snv_phased {
+            continue;
+        }
         let q_sup: f32 = q.counts_per_sample.iter().sum();
         let strong = (q.is_long_read && q_sup >= 1.0) || (!q.is_long_read && q_sup >= 3.0);
         if !strong || q.edge_seq.len() < 2 {
             continue;
         }
+        let max_gap_bp = if !q.is_long_read && !q.is_snv_phased && q.is_gapped {
+            problem
+                .phased_max_gap_bp
+                .get(q_idx)
+                .copied()
+                .unwrap_or(u32::MAX)
+        } else {
+            u32::MAX
+        };
+        let path_span_within_gap = |from_node: usize, to_node: usize| -> bool {
+            if max_gap_bp == u32::MAX {
+                return true;
+            }
+            let Some(p0) = p.nodes.iter().position(|&nid| nid == from_node) else {
+                return false;
+            };
+            let Some(p1) = p.nodes.iter().position(|&nid| nid == to_node) else {
+                return false;
+            };
+            if p0 > p1 {
+                return false;
+            }
+            let mut acc_bp = 0u32;
+            for idx in p0..=p1 {
+                if let Some(ex) = graph.exons.get(p.nodes[idx]) {
+                    acc_bp = acc_bp.saturating_add(ex.end.saturating_sub(ex.start));
+                    if acc_bp > max_gap_bp {
+                        return false;
+                    }
+                }
+                if idx > p0 {
+                    if let Some(&eid_mid) = p.edges.get(idx) {
+                        if let Some(em) = graph.edges.get(eid_mid) {
+                            if em.kind == EdgeKind::RetainedIntron {
+                                acc_bp = acc_bp.saturating_add(em.eff_len.round().max(0.0) as u32);
+                                if acc_bp > max_gap_bp {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            acc_bp <= max_gap_bp
+        };
         for i in 0..q.edge_seq.len() {
             let a = q.edge_seq[i];
             let Some(ea) = graph.edges.get(a) else {
@@ -1837,6 +1958,7 @@ pub(crate) fn path_contradicts_spanning_phasing(
                     && !right_nc.contains(&b)
                     && right_nodes.contains(&eb.from)
                     && b_cov >= 0.5
+                    && path_span_within_gap(ea.to, eb.from)
                 {
                     return true;
                 }
@@ -1846,6 +1968,8 @@ pub(crate) fn path_contradicts_spanning_phasing(
                     && !left_nc.contains(&a)
                     && (left_nodes.contains(&ea.from) || left_nodes.contains(&ea.to))
                     && a_cov >= 0.5
+                    && (path_span_within_gap(ea.to, eb.from)
+                        || path_span_within_gap(ea.from, eb.from))
                 {
                     return true;
                 }
@@ -1998,6 +2122,7 @@ mod tests {
                 is_gapped: true,
                 is_long_read: false,
                 expected_span_bp: 360,
+                ..Default::default()
             },
             PhasedSubpath {
                 edge_seq: smallvec![2, 7], // gapped [J1B, J3B] skipping J_2_3a & J2
@@ -2005,6 +2130,7 @@ mod tests {
                 is_gapped: true,
                 is_long_read: false,
                 expected_span_bp: 360,
+                ..Default::default()
             },
         ];
 
@@ -2242,6 +2368,7 @@ mod tests {
                 is_gapped: false,
                 is_long_read: true,
                 expected_span_bp: 0,
+                ..Default::default()
             },
             PhasedSubpath {
                 edge_seq: smallvec![2, 4, 6, 8],
@@ -2249,6 +2376,7 @@ mod tests {
                 is_gapped: false,
                 is_long_read: true,
                 expected_span_bp: 0,
+                ..Default::default()
             },
         ];
         let g_lr = build_2_bubble(vec![20.0, 40.0], vec![20.0, 40.0], lr_phased);
@@ -2582,6 +2710,7 @@ mod tests {
                     is_gapped: false,
                     is_long_read: true,
                     expected_span_bp: 0,
+                    ..Default::default()
                 },
                 PhasedSubpath {
                     edge_seq: smallvec![2, 4, 6],
@@ -2589,6 +2718,7 @@ mod tests {
                     is_gapped: false,
                     is_long_read: true,
                     expected_span_bp: 0,
+                    ..Default::default()
                 },
             ],
             long_read_chains: lr_chains,
@@ -2718,6 +2848,7 @@ mod tests {
                 is_gapped: false,
                 is_long_read: true,
                 expected_span_bp: 0,
+                ..Default::default()
             }],
             locus_bg_per_sample: vec![0.05],
             ..Default::default()
@@ -2899,6 +3030,7 @@ mod tests {
                     is_gapped: false,
                     is_long_read: true,
                     expected_span_bp: 0,
+                    ..Default::default()
                 },
                 PhasedSubpath {
                     edge_seq: smallvec![2, 4, 6],
@@ -2906,6 +3038,7 @@ mod tests {
                     is_gapped: false,
                     is_long_read: true,
                     expected_span_bp: 0,
+                    ..Default::default()
                 },
             ],
             long_read_chains: vec![

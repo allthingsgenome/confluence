@@ -345,8 +345,18 @@ impl FlowProblem {
         let mut phased_scale_flat = vec![1.0f64; n_samples * num_phased];
 
         for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
-            // High row weight omega_long for full-length long-read phasing anchors.
-            let omega_q = if q.is_long_read { 6.0 } else { 1.0 };
+            // High row weight omega_long for full-length long-read phasing anchors;
+            // strong weight 2.0 for statistically verified SNV cis-haplotype anchors;
+            // gentle weight 0.5 for sparse gapped short-read mate pairs.
+            let omega_q = if q.is_long_read {
+                6.0
+            } else if q.is_snv_phased {
+                2.0
+            } else if q.is_gapped {
+                0.5
+            } else {
+                1.0
+            };
             weights_omega.push(omega_q);
             for (s, target_s) in targets.iter_mut().enumerate().take(n_samples) {
                 let y = q.counts_per_sample.get(s).copied().unwrap_or(0.0).max(0.0);
@@ -371,7 +381,7 @@ impl FlowProblem {
                 estimate_subpath_exonic_span_bp(graph, &out_edges, &q.edge_seq, q.expected_span_bp);
             phased_span_bp.push(span_bp);
 
-            let max_gap = if q.is_long_read {
+            let max_gap = if q.is_long_read || q.is_snv_phased {
                 u32::MAX
             } else {
                 let mut g = 800.0f32;
@@ -389,12 +399,47 @@ impl FlowProblem {
             };
             phased_max_gap_bp.push(max_gap);
 
+            // Cohort-pooled empirical spanning cap for gapped short-read and SNV-phased subpaths so
+            // shallow samples with y_s == 0 never suffer massive artificial over-prediction penalties.
+            let gapped_emp_cap: Option<f64> = if !q.is_long_read && (q.is_gapped || q.is_snv_phased)
+            {
+                let mut sum_y = 0.0f64;
+                let mut sum_min_cov = 0.0f64;
+                for s in 0..n_samples {
+                    let y_s = q.counts_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
+                    let min_end_cov = q
+                        .edge_seq
+                        .iter()
+                        .filter_map(|&eid| graph.edges.get(eid))
+                        .map(|e| e.cov_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64)
+                        .fold(f64::INFINITY, f64::min);
+                    if min_end_cov.is_finite() && min_end_cov > 0.0 {
+                        sum_y += y_s;
+                        sum_min_cov += min_end_cov;
+                    }
+                }
+                if sum_y > 0.0 && sum_min_cov > 0.0 {
+                    Some((1.25 * sum_y / sum_min_cov).clamp(1e-3, 1.0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             for s in 0..n_samples {
                 let scale = if q.is_long_read {
                     1.0
+                } else if q.is_snv_phased {
+                    gapped_emp_cap.unwrap_or(0.25)
                 } else {
                     let rc = calib.rna.get(s).unwrap_or(&default_rc);
-                    fragment_spanning_fraction(span_bp, rc)
+                    let f_frag = fragment_spanning_fraction(span_bp, rc);
+                    if let Some(f_cap) = gapped_emp_cap {
+                        f_frag.min(f_cap)
+                    } else {
+                        f_frag
+                    }
                 };
                 phased_scale_flat[s * num_phased + q_idx] = scale;
             }

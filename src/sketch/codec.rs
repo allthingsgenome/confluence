@@ -2,14 +2,14 @@
 
 use crate::types::{
     JunctionStats, NascentTileSketch, RawJunctionKey, RawOrient, SampleTileSketch, Strand,
-    TileSketch,
+    TileSketch, TileSnvJuncLink, TileSnvPairLink, TileSnvSite,
 };
 use anyhow::{bail, Context, Result};
 use smallvec::SmallVec;
 use std::io::{Read, Write};
 
 const MAGIC: [u8; 4] = *b"CFLT";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const ZSTD_LEVEL: i32 = 1;
 
 const TAG_SAMPLE_TILE: u8 = 1;
@@ -140,6 +140,33 @@ pub fn write_sample_tile_raw<W: Write>(w: &mut W, tile: &SampleTileSketch) -> Re
         write_u32(w, *cnt)?;
     }
 
+    write_u32(w, tile.snv_sites.len() as u32)?;
+    for s in &tile.snv_sites {
+        write_u32(w, s.pos)?;
+        write_u8(w, s.ref_base)?;
+        write_u8(w, s.alt_base)?;
+        write_u32(w, s.ref_cnt)?;
+        write_u32(w, s.alt_cnt)?;
+    }
+
+    write_u32(w, tile.snv_junc_links.len() as u32)?;
+    for l in &tile.snv_junc_links {
+        write_u32(w, l.snv_pos)?;
+        write_u32(w, l.junc_idx)?;
+        write_u32(w, l.ref_cnt)?;
+        write_u32(w, l.alt_cnt)?;
+    }
+
+    write_u32(w, tile.snv_pair_links.len() as u32)?;
+    for p in &tile.snv_pair_links {
+        write_u32(w, p.pos1)?;
+        write_u32(w, p.pos2)?;
+        write_u32(w, p.c00)?;
+        write_u32(w, p.c01)?;
+        write_u32(w, p.c10)?;
+        write_u32(w, p.c11)?;
+    }
+
     Ok(())
 }
 
@@ -232,12 +259,51 @@ pub fn read_sample_tile_raw<R: Read>(r: &mut R) -> Result<SampleTileSketch> {
         phased_subpaths.push((chain, cnt));
     }
 
+    let len_snv = read_u32(r)? as usize;
+    let mut snv_sites = Vec::with_capacity(len_snv);
+    for _ in 0..len_snv {
+        snv_sites.push(TileSnvSite {
+            pos: read_u32(r)?,
+            ref_base: read_u8(r)?,
+            alt_base: read_u8(r)?,
+            ref_cnt: read_u32(r)?,
+            alt_cnt: read_u32(r)?,
+        });
+    }
+
+    let len_snv_junc = read_u32(r)? as usize;
+    let mut snv_junc_links = Vec::with_capacity(len_snv_junc);
+    for _ in 0..len_snv_junc {
+        snv_junc_links.push(TileSnvJuncLink {
+            snv_pos: read_u32(r)?,
+            junc_idx: read_u32(r)?,
+            ref_cnt: read_u32(r)?,
+            alt_cnt: read_u32(r)?,
+        });
+    }
+
+    let len_snv_pair = read_u32(r)? as usize;
+    let mut snv_pair_links = Vec::with_capacity(len_snv_pair);
+    for _ in 0..len_snv_pair {
+        snv_pair_links.push(TileSnvPairLink {
+            pos1: read_u32(r)?,
+            pos2: read_u32(r)?,
+            c00: read_u32(r)?,
+            c01: read_u32(r)?,
+            c10: read_u32(r)?,
+            c11: read_u32(r)?,
+        });
+    }
+
     Ok(SampleTileSketch {
         cov_rle,
         starts_5p,
         ends_3p,
         junctions,
         phased_subpaths,
+        snv_sites,
+        snv_junc_links,
+        snv_pair_links,
     })
 }
 
@@ -475,6 +541,33 @@ fn write_sample_tile_vec(out: &mut Vec<u8>, tile: &SampleTileSketch) {
         }
         push_u32(out, *cnt);
     }
+
+    push_u32(out, tile.snv_sites.len() as u32);
+    for s in &tile.snv_sites {
+        push_u32(out, s.pos);
+        push_u8(out, s.ref_base);
+        push_u8(out, s.alt_base);
+        push_u32(out, s.ref_cnt);
+        push_u32(out, s.alt_cnt);
+    }
+
+    push_u32(out, tile.snv_junc_links.len() as u32);
+    for l in &tile.snv_junc_links {
+        push_u32(out, l.snv_pos);
+        push_u32(out, l.junc_idx);
+        push_u32(out, l.ref_cnt);
+        push_u32(out, l.alt_cnt);
+    }
+
+    push_u32(out, tile.snv_pair_links.len() as u32);
+    for p in &tile.snv_pair_links {
+        push_u32(out, p.pos1);
+        push_u32(out, p.pos2);
+        push_u32(out, p.c00);
+        push_u32(out, p.c01);
+        push_u32(out, p.c10);
+        push_u32(out, p.c11);
+    }
 }
 
 fn read_sample_tile_cursor(c: &mut SliceCursor<'_>) -> Result<SampleTileSketch> {
@@ -566,12 +659,51 @@ fn read_sample_tile_cursor(c: &mut SliceCursor<'_>) -> Result<SampleTileSketch> 
         phased_subpaths.push((chain, cnt));
     }
 
+    let len_snv = c.read_u32()? as usize;
+    let mut snv_sites = Vec::with_capacity(len_snv);
+    for _ in 0..len_snv {
+        snv_sites.push(TileSnvSite {
+            pos: c.read_u32()?,
+            ref_base: c.read_u8()?,
+            alt_base: c.read_u8()?,
+            ref_cnt: c.read_u32()?,
+            alt_cnt: c.read_u32()?,
+        });
+    }
+
+    let len_snv_junc = c.read_u32()? as usize;
+    let mut snv_junc_links = Vec::with_capacity(len_snv_junc);
+    for _ in 0..len_snv_junc {
+        snv_junc_links.push(TileSnvJuncLink {
+            snv_pos: c.read_u32()?,
+            junc_idx: c.read_u32()?,
+            ref_cnt: c.read_u32()?,
+            alt_cnt: c.read_u32()?,
+        });
+    }
+
+    let len_snv_pair = c.read_u32()? as usize;
+    let mut snv_pair_links = Vec::with_capacity(len_snv_pair);
+    for _ in 0..len_snv_pair {
+        snv_pair_links.push(TileSnvPairLink {
+            pos1: c.read_u32()?,
+            pos2: c.read_u32()?,
+            c00: c.read_u32()?,
+            c01: c.read_u32()?,
+            c10: c.read_u32()?,
+            c11: c.read_u32()?,
+        });
+    }
+
     Ok(SampleTileSketch {
         cov_rle,
         starts_5p,
         ends_3p,
         junctions,
         phased_subpaths,
+        snv_sites,
+        snv_junc_links,
+        snv_pair_links,
     })
 }
 
@@ -779,6 +911,9 @@ pub fn estimate_sample_tile_bytes(tile: &SampleTileSketch) -> usize {
             bytes += chain.capacity() * std::mem::size_of::<u32>();
         }
     }
+    bytes += tile.snv_sites.capacity() * std::mem::size_of::<TileSnvSite>();
+    bytes += tile.snv_junc_links.capacity() * std::mem::size_of::<TileSnvJuncLink>();
+    bytes += tile.snv_pair_links.capacity() * std::mem::size_of::<TileSnvPairLink>();
     bytes
 }
 
