@@ -1342,7 +1342,24 @@ def write_scorer_shards(
                     if kc > 0:
                         exon_coords[i, :kc, :] = np.asarray(ex_list[:kc], dtype=np.int32)
 
-        global_feats = np.stack([r["global_feats"] for r in sl], axis=0).astype(np.float32)
+        max_gdim = max(int(np.asarray(r["global_feats"]).shape[0]) for r in sl)
+        padded_gf: List[np.ndarray] = []
+        for r in sl:
+            gf_r = np.asarray(r["global_feats"], dtype=np.float32)
+            if gf_r.shape[0] == max_gdim:
+                padded_gf.append(gf_r)
+            else:
+                buf = np.zeros(max_gdim, dtype=np.float32)
+                buf[: gf_r.shape[0]] = gf_r
+                if max_gdim >= 40 and "depth_norm_feats" in r and r["depth_norm_feats"] is not None:
+                    dn_r = np.asarray(r["depth_norm_feats"], dtype=np.float32)
+                    buf[36:40] = dn_r[:4]
+                if max_gdim >= 47:
+                    bg_v = float(r.get("locus_bg_ratio", 1.0))
+                    bg_c = min(1e9, max(1.0, bg_v)) if math.isfinite(bg_v) else 1.0
+                    buf[46] = np.float32(math.log(bg_c))
+                padded_gf.append(buf)
+        global_feats = np.stack(padded_gf, axis=0).astype(np.float32)
         bg_ratio = np.asarray([r["locus_bg_ratio"] for r in sl], dtype=np.float32)
         labels = np.asarray([r["label"] for r in sl], dtype=np.float32)
         sample_weights = np.asarray([float(r.get("sample_weight", 1.0)) for r in sl], dtype=np.float32)
@@ -1383,6 +1400,7 @@ def write_scorer_shards(
                 "num_samples": n,
                 "num_loci": int(len(set(locus_ids.tolist()))),
                 "max_exons": max_k,
+                "global_dim": max_gdim,
                 "chroms": sorted({str(r["chrom"]) for r in sl}),
             }
         )
@@ -1576,6 +1594,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if total_bytes > args.max_bytes:
         raise RuntimeError(f"Total shard size {total_bytes} bytes exceeds limit {args.max_bytes} bytes")
 
+    scorer_gdims = [int(m["global_dim"]) for m in shard_metas if m.get("task") == "scorer" and "global_dim" in m]
     manifest = {
         "anti_leakage": {
             "train_chroms": sorted(TRAIN_CHROMS),
@@ -1583,7 +1602,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "test_chroms_excluded": ["chr1", "chr10", "chrX"],
             "excluded_cell_lines": sorted(EXCLUDED_CELL_LINES),
         },
-        "global_dim": PATH_GLOBAL_DIM,
+        "global_dim": max(scorer_gdims) if scorer_gdims else PATH_GLOBAL_DIM,
         "depth_norm_dim": PATH_DEPTH_NORM_DIM,
         "downsample_fracs": ds_fracs,
         "downsample_seed": int(args.downsample_seed),

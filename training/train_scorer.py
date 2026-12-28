@@ -266,21 +266,6 @@ class LocusBatchSampler(Sampler[List[int]]):
         self._cached_len = len(batches)
         return iter(batches)
 
-        self.locus_pair_rel: Dict[int, np.ndarray] = {}
-        for uid, grp in enumerate(self.locus_groups):
-            m_grp = len(grp)
-            if 2 <= m_grp <= 128:
-                exons_list: List[List[Tuple[int, int]]] = []
-                g4_vals: List[float] = []
-                for sidx in grp:
-                    item = self.samples[sidx]
-                    k = item[0].shape[0]
-                    ec = np.asarray(item[7], dtype=np.int32).reshape(-1, 2)
-                    exons_list.append([(int(s), int(e)) for s, e in ec[:k] if int(e) > int(s)])
-                    g = item[2]
-                    g4_vals.append(float(g[4]) if len(g) > 4 else 0.0)
-                self.locus_pair_rel[uid] = compute_locus_pair_relations(exons_list, g4_vals)
-
     def __len__(self) -> int:
         return self._cached_len
 
@@ -574,6 +559,9 @@ def augment_multi_exon_batch(
                     gf_aug[..., 2] = torch.where(drop_single, ones, gf_aug[..., 2])
                     gf_aug[..., 5] = torch.where(drop_single, ones, gf_aug[..., 5])
                     gf_aug[..., 20] = torch.where(drop_single, zeros, gf_aug[..., 20])
+                    if gf_aug.shape[-1] > 47:
+                        n1_val = torch.full_like(gf_aug[..., 47], math.log1p(1.0))
+                        gf_aug[..., 47] = torch.where(drop_single, n1_val, gf_aug[..., 47])
                     j_mask_s = drop_single.unsqueeze(-1) & has_next
                     tok_aug[..., 11] = torch.where(
                         j_mask_s, torch.ones_like(tok_aug[..., 11]), tok_aug[..., 11]
@@ -753,13 +741,20 @@ def augment_depth_and_modality_batch(
                     u_cand, (gf_aug[..., 10].float() * b_scale).to(dtype), gf_aug[..., 10]
                 )
 
-            # Extended mapped_reads_m feature (slot 36) scales with depth factor f
+            # Extended active_depth (slot 36) & SNV haplotype support (slot 41) scale with depth factor f
             if gf_aug.shape[-1] > 36:
                 reads_m = torch.expm1(gf_aug[..., 36].float().clamp(min=0.0))
                 gf_aug[..., 36] = torch.where(
                     cand_mask,
                     torch.log1p((reads_m * f_loc).clamp(min=0.0)).to(dtype),
                     gf_aug[..., 36],
+                )
+            if gf_aug.shape[-1] > 41:
+                snv_sup = torch.expm1(gf_aug[..., 41].float().clamp(min=0.0))
+                gf_aug[..., 41] = torch.where(
+                    cand_mask,
+                    torch.log1p((snv_sup * f_loc).clamp(min=0.0)).to(dtype),
+                    gf_aug[..., 41],
                 )
 
     # 2. Nascent modality dropout
@@ -788,6 +783,9 @@ def augment_depth_and_modality_batch(
             zeros = torch.zeros_like(gf_aug[..., 18])
             for gi in (11, 12, 18):
                 gf_aug[..., gi] = torch.where(drop_fa, zeros, gf_aug[..., gi])
+            if gf_aug.shape[-1] > 43:
+                for gi in (40, 41, 43):
+                    gf_aug[..., gi] = torch.where(drop_fa, zeros, gf_aug[..., gi])
             fa_tok_mask = drop_fa.unsqueeze(-1) & tmask
             tok_aug[..., 9] = torch.where(
                 fa_tok_mask, torch.zeros_like(tok_aug[..., 9]), tok_aug[..., 9]

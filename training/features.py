@@ -66,6 +66,7 @@ PATH_TOKEN_DIM = 12
 PATH_GLOBAL_BASE_DIM = 22
 PATH_GLOBAL_LOCUS_DIM = 29
 PATH_GLOBAL_DIM = 36
+PATH_GLOBAL_EXTENDED_DIM = 48
 PATH_DEPTH_NORM_DIM = 4
 PATH_GLOBAL_DEPTH_SLICE = slice(36, 40)
 PAIR_REL_DIM = 4
@@ -1373,6 +1374,27 @@ def populate_locus_relative_features(
         gf[27] = float(rank_of[i]) / rank_denom
         # g[28]: log1p(num_cands_in_locus)
         gf[28] = log_m
+
+    if any(len(item["global_feats"]) >= 46 for item in locus_items):
+        host_rt = compute_se_host_intron_readthrough_frac(locus_items)
+        for i, item in enumerate(locus_items):
+            gf = item["global_feats"]
+            if len(gf) >= 46:
+                gf[45] = float(host_rt[i])
+
+
+def compute_snv_phasing_features(
+    *,
+    snv_phased_bubbles: int = 0,
+    total_bubbles: int = 0,
+    snv_haplotype_support: float = 0.0,
+) -> np.ndarray:
+    """Exact mirror of `src/score/features.rs::compute_snv_phasing_features` (`g[40..42]`)."""
+    tb = int(total_bubbles)
+    frac = max(0.0, min(1.0, float(snv_phased_bubbles) / float(tb))) if tb > 0 else 0.0
+    sup = float(snv_haplotype_support)
+    log_sup = math.log1p(max(0.0, sup)) if math.isfinite(sup) else 0.0
+    return np.array([frac, log_sup], dtype=np.float32)
 
 
 def compute_locus_pair_relations(

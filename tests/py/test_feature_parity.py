@@ -973,6 +973,84 @@ def test_stage2_se_specificity_features_g42_to_g45_rust_parity():
     assert abs(float(feats[3]) - float(h_frac[1])) < 1e-6
 
 
+def test_v2_48dim_feat_comments_snv_and_shards(tmp_path: Path) -> None:
+    from training.features import (
+        PATH_GLOBAL_EXTENDED_DIM,
+        compute_snv_phasing_features,
+    )
+    from training.prepare_shards import write_scorer_shards
+    from training.real_data import parse_gtf_feat_comments
+
+    snv = compute_snv_phasing_features(
+        snv_phased_bubbles=1, total_bubbles=2, snv_haplotype_support=25.0
+    )
+    assert abs(float(snv[0]) - 0.5) < 1e-6
+    assert abs(float(snv[1]) - np.log1p(25.0)) < 1e-6
+
+    g_host = np.zeros(PATH_GLOBAL_EXTENDED_DIM, dtype=np.float32)
+    g_host[4] = np.log1p(100.0)
+    g_host[40:42] = snv
+    g_se = np.zeros(PATH_GLOBAL_EXTENDED_DIM, dtype=np.float32)
+    g_se[4] = np.log1p(2.0)
+    g_se[42] = np.log1p(2.5)
+    g_se[46] = np.log(4.0)
+    g_se[47] = np.log1p(2.0)
+
+    items = [
+        {"exons": [(500, 800), (1800, 2500)], "strand": "+", "global_feats": g_host},
+        {"exons": [(1000, 1500)], "strand": "+", "global_feats": g_se},
+    ]
+    populate_locus_relative_features(items)
+    assert float(g_host[45]) == 0.0
+    assert float(g_se[45]) > 0.90
+
+    # Parse 48-dim #!feat directly and mix with a 36-dim record in write_scorer_shards
+    gtf = tmp_path / "cands48.gtf"
+    g_str = ",".join(f"{float(v):.6f}" for v in g_se)
+    t_str = ",".join(["0.5"] * 12)
+    gtf.write_text(f"#!feat\tT48\t4.0\t{g_str}\t{t_str}\n")
+    parsed = parse_gtf_feat_comments(gtf)
+    assert "T48" in parsed
+    bgr, g_out, t_out = parsed["T48"]
+    assert abs(bgr - 4.0) < 1e-5
+    assert g_out.shape == (PATH_GLOBAL_EXTENDED_DIM,)
+    assert t_out.shape == (1, 12)
+    assert abs(float(g_out[45]) - float(g_se[45])) < 1e-5
+
+    g36 = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
+    dn36 = np.array([1.2, 0.3, 0.4, 2.5], dtype=np.float32)
+    recs = [
+        {
+            "tokens": np.zeros((1, 12), dtype=np.float32),
+            "global_feats": g_out,
+            "depth_norm_feats": g_out[36:40],
+            "locus_bg_ratio": np.float32(4.0),
+            "label": np.float32(1.0),
+            "sample_weight": np.float32(1.0),
+            "chrom": "chr2",
+            "exons": [(1000, 1500)],
+            "locus_id": 1,
+        },
+        {
+            "tokens": np.zeros((1, 12), dtype=np.float32),
+            "global_feats": g36,
+            "depth_norm_feats": dn36,
+            "locus_bg_ratio": np.float32(3.0),
+            "label": np.float32(0.0),
+            "sample_weight": np.float32(1.0),
+            "chrom": "chr2",
+            "exons": [(2000, 2500)],
+            "locus_id": 2,
+        },
+    ]
+    metas = write_scorer_shards(tmp_path, "train", recs)
+    assert metas[0]["global_dim"] == PATH_GLOBAL_EXTENDED_DIM
+    with np.load(tmp_path / metas[0]["path"]) as d:
+        assert d["global_feats"].shape == (2, PATH_GLOBAL_EXTENDED_DIM)
+        assert np.allclose(d["global_feats"][1, 36:40], dn36, atol=1e-6)
+        assert abs(float(d["global_feats"][1, 46]) - np.log(3.0)) < 1e-6
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--write", action="store_true")

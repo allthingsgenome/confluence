@@ -24,6 +24,7 @@ from training.features import (
     PATH_DEPTH_NORM_DIM,
     PATH_GLOBAL_BASE_DIM,
     PATH_GLOBAL_DIM,
+    PATH_GLOBAL_EXTENDED_DIM,
     PATH_GLOBAL_LOCUS_DIM,
     PATH_TOKEN_DIM,
     TRAIN_CHROMS,
@@ -35,6 +36,7 @@ from training.features import (
     extract_boundary_coarse_features,
     extract_boundary_fine_features,
     extract_path_scorer_features,
+    fasta_pas_vs_atract_contrast,
     normalize_chrom_name,
     partition_loci_sweepline,
     populate_locus_relative_features,
@@ -690,13 +692,19 @@ def parse_gtf_feat_comments(
     *,
     allowed_tids: Optional[Iterable[str]] = None,
 ) -> Dict[str, Tuple[float, np.ndarray, np.ndarray]]:
-    """Parse Rust `#!feat\\t<transcript_id>\\t<bg_ratio>\\t<g0,...,g35>\\t<t0_0,...,tK_11>` comments.
+    """Parse Rust `#!feat\\t<transcript_id>\\t<bg_ratio>\\t<g0,...,gK>\\t<t0_0,...,tN_11>` comments.
 
-    Supports 36-dim vectors directly and pads narrower 22-dim or 29-dim vectors
-    with default mechanistic identifiability slots (`g[29:32] = 1.0`, `g[32:36] = 0.0`).
+    Supports 36-dim and extended 48-dim vectors directly and pads narrower 22-dim or 29-dim
+    vectors to 36-dim with default mechanistic identifiability slots (`g[29:32] = 1.0`).
     """
     allowed_set = set(allowed_tids) if allowed_tids is not None else None
     feats: Dict[str, Tuple[float, np.ndarray, np.ndarray]] = {}
+    valid_shapes = (
+        (PATH_GLOBAL_BASE_DIM,),
+        (PATH_GLOBAL_LOCUS_DIM,),
+        (PATH_GLOBAL_DIM,),
+        (PATH_GLOBAL_EXTENDED_DIM,),
+    )
     with _open_text_auto(gtf_path) as fh:
         for line in fh:
             if not line.startswith("#!feat\t"):
@@ -711,13 +719,13 @@ def parse_gtf_feat_comments(
             if not math.isfinite(bg_ratio):
                 raise ValueError(f"Non-finite bg_ratio in #!feat for {tid}: {parts[2]!r}")
             g_raw = np.fromstring(parts[3], sep=",", dtype=np.float32)
-            valid_shapes = ((PATH_GLOBAL_BASE_DIM,), (PATH_GLOBAL_LOCUS_DIM,), (PATH_GLOBAL_DIM,))
             if g_raw.shape not in valid_shapes or not np.all(np.isfinite(g_raw)):
                 raise ValueError(
                     f"Malformed #!feat global vector for {tid}: expected finite len "
-                    f"{PATH_GLOBAL_BASE_DIM}, {PATH_GLOBAL_LOCUS_DIM}, or {PATH_GLOBAL_DIM}, got {g_raw.shape}"
+                    f"{PATH_GLOBAL_BASE_DIM}, {PATH_GLOBAL_LOCUS_DIM}, {PATH_GLOBAL_DIM}, "
+                    f"or {PATH_GLOBAL_EXTENDED_DIM}, got {g_raw.shape}"
                 )
-            if g_raw.shape == (PATH_GLOBAL_DIM,):
+            if g_raw.shape in ((PATH_GLOBAL_DIM,), (PATH_GLOBAL_EXTENDED_DIM,)):
                 g = g_raw
             else:
                 g = np.zeros(PATH_GLOBAL_DIM, dtype=np.float32)
@@ -3145,6 +3153,36 @@ def extract_real_scorer_samples(
         )
     )
 
+    target_gdim = (
+        PATH_GLOBAL_EXTENDED_DIM
+        if any(v[1].shape == (PATH_GLOBAL_EXTENDED_DIM,) for v in feat_map.values())
+        else PATH_GLOBAL_DIM
+    )
+
+    def _upgrade_to_target_gdim(
+        g_in: np.ndarray,
+        dn_in: np.ndarray,
+        bg_r: float,
+        *,
+        chrom_s: str,
+        start_i: int,
+        end_i: int,
+        strand_s: str,
+        seq_p: Optional[Any],
+    ) -> np.ndarray:
+        if g_in.shape[0] == target_gdim:
+            return g_in
+        g_out = np.zeros(target_gdim, dtype=np.float32)
+        g_out[: g_in.shape[0]] = g_in
+        if target_gdim == PATH_GLOBAL_EXTENDED_DIM:
+            g_out[36:40] = dn_in[:4]
+            if seq_p is not None:
+                g_out[43] = fasta_pas_vs_atract_contrast(seq_p, chrom_s, start_i, end_i, strand_s)
+            bg_c = min(1e9, max(1.0, float(bg_r))) if math.isfinite(bg_r) else 1.0
+            g_out[46] = np.float32(math.log(bg_c))
+            g_out[47] = np.float32(math.log1p(float(len(rna_calibs))))
+        return g_out
+
     local_cache: Optional[HandleCache] = None
     hc = cache
     try:
@@ -3173,9 +3211,9 @@ def extract_real_scorer_samples(
 
                 if tid in feat_map:
                     bg_ratio, gfeats_raw, tokens_raw = feat_map[tid]
-                    if gfeats_raw.shape != (PATH_GLOBAL_DIM,):
+                    if gfeats_raw.shape not in ((PATH_GLOBAL_DIM,), (PATH_GLOBAL_EXTENDED_DIM,)):
                         raise ValueError(
-                            f"#!feat global_feats shape mismatch for {tid}: {gfeats_raw.shape} != ({PATH_GLOBAL_DIM},)"
+                            f"#!feat global_feats shape mismatch for {tid}: {gfeats_raw.shape} not in (({PATH_GLOBAL_DIM},), ({PATH_GLOBAL_EXTENDED_DIM},))"
                         )
                     if tokens_raw.shape != (len(exons), PATH_TOKEN_DIM):
                         raise ValueError(
@@ -3192,35 +3230,52 @@ def extract_real_scorer_samples(
                         gfeats[12] = 0.0
                         gfeats[18] = 0.0
                         tokens[:, 9] = 0.0
+                        if gfeats.shape[0] >= 44:
+                            gfeats[40] = 0.0
+                            gfeats[41] = 0.0
+                            gfeats[43] = 0.0
 
                     exon_coords = np.asarray(exons, dtype=np.int32).reshape(len(exons), 2)
-                    j_sup_feat = [
-                        max(0.0, math.expm1(float(tokens[ei, 7])))
-                        for ei in range(max(0, len(exons) - 1))
-                    ]
-                    if rna_calibs:
-                        cov_proxy_s = [
-                            max(0.0, math.expm1(float(gfeats[4]))) * max(1.0, float(n))
-                            for n in rna_norms
-                        ]
-                        probs_proxy_s = [1.0] * len(rna_calibs)
-                        loc_bg_proxy = [
-                            max(0.05, float(b)) * max(1.0, float(bg_ratio))
-                            for b in rna_mu_bgs
-                        ]
-                        dn_feats = compute_depth_normalized_features(
-                            num_exons=len(exons),
-                            junc_supports=j_sup_feat,
-                            weights_per_sample=cov_proxy_s,
-                            present_prob_per_sample=probs_proxy_s,
-                            rna_norms=rna_norms,
-                            locus_bg_per_sample=loc_bg_proxy,
-                            rna_mu_bgs=rna_mu_bgs,
-                            rna_mapped_bps=rna_mapped_bps,
-                            rna_active_chrom_bps=rna_active_chrom_bps,
-                        )
+                    if gfeats.shape[0] == PATH_GLOBAL_EXTENDED_DIM:
+                        dn_feats = gfeats[36:40].copy()
                     else:
-                        dn_feats = np.zeros(PATH_DEPTH_NORM_DIM, dtype=np.float32)
+                        j_sup_feat = [
+                            max(0.0, math.expm1(float(tokens[ei, 7])))
+                            for ei in range(max(0, len(exons) - 1))
+                        ]
+                        if rna_calibs:
+                            cov_proxy_s = [
+                                max(0.0, math.expm1(float(gfeats[4]))) * max(1.0, float(n))
+                                for n in rna_norms
+                            ]
+                            probs_proxy_s = [1.0] * len(rna_calibs)
+                            loc_bg_proxy = [
+                                max(0.05, float(b)) * max(1.0, float(bg_ratio))
+                                for b in rna_mu_bgs
+                            ]
+                            dn_feats = compute_depth_normalized_features(
+                                num_exons=len(exons),
+                                junc_supports=j_sup_feat,
+                                weights_per_sample=cov_proxy_s,
+                                present_prob_per_sample=probs_proxy_s,
+                                rna_norms=rna_norms,
+                                locus_bg_per_sample=loc_bg_proxy,
+                                rna_mu_bgs=rna_mu_bgs,
+                                rna_mapped_bps=rna_mapped_bps,
+                                rna_active_chrom_bps=rna_active_chrom_bps,
+                            )
+                        else:
+                            dn_feats = np.zeros(PATH_DEPTH_NORM_DIM, dtype=np.float32)
+                        gfeats = _upgrade_to_target_gdim(
+                            gfeats,
+                            dn_feats,
+                            bg_ratio,
+                            chrom_s=chrom,
+                            start_i=exons[0][0],
+                            end_i=exons[-1][1],
+                            strand_s=strand,
+                            seq_p=fasta_provider if use_fasta_locus else None,
+                        )
                     locus_recs.append(
                         {
                             "tokens": tokens,
@@ -3230,6 +3285,7 @@ def extract_real_scorer_samples(
                             "label": np.float32(y_lbl),
                             "sample_weight": np.float32(sample_w),
                             "chrom": chrom,
+                            "strand": strand,
                             "exons": exons,
                             "exon_coords": exon_coords,
                             "introns": cand["introns"],
@@ -3349,6 +3405,16 @@ def extract_real_scorer_samples(
                     rna_mapped_bps=rna_mapped_bps,
                     rna_active_chrom_bps=rna_active_chrom_bps,
                 )
+                gfeats = _upgrade_to_target_gdim(
+                    gfeats,
+                    dn_feats,
+                    bg_ratio,
+                    chrom_s=chrom,
+                    start_i=exons[0][0],
+                    end_i=exons[-1][1],
+                    strand_s=strand,
+                    seq_p=seq_prov,
+                )
                 exon_coords = np.asarray(exons, dtype=np.int32).reshape(len(exons), 2)
                 locus_recs.append(
                     {
@@ -3359,6 +3425,7 @@ def extract_real_scorer_samples(
                         "label": np.float32(y_lbl),
                         "sample_weight": np.float32(sample_w),
                         "chrom": chrom,
+                        "strand": strand,
                         "exons": exons,
                         "exon_coords": exon_coords,
                         "introns": cand["introns"],
@@ -3490,6 +3557,16 @@ def extract_real_scorer_samples(
                         rna_mapped_bps=rna_mapped_bps,
                         rna_active_chrom_bps=rna_active_chrom_bps,
                     )
+                    ngf = _upgrade_to_target_gdim(
+                        ngf,
+                        n_dn_feats,
+                        n_bg_ratio,
+                        chrom_s=chrom,
+                        start_i=neg_exons[0][0],
+                        end_i=neg_exons[-1][1],
+                        strand_s=strand,
+                        seq_p=seq_prov,
+                    )
                     neg_exon_coords = np.asarray(neg_exons, dtype=np.int32).reshape(len(neg_exons), 2)
                     locus_recs.append(
                         {
@@ -3500,6 +3577,7 @@ def extract_real_scorer_samples(
                             "label": np.float32(neg_y),
                             "sample_weight": np.float32(neg_w),
                             "chrom": chrom,
+                            "strand": strand,
                             "exons": neg_exons,
                             "exon_coords": neg_exon_coords,
                             "introns": neg_introns,

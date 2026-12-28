@@ -8,7 +8,8 @@ use rayon::prelude::*;
 
 use crate::nn::layers::pack_linear_16;
 use crate::nn::simd;
-use crate::types::{CandidateTranscript, PATH_GLOBAL_DIM, PATH_TOKEN_DIM};
+use crate::nn::PATH_GLOBAL_DIM_FULL;
+use crate::types::{CandidateTranscript, PATH_TOKEN_DIM};
 
 const FEAT_99: usize = 99;
 const FEAT_115: usize = 115;
@@ -438,7 +439,7 @@ fn extract_group_items(
             feat[81] = adj_ranks[pos] - gf27;
             feat[82] = (a - p75_a).clamp(-10.0, 10.0);
         }
-        for j in 0..PATH_GLOBAL_DIM {
+        for j in 0..PATH_GLOBAL_DIM_FULL {
             let v = c.global_features[j];
             feat[3 + j] = if v.is_finite() { v } else { 0.0_f32 };
         }

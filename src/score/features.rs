@@ -21,8 +21,9 @@ const TOP_POLYA_VARIANTS: [&[u8; 6]; 11] = [
     b"TTTAAA", b"ACTAAA", b"AATAGA",
 ];
 
-/// Populate `token_features` (`[f32; 12]` per exon) and `global_features` (`[f32; 36]`)
-/// on `candidate` (12 per-exon token features and 36 global, locus-context, and Track C features).
+/// Populate `token_features` (`[f32; 12]` per exon) and `global_features` (`[f32; 48]`)
+/// on `candidate` (12 per-exon token features and 48 global, locus-context, Track C,
+/// depth-normalized, SNV-phasing, SE-specificity, and cohort-context features).
 ///
 /// If `candidate.tpm_per_sample` is empty while `weights_per_sample` is populated,
 /// provisional local TPM values are computed temporarily until `score_candidates`
@@ -573,6 +574,23 @@ pub fn populate_path_features(
         }
     }
 
+    // 36..=39: Library-depth-normalized features (Track 2)
+    let dn = compute_depth_normalized_features(graph, candidate, calib);
+    g[36..40].copy_from_slice(&dn);
+
+    // 40..=41: Heterozygous SNV haplotype phasing features (Track 1)
+    let snv = compute_snv_phasing_features(&candidate.identifiability);
+    g[40..42].copy_from_slice(&snv);
+
+    // 42..=45: Single-exon biological specificity features (Track 4; g[45] updated per locus
+    // in `populate_locus_relative_features_group`)
+    let se_spec = compute_se_specificity_features(graph, candidate, calib, fasta, 0.0);
+    g[42..46].copy_from_slice(&se_spec);
+
+    // 46..=47: Locus background ratio & cohort RNA replicate scale (Track 5)
+    g[46] = candidate.locus_bg_ratio.clamp(1.0, 1e9).ln();
+    g[47] = (n_rna as f32).ln_1p();
+
     candidate.global_features = g;
 }
 
@@ -882,6 +900,8 @@ pub fn populate_locus_relative_features_group(
     let rank_denom = m.saturating_sub(1).max(1) as f32;
     let log_m = (1.0 + m as f32).ln();
 
+    let host_rt = compute_se_host_intron_readthrough_frac(candidates, group_indices);
+
     for i in 0..m {
         let ci = group_indices[i];
         let cov_i = cov_vals[i];
@@ -951,6 +971,7 @@ pub fn populate_locus_relative_features_group(
         gf[26] = is_sup;
         gf[27] = (rank_of[i] as f32) / rank_denom;
         gf[28] = log_m;
+        gf[45] = host_rt[i];
     }
 }
 
@@ -3129,5 +3150,160 @@ mod tests {
         assert!((feats[1] - c_plus).abs() < 1e-6);
         assert!((feats[2] - ((2.0_f32 + 0.05) / (0.1 + 0.05)).ln()).abs() < 1e-6);
         assert!((feats[3] - h_frac[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn populate_locus_path_features_wires_all_48_global_slots() {
+        let mut chrom_reg = ChromRegistry::new();
+        let chr1 = chrom_reg.get_or_insert("chr1", 4_000);
+        let mut seq = vec![b'C'; 4_000];
+        seq[1470..1476].copy_from_slice(b"AATAAA");
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("full48.fa");
+        let fai_path = dir.path().join("full48.fa.fai");
+        std::fs::write(
+            &fa_path,
+            format!(">chr1\n{}\n", String::from_utf8(seq).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(&fai_path, "chr1\t4000\t6\t4000\t4001\n").unwrap();
+        let fasta = FastaStore::open(&fa_path).unwrap();
+        fasta.bind_registry(&chrom_reg);
+
+        let graph = SpliceGraph {
+            chrom_id: chr1,
+            start: 500,
+            end: 2500,
+            strand: Strand::Plus,
+            exons: vec![
+                ExonNode {
+                    id: 0,
+                    start: 500,
+                    end: 800,
+                    is_tss_candidate: true,
+                    is_tes_candidate: false,
+                    p_tss: 0.9,
+                    p_tes: 0.0,
+                    cov_per_sample: vec![100.0, 100.0],
+                    cov_cv_per_sample: vec![0.1, 0.1],
+                    adj_intron_cov_per_sample: vec![0.5, 0.5],
+                },
+                ExonNode {
+                    id: 1,
+                    start: 1000,
+                    end: 1500,
+                    is_tss_candidate: true,
+                    is_tes_candidate: true,
+                    p_tss: 0.8,
+                    p_tes: 0.85,
+                    cov_per_sample: vec![20.0, 20.0],
+                    cov_cv_per_sample: vec![0.1, 0.1],
+                    adj_intron_cov_per_sample: vec![0.2, 0.2],
+                },
+                ExonNode {
+                    id: 2,
+                    start: 1800,
+                    end: 2500,
+                    is_tss_candidate: false,
+                    is_tes_candidate: true,
+                    p_tss: 0.0,
+                    p_tes: 0.9,
+                    cov_per_sample: vec![100.0, 100.0],
+                    cov_cv_per_sample: vec![0.1, 0.1],
+                    adj_intron_cov_per_sample: vec![0.5, 0.5],
+                },
+            ],
+            edges: vec![GraphEdge {
+                id: 0,
+                from: 0,
+                to: 2,
+                kind: EdgeKind::Splice,
+                cov_per_sample: vec![80.0, 60.0],
+                eff_len: 1.0,
+                overhang_entropy: 0.85,
+                junc_canonical_logodds: 2.5,
+                junc_active_sample_frac: 1.0,
+                junc_support: 140.0,
+                junc_phasing_ratio: 0.8,
+            }],
+            locus_bg_per_sample: vec![0.5, 0.5],
+            exon_upstream_5p_cov: vec![vec![0.5, 0.5], vec![1.0, 1.0], vec![0.5, 0.5]],
+            exon_first100_5p_cov: vec![vec![100.0, 100.0], vec![20.0, 20.0], vec![100.0, 100.0]],
+            exon_polya_clip_3p: vec![vec![0.0, 0.0], vec![5.0, 5.0], vec![2.0, 2.0]],
+            ..Default::default()
+        };
+
+        let mut host = CandidateTranscript {
+            chrom_id: chr1,
+            start: 500,
+            end: 2500,
+            strand: Strand::Plus,
+            exons: vec![(500, 800), (1800, 2500)],
+            introns: vec![(800, 1800)],
+            weights_per_sample: vec![100.0, 100.0],
+            present_prob_per_sample: vec![0.95, 0.95],
+            identifiability: IdentifiabilityCert {
+                identifiability_score: 0.9,
+                safe_core_frac: 0.9,
+                phased_bubbles: 2,
+                total_bubbles: 2,
+                snv_phased_bubbles: 1,
+                snv_haplotype_support: 25.0,
+                solver_exact: true,
+            },
+            ..Default::default()
+        };
+        let se = CandidateTranscript {
+            chrom_id: chr1,
+            start: 1000,
+            end: 1500,
+            strand: Strand::Plus,
+            exons: vec![(1000, 1500)],
+            weights_per_sample: vec![2.0, 2.0],
+            present_prob_per_sample: vec![0.9, 0.9],
+            locus_bg_ratio: 4.0,
+            ..Default::default()
+        };
+        host.locus_bg_ratio = 1.0;
+
+        let calib = CohortCalibration {
+            rna: vec![
+                RnaCalibration {
+                    norm_factor: 10.0,
+                    mu_bg: 0.1,
+                    mapped_bp: 500_000_000.0,
+                    active_chrom_bp: 100_000_000.0,
+                    ..Default::default()
+                },
+                RnaCalibration {
+                    norm_factor: 10.0,
+                    mu_bg: 0.1,
+                    mapped_bp: 500_000_000.0,
+                    active_chrom_bp: 100_000_000.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut cands = vec![host, se];
+        populate_locus_path_features(&graph, &mut cands, &calib, Some(&fasta));
+        assert_eq!(cands[0].global_features.len(), 48);
+        // g[36..40]: depth-normalized
+        assert!((cands[0].global_features[36] - 10.0_f32.ln_1p()).abs() < 1e-6);
+        assert!((cands[0].global_features[37] - (140.0_f32 / 100.0).ln_1p()).abs() < 1e-6);
+        // g[40..42]: Track 1 SNV phasing
+        assert!((cands[0].global_features[40] - 0.5).abs() < 1e-6);
+        assert!((cands[0].global_features[41] - 25.0_f32.ln_1p()).abs() < 1e-6);
+        // g[42..46]: Track 4 SE specificity (including locus g[45] host_intron_readthrough_frac)
+        assert!((cands[1].global_features[42] - (10.0_f32 / 4.0).ln_1p()).abs() < 1e-6);
+        assert!((cands[1].global_features[43] - (2.2_f32 / 2.5)).abs() < 1e-6);
+        assert!(cands[1].global_features[44] > 1.0);
+        assert!(cands[1].global_features[45] > 0.90);
+        assert_eq!(cands[0].global_features[45], 0.0);
+        // g[46..48]: Track 5 locus_bg_ratio & log1p(n_rna)
+        assert!((cands[0].global_features[46] - 0.0).abs() < 1e-6);
+        assert!((cands[1].global_features[46] - 4.0_f32.ln()).abs() < 1e-6);
+        assert!((cands[0].global_features[47] - 2.0_f32.ln_1p()).abs() < 1e-6);
     }
 }

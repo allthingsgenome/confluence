@@ -3,6 +3,7 @@ mod common;
 use common::write_fasta_with_fai;
 use confluence::boundary::{reverse_features_time_axis, BoundaryFeatureExtractor};
 use confluence::io::FastaStore;
+use confluence::nn::PATH_GLOBAL_DIM_FULL;
 use confluence::score::{
     compute_locus_pair_relations, populate_locus_path_features, populate_path_features,
 };
@@ -674,7 +675,7 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                 let exp_toks = parse_floats(lines[i + 1], "TOKENS ");
                 let exp_glob = parse_floats(lines[i + 2], "GLOBAL ");
                 assert_eq!(exp_toks.len(), k * PATH_TOKEN_DIM);
-                assert_eq!(exp_glob.len(), PATH_GLOBAL_DIM);
+                assert_eq!(exp_glob.len(), PATH_GLOBAL_DIM_FULL);
 
                 let ((graph, mut cand, p_calib), fa_opt) = match name {
                     "path_plus_multi_fasta_nascent" => (
@@ -952,7 +953,11 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                     .flat_map(|t| t.iter().copied())
                     .collect();
                 assert_close(&format!("{name}.tokens"), &got_toks, &exp_toks);
-                assert_close(&format!("{name}.global"), &cand.global_features, &exp_glob);
+                assert_close(
+                    &format!("{name}.global"),
+                    &cand.global_features[..exp_glob.len()],
+                    &exp_glob,
+                );
 
                 path_count += 1;
                 i += 3;
@@ -986,7 +991,7 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                     let exp_toks = parse_floats(lines[cursor + 1], "TOKENS ");
                     let exp_glob = parse_floats(lines[cursor + 2], "GLOBAL ");
                     assert_eq!(exp_toks.len(), k * PATH_TOKEN_DIM);
-                    assert_eq!(exp_glob.len(), PATH_GLOBAL_DIM);
+                    assert_eq!(exp_glob.len(), PATH_GLOBAL_DIM_FULL);
                     let got_toks: Vec<f32> = cand
                         .token_features
                         .iter()
@@ -999,7 +1004,7 @@ fn rust_vs_python_feature_extraction_parity_under_1e_4() {
                     );
                     assert_close(
                         &format!("{name}[{ci}:{cname}].global"),
-                        &cand.global_features,
+                        &cand.global_features[..exp_glob.len()],
                         &exp_glob,
                     );
                     cursor += 3;
