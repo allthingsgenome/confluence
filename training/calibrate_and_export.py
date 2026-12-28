@@ -313,7 +313,7 @@ def fit_scorer_temp_and_bias_val(
         log_t, db = float(params[0]), float(params[1])
         t = max(MIN_TEMPERATURE, math.exp(log_t))
         adj = (raw_f + db) / t - bg_shift
-        nll = float(np.mean(np.logaddexp(0.0, np.clip(adj, -40.0, 40.0)) - y_f * adj))
+        nll = float(np.mean(np.logaddexp(0.0, adj) - y_f * adj))
         # Tiny Tikhonov guard prevents degenerate T*->0 on linearly separable Val subsets
         reg = 1e-4 * (log_t * log_t + db * db)
         return nll + reg
@@ -332,7 +332,7 @@ def fit_scorer_temp_and_bias_val(
         t_cand = max(MIN_TEMPERATURE, math.exp(float(res.x[0])))
         db_cand = float(res.x[1])
         adj = (raw_f + db_cand) / t_cand - bg_shift
-        nll_cand = float(np.mean(np.logaddexp(0.0, np.clip(adj, -40.0, 40.0)) - y_f * adj))
+        nll_cand = float(np.mean(np.logaddexp(0.0, adj) - y_f * adj))
         if nll_cand < best_nll:
             best_t, best_db, best_nll = t_cand, db_cand, nll_cand
 

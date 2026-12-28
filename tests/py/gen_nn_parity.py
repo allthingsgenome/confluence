@@ -312,15 +312,30 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
         lines.append(f"GLOBAL {fmt_floats(batch_glob[ci])}")
         lines.append(f"OUT {float(raw_loc[ci]):.9g} {float(scaled_loc[ci]):.9g}")
 
-    # Explicit PathScorerNet dual-head parity case (joint K=1 and K>=2 candidates with distinct temperatures)
-    pnet_dual = PathScorerNet(use_se_head=True, use_pair_bias=False, global_dim=p_gdim)
-    base_state = {
-        k: v.clone()
-        for k, v in p_tensors.items()
-        if not k.startswith("se_head.")
-        and k != "se_temperature"
-        and k != "locus_enc.0.pair_bias.weight"
-    }
+    # Explicit PathScorerNet legacy dual-head parity case (joint K=1 and K>=2 candidates with distinct temperatures)
+    dual_gdim = PATH_GLOBAL_DIM
+    pnet_dual = PathScorerNet(use_se_head=True, use_pair_bias=False, global_dim=dual_gdim)
+    p_pool_dim = SCORER_MULTIVIEW_POOL_DIM if pnet.use_multiview_pool else SCORER_D_MODEL
+    base_state = {}
+    for k, v in p_tensors.items():
+        if (
+            k.startswith("se_head.")
+            or k == "se_temperature"
+            or k == "locus_enc.0.pair_bias.weight"
+            or k.startswith("locus_enc.1.")
+            or k.startswith("comp_head.")
+            or k.startswith("se_comp_head.")
+            or k.startswith("pool.junc_proj.")
+            or k.startswith("pool.first_proj.")
+            or k.startswith("pool.last_proj.")
+        ):
+            continue
+        if k == "mlp_in.weight" and (p_pool_dim != SCORER_D_MODEL or p_gdim != dual_gdim):
+            base_state[k] = torch.cat(
+                [v[:, :SCORER_D_MODEL], v[:, p_pool_dim : p_pool_dim + dual_gdim]], dim=1
+            ).clone()
+        else:
+            base_state[k] = v.clone()
     se_rng = np.random.default_rng(20261219)
     dual_temp = 1.35
     dual_se_temp = 0.45
@@ -366,7 +381,7 @@ def generate_golden_lines(repo_root: Path) -> List[str]:
     dual_max_t = max(dual_lens)
     dual_tok = np.zeros((len(dual_lens), dual_max_t, 12), dtype=np.float32)
     dual_mask = np.zeros((len(dual_lens), dual_max_t), dtype=bool)
-    dual_glob = se_rng.uniform(-0.5, 2.5, size=(len(dual_lens), p_gdim)).astype(np.float32)
+    dual_glob = se_rng.uniform(-0.5, 2.5, size=(len(dual_lens), dual_gdim)).astype(np.float32)
     dual_cand_toks = []
     for ci, k_ex in enumerate(dual_lens):
         t_ci = se_rng.uniform(-1.0, 3.0, size=(k_ex, 12)).astype(np.float32)

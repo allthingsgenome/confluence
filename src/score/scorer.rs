@@ -21,19 +21,24 @@ const HIGH_COV_MIN_ABS_COV: f32 = 20.0;
 const MAX_HIGH_COV_BG_LOGIT_PENALTY: f32 = 2.5;
 const MIN_STRATUM_SIZE: usize = 50;
 pub const SE_MIN_TAU: f32 = 0.32;
-pub const SE_MIN_TAU_UNIFIED: f32 = 0.11;
+pub const SE_MIN_TAU_UNIFIED: f32 = 0.10;
 pub const BAYES_EF1_ALPHA: f64 = 0.50;
-/// Genome-wide prevalence scale for calibrated unified `PathScorerNet` probabilities
-/// (accounts for the ~15–20% candidate-pool fraction of all annotated reference isoforms
-/// under Lipton et al. (2014) Bayes Expected-F1 without post-hoc `residual_cal` offsets).
-pub const BAYES_EF1_ALPHA_UNIFIED: f64 = 0.16;
+/// Genome-wide multi-exon prevalence scale for calibrated unified `PathScorerNet` probabilities
+/// under Lipton et al. (2014) Bayes Expected-F1 without post-hoc `residual_cal` offsets.
+pub const BAYES_EF1_ALPHA_UNIFIED: f64 = 0.19;
+/// Decoupled single-exon prevalence scale for the unified `PathScorerNet` SE head so SE
+/// calibration stays strictly independent of ME operating-point tuning.
+pub const BAYES_EF1_ALPHA_UNIFIED_SE: f64 = 0.13;
 const UNIFIED_MIN_TAU: f32 = 0.08;
+const UNIFIED_SE_CALC_MIN_TAU: f32 = 0.06;
 const TWO_EXON_STRATUM_MIN_TAU: f32 = 0.19;
 const TWO_EXON_SPLICED_MAX_TAU: f32 = 0.18;
 const DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
 const DUAL_HEAD_TWO_EXON_SPLICED_MAX_TAU: f32 = 0.23;
-const UNIFIED_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.12;
-const UNIFIED_TWO_EXON_SPLICED_MAX_TAU: f32 = 0.11;
+const UNIFIED_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.15;
+const UNIFIED_TWO_EXON_SPLICED_MAX_TAU: f32 = 0.14;
+const UNIFIED_TWO_EXON_TAU_MULT: f32 = 1.50;
+const UNIFIED_TWO_EXON_GUARD_MULT: f32 = 1.40;
 const TWO_EXON_MDL_GUARD: f32 = -25.0;
 const TWO_EXON_GUARD_MIN_COV: f32 = 1.0;
 
@@ -362,6 +367,7 @@ pub fn score_candidates(
     }
 
     let mut non_guide_probs: Vec<f32> = Vec::new();
+    let mut probs_me: Vec<f32> = Vec::new();
     let mut probs_1ex: Vec<f32> = Vec::new();
     let mut probs_2ex: Vec<f32> = Vec::new();
     for (c, _, _, p, is_guide) in &pre {
@@ -371,8 +377,11 @@ pub fn score_candidates(
         non_guide_probs.push(*p);
         if c.exons.len() <= 1 {
             probs_1ex.push(*p);
-        } else if c.exons.len() == 2 {
-            probs_2ex.push(*p);
+        } else {
+            probs_me.push(*p);
+            if c.exons.len() == 2 {
+                probs_2ex.push(*p);
+            }
         }
     }
     let calc_tau = |ps: &[f32]| -> f32 {
@@ -404,7 +413,19 @@ pub fn score_candidates(
         && probs_1ex.len() >= MIN_STRATUM_SIZE
         && stratum_sum(&probs_1ex) >= 1.0
     {
-        calc_tau(&probs_1ex).clamp(se_min_tau, 0.75)
+        let raw_1ex = if net.is_unified() {
+            bayes_expected_f1_threshold_clamped(
+                &probs_1ex,
+                BAYES_EF1_ALPHA_UNIFIED_SE,
+                UNIFIED_SE_CALC_MIN_TAU,
+                0.50,
+            )
+        } else {
+            calc_tau(&probs_1ex)
+        };
+        raw_1ex.clamp(se_min_tau, 0.75)
+    } else if net.is_unified() && net.has_se_head() {
+        se_min_tau
     } else {
         tau_global
     };
@@ -417,14 +438,22 @@ pub fn score_candidates(
     } else {
         1.0
     };
-    let tau_multi = if use_residual_cal {
+    // For unified PathScorerNet, compute tau_multi strictly over multi-exon candidates (k >= 2)
+    // so SE candidate-pool size (polyA vs total RNA vs testis) never shifts the ME operating point.
+    let tau_multi = if net.is_unified() {
+        if probs_me.len() >= MIN_STRATUM_SIZE && stratum_sum(&probs_me) >= 1.0 {
+            calc_tau(&probs_me)
+        } else {
+            tau_global
+        }
+    } else if use_residual_cal {
         (tau_global * 0.67 * tau_shallow_scale)
             .clamp(0.15 * tau_shallow_scale, 0.30 * tau_shallow_scale)
     } else {
         tau_global * tau_shallow_scale
     };
     let two_ex_min_tau = if net.is_unified() {
-        UNIFIED_TWO_EXON_STRATUM_MIN_TAU
+        (tau_multi * UNIFIED_TWO_EXON_TAU_MULT).clamp(UNIFIED_TWO_EXON_STRATUM_MIN_TAU, 0.50)
     } else if use_residual_cal {
         0.22 * tau_shallow_scale
     } else if net.has_se_head() {
@@ -433,7 +462,7 @@ pub fn score_candidates(
         TWO_EXON_STRATUM_MIN_TAU * tau_shallow_scale
     };
     let two_ex_spliced_max_tau = if net.is_unified() {
-        UNIFIED_TWO_EXON_SPLICED_MAX_TAU
+        (tau_multi * UNIFIED_TWO_EXON_GUARD_MULT).clamp(UNIFIED_TWO_EXON_SPLICED_MAX_TAU, 0.50)
     } else if net.has_se_head() {
         DUAL_HEAD_TWO_EXON_SPLICED_MAX_TAU * tau_shallow_scale
     } else {
@@ -446,6 +475,8 @@ pub fn score_candidates(
         } else {
             base_2ex.min(tau_global)
         }
+    } else if net.is_unified() {
+        two_ex_min_tau
     } else {
         tau_global * tau_shallow_scale
     };

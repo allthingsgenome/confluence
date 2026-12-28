@@ -71,7 +71,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
     let embedded_gdim = pnet.global_dim();
     assert!(matches!(
         embedded_gdim,
-        PATH_GLOBAL_DIM_LOCUS | PATH_GLOBAL_DIM_FULL
+        PATH_GLOBAL_DIM_LOCUS | PATH_GLOBAL_DIM_FULL | PATH_GLOBAL_DIM_EXTENDED
     ));
     assert!(pnet.has_locus_encoder());
 
@@ -246,17 +246,41 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                     patch_tensors.insert(tname, (shape, vals));
                 }
 
+                let emb_pool_dim = if pnet.has_multiview_pool() {
+                    SCORER_MULTIVIEW_POOL_DIM
+                } else {
+                    SCORER_D_MODEL
+                };
+                let dual_gdim = PATH_GLOBAL_DIM_FULL;
                 let mut merged: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
                 for name in orig.tensor_names() {
                     if name.starts_with("se_head.")
                         || name == "se_temperature"
                         || name == "locus_enc.0.pair_bias.weight"
+                        || name.starts_with("locus_enc.1.")
+                        || name.starts_with("comp_head.")
+                        || name.starts_with("se_comp_head.")
+                        || name.starts_with("pool.junc_proj.")
+                        || name.starts_with("pool.first_proj.")
+                        || name.starts_with("pool.last_proj.")
                     {
                         continue;
                     }
                     let t = &orig.tensors[name];
                     if name == "temperature" {
                         merged.push((name.clone(), vec![1], vec![dual_temp]));
+                    } else if name == "mlp_in.weight"
+                        && (emb_pool_dim != SCORER_D_MODEL || embedded_gdim != dual_gdim)
+                    {
+                        let old_cols = t.shape[1];
+                        let new_cols = SCORER_D_MODEL + dual_gdim;
+                        let mut sliced = Vec::with_capacity(SCORER_MLP_DIM * new_cols);
+                        for r in 0..SCORER_MLP_DIM {
+                            let row = &t.data[r * old_cols..(r + 1) * old_cols];
+                            sliced.extend_from_slice(&row[..SCORER_D_MODEL]);
+                            sliced.extend_from_slice(&row[emb_pool_dim..emb_pool_dim + dual_gdim]);
+                        }
+                        merged.push((name.clone(), vec![SCORER_MLP_DIM, new_cols], sliced));
                     } else {
                         merged.push((name.clone(), t.shape.clone(), t.data.clone()));
                     }
@@ -319,7 +343,7 @@ fn rust_vs_pytorch_golden_parity_under_1e_3() {
                     let glob_flat = parse_floats(lines[cursor + 2], "GLOBAL ");
                     let exp_out = parse_floats(lines[cursor + 3], "OUT ");
                     assert_eq!(tok_flat.len(), seq_len * PATH_TOKEN_DIM);
-                    assert_eq!(glob_flat.len(), embedded_gdim);
+                    assert_eq!(glob_flat.len(), PATH_GLOBAL_DIM_FULL);
                     assert_eq!(exp_out.len(), 2);
 
                     let tokens: Vec<[f32; PATH_TOKEN_DIM]> =

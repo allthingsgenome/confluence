@@ -628,8 +628,11 @@ def augment_depth_and_modality_batch(
     depth_drop_prob: float = 0.0,
     nascent_drop_prob: float = 0.0,
     fasta_drop_prob: float = 0.0,
+    tpm_scale_prob: float = 0.0,
+    tpm_scale_lo: float = 0.20,
+    tpm_scale_hi: float = 30.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Locus-coherent depth-dropout and modality-dropout augmentations for unified PathScorerNet.
+    """Locus-coherent depth-dropout, modality-dropout, and TPM-scale augmentations for unified PathScorerNet.
 
     1. Depth-dropout (`depth_drop_prob`): thins a whole locus by a log-uniform factor
        `f in [0.02, 0.50]` while keeping library-size-normalized TPM ratios coherent:
@@ -644,11 +647,16 @@ def augment_depth_and_modality_batch(
        on nascent-enabled loci (`g[17] >= 0.5`).
     3. FASTA modality dropout (`fasta_drop_prob`): zeroes `g[11], g[12], g[18]` and `tok[9]`
        (`junc_canonical_logodds`) on FASTA-enabled loci (`g[18] >= 0.5`).
+    4. Locus-coherent TPM scale jitter (`tpm_scale_prob`): multiplies `expm1(g[0])` and
+       `expm1(g[1])` by a shared per-locus log-uniform factor `s in [0.20, 30.0]`, preserving
+       within-locus sibling and replicate TPM ratios while making PathScorerNet invariant to
+       genome size (human vs fly/worm), chromosome-subset slicing, and low-complexity TPM inflation.
     """
     p_depth = max(0.0, float(depth_drop_prob))
     p_nasc = max(0.0, float(nascent_drop_prob))
     p_fasta = max(0.0, float(fasta_drop_prob))
-    if p_depth <= 0.0 and p_nasc <= 0.0 and p_fasta <= 0.0:
+    p_tpm = max(0.0, float(tpm_scale_prob))
+    if p_depth <= 0.0 and p_nasc <= 0.0 and p_fasta <= 0.0 and p_tpm <= 0.0:
         return tok, gf
 
     tok_aug = tok
@@ -790,6 +798,29 @@ def augment_depth_and_modality_batch(
             tok_aug[..., 9] = torch.where(
                 fa_tok_mask, torch.zeros_like(tok_aug[..., 9]), tok_aug[..., 9]
             )
+
+    # 4. Locus-coherent TPM scale jitter (invariant to genome size / contig subset / complexity)
+    if p_tpm > 0.0 and gf_aug.shape[-1] >= 2:
+        active_cand = lmask & (sw > 0.0)
+        scale_loc = (torch.rand(b_shape, device=device) < p_tpm) & active_cand.any(
+            dim=-1, keepdim=True
+        )
+        if scale_loc.any():
+            if gf_aug is gf:
+                gf_aug = gf.clone()
+            lo_s = max(1e-3, float(tpm_scale_lo))
+            hi_s = max(lo_s * 1.01, float(tpm_scale_hi))
+            log_s = math.log(lo_s) + (math.log(hi_s) - math.log(lo_s)) * torch.rand(
+                b_shape, device=device, dtype=torch.float32
+            )
+            s_loc = torch.exp(log_s)  # [B, 1]
+            cand_mask = scale_loc & lmask
+            for gi in (0, 1):
+                tpm_raw = torch.expm1(gf_aug[..., gi].float().clamp(min=0.0))
+                scaled = torch.log1p((tpm_raw * s_loc).clamp(min=0.0))
+                gf_aug[..., gi] = torch.where(
+                    cand_mask & (gf_aug[..., gi] > 0.0), scaled.to(dtype), gf_aug[..., gi]
+                )
 
     return tok_aug, gf_aug
 
@@ -1198,6 +1229,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--rna-drop-prob", "--rna-drop", dest="rna_drop_prob", type=float, default=None, help="Unified RNA sample/modality dropout knob (sets hetero/single-sample + nascent/FASTA dropout)")
     parser.add_argument("--nascent-drop-prob", type=float, default=0.0, help="Per-locus nascent modality dropout prob (default: 0.0)")
     parser.add_argument("--fasta-drop-prob", type=float, default=0.0, help="Per-locus FASTA modality dropout prob (default: 0.0)")
+    parser.add_argument("--tpm-scale-prob", type=float, default=0.0, help="Per-locus TPM scale jitter prob for genome-size/contig-subset invariance (default: 0.0)")
+    parser.add_argument("--tpm-scale-lo", type=float, default=0.20, help="Lower multiplicative bound for --tpm-scale-prob (default: 0.20)")
+    parser.add_argument("--tpm-scale-hi", type=float, default=30.0, help="Upper multiplicative bound for --tpm-scale-prob (default: 30.0)")
+    parser.add_argument("--full-depth-weight", type=float, default=1.0, help="Extra loss weight multiplier for full-depth (g[36] >= 1.4) candidates (default: 1.0)")
+    parser.add_argument("--two-exon-full-weight", type=float, default=1.0, help="Extra loss weight multiplier for full-depth 2-exon candidates (default: 1.0)")
     parser.add_argument("--reset-lr-flag-weight", action="store_true", help="Zero mlp_in column for g[33] (has_long_reads) after --init-from warm-start")
     parser.add_argument("--focal-gamma", type=float, default=1.5, help="Focal gamma (default: 1.5)")
     parser.add_argument("--soft-f1-weight", type=float, default=0.5, help="Differentiable Soft-F1 loss weight (default: 0.5)")
@@ -1373,7 +1409,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"device={device} amp={use_amp}({amp_dtype if use_amp else 'fp32'}) params={n_params} "
         f"pos_weight={args.pos_weight} se_pos_weight={args.se_pos_weight} se_loss_w={args.se_loss_weight} "
         f"gamma={args.focal_gamma} soft_f1_w={args.soft_f1_weight} rank_w={args.rank_weight} "
-        f"depth_drop={args.depth_drop_prob:.2f} nasc_drop={args.nascent_drop_prob:.2f} fa_drop={args.fasta_drop_prob:.2f} "
+        f"depth_drop={args.depth_drop_prob:.2f} nasc_drop={args.nascent_drop_prob:.2f} fa_drop={args.fasta_drop_prob:.2f} tpm_scale={args.tpm_scale_prob:.2f}[{args.tpm_scale_lo:.2f},{args.tpm_scale_hi:.1f}] full_w={args.full_depth_weight:.2f} two_ex_w={args.two_exon_full_weight:.2f} "
         f"lr_drop=(loc={args.lr_locus_drop_prob:.2f},cand={args.lr_sparse_drop_prob:.2f},null={args.lr_null_flag_prob:.2f}) "
         f"train_cands={len(train_ds)} ({len(train_ds.locus_groups)} loci) "
         f"val_cands={len(val_ds)} ({len(val_ds.locus_groups)} loci)",
@@ -1448,6 +1484,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     depth_drop_prob=args.depth_drop_prob,
                     nascent_drop_prob=args.nascent_drop_prob,
                     fasta_drop_prob=args.fasta_drop_prob,
+                    tpm_scale_prob=args.tpm_scale_prob,
+                    tpm_scale_lo=args.tpm_scale_lo,
+                    tpm_scale_hi=args.tpm_scale_hi,
                 )
             else:
                 tok_in = tok
@@ -1509,11 +1548,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         rank_margin=args.rank_margin,
                     )
                 else:
+                    sw_eff = sw
+                    if (
+                        args.full_depth_weight != 1.0 or args.two_exon_full_weight != 1.0
+                    ) and gf.shape[-1] > 36:
+                        is_full_depth = gf[..., 36] >= 1.4
+                        mult = torch.ones_like(sw_eff)
+                        if args.full_depth_weight != 1.0:
+                            mult = torch.where(
+                                is_full_depth, mult * float(args.full_depth_weight), mult
+                            )
+                        if args.two_exon_full_weight != 1.0:
+                            is_two_ex = tmask.sum(dim=-1) == 2
+                            mult = torch.where(
+                                is_full_depth & is_two_ex,
+                                mult * float(args.two_exon_full_weight),
+                                mult,
+                            )
+                        sw_eff = sw_eff * mult
                     loss, loss_parts = scorer_locus_loss(
                         adj_logit,
                         y,
                         lmask,
-                        sample_weights=sw,
+                        sample_weights=sw_eff,
                         token_mask=tmask,
                         global_feats=gf_in,
                         tokens=tok_in,
@@ -1531,7 +1588,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             base_adj,
                             y,
                             lmask,
-                            sample_weights=sw,
+                            sample_weights=sw_eff,
                             token_mask=tmask,
                             global_feats=gf_in,
                             tokens=tok_in,

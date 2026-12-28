@@ -1801,14 +1801,15 @@ mod tests {
         assert_eq!(mega_out.len(), 140);
         assert!(mega_out.iter().all(|v| v.is_finite()));
 
-        // 6. Embedded PathScorerNet weights accept 36-dim global slices seamlessly
+        // 6. Embedded PathScorerNet weights accept its native global_dim (36 or 48) seamlessly
         let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
-        let mut g_a_emb = [0.0_f32; PATH_GLOBAL_DIM_FULL];
+        let emb_gdim = embedded.global_dim();
+        let mut g_a_emb = vec![0.0_f32; emb_gdim];
         g_a_emb[..PATH_GLOBAL_DIM_LOCUS].copy_from_slice(&g_a);
-        let mut g_b_emb = [0.0_f32; PATH_GLOBAL_DIM_FULL];
+        let mut g_b_emb = vec![0.0_f32; emb_gdim];
         g_b_emb[..PATH_GLOBAL_DIM_LOCUS].copy_from_slice(&g_b);
         let emb_out = embedded
-            .predict_locus_batch(&[(&tok_a, &g_a_emb), (&tok_b, &g_b_emb)])
+            .predict_locus_batch(&[(&tok_a, g_a_emb.as_slice()), (&tok_b, g_b_emb.as_slice())])
             .unwrap();
         assert_eq!(emb_out.len(), 2);
         assert!(emb_out.iter().all(|v| v.is_finite()));
@@ -1985,13 +1986,16 @@ mod tests {
             assert!((scaled - raw / net_single.temperature()).abs() < 1e-5);
         }
 
-        // Embedded PathScorerNet carries se_head + distinct se_temperature + 36-dim globals
+        // Embedded PathScorerNet carries se_head + distinct se_temperature + 36/48-dim globals
         let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
         assert!(embedded.has_se_head());
         assert!((embedded.se_temperature() - embedded.temperature()).abs() > 1e-3);
-        let g_emb = [0.2_f32; PATH_GLOBAL_DIM_FULL];
+        let g_emb = vec![0.2_f32; embedded.global_dim()];
         let out_emb = embedded
-            .predict_locus_batch_with_raw(&[(&tok_se, &g_emb), (&tok_me, &g_emb)])
+            .predict_locus_batch_with_raw(&[
+                (&tok_se, g_emb.as_slice()),
+                (&tok_me, g_emb.as_slice()),
+            ])
             .unwrap();
         assert!((out_emb[0].1 - out_emb[0].0 / embedded.se_temperature()).abs() < 1e-5);
         assert!((out_emb[1].1 - out_emb[1].0 / embedded.temperature()).abs() < 1e-5);
@@ -2430,12 +2434,23 @@ mod tests {
         assert!(net_a.has_locus_comp());
         assert!(net_a.is_unified());
 
-        // Legacy embedded v1.0 checkpoint must report !is_unified()
+        // Legacy 73-tensor v1.0 checkpoint must report !is_unified()
+        let legacy_73 =
+            PathScorerNet::from_bytes(&build_synthetic_pair_bias_cflw_bytes(1.1, 0.9, true))
+                .unwrap();
+        assert!(!legacy_73.has_multiview_pool());
+        assert_eq!(legacy_73.num_locus_layers(), 1);
+        assert!(!legacy_73.has_locus_comp());
+        assert!(!legacy_73.is_unified());
+
+        // Embedded checkpoint metadata must be self-consistent (either legacy 36-dim or unified 48-dim)
         let embedded = crate::nn::load_embedded_path_scorer_net().unwrap();
-        assert!(!embedded.has_multiview_pool());
-        assert_eq!(embedded.num_locus_layers(), 1);
-        assert!(!embedded.has_locus_comp());
-        assert!(!embedded.is_unified());
+        assert_eq!(
+            embedded.is_unified(),
+            embedded.has_multiview_pool()
+                && embedded.num_locus_layers() >= 2
+                && embedded.has_locus_comp()
+        );
 
         let tok_se = [[0.4_f32; PATH_TOKEN_DIM]];
         let tok_2ex = [[0.2_f32; PATH_TOKEN_DIM], [0.9_f32; PATH_TOKEN_DIM]];

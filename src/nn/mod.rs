@@ -201,13 +201,16 @@ mod tests {
     fn embedded_path_scorer_net_loads_and_runs() {
         let cflw =
             CflwWeights::from_bytes(EMBEDDED_PATH_SCORER_NET_BYTES).expect("parse path_scorer_net");
-        assert!(matches!(cflw.num_tensors(), 65 | 72 | 73));
+        assert!(matches!(cflw.num_tensors(), 65 | 72 | 73 | 106));
 
         let net = load_embedded_path_scorer_net().expect("load embedded PathScorerNet");
-        assert_eq!(net.global_dim(), PATH_GLOBAL_DIM_FULL);
+        assert!(matches!(
+            net.global_dim(),
+            PATH_GLOBAL_DIM_FULL | PATH_GLOBAL_DIM_EXTENDED
+        ));
         assert!(net.has_locus_encoder());
         assert_eq!(net.has_se_head(), cflw.num_tensors() >= 72);
-        assert_eq!(net.has_pair_bias(), cflw.num_tensors() == 73);
+        assert_eq!(net.has_pair_bias(), cflw.num_tensors() >= 73);
         assert!(
             net.temperature().is_finite()
                 && net.temperature() >= MIN_TEMPERATURE
@@ -286,11 +289,13 @@ mod tests {
                 assert!(t.data.iter().all(|v| v.is_finite()));
             }
         }
-        let sp = CflwWeights::from_bytes(calib_patch::SCORER_PATCH_BYTES)
-            .expect("parse scorer patch CFLW");
-        assert_eq!(sp.num_tensors(), 73);
-        for t in sp.tensors.values() {
-            assert!(t.data.iter().all(|v| v.is_finite()));
+        if !calib_patch::SCORER_PATCH_BYTES.is_empty() {
+            let sp = CflwWeights::from_bytes(calib_patch::SCORER_PATCH_BYTES)
+                .expect("parse scorer patch CFLW");
+            assert!(matches!(sp.num_tensors(), 73 | 106));
+            for t in sp.tensors.values() {
+                assert!(t.data.iter().all(|v| v.is_finite()));
+            }
         }
 
         let b_main = load_calibrated_boundary_net().expect("load calibrated boundary_net");

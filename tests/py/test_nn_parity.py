@@ -21,7 +21,12 @@ def test_cflw_weights_all_f16_and_finite():
         assert torch_is_finite(t), f"Non-finite values in boundary_net.bin:{name}"
 
     p_tensors = gen_nn_parity.load_cflw_v1(repo_root / "weights" / "path_scorer_net.bin")
-    assert len(p_tensors) in (65, 72, 73), f"Expected 65, 72, or 73 PathScorerNet tensors, got {len(p_tensors)}"
+    assert len(p_tensors) in (
+        65,
+        72,
+        73,
+        106,
+    ), f"Expected 65, 72, 73, or 106 PathScorerNet tensors, got {len(p_tensors)}"
     for name, t in p_tensors.items():
         assert torch_is_finite(t), f"Non-finite values in path_scorer_net.bin:{name}"
 

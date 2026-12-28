@@ -1358,6 +1358,23 @@ def test_unified_scorer_depth_modality_augmentations_and_e2e_train_calibrate(tmp
     assert torch.all(gf_m[0, :, 18] == 0.0)
     assert torch.all(tok_m[0, :, :, 9] == 0.0)
 
+    # Locus-coherent TPM scale jitter preserves sibling & replicate ratios and zero-entries
+    gf_tpm = gf.clone()
+    gf_tpm[0, 0, 0] = math.log1p(10.0)
+    gf_tpm[0, 0, 1] = math.log1p(4.0)
+    gf_tpm[0, 1, 0] = math.log1p(2.5)
+    gf_tpm[0, 1, 1] = 0.0
+    _, gf_t = train_scorer.augment_depth_and_modality_batch(
+        tok, tmask, gf_tpm, lmask, sw, tpm_scale_prob=1.0
+    )
+    t00 = math.expm1(float(gf_t[0, 0, 0]))
+    t01 = math.expm1(float(gf_t[0, 0, 1]))
+    t10 = math.expm1(float(gf_t[0, 1, 0]))
+    assert t00 / t10 == pytest.approx(10.0 / 2.5, rel=1e-4)
+    assert t00 / t01 == pytest.approx(10.0 / 4.0, rel=1e-4)
+    assert float(gf_t[0, 1, 1]) == 0.0
+    assert torch.allclose(gf_t[:, :, 2:], gf_tpm[:, :, 2:])
+
     # 2. Mini E2E unified train_scorer.py -> calibrate_and_export.py roundtrip
     shard_dir = tmp_path / "shards"
     out_dir = tmp_path / "out"
