@@ -8,7 +8,7 @@ use crate::flow::irls::{
 };
 use crate::flow::safe_fdsc::{compute_identifiability_certs, path_contradicts_spanning_phasing};
 use crate::graph::builder::{
-    compute_cohort_polya_weights, is_polya_sample_active, CohortPolyaWeights,
+    compute_cohort_polya_weights, is_polya_sample_active_in_cohort, CohortPolyaWeights,
 };
 use crate::graph::filters::nb_loglik_core;
 use crate::types::{
@@ -2214,10 +2214,10 @@ fn group_has_active_polya(
     if !polya_ctx.is_mixed_cohort {
         return false;
     }
-    let default_rc = RnaCalibration::default();
-    (0..w_sum.len()).any(|s| {
+    let covs_f32: Vec<f32> = w_sum.iter().map(|&w| w as f32).collect();
+    (0..covs_f32.len()).any(|s| {
         polya_ctx.is_polya_like.get(s).copied().unwrap_or(false)
-            && is_polya_sample_active(w_sum[s] as f32, calib.rna.get(s).unwrap_or(&default_rc))
+            && is_polya_sample_active_in_cohort(&covs_f32, s, calib, polya_ctx)
     })
 }
 

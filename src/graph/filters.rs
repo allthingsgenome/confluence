@@ -313,16 +313,8 @@ pub fn filter_junctions_with_context(
 
         // Non-canonical fractional-depth guard: reject low-fraction cryptic alignment artifacts
         // inside deep exons (e.g. XIST giant exons) unless corroborated at >= 1.5% local depth.
-        if !is_guide && canonical_logodds < 0.0 {
-            let sample_ok = if n_samples >= 2 {
-                supported_samples >= 2
-            } else {
-                total_reads >= 5
-            };
-            if !sample_ok || total_support < 5.0 {
-                continue;
-            }
-            let local_depth = if let Some(covs) = sense_covs {
+        let compute_local_depth = || -> f32 {
+            if let Some(covs) = sense_covs {
                 covs.iter()
                     .map(|cov| {
                         let left = rle_mean(cov, jk.donor.saturating_sub(50), jk.donor);
@@ -332,9 +324,60 @@ pub fn filter_junctions_with_context(
                     .fold(0.0_f32, f32::max)
             } else {
                 0.0
+            }
+        };
+        if !is_guide && canonical_logodds < 0.0 {
+            let sample_ok = if n_samples >= 2 {
+                supported_samples >= 2
+            } else {
+                total_reads >= 5
             };
+            if !sample_ok || total_support < 5.0 {
+                continue;
+            }
+            let local_depth = compute_local_depth();
             if total_support < 5.0_f32.max(0.015 * local_depth) {
                 continue;
+            }
+        }
+
+        // Ultra-long ultra-low-fraction exon-to-exon chimeric junction guard: reject <=4-read
+        // >25 kb junctions at <0.5% of >=100x flanking depth ONLY when BOTH sides of the donor
+        // and BOTH sides of the acceptor sit inside continuous deep exons (>=50x and >=35% of
+        // outer flank — no splice drop into an intron, e.g. NEAT1->MALAT1 RT chimeras).
+        if !is_guide && jk.acceptor.saturating_sub(jk.donor) > 25_000 && total_reads <= 4 {
+            if let Some(covs) = sense_covs {
+                let req_stranded = jk.strand != Strand::Unstranded
+                    && calib
+                        .rna
+                        .iter()
+                        .any(|r| r.strand_mode != crate::types::StrandMode::Unstranded);
+                let is_exon_to_exon_chimera = covs.iter().enumerate().any(|(s, cov)| {
+                    if req_stranded
+                        && calib
+                            .rna
+                            .get(s)
+                            .map(|r| r.strand_mode)
+                            .unwrap_or(crate::types::StrandMode::Unstranded)
+                            == crate::types::StrandMode::Unstranded
+                    {
+                        return false;
+                    }
+                    let d_out = rle_mean(cov, jk.donor.saturating_sub(50), jk.donor);
+                    let d_in = rle_mean(cov, jk.donor, jk.donor.saturating_add(50));
+                    let a_in = rle_mean(cov, jk.acceptor.saturating_sub(50), jk.acceptor);
+                    let a_out = rle_mean(cov, jk.acceptor, jk.acceptor.saturating_add(50));
+                    let local_depth = d_out.max(a_out);
+                    local_depth >= 100.0
+                        && d_in >= 50.0
+                        && a_in >= 50.0
+                        && d_in >= 0.35 * d_out
+                        && a_in >= 0.35 * a_out
+                        && total_support < 0.005 * local_depth
+                });
+                if is_exon_to_exon_chimera {
+                    continue;
+                }
             }
         }
 

@@ -17,6 +17,30 @@ const CONDITION1_SINGLE_EXON_ZERO_GAP_BP: u32 = 150;
 const COND1_LOCAL_SITE_HALF_SPAN: u32 = 500;
 const CONDITION1_SPLICED_MIN_PROB: f32 = 0.65;
 const CONDITION2_VALLEY_RATIO: f64 = 0.25;
+const CONDITION2_SINGLE_EXON_VALLEY_RATIO: f64 = 0.105;
+const CONDITION2_SINGLE_EXON_DEEP_CONTINUOUS_VALLEY_RATIO: f64 = 0.05;
+const CONDITION2_SINGLE_EXON_HIGH_CONTIG_RAW_COV: f64 = 10.0;
+const CONTINUOUS_NARROW_NOTCH_MIN_RAW_COV: f64 = 25.0;
+const CONTINUOUS_NARROW_NOTCH_200BP_RATIO: f64 = 0.15;
+const CONDITION2_SINGLE_EXON_ZERO_GAP_BP: u32 = 25;
+const CONDITION2_SINGLE_EXON_SPAN_MEAN_RATIO: f64 = 0.45;
+const REAL_SPLICED_INTRON_MIN_PSI: f64 = 0.50;
+const REAL_SPLICED_INTRON_MIN_FLANK_FRAC: f64 = 0.05;
+const UNSPLICED_LOCAL_SPLICED_RADIUS_BP: u32 = 12_000;
+const UNSPLICED_LOCAL_MIN_JUNC_VS_FLANK_FRAC: f64 = 0.02;
+const MINOR_ALT_SPLICE_MAX_BP: u32 = 400;
+const MINOR_ALT_SPLICE_MAX_LOCUS_FRAC: f64 = 0.05;
+const MINOR_ALT_SPLICE_MAX_PSI: f64 = 0.75;
+const PE_VETO_UNSPLICED_RATIO: f64 = 0.20;
+const PE_VETO_UNSPLICED_MIN_RAW: f64 = 3.0;
+const PE_VETO_SAMPLE_UNSPLICED_RATIO: f64 = 0.25;
+const PE_VETO_SAMPLE_MIN_FLANK: f64 = 4.0;
+const PE_VETO_TTZ_OVERRIDE_MIN_RAW: f64 = 5.0;
+const PE_VETO_TTZ_OVERRIDE_RATIO: f64 = 0.50;
+const CHIMERIC_LONG_JUNC_MIN_BP: u32 = 25_000;
+const CHIMERIC_LONG_JUNC_MAX_READS: u32 = 4;
+const CHIMERIC_LONG_JUNC_MIN_LOCAL_DEPTH: f64 = 100.0;
+const CHIMERIC_LONG_JUNC_MAX_DEPTH_FRAC: f64 = 0.005;
 const LONG_UNSPLICED_BRIDGE_BP: u32 = 100_000;
 const LONG_BRIDGE_FLANK_WIN: u32 = 200;
 
@@ -65,15 +89,20 @@ pub fn partition_and_split_loci_with_junctions(
     partition_and_split_internal(tg, calib, boundary, valid_junctions).0
 }
 
-/// Augmented binary interval tree over sorted `(donor, acceptor, weight)` junctions
+/// Augmented binary interval tree over sorted `(donor, acceptor, w_all, w_str)` junctions
 /// supporting `O(log J)` overlap checks and `O(log J + K_overlap * log J)` window queries.
 struct JuncIndex {
-    juncs: Vec<(u32, u32, f32)>,
+    juncs: Vec<(u32, u32, f32, f32)>,
     tree_max_end: Vec<u32>,
 }
 
 impl JuncIndex {
-    fn new(mut juncs: Vec<(u32, u32, f32)>) -> Self {
+    #[cfg(test)]
+    fn new(juncs: Vec<(u32, u32, f32)>) -> Self {
+        Self::new_with_str(juncs.into_iter().map(|(d, a, w)| (d, a, w, w)).collect())
+    }
+
+    fn new_with_str(mut juncs: Vec<(u32, u32, f32, f32)>) -> Self {
         juncs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let n = juncs.len();
         let mut idx = Self {
@@ -119,15 +148,15 @@ impl JuncIndex {
             || (self.juncs[mid + 1].0 < qe && self.has_overlap_node(v * 2 + 1, mid + 1, r, qs, qe))
     }
 
-    /// Calls `f(donor, acceptor, weight)` for every junction overlapping `[qs, qe)` (`d < qe && a > qs`).
-    fn for_each_overlapping<F: FnMut(u32, u32, f32)>(&self, qs: u32, qe: u32, mut f: F) {
+    /// Calls `f(donor, acceptor, w_all, w_str)` for every junction overlapping `[qs, qe)` (`d < qe && a > qs`).
+    fn for_each_overlapping<F: FnMut(u32, u32, f32, f32)>(&self, qs: u32, qe: u32, mut f: F) {
         if self.juncs.is_empty() || qs >= qe {
             return;
         }
         self.visit_node(1, 0, self.juncs.len() - 1, qs, qe, &mut f);
     }
 
-    fn visit_node<F: FnMut(u32, u32, f32)>(
+    fn visit_node<F: FnMut(u32, u32, f32, f32)>(
         &self,
         v: usize,
         l: usize,
@@ -140,8 +169,8 @@ impl JuncIndex {
             return;
         }
         if l == r {
-            let (d, a, w) = self.juncs[l];
-            f(d, a, w);
+            let (d, a, w_all, w_str) = self.juncs[l];
+            f(d, a, w_all, w_str);
             return;
         }
         let mid = l + (r - l) / 2;
@@ -151,12 +180,69 @@ impl JuncIndex {
         }
     }
 
+    fn overlapping_entries(&self, qs: u32, qe: u32) -> Vec<(u32, u32, f32, f32)> {
+        let mut out = Vec::new();
+        self.for_each_overlapping(qs, qe, |d, a, w_all, w_str| out.push((d, a, w_all, w_str)));
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out
+    }
+
     fn overlapping_pairs(&self, qs: u32, qe: u32) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
-        self.for_each_overlapping(qs, qe, |d, a, _| out.push((d, a)));
+        self.for_each_overlapping(qs, qe, |d, a, _, _| out.push((d, a)));
         out.sort_unstable();
         out
     }
+}
+
+fn rle_mean_raw(rle: &[(u32, u32, f32)], start: u32, end: u32) -> f64 {
+    if end <= start || rle.is_empty() {
+        return 0.0;
+    }
+    let idx = rle.partition_point(|&(_, e, _)| e <= start);
+    let mut area = 0.0_f64;
+    for &(s, e, d) in &rle[idx..] {
+        if s >= end {
+            break;
+        }
+        let ov_s = s.max(start);
+        let ov_e = e.min(end);
+        if ov_e > ov_s && d > 0.0 {
+            area += ((ov_e - ov_s) as f64) * (d as f64);
+        }
+    }
+    area / ((end - start) as f64)
+}
+
+/// Returns `true` iff `(donor, acceptor)` exhibits the signature of an ultra-long RT
+/// template-switching chimera connecting two deep continuous exon bodies (e.g. NEAT1->MALAT1):
+/// coverage remains high (`>= 50x`, `>= 35%` of outer flank) on the intronic side of BOTH
+/// endpoints (no splice drop into an intron!) while junction support is `< 0.5%` of `>= 100x`
+/// flanking exon depth. Never rejects genuine long introns whose intronic flanks drop sharply.
+fn is_ultra_long_exon_to_exon_chimera(
+    rles: &[SampleRle],
+    donor: u32,
+    acceptor: u32,
+    w_raw: f32,
+) -> bool {
+    let w = w_raw as f64;
+    for (rle, _) in rles {
+        let d_out = rle_mean_raw(rle, donor.saturating_sub(50), donor);
+        let d_in = rle_mean_raw(rle, donor, donor.saturating_add(50));
+        let a_in = rle_mean_raw(rle, acceptor.saturating_sub(50), acceptor);
+        let a_out = rle_mean_raw(rle, acceptor, acceptor.saturating_add(50));
+        let local_depth = d_out.max(a_out);
+        if local_depth >= CHIMERIC_LONG_JUNC_MIN_LOCAL_DEPTH
+            && d_in >= 50.0
+            && a_in >= 50.0
+            && d_in >= 0.35 * d_out
+            && a_in >= 0.35 * a_out
+            && w < CHIMERIC_LONG_JUNC_MAX_DEPTH_FRAC * local_depth
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn push_coalesced_rle_spans(rle: &[(u32, u32, f32)], out: &mut Vec<(u32, u32)>) {
@@ -202,15 +288,18 @@ fn partition_and_split_internal(
     let mut minus_rles: Vec<SampleRle> = Vec::with_capacity(n_rna);
     let mut unstr_rles: Vec<SampleRle> = Vec::new();
 
-    let mut plus_juncs: Vec<(u32, u32, f32)> = Vec::new();
-    let mut minus_juncs: Vec<(u32, u32, f32)> = Vec::new();
-    let mut unstr_juncs: Vec<(u32, u32, f32)> = Vec::new();
+    let mut plus_frag_rles: Vec<SampleRle> = Vec::new();
+    let mut minus_frag_rles: Vec<SampleRle> = Vec::new();
 
-    let mut plus_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32)> =
+    let mut plus_juncs: Vec<(u32, u32, f32, f32)> = Vec::new();
+    let mut minus_juncs: Vec<(u32, u32, f32, f32)> = Vec::new();
+    let mut unstr_juncs: Vec<(u32, u32, f32, f32)> = Vec::new();
+
+    let mut plus_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32, f32)> =
         std::collections::BTreeMap::new();
-    let mut minus_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32)> =
+    let mut minus_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32, f32)> =
         std::collections::BTreeMap::new();
-    let mut unstr_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32)> =
+    let mut unstr_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32, f32)> =
         std::collections::BTreeMap::new();
 
     for s in 0..n_rna {
@@ -227,6 +316,15 @@ fn partition_and_split_internal(
 
             push_coalesced_rle_spans(&mc, &mut minus_cov_spans);
             minus_rles.push((mc, norm_s));
+
+            let pf = tg.rna_sense_frag_span(s, Strand::Plus, calib);
+            if !pf.is_empty() {
+                plus_frag_rles.push((pf, norm_s));
+            }
+            let mf = tg.rna_sense_frag_span(s, Strand::Minus, calib);
+            if !mf.is_empty() {
+                minus_frag_rles.push((mf, norm_s));
+            }
         }
 
         if external_junctions.is_none() {
@@ -240,20 +338,26 @@ fn partition_and_split_internal(
                     Strand::Minus => &mut minus_junc_map,
                     Strand::Unstranded => &mut unstr_junc_map,
                 };
-                let entry = target.entry((jk.donor, jk.acceptor)).or_insert((0, 0.0));
+                let entry = target
+                    .entry((jk.donor, jk.acceptor))
+                    .or_insert((0, 0.0, 0.0, 0.0));
                 entry.0 = entry.0.saturating_add(st.read_count);
                 entry.1 += w / norm_s;
+                entry.2 += w;
+                if rc.strand_mode != StrandMode::Unstranded {
+                    entry.3 += w / norm_s;
+                }
             }
         }
     }
 
     if external_junctions.is_none() {
-        for (map, dst) in [
-            (plus_junc_map, &mut plus_juncs),
-            (minus_junc_map, &mut minus_juncs),
-            (unstr_junc_map, &mut unstr_juncs),
+        for (map, dst, cov_rles) in [
+            (plus_junc_map, &mut plus_juncs, plus_rles.as_slice()),
+            (minus_junc_map, &mut minus_juncs, minus_rles.as_slice()),
+            (unstr_junc_map, &mut unstr_juncs, unstr_rles.as_slice()),
         ] {
-            for ((d, a), (rcnt, w_norm)) in map {
+            for ((d, a), (rcnt, w_norm, w_raw, w_norm_str)) in map {
                 let ilen = a - d;
                 let min_reads = if ilen > 50_000 {
                     3
@@ -262,9 +366,19 @@ fn partition_and_split_internal(
                 } else {
                     1
                 };
-                if rcnt >= min_reads {
-                    dst.push((d, a, w_norm));
+                if rcnt < min_reads {
+                    continue;
                 }
+                // Reject ultra-long, ultra-low-fraction exon-to-exon chimeric mapping artifacts
+                // (e.g., 3-read 74 kb NEAT1->MALAT1 chimeras at <0.5% of >=100x continuous exon
+                // depth on both sides of donor and acceptor) without dropping real long introns.
+                if ilen > CHIMERIC_LONG_JUNC_MIN_BP
+                    && rcnt <= CHIMERIC_LONG_JUNC_MAX_READS
+                    && is_ultra_long_exon_to_exon_chimera(cov_rles, d, a, w_raw)
+                {
+                    continue;
+                }
+                dst.push((d, a, w_norm, w_norm_str));
             }
         }
     }
@@ -275,34 +389,34 @@ fn partition_and_split_internal(
                 continue;
             }
             match jk.strand {
-                Strand::Plus => plus_juncs.push((jk.donor, jk.acceptor, 1.0)),
-                Strand::Minus => minus_juncs.push((jk.donor, jk.acceptor, 1.0)),
-                Strand::Unstranded => unstr_juncs.push((jk.donor, jk.acceptor, 1.0)),
+                Strand::Plus => plus_juncs.push((jk.donor, jk.acceptor, 1.0, 1.0)),
+                Strand::Minus => minus_juncs.push((jk.donor, jk.acceptor, 1.0, 1.0)),
+                Strand::Unstranded => unstr_juncs.push((jk.donor, jk.acceptor, 1.0, 0.0)),
             }
         }
     }
 
     // Build initial stranded connected components (exons + junctions)
     let mut plus_spans_all = plus_cov_spans;
-    for &(d, a, _) in &plus_juncs {
+    for &(d, a, _, _) in &plus_juncs {
         plus_spans_all.push((d, a));
     }
     let plus_comps = merge_connected_intervals(plus_spans_all);
 
     let mut minus_spans_all = minus_cov_spans;
-    for &(d, a, _) in &minus_juncs {
+    for &(d, a, _, _) in &minus_juncs {
         minus_spans_all.push((d, a));
     }
     let minus_comps = merge_connected_intervals(minus_spans_all);
 
     // Build sorted junction indices for O(log J + K_overlap) queries
     unstr_juncs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let plus_junc_idx_init = JuncIndex::new(plus_juncs.clone());
-    let minus_junc_idx_init = JuncIndex::new(minus_juncs.clone());
+    let plus_junc_idx_init = JuncIndex::new_with_str(plus_juncs.clone());
+    let minus_junc_idx_init = JuncIndex::new_with_str(minus_juncs.clone());
 
     // Build unstranded connected components and assign to overlapping/dominant local strand if available
     let mut unstr_spans_all = unstr_cov_spans;
-    for &(d, a, _) in &unstr_juncs {
+    for &(d, a, _, _) in &unstr_juncs {
         unstr_spans_all.push((d, a));
     }
     let unstr_comps = merge_connected_intervals(unstr_spans_all);
@@ -342,24 +456,24 @@ fn partition_and_split_internal(
 
         if p_ev > m_ev && p_ev > 0.0 {
             plus_extra_rles.push((us, ue));
-            let j_lo = unstr_juncs.partition_point(|&(d, _, _)| d < us);
-            for &(d, a, w) in &unstr_juncs[j_lo..] {
+            let j_lo = unstr_juncs.partition_point(|&(d, _, _, _)| d < us);
+            for &(d, a, w_all, w_str) in &unstr_juncs[j_lo..] {
                 if d >= ue {
                     break;
                 }
                 if a <= ue {
-                    plus_juncs.push((d, a, w));
+                    plus_juncs.push((d, a, w_all, w_str));
                 }
             }
         } else if m_ev > p_ev && m_ev > 0.0 {
             minus_extra_rles.push((us, ue));
-            let j_lo = unstr_juncs.partition_point(|&(d, _, _)| d < us);
-            for &(d, a, w) in &unstr_juncs[j_lo..] {
+            let j_lo = unstr_juncs.partition_point(|&(d, _, _, _)| d < us);
+            for &(d, a, w_all, w_str) in &unstr_juncs[j_lo..] {
                 if d >= ue {
                     break;
                 }
                 if a <= ue {
-                    minus_juncs.push((d, a, w));
+                    minus_juncs.push((d, a, w_all, w_str));
                 }
             }
         } else {
@@ -378,7 +492,7 @@ fn partition_and_split_internal(
         plus_all.extend_from_slice(&plus_extra_rles);
         merge_connected_intervals(plus_all)
     };
-    let plus_junc_idx = JuncIndex::new(plus_juncs);
+    let plus_junc_idx = JuncIndex::new_with_str(plus_juncs);
 
     let minus_loci = if minus_extra_rles.is_empty() {
         minus_comps
@@ -387,8 +501,8 @@ fn partition_and_split_internal(
         minus_all.extend_from_slice(&minus_extra_rles);
         merge_connected_intervals(minus_all)
     };
-    let minus_junc_idx = JuncIndex::new(minus_juncs);
-    let unstr_junc_idx = JuncIndex::new(unstr_juncs);
+    let minus_junc_idx = JuncIndex::new_with_str(minus_juncs);
+    let unstr_junc_idx = JuncIndex::new_with_str(unstr_juncs);
 
     // Split unspliced bridges per strand
     let mut out_loci: Vec<PartitionedLocus> = Vec::new();
@@ -397,7 +511,7 @@ fn partition_and_split_internal(
 
     for (ls, le) in plus_loci {
         let local_extra = slice_overlapping_spans(&plus_extra_rles, ls, le);
-        let splits = find_locus_splits(
+        let splits = find_locus_splits_with_frags(
             ls,
             le,
             Strand::Plus,
@@ -405,6 +519,7 @@ fn partition_and_split_internal(
             &plus_junc_idx,
             &plus_rles,
             &unstr_rles,
+            &plus_frag_rles,
             local_extra,
             n_rna,
         );
@@ -414,7 +529,7 @@ fn partition_and_split_internal(
 
     for (ls, le) in minus_loci {
         let local_extra = slice_overlapping_spans(&minus_extra_rles, ls, le);
-        let splits = find_locus_splits(
+        let splits = find_locus_splits_with_frags(
             ls,
             le,
             Strand::Minus,
@@ -422,6 +537,7 @@ fn partition_and_split_internal(
             &minus_junc_idx,
             &minus_rles,
             &unstr_rles,
+            &minus_frag_rles,
             local_extra,
             n_rna,
         );
@@ -529,7 +645,7 @@ fn stranded_evidence_in_window(
             score += ((ov as f64) * (d as f64)) / (*norm as f64);
         }
     }
-    junc_idx.for_each_overlapping(qs, qe, |_, _, w| {
+    junc_idx.for_each_overlapping(qs, qe, |_, _, w, _| {
         score += (w as f64) * 50.0;
     });
     score
@@ -616,6 +732,91 @@ impl PooledRle {
                     let ce = e.min(qe);
                     if cs < ce {
                         let v = (d as f64) / scale;
+                        events.push((cs, v, 1));
+                        events.push((ce, -v, -1));
+                    }
+                }
+            }
+        }
+        events.sort_unstable_by_key(|&(p, _, _)| p);
+        let mut segs: Vec<(u32, u32, f64)> = Vec::new();
+        let mut i = 0;
+        let mut cur_pos = loc_start;
+        let mut cur_cov = 0.0_f64;
+        let mut active_cnt: i32 = 0;
+        while i < events.len() {
+            let p = events[i].0;
+            if p > cur_pos && active_cnt > 0 && cur_cov > 0.0 {
+                segs.push((cur_pos, p, cur_cov));
+            }
+            cur_pos = p;
+            while i < events.len() && events[i].0 == p {
+                cur_cov += events[i].1;
+                active_cnt += events[i].2;
+                i += 1;
+            }
+            if active_cnt <= 0 {
+                active_cnt = 0;
+                cur_cov = 0.0;
+            } else if cur_cov < 0.0 {
+                cur_cov = 0.0;
+            }
+        }
+        let mut prefix_area = Vec::with_capacity(segs.len() + 1);
+        prefix_area.push(0.0);
+        let mut acc = 0.0_f64;
+        for &(s, e, c) in &segs {
+            acc += ((e - s) as f64) * c;
+            prefix_area.push(acc);
+        }
+        Self { segs, prefix_area }
+    }
+
+    fn build_raw_sum(
+        loc_start: u32,
+        loc_end: u32,
+        strand_rles: &[SampleRle],
+        unstr_rles: &[SampleRle],
+        attached_unstr_spans: &[(u32, u32)],
+    ) -> Self {
+        let mut events: Vec<(u32, f64, i32)> = Vec::new();
+        for (rle, _) in strand_rles {
+            let idx = rle.partition_point(|&(_, e, _)| e <= loc_start);
+            for &(s, e, d) in &rle[idx..] {
+                if s >= loc_end {
+                    break;
+                }
+                if d <= 0.0 {
+                    continue;
+                }
+                let cs = s.max(loc_start);
+                let ce = e.min(loc_end);
+                if cs < ce {
+                    let v = d as f64;
+                    events.push((cs, v, 1));
+                    events.push((ce, -v, -1));
+                }
+            }
+        }
+        for &(us, ue) in attached_unstr_spans {
+            let qs = us.max(loc_start);
+            let qe = ue.min(loc_end);
+            if qs >= qe {
+                continue;
+            }
+            for (rle, _) in unstr_rles {
+                let idx = rle.partition_point(|&(_, e, _)| e <= qs);
+                for &(s, e, d) in &rle[idx..] {
+                    if s >= qe {
+                        break;
+                    }
+                    if d <= 0.0 {
+                        continue;
+                    }
+                    let cs = s.max(qs);
+                    let ce = e.min(qe);
+                    if cs < ce {
+                        let v = d as f64;
                         events.push((cs, v, 1));
                         events.push((ce, -v, -1));
                     }
@@ -1246,7 +1447,7 @@ fn find_unstranded_locus_splits(
     dedup_splits(&mut raw_splits)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn find_locus_splits(
     loc_start: u32,
     loc_end: u32,
@@ -1255,6 +1456,33 @@ fn find_locus_splits(
     junc_idx: &JuncIndex,
     strand_rles: &[SampleRle],
     unstr_rles: &[SampleRle],
+    attached_unstr_spans: &[(u32, u32)],
+    n_rna: usize,
+) -> Vec<u32> {
+    find_locus_splits_with_frags(
+        loc_start,
+        loc_end,
+        strand,
+        preds_opt,
+        junc_idx,
+        strand_rles,
+        unstr_rles,
+        &[],
+        attached_unstr_spans,
+        n_rna,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_locus_splits_with_frags(
+    loc_start: u32,
+    loc_end: u32,
+    strand: Strand,
+    preds_opt: Option<&BoundaryStrandPreds>,
+    junc_idx: &JuncIndex,
+    strand_rles: &[SampleRle],
+    unstr_rles: &[SampleRle],
+    strand_frag_rles: &[SampleRle],
     attached_unstr_spans: &[(u32, u32)],
     n_rna: usize,
 ) -> Vec<u32> {
@@ -1300,14 +1528,14 @@ fn find_locus_splits(
     }
 
     let left_sites = match strand {
-        Strand::Minus => collect_sites_above_half(
+        Strand::Minus => collect_sites_above_half_with_prob(
             &preds.refined_tss,
             &preds.p_tss_coarse,
             preds,
             loc_start,
             loc_end,
         ),
-        Strand::Plus | Strand::Unstranded => collect_sites_above_half(
+        Strand::Plus | Strand::Unstranded => collect_sites_above_half_with_prob(
             &preds.refined_tes,
             &preds.p_tes_coarse,
             preds,
@@ -1319,14 +1547,14 @@ fn find_locus_splits(
         Vec::new()
     } else {
         match strand {
-            Strand::Minus => collect_sites_above_half(
+            Strand::Minus => collect_sites_above_half_with_prob(
                 &preds.refined_tes,
                 &preds.p_tes_coarse,
                 preds,
                 loc_start,
                 loc_end,
             ),
-            Strand::Plus | Strand::Unstranded => collect_sites_above_half(
+            Strand::Plus | Strand::Unstranded => collect_sites_above_half_with_prob(
                 &preds.refined_tss,
                 &preds.p_tss_coarse,
                 preds,
@@ -1340,7 +1568,11 @@ fn find_locus_splits(
         return Vec::new();
     }
 
-    let locus_juncs = junc_idx.overlapping_pairs(loc_start, loc_end);
+    let locus_junc_entries = junc_idx.overlapping_entries(loc_start, loc_end);
+    let locus_juncs: Vec<(u32, u32)> = locus_junc_entries
+        .iter()
+        .map(|&(d, a, _, _)| (d, a))
+        .collect();
     let protected_spans = merge_closed_intervals(
         locus_juncs
             .iter()
@@ -1363,20 +1595,261 @@ fn find_locus_splits(
         n_rna,
     );
 
+    // Use strictly stranded PE fragments for stranded split vetoes so unstranded opposite-strand
+    // reads from overlapping antisense genes in mixed cohorts never suppress real splits.
+    let frag_pools = if !strand_frag_rles.is_empty() {
+        let norm_f = PooledRle::build(loc_start, loc_end, strand_frag_rles, &[], &[], n_rna);
+        let raw_f = PooledRle::build_raw_sum(loc_start, loc_end, strand_frag_rles, &[], &[]);
+        if norm_f.segs.is_empty() {
+            None
+        } else {
+            Some((norm_f, raw_f))
+        }
+    } else {
+        None
+    };
+
     let mean_cov_win =
         |ws: u32, we: u32| -> f64 { pool.mean_cov(ws.max(loc_start), we.min(loc_end)) };
 
+    // Aggregate duplicate (d, a) entries (e.g. stranded + attached unstranded junctions) with
+    // strictly matched (w_all, w_str) numerators and denominators so real spliced-out introns of
+    // stranded multi-exon genes are NEVER diluted by 150x unstranded polyA coverage lacking XS
+    // tags, AND unstranded cryptic exitron reads never inflate stranded-only PSI!
+    let n_rna_f = n_rna.max(1) as f64;
+    let mut agg_juncs: std::collections::BTreeMap<(u32, u32), (f64, f64)> =
+        std::collections::BTreeMap::new();
+    for &(d, a, w_all, w_str) in &locus_junc_entries {
+        if a > d && w_all > 0.0 {
+            let e = agg_juncs.entry((d, a)).or_insert((0.0, 0.0));
+            e.0 += w_all as f64;
+            e.1 += w_str as f64;
+        }
+    }
+    let strand_only_pool = if !strand_rles.is_empty() && !attached_unstr_spans.is_empty() {
+        Some(PooledRle::build(
+            loc_start,
+            loc_end,
+            strand_rles,
+            &[],
+            &[],
+            n_rna,
+        ))
+    } else {
+        None
+    };
+
+    let mut real_spliced_juncs: Vec<(u32, u32, f64, f64, f64)> = Vec::new();
+    for ((d, a), (w_all, w_str)) in agg_juncs {
+        let ilen = a - d;
+        let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
+        let intron_cov = mean_cov_win(ic_s, ic_e) * n_rna_f;
+        let lf = mean_cov_win(d.saturating_sub(50), d) * n_rna_f;
+        let rf = mean_cov_win(a, a.saturating_add(50)) * n_rna_f;
+        let flank_max = lf.max(rf);
+        let psi_all = w_all / (w_all + intron_cov);
+        let ok_all = psi_all >= REAL_SPLICED_INTRON_MIN_PSI
+            && (flank_max <= 0.0 || w_all >= REAL_SPLICED_INTRON_MIN_FLANK_FRAC * flank_max);
+
+        let (ok_str, psi_str) = if let Some(ref sp) = strand_only_pool {
+            if w_str > 0.0 {
+                let ic_str = sp.mean_cov(ic_s.max(loc_start), ic_e.min(loc_end)) * n_rna_f;
+                let lf_str =
+                    sp.mean_cov(d.saturating_sub(50).max(loc_start), d.min(loc_end)) * n_rna_f;
+                let rf_str =
+                    sp.mean_cov(a.max(loc_start), a.saturating_add(50).min(loc_end)) * n_rna_f;
+                let f_str = lf_str.max(rf_str);
+                let p_str = w_str / (w_str + ic_str);
+                (
+                    f_str > 0.0
+                        && p_str >= REAL_SPLICED_INTRON_MIN_PSI
+                        && w_str >= REAL_SPLICED_INTRON_MIN_FLANK_FRAC * f_str,
+                    p_str,
+                )
+            } else {
+                (false, 0.0)
+            }
+        } else {
+            (false, 0.0)
+        };
+
+        if ok_all || ok_str {
+            let best_psi = match (ok_all, ok_str) {
+                (true, true) => psi_all.max(psi_str),
+                (true, false) => psi_all,
+                (false, true) => psi_str,
+                (false, false) => 0.0,
+            };
+            real_spliced_juncs.push((d, a, w_all, w_str, best_psi));
+        }
+    }
+    let locus_len = loc_end.saturating_sub(loc_start).max(1);
+    let is_unspliced_domain_at = |pos: u32, flank_min_mean: f64| -> bool {
+        if real_spliced_juncs.is_empty() {
+            return true;
+        }
+        let w_lo = pos.saturating_sub(UNSPLICED_LOCAL_SPLICED_RADIUS_BP);
+        let w_hi = pos.saturating_add(UNSPLICED_LOCAL_SPLICED_RADIUS_BP);
+        let min_w_all = UNSPLICED_LOCAL_MIN_JUNC_VS_FLANK_FRAC * (flank_min_mean * n_rna_f);
+        let min_w_str = strand_only_pool.as_ref().and_then(|sp| {
+            let sl = sp.mean_cov(
+                pos.saturating_sub(250).max(loc_start),
+                pos.saturating_sub(25).max(loc_start),
+            );
+            let sr = sp.mean_cov(
+                pos.saturating_add(25).min(loc_end),
+                pos.saturating_add(250).min(loc_end),
+            );
+            let smin = sl.min(sr);
+            (smin > 0.0).then_some(UNSPLICED_LOCAL_MIN_JUNC_VS_FLANK_FRAC * (smin * n_rna_f))
+        });
+        let mut local_spans: Vec<(u32, u32)> = Vec::new();
+        let mut max_psi = 0.0_f64;
+        for &(d, a, w_all, w_str, psi) in &real_spliced_juncs {
+            let weight_ok =
+                w_all >= min_w_all || min_w_str.is_some_and(|ms| w_str > 0.0 && w_str >= ms);
+            if d < w_hi && a > w_lo && weight_ok {
+                local_spans.push((d, a));
+                if psi > max_psi {
+                    max_psi = psi;
+                }
+            }
+        }
+        if local_spans.is_empty() {
+            return true;
+        }
+        let merged_local = merge_connected_intervals(local_spans);
+        let tot_bp: u32 = merged_local.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
+        merged_local.len() == 1
+            && tot_bp < MINOR_ALT_SPLICE_MAX_BP
+            && (tot_bp as f64) < MINOR_ALT_SPLICE_MAX_LOCUS_FRAC * (locus_len as f64)
+            && max_psi < MINOR_ALT_SPLICE_MAX_PSI
+    };
+
+    let raw_pool = if !strand_rles.is_empty() {
+        PooledRle::build_raw_sum(loc_start, loc_end, strand_rles, &[], &[])
+    } else {
+        PooledRle::build_raw_sum(loc_start, loc_end, &[], unstr_rles, attached_unstr_spans)
+    };
+
+    let has_strong_ttz_near = |pos: u32| -> bool {
+        if preds.p_ttz_coarse.is_empty() || pos < preds.start {
+            return false;
+        }
+        let ws = pos.saturating_sub(300).max(preds.start);
+        let we = pos.saturating_add(300);
+        let b_lo = ((ws - preds.start) / bin_sz) as usize;
+        let b_hi = (((we - preds.start) / bin_sz) as usize)
+            .min(preds.p_ttz_coarse.len().saturating_sub(1));
+        b_lo <= b_hi && preds.p_ttz_coarse[b_lo..=b_hi].iter().any(|&p| p >= 0.50)
+    };
+
+    // Spanning proper paired-end fragment veto (STRICTLY on unspliced domains — never applied
+    // to spliced multi-exon loci so tandem readthrough fusions always split cleanly!).
+    let is_pe_bridged_veto = |pos: u32| -> bool {
+        let Some((ref norm_f, ref raw_f)) = frag_pools else {
+            return false;
+        };
+        let vs = pos.saturating_sub(10).max(loc_start);
+        let ve = pos.saturating_add(10).min(loc_end);
+        let f_raw = raw_f.mean_cov(vs, ve);
+        if f_raw < PE_VETO_UNSPLICED_MIN_RAW {
+            return false;
+        }
+        let ttz_strong = has_strong_ttz_near(pos);
+        let fl_s = pos.saturating_sub(250).max(loc_start);
+        let fl_e = pos.saturating_sub(25).max(loc_start);
+        let fr_s = pos.saturating_add(25).min(loc_end);
+        let fr_e = pos.saturating_add(250).min(loc_end);
+        let f_pos = norm_f.mean_cov(vs, ve);
+        let f_flank_min = norm_f.mean_cov(fl_s, fl_e).min(norm_f.mean_cov(fr_s, fr_e));
+        if f_flank_min > 0.0 {
+            if ttz_strong {
+                if f_raw >= PE_VETO_TTZ_OVERRIDE_MIN_RAW
+                    && f_pos >= PE_VETO_TTZ_OVERRIDE_RATIO * f_flank_min
+                {
+                    return true;
+                }
+            } else if f_pos >= PE_VETO_UNSPLICED_RATIO * f_flank_min {
+                return true;
+            }
+        }
+        if !ttz_strong {
+            for (rle, _) in strand_frag_rles {
+                if rle.is_empty() {
+                    continue;
+                }
+                let sp = rle_mean_raw(rle, vs, ve);
+                if sp < PE_VETO_UNSPLICED_MIN_RAW {
+                    continue;
+                }
+                let sl = rle_mean_raw(rle, fl_s, fl_e);
+                let sr = rle_mean_raw(rle, fr_s, fr_e);
+                let smin = sl.min(sr);
+                if smin >= PE_VETO_SAMPLE_MIN_FLANK && sp >= PE_VETO_SAMPLE_UNSPLICED_RATIO * smin {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    // Continuous high-coverage veto (STRICTLY on unspliced domains): protect continuous >5 kb
+    // unspliced lncRNAs (e.g. MALAT1 internal A-rich/homopolymer notches even in single-end
+    // libraries) from Condition 1 & Condition 2 fragmentation when there is NO nascent TTZ and
+    // NO zero-coverage gap, and either:
+    //  (A) raw depth stays >=10x with >=5% of ref_cov (or >=10% of local ±250 bp flank), OR
+    //  (B) a narrow localized sequencing/homopolymer notch stays >=25x raw with ZERO 1-bp gaps
+    //      across ±150 bp and >=15% mean depth across the surrounding 200 bp window.
+    let is_continuous_high_cov_veto =
+        |pos: u32, ref_cov: f64, gap_ws: u32, gap_we: u32, val_half: u32, ttz_ok: bool| -> bool {
+            if ttz_ok || ref_cov <= 0.0 {
+                return false;
+            }
+            if pool.has_zero_gap(gap_ws, gap_we, CONDITION2_SINGLE_EXON_ZERO_GAP_BP) {
+                return false;
+            }
+            let vs = pos.saturating_sub(val_half).max(loc_start);
+            let ve = pos.saturating_add(val_half).min(loc_end);
+            let raw_val = raw_pool.mean_cov(vs, ve);
+            if raw_val < CONDITION2_SINGLE_EXON_HIGH_CONTIG_RAW_COV {
+                return false;
+            }
+            let val_mean = mean_cov_win(vs, ve);
+            let local_flank_min = mean_cov_win(pos.saturating_sub(250), pos.saturating_sub(25))
+                .min(mean_cov_win(
+                    pos.saturating_add(25),
+                    pos.saturating_add(250),
+                ));
+            if val_mean >= CONDITION2_SINGLE_EXON_DEEP_CONTINUOUS_VALLEY_RATIO * ref_cov
+                || (local_flank_min > 0.0 && val_mean >= 0.10 * local_flank_min)
+            {
+                return true;
+            }
+            if raw_val >= CONTINUOUS_NARROW_NOTCH_MIN_RAW_COV
+                && !pool.has_zero_gap(
+                    pos.saturating_sub(150).max(loc_start),
+                    pos.saturating_add(150).min(loc_end),
+                    1,
+                )
+                && mean_cov_win(pos.saturating_sub(100), pos.saturating_add(100))
+                    >= CONTINUOUS_NARROW_NOTCH_200BP_RATIO * ref_cov
+            {
+                return true;
+            }
+            false
+        };
+
     let mut raw_splits: Vec<(u32, f64)> = Vec::new();
-    let is_single_exon = locus_juncs.is_empty();
     let cond1_min_prob = CONDITION1_SPLICED_MIN_PROB;
 
     // Condition 1:
-    // - Spliced loci: p_split(x) >= 0.65 at an unspliced interior bridge with a 50-bp coverage
-    //   valley (`bridge_mean < 0.25 * min(left_mean, right_mean)`).
-    // - Single-exon loci: p_split(x) >= 0.65 AND local strand-ordered TES/TSS peaks (>= 0.65)
-    //   straddling `pos` within ±500 bp AND either a deep coverage valley
-    //   (`bridge_mean < 0.10 * flank_min`) OR an explicit contiguous zero-coverage gap >= 150 bp
-    //   within `[pos - 250, pos + 250]`.
+    // - Spliced multi-exon loci: exact v1.0 behavior — p_split(x) >= 0.65 at an unspliced
+    //   interior bridge with a 50-bp coverage valley (`bridge_mean < 0.25 * flank_min`).
+    // - Predominantly unspliced loci: p_split(x) >= 0.65 AND local strand-ordered TES/TSS peaks
+    //   (>= 0.65) straddling `pos` within ±500 bp AND NOT PE-bridged AND either an explicit
+    //   contiguous zero-coverage gap >= 150 bp within `[pos - 250, pos + 250]` OR a deep valley
+    //   (`bridge_mean < 0.10 * flank_min`) not vetoed by continuous high-coverage protection.
     let has_local_single_exon_pair = |pos: u32| -> bool {
         let left_lo = pos
             .saturating_sub(COND1_LOCAL_SITE_HALF_SPAN)
@@ -1430,18 +1903,22 @@ fn find_locus_splits(
         if flank_min <= 0.0 {
             return false;
         }
-        if !is_single_exon {
+        if !is_unspliced_domain_at(pos, flank_min) {
             return bridge_mean < CONDITION1_VALLEY_RATIO * flank_min;
         }
-        if !has_local_single_exon_pair(pos) {
+        if is_pe_bridged_veto(pos) || !has_local_single_exon_pair(pos) {
             return false;
-        }
-        if bridge_mean < CONDITION1_SINGLE_EXON_VALLEY_RATIO * flank_min {
-            return true;
         }
         let gap_ws = pos.saturating_sub(250).max(loc_start);
         let gap_we = pos.saturating_add(250).min(loc_end);
-        pool.has_zero_gap(gap_ws, gap_we, CONDITION1_SINGLE_EXON_ZERO_GAP_BP)
+        if pool.has_zero_gap(gap_ws, gap_we, CONDITION1_SINGLE_EXON_ZERO_GAP_BP) {
+            return true;
+        }
+        if is_continuous_high_cov_veto(pos, flank_min, gap_ws, gap_we, 25, has_strong_ttz_near(pos))
+        {
+            return false;
+        }
+        bridge_mean < CONDITION1_SINGLE_EXON_VALLEY_RATIO * flank_min
     };
 
     if has_cond1 {
@@ -1503,15 +1980,15 @@ fn find_locus_splits(
     // Minus strand: x1 = TSS (>0.5), x2 = TES (>0.5)
     if !left_sites.is_empty() && !right_sites.is_empty() {
         let mut pts_scratch: Vec<u32> = Vec::new();
-        for &x1 in &left_sites {
+        for &(x1, p1) in &left_sites {
             let c1 = mean_cov_win(x1.saturating_sub(200), x1);
             if c1 <= 0.0 {
                 continue;
             }
             // Find nearest downstream x2 > x1 within MAX_SPLIT_PAIR_SPAN
-            let mut r_idx = right_sites.partition_point(|&x2| x2 <= x1);
+            let mut r_idx = right_sites.partition_point(|&(x2, _)| x2 <= x1);
             while r_idx < right_sites.len() {
-                let x2 = right_sites[r_idx];
+                let (x2, p2) = right_sites[r_idx];
                 if x2 - x1 > MAX_SPLIT_PAIR_SPAN {
                     break;
                 }
@@ -1532,10 +2009,37 @@ fn find_locus_splits(
                         ) {
                             let valley_mean =
                                 mean_cov_win(vx.saturating_sub(20), vx.saturating_add(20));
-                            if valley_mean < CONDITION2_VALLEY_RATIO * ref_cov
-                                && in_interior(vx)
-                                && !contains_closed(&protected_spans, vx)
+                            let cond2_ok = if !in_interior(vx)
+                                || contains_closed(&protected_spans, vx)
                             {
+                                false
+                            } else if !is_unspliced_domain_at(vx, ref_cov) {
+                                valley_mean < CONDITION2_VALLEY_RATIO * ref_cov
+                            } else if is_pe_bridged_veto(vx) {
+                                false
+                            } else {
+                                let ttz_ok = has_strong_ttz_near(vx);
+                                let peaks_ok = ttz_ok
+                                    || (p1 >= CONDITION1_SPLICED_MIN_PROB
+                                        && p2 >= CONDITION1_SPLICED_MIN_PROB);
+                                let has_zero_gap =
+                                    pool.has_zero_gap(x1, x2, CONDITION2_SINGLE_EXON_ZERO_GAP_BP);
+                                let continuous_high_cov_veto =
+                                    is_continuous_high_cov_veto(vx, ref_cov, x1, x2, 20, ttz_ok);
+                                let deep_valley = !continuous_high_cov_veto
+                                    && (valley_mean
+                                        < CONDITION2_SINGLE_EXON_VALLEY_RATIO * ref_cov
+                                        || has_zero_gap
+                                        || (ttz_ok
+                                            && valley_mean < CONDITION2_VALLEY_RATIO * ref_cov));
+                                let span_ok = has_zero_gap
+                                    || ttz_ok
+                                    || x2.saturating_sub(x1) < 100
+                                    || mean_cov_win(x1, x2)
+                                        < CONDITION2_SINGLE_EXON_SPAN_MEAN_RATIO * ref_cov;
+                                peaks_ok && deep_valley && span_ok
+                            };
+                            if cond2_ok {
                                 raw_splits.push((vx, valley_mean));
                                 break;
                             }
@@ -1561,6 +2065,81 @@ fn find_locus_splits(
     }
     kept.sort_unstable();
     kept
+}
+
+fn collect_sites_above_half_with_prob(
+    refined: &[(u32, f32)],
+    coarse: &[f32],
+    preds: &BoundaryStrandPreds,
+    loc_start: u32,
+    loc_end: u32,
+) -> Vec<(u32, f32)> {
+    let mut refined_sites: Vec<(u32, f32)> = Vec::new();
+    let r_lo = refined.partition_point(|&(p, _)| p < loc_start);
+    for &(pos, p) in &refined[r_lo..] {
+        if pos > loc_end {
+            break;
+        }
+        if p > 0.5 {
+            if let Some(last) = refined_sites.last_mut() {
+                if last.0 == pos {
+                    last.1 = last.1.max(p);
+                    continue;
+                }
+            }
+            refined_sites.push((pos, p));
+        }
+    }
+    let mut sites = refined_sites.clone();
+    let bin_sz = preds.bin_size.max(1);
+    if !coarse.is_empty() && loc_end >= preds.start {
+        let b_lo = (loc_start.saturating_sub(preds.start) / bin_sz) as usize;
+        let b_hi =
+            (((loc_end - preds.start) / bin_sz) as usize).min(coarse.len().saturating_sub(1));
+        let mut b = b_lo;
+        while b <= b_hi {
+            if coarse[b] > 0.5 {
+                let mut best_b = b;
+                let mut best_p = coarse[b];
+                let mut j = b + 1;
+                while j <= b_hi && coarse[j] > 0.5 {
+                    if coarse[j] > best_p {
+                        best_p = coarse[j];
+                        best_b = j;
+                    }
+                    j += 1;
+                }
+                let pos = preds.start + (best_b as u32) * bin_sz + bin_sz / 2;
+                if pos >= loc_start && pos <= loc_end {
+                    let lo_r =
+                        refined_sites.partition_point(|&(rp, _)| rp < pos.saturating_sub(25));
+                    let has_refined_near = lo_r < refined_sites.len()
+                        && refined_sites[lo_r].0 <= pos.saturating_add(25);
+                    if !has_refined_near {
+                        sites.push((pos, best_p));
+                    }
+                }
+                b = j;
+            } else {
+                b += 1;
+            }
+        }
+    }
+    if sites.len() > refined_sites.len() {
+        sites.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        let mut deduped: Vec<(u32, f32)> = Vec::with_capacity(sites.len());
+        for (pos, prob) in sites {
+            if let Some(last) = deduped.last_mut() {
+                if last.0 == pos {
+                    last.1 = last.1.max(prob);
+                    continue;
+                }
+            }
+            deduped.push((pos, prob));
+        }
+        return deduped;
+    }
+    sites
 }
 
 fn collect_sites_above_half(
@@ -2775,6 +3354,309 @@ mod tests {
                 end: 12_000,
                 strand: Strand::Plus,
             }
+        );
+    }
+
+    #[test]
+    fn pe_bridged_and_continuous_high_cov_veto_protects_lncrna_while_splitting_tandem_fusion() {
+        let empty_juncs = JuncIndex::new(Vec::new());
+        // Single-exon 6 kb Plus locus [1000, 7000) with a deep 0.08x notch at 4000 (15x / 180x)
+        // and strong opposing TES (3950) + TSS (4050) peaks >= 0.80.
+        let rle_high_cov = vec![
+            (1000, 3960, 180.0_f32),
+            (3960, 4040, 15.0_f32),
+            (4040, 7000, 180.0_f32),
+        ];
+        let preds = BoundaryStrandPreds {
+            strand: Strand::Plus,
+            start: 1000,
+            end: 7000,
+            bin_size: 10,
+            p_tss_coarse: vec![0.0; 600],
+            p_tes_coarse: vec![0.0; 600],
+            p_split_coarse: vec![0.0; 600],
+            p_ttz_coarse: vec![0.0; 600],
+            state_probs_coarse: Vec::new(),
+            refined_tss: vec![(4050, 0.85)],
+            refined_tes: vec![(3950, 0.85)],
+            refined_split: vec![(4000, 0.85)],
+        };
+
+        // 1. Continuous high-coverage SE (>=10x raw valley, >=0.05 ratio, no zero-gap): BOTH Cond1 and Cond2 VETOED!
+        let splits_high_c1 = find_locus_splits_with_frags(
+            1000,
+            7000,
+            Strand::Plus,
+            Some(&preds),
+            &empty_juncs,
+            &[(rle_high_cov.clone(), 1.0)],
+            &[],
+            &[],
+            &[],
+            1,
+        );
+        assert!(
+            splits_high_c1.is_empty(),
+            "continuous >=15x unspliced lncRNA notch without zero-gap must NOT split via Cond1/Cond2: {splits_high_c1:?}"
+        );
+
+        let mut preds_cond2 = preds.clone();
+        preds_cond2.refined_split.clear();
+        let splits_high = find_locus_splits_with_frags(
+            1000,
+            7000,
+            Strand::Plus,
+            Some(&preds_cond2),
+            &empty_juncs,
+            &[(rle_high_cov.clone(), 1.0)],
+            &[],
+            &[],
+            &[],
+            1,
+        );
+        assert!(
+            splits_high.is_empty(),
+            "continuous >=15x unspliced lncRNA notch without zero-gap must NOT split via Cond2: {splits_high:?}"
+        );
+
+        // 2. Same locus with 1x valley (0.01 * 100x) and NO PE fragments: MUST split (tandem fusion)!
+        let rle_fusion = vec![
+            (1000, 3960, 100.0_f32),
+            (3960, 4040, 1.0_f32),
+            (4040, 7000, 100.0_f32),
+        ];
+        let splits_fusion = find_locus_splits_with_frags(
+            1000,
+            7000,
+            Strand::Plus,
+            Some(&preds),
+            &empty_juncs,
+            &[(rle_fusion.clone(), 1.0)],
+            &[],
+            &[],
+            &[],
+            1,
+        );
+        assert_eq!(
+            splits_fusion,
+            vec![4000],
+            "true 1x tandem fusion without PE bridging must split cleanly: {splits_fusion:?}"
+        );
+
+        // 3. Same 1x coverage dip, now bridged by 8 stranded PE fragments across [3700, 4300): VETOED!
+        let stranded_frags = vec![(3700, 4300, 8.0_f32)];
+        let splits_pe_veto = find_locus_splits_with_frags(
+            1000,
+            7000,
+            Strand::Plus,
+            Some(&preds),
+            &empty_juncs,
+            &[(rle_fusion.clone(), 1.0)],
+            &[],
+            &[(stranded_frags, 1.0)],
+            &[],
+            1,
+        );
+        assert!(
+            splits_pe_veto.is_empty(),
+            "stranded PE fragments bridging valley without TTZ must veto split: {splits_pe_veto:?}"
+        );
+
+        // 4. Same PE-bridged dip WITH strong nascent TTZ cleavage (>= 0.50) and weak PE (4 < 0.50*20):
+        //    cleavage overrides weak PE veto and splits!
+        let mut preds_ttz = preds.clone();
+        preds_ttz.p_ttz_coarse[300] = 0.80; // pos 4000
+        let weak_pe = vec![
+            (3700, 3980, 20.0_f32),
+            (3980, 4020, 4.0_f32),
+            (4020, 4300, 20.0_f32),
+        ];
+        let splits_ttz = find_locus_splits_with_frags(
+            1000,
+            7000,
+            Strand::Plus,
+            Some(&preds_ttz),
+            &empty_juncs,
+            &[(rle_fusion, 1.0)],
+            &[],
+            &[(weak_pe, 1.0)],
+            &[],
+            1,
+        );
+        assert_eq!(
+            splits_ttz,
+            vec![4000],
+            "nascent TTZ cleavage must override weak PE bridging: {splits_ttz:?}"
+        );
+    }
+
+    #[test]
+    fn ultra_long_exon_to_exon_chimera_rejected_while_real_long_intron_preserved() {
+        // Exon-to-exon chimera (d=10_000, a=85_000): continuous >=100x exon on BOTH sides of d & a.
+        let rle_chimera: SampleRle = (vec![(9_500, 10_500, 500.0), (84_500, 85_500, 1000.0)], 1.0);
+        assert!(is_ultra_long_exon_to_exon_chimera(
+            &[rle_chimera],
+            10_000,
+            85_000,
+            3.0
+        ));
+
+        // Real 75 kb intron (d=10_000, a=85_000): sharp coverage drop inside intron [10_000, 85_000).
+        let rle_real_intron: SampleRle = (
+            vec![
+                (9_500, 10_000, 500.0),
+                (10_000, 85_000, 2.0),
+                (85_000, 85_500, 1000.0),
+            ],
+            1.0,
+        );
+        assert!(!is_ultra_long_exon_to_exon_chimera(
+            &[rle_real_intron],
+            10_000,
+            85_000,
+            3.0
+        ));
+    }
+
+    #[test]
+    fn spliced_multi_exon_tandem_fusion_always_splits_while_malat1_exitron_notch_stays_intact() {
+        // Case A: Spliced multi-exon gene A [1000, 9000) with real spliced-out intron [1500, 3500)
+        // (w=100, intron_cov=1 => PSI=0.99) and a 5.5 kb 3' UTR (>3 kb away from intron!) reading
+        // through at 12% into tandem gene B [9100, 12000), EVEN WITH PE fragments bridging the gap.
+        // Because the locus has real spliced-out introns (!is_predominantly_unspliced), exact v1.0
+        // splitting MUST split it cleanly with ZERO PE/continuous veto!
+        let spliced_juncs = JuncIndex::new(vec![(1500, 3500, 100.0_f32)]);
+        let rle_tandem = vec![
+            (1000, 1500, 100.0_f32),
+            (1500, 3500, 1.0_f32),
+            (3500, 8950, 100.0_f32),
+            (8950, 9050, 12.0_f32), // 12% readthrough valley (< 25% v1.0 threshold)
+            (9050, 12000, 100.0_f32),
+        ];
+        let pe_readthrough = vec![(8700, 9300, 20.0_f32)];
+        let preds_tandem = BoundaryStrandPreds {
+            strand: Strand::Plus,
+            start: 1000,
+            end: 12000,
+            bin_size: 10,
+            p_tss_coarse: vec![0.0; 1100],
+            p_tes_coarse: vec![0.0; 1100],
+            p_split_coarse: vec![0.0; 1100],
+            p_ttz_coarse: vec![0.0; 1100],
+            state_probs_coarse: Vec::new(),
+            refined_tss: vec![(9050, 0.85)],
+            refined_tes: vec![(8950, 0.85)],
+            refined_split: vec![(9000, 0.85)],
+        };
+        let splits_tandem = find_locus_splits_with_frags(
+            1000,
+            12000,
+            Strand::Plus,
+            Some(&preds_tandem),
+            &spliced_juncs,
+            &[(rle_tandem, 1.0)],
+            &[],
+            &[(pe_readthrough, 1.0)],
+            &[],
+            1,
+        );
+        assert_eq!(
+            splits_tandem,
+            vec![9000],
+            "spliced multi-exon tandem fusion (>3 kb from intron, even with PE readthrough) must split: {splits_tandem:?}"
+        );
+
+        // Case B: Predominantly unspliced 8 kb lncRNA (MALAT1-class) with:
+        //   - a trace 5-read 5'-tip minor isoform intron (w=5, PSI=0.71, <2% of 5000x body),
+        //   - retained cryptic exitrons (PSI ~ 0.07) within 500 bp of internal notches,
+        //   - an internal ATTAAA notch at 5000 (80x / 1000x = 8%) AND
+        //   - a narrow 40 bp homopolymer notch at 3500 (40x / 5000x = 0.8%, zero 1-bp gaps,
+        //     200-bp window mean = 3200x >= 15% of 5000x),
+        // with ZERO PE fragments (pure single-end library) and strong Cond1 + Cond2 peaks.
+        // MUST NOT split at either notch!
+        let exitron_juncs = JuncIndex::new(vec![
+            (1050, 1850, 5.0_f32), // trace 5'-tip 800 bp isoform (w=5 << 2% of 5000x body)
+            (3100, 3240, 350.0_f32), // PSI = 350 / (350 + 5000) = 0.065 (retained exitron)
+            (5400, 5650, 120.0_f32), // PSI = 120 / (120 + 1000) = 0.107 (retained exitron)
+        ]);
+        let rle_malat1 = vec![
+            (1000, 1050, 10.0_f32),
+            (1050, 1850, 2.0_f32),
+            (1850, 3480, 5000.0_f32),
+            (3480, 3520, 40.0_f32), // narrow 40 bp homopolymer dip (still 40x continuous!)
+            (3520, 4600, 5000.0_f32),
+            (4600, 4970, 1000.0_f32),
+            (4970, 5030, 80.0_f32), // internal ATTAAA notch (80x / 1000x = 8% >= 5%, >= 10x raw)
+            (5030, 9000, 1000.0_f32),
+        ];
+        let preds_malat1 = BoundaryStrandPreds {
+            strand: Strand::Plus,
+            start: 1000,
+            end: 9000,
+            bin_size: 10,
+            p_tss_coarse: vec![0.0; 800],
+            p_tes_coarse: vec![0.0; 800],
+            p_split_coarse: vec![0.0; 800],
+            p_ttz_coarse: vec![0.0; 800],
+            state_probs_coarse: Vec::new(),
+            refined_tss: vec![(3530, 0.85), (5040, 0.85)],
+            refined_tes: vec![(3470, 0.85), (4960, 0.85)],
+            refined_split: vec![(3500, 0.90), (5000, 0.90)],
+        };
+        let splits_malat1 = find_locus_splits_with_frags(
+            1000,
+            9000,
+            Strand::Plus,
+            Some(&preds_malat1),
+            &exitron_juncs,
+            &[(rle_malat1, 1.0)],
+            &[],
+            &[],
+            &[],
+            1,
+        );
+        assert!(
+            splits_malat1.is_empty(),
+            "predominantly unspliced lncRNA with retained cryptic exitrons and continuous notches must NOT split: {splits_malat1:?}"
+        );
+
+        // Case C (#98 Blocker 1 regression): mixed unstranded (150x, no XS junction tags) +
+        // stranded (10x) multi-exon gene pair. The stranded sample contributes w=6 across intron
+        // [1500, 3500) while the attached unstranded polyA sample contributes 150x exon coverage
+        // (so w / pool_flank = 6 / 160 = 3.75% < 5%, whereas w / strand_flank = 6 / 10 = 60%!).
+        // Evaluating real_spliced_juncs on strand_only_pool MUST recognize the spliced gene and
+        // split the tandem readthrough bridge at 9000 cleanly!
+        let mixed_juncs = JuncIndex::new(vec![(1500, 3500, 6.0_f32)]);
+        let str_rle = vec![
+            (1000, 1500, 10.0_f32),
+            (1500, 3500, 0.2_f32),
+            (3500, 8950, 10.0_f32),
+            (8950, 9050, 1.0_f32),
+            (9050, 12000, 10.0_f32),
+        ];
+        let unstr_rle = vec![
+            (1000, 1500, 150.0_f32),
+            (1500, 3500, 0.5_f32),
+            (3500, 8950, 150.0_f32),
+            (8950, 9050, 15.0_f32),
+            (9050, 12000, 150.0_f32),
+        ];
+        let splits_mixed = find_locus_splits_with_frags(
+            1000,
+            12000,
+            Strand::Plus,
+            Some(&preds_tandem),
+            &mixed_juncs,
+            &[(str_rle, 1.0)],
+            &[(unstr_rle, 1.0)],
+            &[],
+            &[(1000, 12000)],
+            2,
+        );
+        assert_eq!(
+            splits_mixed,
+            vec![9000],
+            "mixed 150x unstranded + 10x stranded multi-exon tandem fusion must split cleanly: {splits_mixed:?}"
         );
     }
 }

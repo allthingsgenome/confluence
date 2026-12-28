@@ -1098,4 +1098,108 @@ mod tests {
         assert_eq!(&tg.rna_samples[0].snv_sites, &sk.snv_sites);
         assert_eq!(&tg.rna_samples[0].snv_junc_links, &sk.snv_junc_links);
     }
+
+    #[test]
+    fn frag_span_rle_and_polya_clips_codec_v3_spill_roundtrip() {
+        let mut chrom_reg = ChromRegistry::new();
+        let chr1 = chrom_reg.get_or_insert("chr1", 5_000_000);
+        // Tiny RAM budget forces CFLT v3 zstd disk spill & reload
+        let mut store = SketchStore::with_spill_limit(1, 0, 1).unwrap();
+        store.register_chrom_lengths(&chrom_reg);
+
+        let mut rna = RnaTileBuilder::new(0);
+        // 1. Proper unspliced PE pair (start=10_005, tlen=300 => frag [10_005, 10_305),
+        //    trimmed 20 bp each end => [10_025, 10_285), quantized inward 10 bp => [10_030, 10_280)).
+        let mut pe_left = make_read(
+            chr1,
+            10_005,
+            10_105,
+            vec![(10_005, 10_105)],
+            vec![],
+            RawOrient::R1Rev,
+            1,
+        );
+        pe_left.is_paired = true;
+        pe_left.is_proper_pair = true;
+        pe_left.mate_chrom_id = Some(chr1);
+        pe_left.mate_start = Some(10_205);
+        pe_left.tlen = 300;
+        pe_left.polya_softclip_3p = 10; // trailing poly(A) at right_base 10_104
+        rna.ingest_read_streaming(&pe_left, &mut store).unwrap();
+
+        // 2. Mate with negative tlen must NOT double-count frag_span_rle
+        let mut pe_right = make_read(
+            chr1,
+            10_205,
+            10_305,
+            vec![(10_205, 10_305)],
+            vec![],
+            RawOrient::R2Fwd,
+            1,
+        );
+        pe_right.is_paired = true;
+        pe_right.is_proper_pair = true;
+        pe_right.mate_chrom_id = Some(chr1);
+        pe_right.mate_start = Some(10_005);
+        pe_right.tlen = -300;
+        rna.ingest_read_streaming(&pe_right, &mut store).unwrap();
+
+        // 3. Spliced proper pair must NOT enter unspliced frag_span_rle
+        let mut spliced = make_read(
+            chr1,
+            20_000,
+            20_500,
+            vec![(20_000, 20_050), (20_450, 20_500)],
+            vec![(20_050, 20_450)],
+            RawOrient::R1Rev,
+            1,
+        );
+        spliced.is_paired = true;
+        spliced.is_proper_pair = true;
+        spliced.mate_chrom_id = Some(chr1);
+        spliced.mate_start = Some(20_450);
+        spliced.tlen = 500;
+        rna.ingest_read_streaming(&spliced, &mut store).unwrap();
+
+        // 4. Minus-strand leading poly(T) soft-clip at start=15_000 (Rf: R1Fwd -> Minus)
+        let mut minus_clip = make_read(
+            chr1,
+            15_000,
+            15_100,
+            vec![(15_000, 15_100)],
+            vec![],
+            RawOrient::R1Fwd,
+            1,
+        );
+        minus_clip.polya_softclip_5p = 8;
+        rna.ingest_read_streaming(&minus_clip, &mut store).unwrap();
+
+        rna.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            strand_mode: StrandMode::Rf,
+            norm_factor: 1.0,
+            ..Default::default()
+        });
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+
+        // Stranded Plus frag_span has exact [10_030, 10_280, 1.0) and excludes spliced pair
+        let plus_frags = tg.rna_sense_frag_span(0, Strand::Plus, &calib);
+        assert_eq!(plus_frags, vec![(10_030, 10_280, 1.0)]);
+        assert!(tg.rna_sense_frag_span(0, Strand::Minus, &calib).is_empty());
+
+        // Sparse strand-resolved 3' poly(A)/poly(T) soft-clips roundtrip cleanly
+        assert_eq!(
+            tg.rna_resolved_polya_clips_3p(0, Strand::Plus, &calib),
+            vec![(10_104, 1.0)]
+        );
+        assert_eq!(
+            tg.rna_resolved_polya_clips_3p(0, Strand::Minus, &calib),
+            vec![(15_000, 1.0)]
+        );
+        assert!(tg
+            .rna_resolved_polya_clips_3p(0, Strand::Unstranded, &calib)
+            .is_empty());
+    }
 }

@@ -2128,7 +2128,7 @@ fn extract_bam_aligned_read_into(
     snv_ref_cache: &mut Option<(usize, u32, Arc<Vec<u8>>)>,
     out: &mut AlignedRead,
 ) -> Result<bool> {
-    let need_softclips = long_read_mode || (!nascent_mode && !rna_fast_mode);
+    let need_softclips = long_read_mode || !nascent_mode;
     let cigar = record.cigar();
     let cigar_bytes: &[u8] = cigar.as_ref();
     let (end, x_mismatches, leading_softclip, trailing_softclip, indel_bp) =

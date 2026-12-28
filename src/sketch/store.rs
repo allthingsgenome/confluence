@@ -35,6 +35,7 @@ pub const MAX_JUNC_GROUP_TILES: usize = 6;
 /// Default in-memory sketch budget (`16 GiB`) before spilling completed tiles to zstd on disk.
 pub const DEFAULT_SPILL_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
+#[allow(clippy::large_enum_variant)]
 enum StoredSampleTile {
     InMemory {
         sketch: Box<SampleTileSketch>,
@@ -202,6 +203,7 @@ impl SketchStore {
             Nascent = 1,
             LongRead = 2,
         }
+        #[allow(clippy::large_enum_variant)]
         enum PoppedTile {
             Rna {
                 key: (usize, u32, usize),
@@ -1328,6 +1330,9 @@ impl SketchStore {
                     if !has_merged {
                         has_merged = true;
                         merged.cov_rle = tile_s.cov_rle;
+                        merged.frag_span_rle = tile_s.frag_span_rle;
+                        merged.polya_clips_plus = tile_s.polya_clips_plus;
+                        merged.polya_clips_minus = tile_s.polya_clips_minus;
                         merged.starts_5p = tile_s.starts_5p;
                         merged.ends_3p = tile_s.ends_3p;
                         merged.junctions = tile_s.junctions;
@@ -1345,11 +1350,17 @@ impl SketchStore {
                     }
                     for o in 0..4 {
                         concat_coalesce_rle(&mut merged.cov_rle[o], &tile_s.cov_rle[o]);
+                        concat_coalesce_rle(&mut merged.frag_span_rle[o], &tile_s.frag_span_rle[o]);
                     }
                     merge_sorted_read_ends(&mut merged.starts_5p, &tile_s.starts_5p);
                     merge_sorted_read_ends(&mut merged.ends_3p, &tile_s.ends_3p);
                     merge_snv_sites_into(&mut merged.snv_sites, &tile_s.snv_sites);
                     merge_snv_pair_links_into(&mut merged.snv_pair_links, &tile_s.snv_pair_links);
+                    merge_sorted_read_ends(&mut merged.polya_clips_plus, &tile_s.polya_clips_plus);
+                    merge_sorted_read_ends(
+                        &mut merged.polya_clips_minus,
+                        &tile_s.polya_clips_minus,
+                    );
 
                     let junc_offset = merged.junctions.len() as u32;
                     let can_append_direct = merged
@@ -1581,6 +1592,9 @@ impl SketchStore {
 
 fn is_rna_tile_empty(s: &SampleTileSketch) -> bool {
     s.cov_rle.iter().all(|v| v.is_empty())
+        && s.frag_span_rle.iter().all(|v| v.is_empty())
+        && s.polya_clips_plus.is_empty()
+        && s.polya_clips_minus.is_empty()
         && s.starts_5p.is_empty()
         && s.ends_3p.is_empty()
         && s.junctions.is_empty()
@@ -1705,11 +1719,16 @@ fn merge_two_sample_tiles(dst: &mut SampleTileSketch, src: SampleTileSketch) {
         if !src.cov_rle[o].is_empty() {
             dst.cov_rle[o] = sum_rle_slices(&[&dst.cov_rle[o], &src.cov_rle[o]]);
         }
+        if !src.frag_span_rle[o].is_empty() {
+            merge_rle_into(&mut dst.frag_span_rle[o], &src.frag_span_rle[o]);
+        }
     }
     merge_sorted_read_ends(&mut dst.starts_5p, &src.starts_5p);
     merge_sorted_read_ends(&mut dst.ends_3p, &src.ends_3p);
     merge_snv_sites_into(&mut dst.snv_sites, &src.snv_sites);
     merge_snv_pair_links_into(&mut dst.snv_pair_links, &src.snv_pair_links);
+    merge_sorted_read_ends(&mut dst.polya_clips_plus, &src.polya_clips_plus);
+    merge_sorted_read_ends(&mut dst.polya_clips_minus, &src.polya_clips_minus);
 
     if !src.junctions.is_empty()
         || !src.phased_subpaths.is_empty()
@@ -1845,6 +1864,30 @@ impl TileGroup {
         match self.rna_samples.get(sample_idx) {
             Some(s) => s.sense_antisense_cov_rle(strand, self.rna_strand_mode(sample_idx, calib)),
             None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    pub fn rna_sense_frag_span(
+        &self,
+        sample_idx: usize,
+        strand: Strand,
+        calib: &CohortCalibration,
+    ) -> Vec<(u32, u32, f32)> {
+        match self.rna_samples.get(sample_idx) {
+            Some(s) => s.sense_frag_span_rle(strand, self.rna_strand_mode(sample_idx, calib)),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn rna_resolved_polya_clips_3p(
+        &self,
+        sample_idx: usize,
+        strand: Strand,
+        calib: &CohortCalibration,
+    ) -> Vec<(u32, f32)> {
+        match self.rna_samples.get(sample_idx) {
+            Some(s) => s.resolved_polya_clips_3p(strand, self.rna_strand_mode(sample_idx, calib)),
+            None => Vec::new(),
         }
     }
 

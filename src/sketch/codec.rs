@@ -167,6 +167,23 @@ pub fn write_sample_tile_raw<W: Write>(w: &mut W, tile: &SampleTileSketch) -> Re
         write_u32(w, p.c11)?;
     }
 
+    for rle in &tile.frag_span_rle {
+        write_rle_vec(w, rle)?;
+    }
+
+    write_u32(w, tile.polya_clips_plus.len() as u32)?;
+    for &(pos, orient, cnt) in &tile.polya_clips_plus {
+        write_u32(w, pos)?;
+        write_u8(w, orient as u8)?;
+        write_f32(w, cnt)?;
+    }
+    write_u32(w, tile.polya_clips_minus.len() as u32)?;
+    for &(pos, orient, cnt) in &tile.polya_clips_minus {
+        write_u32(w, pos)?;
+        write_u8(w, orient as u8)?;
+        write_f32(w, cnt)?;
+    }
+
     Ok(())
 }
 
@@ -295,8 +312,37 @@ pub fn read_sample_tile_raw<R: Read>(r: &mut R) -> Result<SampleTileSketch> {
         });
     }
 
+    let mut frag_span_rle: [Vec<(u32, u32, f32)>; 4] = Default::default();
+    for slot in &mut frag_span_rle {
+        *slot = read_rle_vec(r)?;
+    }
+
+    let len_cp = read_u32(r)? as usize;
+    let mut polya_clips_plus = Vec::with_capacity(len_cp);
+    for _ in 0..len_cp {
+        let pos = read_u32(r)?;
+        let orient_idx = read_u8(r)? as usize;
+        let orient = RawOrient::from_index(orient_idx)
+            .with_context(|| format!("invalid RawOrient index {orient_idx}"))?;
+        let cnt = read_f32(r)?;
+        polya_clips_plus.push((pos, orient, cnt));
+    }
+    let len_cm = read_u32(r)? as usize;
+    let mut polya_clips_minus = Vec::with_capacity(len_cm);
+    for _ in 0..len_cm {
+        let pos = read_u32(r)?;
+        let orient_idx = read_u8(r)? as usize;
+        let orient = RawOrient::from_index(orient_idx)
+            .with_context(|| format!("invalid RawOrient index {orient_idx}"))?;
+        let cnt = read_f32(r)?;
+        polya_clips_minus.push((pos, orient, cnt));
+    }
+
     Ok(SampleTileSketch {
         cov_rle,
+        frag_span_rle,
+        polya_clips_plus,
+        polya_clips_minus,
         starts_5p,
         ends_3p,
         junctions,
@@ -473,20 +519,20 @@ fn push_header(out: &mut Vec<u8>, tag: u8) {
     push_u8(out, tag);
 }
 
-fn read_header_cursor(c: &mut SliceCursor<'_>, expected_tag: u8) -> Result<()> {
+fn read_header_cursor(c: &mut SliceCursor<'_>, expected_tag: u8) -> Result<u16> {
     let magic = c.take(4)?;
     if magic != MAGIC {
         bail!("invalid tile sketch magic: {:?}", magic);
     }
     let version = c.read_u16()?;
-    if version != VERSION {
+    if version != 2 && version != VERSION {
         bail!("unsupported tile sketch version: {version}");
     }
     let tag = c.read_u8()?;
     if tag != expected_tag {
         bail!("unexpected tile sketch tag: got {tag}, expected {expected_tag}");
     }
-    Ok(())
+    Ok(version)
 }
 
 fn write_sample_tile_vec(out: &mut Vec<u8>, tile: &SampleTileSketch) {
@@ -568,9 +614,26 @@ fn write_sample_tile_vec(out: &mut Vec<u8>, tile: &SampleTileSketch) {
         push_u32(out, p.c10);
         push_u32(out, p.c11);
     }
+
+    for rle in &tile.frag_span_rle {
+        push_rle_vec(out, rle);
+    }
+
+    push_u32(out, tile.polya_clips_plus.len() as u32);
+    for &(pos, orient, cnt) in &tile.polya_clips_plus {
+        push_u32(out, pos);
+        push_u8(out, orient as u8);
+        push_f32(out, cnt);
+    }
+    push_u32(out, tile.polya_clips_minus.len() as u32);
+    for &(pos, orient, cnt) in &tile.polya_clips_minus {
+        push_u32(out, pos);
+        push_u8(out, orient as u8);
+        push_f32(out, cnt);
+    }
 }
 
-fn read_sample_tile_cursor(c: &mut SliceCursor<'_>) -> Result<SampleTileSketch> {
+fn read_sample_tile_cursor(c: &mut SliceCursor<'_>, version: u16) -> Result<SampleTileSketch> {
     let mut cov_rle: [Vec<(u32, u32, f32)>; 4] = Default::default();
     for slot in &mut cov_rle {
         let len = c.read_u32()? as usize;
@@ -659,44 +722,79 @@ fn read_sample_tile_cursor(c: &mut SliceCursor<'_>) -> Result<SampleTileSketch> 
         phased_subpaths.push((chain, cnt));
     }
 
-    let len_snv = c.read_u32()? as usize;
-    let mut snv_sites = Vec::with_capacity(len_snv);
-    for _ in 0..len_snv {
-        snv_sites.push(TileSnvSite {
-            pos: c.read_u32()?,
-            ref_base: c.read_u8()?,
-            alt_base: c.read_u8()?,
-            ref_cnt: c.read_u32()?,
-            alt_cnt: c.read_u32()?,
-        });
-    }
+    let mut snv_sites = Vec::new();
+    let mut snv_junc_links = Vec::new();
+    let mut snv_pair_links = Vec::new();
+    let mut frag_span_rle: [Vec<(u32, u32, f32)>; 4] = Default::default();
+    let mut polya_clips_plus = Vec::new();
+    let mut polya_clips_minus = Vec::new();
+    if version >= 3 {
+        let len_snv = c.read_u32()? as usize;
+        snv_sites.reserve(len_snv);
+        for _ in 0..len_snv {
+            snv_sites.push(TileSnvSite {
+                pos: c.read_u32()?,
+                ref_base: c.read_u8()?,
+                alt_base: c.read_u8()?,
+                ref_cnt: c.read_u32()?,
+                alt_cnt: c.read_u32()?,
+            });
+        }
 
-    let len_snv_junc = c.read_u32()? as usize;
-    let mut snv_junc_links = Vec::with_capacity(len_snv_junc);
-    for _ in 0..len_snv_junc {
-        snv_junc_links.push(TileSnvJuncLink {
-            snv_pos: c.read_u32()?,
-            junc_idx: c.read_u32()?,
-            ref_cnt: c.read_u32()?,
-            alt_cnt: c.read_u32()?,
-        });
-    }
+        let len_snv_junc = c.read_u32()? as usize;
+        snv_junc_links.reserve(len_snv_junc);
+        for _ in 0..len_snv_junc {
+            snv_junc_links.push(TileSnvJuncLink {
+                snv_pos: c.read_u32()?,
+                junc_idx: c.read_u32()?,
+                ref_cnt: c.read_u32()?,
+                alt_cnt: c.read_u32()?,
+            });
+        }
 
-    let len_snv_pair = c.read_u32()? as usize;
-    let mut snv_pair_links = Vec::with_capacity(len_snv_pair);
-    for _ in 0..len_snv_pair {
-        snv_pair_links.push(TileSnvPairLink {
-            pos1: c.read_u32()?,
-            pos2: c.read_u32()?,
-            c00: c.read_u32()?,
-            c01: c.read_u32()?,
-            c10: c.read_u32()?,
-            c11: c.read_u32()?,
-        });
+        let len_snv_pair = c.read_u32()? as usize;
+        snv_pair_links.reserve(len_snv_pair);
+        for _ in 0..len_snv_pair {
+            snv_pair_links.push(TileSnvPairLink {
+                pos1: c.read_u32()?,
+                pos2: c.read_u32()?,
+                c00: c.read_u32()?,
+                c01: c.read_u32()?,
+                c10: c.read_u32()?,
+                c11: c.read_u32()?,
+            });
+        }
+
+        for slot in &mut frag_span_rle {
+            *slot = read_rle_cursor(c)?;
+        }
+        let len_cp = c.read_u32()? as usize;
+        polya_clips_plus.reserve(len_cp);
+        for _ in 0..len_cp {
+            let pos = c.read_u32()?;
+            let orient_idx = c.read_u8()? as usize;
+            let orient = RawOrient::from_index(orient_idx)
+                .with_context(|| format!("invalid RawOrient index {orient_idx}"))?;
+            let cnt = c.read_f32()?;
+            polya_clips_plus.push((pos, orient, cnt));
+        }
+        let len_cm = c.read_u32()? as usize;
+        polya_clips_minus.reserve(len_cm);
+        for _ in 0..len_cm {
+            let pos = c.read_u32()?;
+            let orient_idx = c.read_u8()? as usize;
+            let orient = RawOrient::from_index(orient_idx)
+                .with_context(|| format!("invalid RawOrient index {orient_idx}"))?;
+            let cnt = c.read_f32()?;
+            polya_clips_minus.push((pos, orient, cnt));
+        }
     }
 
     Ok(SampleTileSketch {
         cov_rle,
+        frag_span_rle,
+        polya_clips_plus,
+        polya_clips_minus,
         starts_5p,
         ends_3p,
         junctions,
@@ -800,15 +898,15 @@ pub fn encode_sample_tile_zst<W: Write>(mut w: W, tile: &SampleTileSketch) -> Re
 pub fn decode_sample_tile_zst_slice(compressed: &[u8]) -> Result<SampleTileSketch> {
     let raw = zstd::stream::decode_all(compressed)?;
     let mut c = SliceCursor::new(&raw);
-    read_header_cursor(&mut c, TAG_SAMPLE_TILE)?;
-    read_sample_tile_cursor(&mut c)
+    let ver = read_header_cursor(&mut c, TAG_SAMPLE_TILE)?;
+    read_sample_tile_cursor(&mut c, ver)
 }
 
 pub fn decode_sample_tile_zst<R: Read>(r: R) -> Result<SampleTileSketch> {
     let raw = zstd::stream::decode_all(r)?;
     let mut c = SliceCursor::new(&raw);
-    read_header_cursor(&mut c, TAG_SAMPLE_TILE)?;
-    read_sample_tile_cursor(&mut c)
+    let ver = read_header_cursor(&mut c, TAG_SAMPLE_TILE)?;
+    read_sample_tile_cursor(&mut c, ver)
 }
 
 pub fn encode_nascent_tile_zst_vec(tile: &NascentTileSketch) -> Result<Vec<u8>> {
@@ -867,7 +965,7 @@ pub fn encode_tile_sketch_zst<W: Write>(mut w: W, tile: &TileSketch) -> Result<(
 pub fn decode_tile_sketch_zst<R: Read>(r: R) -> Result<TileSketch> {
     let raw = zstd::stream::decode_all(r)?;
     let mut c = SliceCursor::new(&raw);
-    read_header_cursor(&mut c, TAG_FULL_TILE)?;
+    let ver = read_header_cursor(&mut c, TAG_FULL_TILE)?;
     let chrom_id = c.read_u64()? as usize;
     let tile_idx = c.read_u32()?;
     let start = c.read_u32()?;
@@ -876,7 +974,7 @@ pub fn decode_tile_sketch_zst<R: Read>(r: R) -> Result<TileSketch> {
     let num_rna = c.read_u32()? as usize;
     let mut rna_samples = Vec::with_capacity(num_rna);
     for _ in 0..num_rna {
-        rna_samples.push(read_sample_tile_cursor(&mut c)?);
+        rna_samples.push(read_sample_tile_cursor(&mut c, ver)?);
     }
 
     let num_nasc = c.read_u32()? as usize;
@@ -902,6 +1000,11 @@ pub fn estimate_sample_tile_bytes(tile: &SampleTileSketch) -> usize {
     for rle in &tile.cov_rle {
         bytes += rle.capacity() * std::mem::size_of::<(u32, u32, f32)>();
     }
+    for rle in &tile.frag_span_rle {
+        bytes += rle.capacity() * std::mem::size_of::<(u32, u32, f32)>();
+    }
+    bytes += tile.polya_clips_plus.capacity() * std::mem::size_of::<(u32, RawOrient, f32)>();
+    bytes += tile.polya_clips_minus.capacity() * std::mem::size_of::<(u32, RawOrient, f32)>();
     bytes += tile.starts_5p.capacity() * std::mem::size_of::<(u32, RawOrient, f32)>();
     bytes += tile.ends_3p.capacity() * std::mem::size_of::<(u32, RawOrient, f32)>();
     bytes += tile.junctions.capacity() * std::mem::size_of::<(RawJunctionKey, JunctionStats)>();

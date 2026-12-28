@@ -8,10 +8,12 @@ pub mod scorer;
 
 pub use features::{
     compute_depth_normalized_features, compute_locus_pair_relations,
-    compute_locus_pair_relations_subset, compute_snv_phasing_features, fasta_atract_penalty,
-    fasta_polya_logodds, fasta_splice_dinuc_logodds, is_contiguous_intron_subchain,
-    partition_candidates_loci, populate_locus_path_features, populate_locus_relative_features,
-    populate_locus_relative_features_group, populate_path_features, PATH_DEPTH_NORM_DIM,
+    compute_locus_pair_relations_subset, compute_se_host_intron_readthrough_frac,
+    compute_se_specificity_features, compute_snv_phasing_features, fasta_atract_penalty,
+    fasta_pas_vs_atract_contrast, fasta_polya_logodds, fasta_splice_dinuc_logodds,
+    is_contiguous_intron_subchain, partition_candidates_loci, populate_locus_path_features,
+    populate_locus_relative_features, populate_locus_relative_features_group,
+    populate_path_features, PATH_DEPTH_NORM_DIM,
 };
 pub use scorer::{
     bayes_expected_f1_threshold, bayes_expected_f1_threshold_with_alpha,
