@@ -806,9 +806,80 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
             }
         }
     }
-    let is_unspliced_locus = unique_introns
-        .iter()
-        .all(|intr| constitutive_exitrons.contains(intr));
+    // Collect genuinely spliced-out introns (PSI = w / (w + ic) >= 0.50 AND w >= 0.05 * flank_max),
+    // excluding constitutive minor cryptic exitrons and retained introns. Spliced multi-exon loci
+    // retain exact v1.0 mappability-dip and tandem contig-break behavior (zero chimeric fusion
+    // regression), while trace 5'-tip isoform introns (<2% of flanking bridge depth) do not disable
+    // continuous-lncRNA protection inside ultra-deep >5 kb unspliced bodies (e.g. MALAT1).
+    let real_spliced_juncs: Vec<(u32, u32, f32, f32)> = {
+        let req_stranded = strand != Strand::Unstranded
+            && calib
+                .rna
+                .iter()
+                .any(|r| r.strand_mode != StrandMode::Unstranded);
+        let mut out: Vec<(u32, u32, f32, f32)> = Vec::new();
+        for &(d, a) in &unique_introns {
+            if a <= d || effective_retained_set.contains(&(d, a)) {
+                continue;
+            }
+            let mut tot_w = 0.0_f32;
+            let mut tot_ic = 0.0_f32;
+            let mut tot_lf = 0.0_f32;
+            let mut tot_rf = 0.0_f32;
+            let ilen = a - d;
+            let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
+            for (s, slice) in sense_slices.iter().enumerate() {
+                if req_stranded
+                    && calib
+                        .rna
+                        .get(s)
+                        .map(|r| r.strand_mode)
+                        .unwrap_or(StrandMode::Unstranded)
+                        == StrandMode::Unstranded
+                {
+                    continue;
+                }
+                let w = junc_cov_map
+                    .get(&(d, a))
+                    .and_then(|v| v.get(s))
+                    .copied()
+                    .unwrap_or(0.0);
+                if w.is_finite() && w > 0.0 {
+                    tot_w += w;
+                }
+                tot_ic += rle_mean(slice, ic_s, ic_e);
+                tot_lf += rle_mean(slice, d.saturating_sub(50), d);
+                tot_rf += rle_mean(slice, a, a.saturating_add(50));
+            }
+            if tot_w > 0.0 {
+                let psi = tot_w / (tot_w + tot_ic);
+                let flank_max = tot_lf.max(tot_rf);
+                if psi >= 0.50 && (flank_max <= 0.0 || tot_w >= 0.05 * flank_max) {
+                    out.push((d, a, tot_w, psi));
+                }
+            }
+        }
+        out
+    };
+    let is_unspliced_locus = if real_spliced_juncs.is_empty() {
+        true
+    } else {
+        let mut spans: Vec<(u32, u32)> = real_spliced_juncs
+            .iter()
+            .map(|&(d, a, _, _)| (d, a))
+            .collect();
+        let max_psi = real_spliced_juncs
+            .iter()
+            .map(|&(_, _, _, psi)| psi)
+            .fold(0.0_f32, f32::max);
+        coalesce_spans(&mut spans);
+        let tot_bp: u32 = spans.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
+        let locus_len = eff_end.saturating_sub(eff_start).max(1);
+        spans.len() == 1
+            && tot_bp < 400
+            && (tot_bp as f32) < 0.05 * (locus_len as f32)
+            && max_psi < 0.75
+    };
 
     // Coverage island start/end boundaries inside locus (where pooled coverage > 0),
     // bridging narrow (<= 50 bp), PE-bridged (<= 150 bp), and (for unspliced loci)
@@ -1132,7 +1203,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         &proj.nasc_10bp,
         &nascent_ttz_drop_per_node,
         &unique_introns,
-        &effective_retained_set,
+        &real_spliced_juncs,
         &local_guides,
         &sense_slices,
         &frag_slices,
@@ -4717,15 +4788,15 @@ fn bridge_mappability_dips(
     let default_rc = RnaCalibration::default();
     let frag_slices: Vec<&[(u32, u32, f32)]> =
         proj.frag_spans.iter().map(|v| v.as_slice()).collect();
-    // Collect substantial STRICT same-strand splice junctions (>=2 reads from stranded samples
-    // when available) so aggressive micro-gap / repeat-dip bridging never merges two adjacent
-    // spliced multi-exon genes while never mistaking opposite-strand unstranded host introns
-    // (e.g. + KCNQ1 introns over - KCNQ1OT1) for sense splice junctions.
+    // Collect real spliced-out same-strand introns (cnt >= 2 and PSI = w / (w + ic) >= 0.50
+    // across eligible stranded samples) so aggressive PE / micro-gap / repeat-dip bridging ONLY
+    // bridges predominantly unspliced spans (e.g. MALAT1, NEAT1_2, NORAD, KCNQ1OT1) and NEVER
+    // merges two adjacent spliced multi-exon genes across an intergenic gap.
     let has_any_stranded_rna = calib
         .rna
         .iter()
         .any(|r| r.strand_mode != StrandMode::Unstranded);
-    let mut junc_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut junc_agg: BTreeMap<(u32, u32), (u32, f32)> = BTreeMap::new();
     for s in 0..proj.n_rna {
         if has_any_stranded_rna
             && calib
@@ -4739,32 +4810,83 @@ fn bridge_mappability_dips(
         }
         for (jk, st) in &proj.juncs_per_sample[s] {
             if jk.donor < jk.acceptor && st.read_count > 0 && jk.strand == proj.strand {
-                let e = junc_counts.entry((jk.donor, jk.acceptor)).or_insert(0);
-                *e = e.saturating_add(st.read_count);
+                let e = junc_agg.entry((jk.donor, jk.acceptor)).or_insert((0, 0.0));
+                e.0 = e.0.saturating_add(st.read_count);
+                e.1 += st.total_weight();
             }
         }
     }
-    let spliced_juncs: Vec<(u32, u32)> = junc_counts
+    let real_spliced_juncs: Vec<(u32, u32, f32)> = junc_agg
         .into_iter()
-        .filter_map(|(iv, cnt)| if cnt >= 2 { Some(iv) } else { None })
+        .filter_map(|((d, a), (cnt, tot_w))| {
+            if cnt < 2 || tot_w <= 0.0 {
+                return None;
+            }
+            let ilen = a - d;
+            let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
+            let mut tot_ic = 0.0_f32;
+            let mut tot_lf = 0.0_f32;
+            let mut tot_rf = 0.0_f32;
+            for (s, scov) in proj.sense_covs.iter().enumerate().take(proj.n_rna) {
+                if has_any_stranded_rna
+                    && calib
+                        .rna
+                        .get(s)
+                        .map(|r| r.strand_mode)
+                        .unwrap_or(StrandMode::Unstranded)
+                        == StrandMode::Unstranded
+                {
+                    continue;
+                }
+                tot_ic += rle_mean(scov, ic_s, ic_e);
+                tot_lf += rle_mean(scov, d.saturating_sub(50), d);
+                tot_rf += rle_mean(scov, a, a.saturating_add(50));
+            }
+            let psi = tot_w / (tot_w + tot_ic);
+            let flank_max = tot_lf.max(tot_rf);
+            if psi >= 0.50 && (flank_max <= 0.0 || tot_w >= 0.05 * flank_max) {
+                Some((d, a, psi))
+            } else {
+                None
+            }
+        })
         .collect();
-    let has_spliced_junc_near_gap = |gap_l: u32, gap_r: u32| -> bool {
-        if spliced_juncs.is_empty() {
-            return false;
+    let span_is_predominantly_unspliced = |span_s: u32, span_e: u32| -> bool {
+        if real_spliced_juncs.is_empty() {
+            return true;
         }
-        let lo = gap_l.saturating_sub(3_000);
-        let hi = gap_r.saturating_add(3_000);
-        let start_idx = spliced_juncs.partition_point(|&(d, _)| d < lo);
-        // Also check junctions starting before `lo` whose acceptor reaches past `lo`
-        spliced_juncs[..start_idx]
-            .iter()
-            .rev()
-            .take(16)
-            .any(|&(_, a)| a > lo)
-            || spliced_juncs[start_idx..]
-                .iter()
-                .take_while(|&&(d, _)| d < hi)
-                .any(|&(_, a)| a > lo)
+        let start_idx = real_spliced_juncs.partition_point(|&(d, _, _)| d < span_s);
+        let mut ov_spans: Vec<(u32, u32)> = Vec::new();
+        let mut max_psi = 0.0_f32;
+        for &(d, a, psi) in real_spliced_juncs[..start_idx].iter().rev().take(32) {
+            if a > span_s {
+                ov_spans.push((d, a));
+                if psi > max_psi {
+                    max_psi = psi;
+                }
+            }
+        }
+        for &(d, a, psi) in &real_spliced_juncs[start_idx..] {
+            if d >= span_e {
+                break;
+            }
+            if a > span_s {
+                ov_spans.push((d, a));
+                if psi > max_psi {
+                    max_psi = psi;
+                }
+            }
+        }
+        if ov_spans.is_empty() {
+            return true;
+        }
+        coalesce_spans(&mut ov_spans);
+        let tot_bp: u32 = ov_spans.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
+        let span_len = span_e.saturating_sub(span_s).max(1);
+        ov_spans.len() == 1
+            && tot_bp < 400
+            && (tot_bp as f32) < 0.05 * (span_len as f32)
+            && max_psi < 0.75
     };
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
     for &(s, e) in spans.iter() {
@@ -4775,7 +4897,8 @@ fn bridge_mappability_dips(
             if (1..=MAX_PE_BRIDGED_DIP_BP).contains(&gap) && left_len >= 200 && right_len >= 200 {
                 let gap_l = last.1;
                 let gap_r = s;
-                let unspliced_near = !has_spliced_junc_near_gap(gap_l, gap_r);
+                let both_unspliced = span_is_predominantly_unspliced(last.0, last.1)
+                    && span_is_predominantly_unspliced(s, e);
                 let has_balanced = |min_floor: f32, mu_mult: f32, min_bal: f32| -> bool {
                     (0..proj.n_rna).any(|si| {
                         let rc = calib.rna.get(si).unwrap_or(&default_rc);
@@ -4799,18 +4922,29 @@ fn bridge_mappability_dips(
                     })
                 };
 
-                let frag_br = sum_frag_bridge_across_gap(&frag_slices, gap_l, gap_r, calib, true);
-                let bio_cleavage = has_biological_cleavage_at_gap(
-                    fasta,
-                    proj.chrom_id,
-                    bpreds,
-                    proj.strand,
-                    gap_l,
-                    gap_r,
-                );
-                let pe_bridged = frag_br >= 2.0 && !bio_cleavage && has_balanced(2.0, 5.0, 0.20);
+                let frag_br = if both_unspliced {
+                    sum_frag_bridge_across_gap(&frag_slices, gap_l, gap_r, calib, true)
+                } else {
+                    0.0
+                };
+                let bio_cleavage = if both_unspliced {
+                    has_biological_cleavage_at_gap(
+                        fasta,
+                        proj.chrom_id,
+                        bpreds,
+                        proj.strand,
+                        gap_l,
+                        gap_r,
+                    )
+                } else {
+                    false
+                };
+                let pe_bridged = both_unspliced
+                    && frag_br >= 2.0
+                    && !bio_cleavage
+                    && has_balanced(2.0, 5.0, 0.20);
 
-                let micro_gap_bridged = unspliced_near
+                let micro_gap_bridged = both_unspliced
                     && !pe_bridged
                     && gap <= 15
                     && ((!has_boundary_peak_in_window(
@@ -4849,7 +4983,7 @@ fn bridge_mappability_dips(
                         MAPPABILITY_DIP_MIN_BALANCE,
                     );
 
-                let repeat_dip_bridged = unspliced_near
+                let repeat_dip_bridged = both_unspliced
                     && !pe_bridged
                     && !micro_gap_bridged
                     && !std_dip_bridged
@@ -4935,12 +5069,20 @@ fn bridge_pooled_cov_mappability_dips(
                     })
                 };
 
-                let frag_br =
-                    sum_frag_bridge_across_gap(frag_slices, gap_l, gap_r, calib, req_stranded);
-                let bio_cleavage =
-                    has_biological_cleavage_at_gap(fasta, chrom_id, bpreds, strand, gap_l, gap_r);
-                let pe_bridged =
-                    frag_br >= 2.0 && !bio_cleavage && has_balanced_stranded(2.0, 5.0, 0.20);
+                let frag_br = if is_unspliced_locus {
+                    sum_frag_bridge_across_gap(frag_slices, gap_l, gap_r, calib, req_stranded)
+                } else {
+                    0.0
+                };
+                let bio_cleavage = if is_unspliced_locus {
+                    has_biological_cleavage_at_gap(fasta, chrom_id, bpreds, strand, gap_l, gap_r)
+                } else {
+                    false
+                };
+                let pe_bridged = is_unspliced_locus
+                    && frag_br >= 2.0
+                    && !bio_cleavage
+                    && has_balanced_stranded(2.0, 5.0, 0.20);
 
                 let micro_gap_bridged = is_unspliced_locus
                     && !pe_bridged
@@ -6128,7 +6270,7 @@ fn detect_tandem_readthrough_contig_breaks(
     nasc_10bp: &[Vec<(u32, f32)>],
     nascent_ttz_drop_per_node: &[f32],
     unique_introns: &[(u32, u32)],
-    effective_retained_set: &FastHashSet<(u32, u32)>,
+    real_spliced_juncs: &[(u32, u32, f32, f32)],
     local_guides: &[GuideTranscript],
     sense_slices: &[&[(u32, u32, f32)]],
     frag_slices: &[&[(u32, u32, f32)]],
@@ -6141,9 +6283,35 @@ fn detect_tandem_readthrough_contig_breaks(
         return broken;
     }
 
-    let has_non_exitron_introns = unique_introns
-        .iter()
-        .any(|intr| !effective_retained_set.contains(intr));
+    let locus_len = eff_end.saturating_sub(eff_start).max(1);
+    let is_unspliced_bridge_at = |b_start: u32, b_end: u32, flank_min: f32| -> bool {
+        if real_spliced_juncs.is_empty() {
+            return true;
+        }
+        let w_lo = b_start.saturating_sub(10_000);
+        let w_hi = b_end.saturating_add(10_000);
+        let min_w = 0.02 * flank_min;
+        let mut local_spans: Vec<(u32, u32)> = Vec::new();
+        let mut max_psi = 0.0_f32;
+        for &(d, a, tot_w, psi) in real_spliced_juncs {
+            if d < w_hi && a > w_lo && tot_w >= min_w {
+                local_spans.push((d, a));
+                if psi > max_psi {
+                    max_psi = psi;
+                }
+            }
+        }
+        if local_spans.is_empty() {
+            return true;
+        }
+        coalesce_spans(&mut local_spans);
+        let tot_bp: u32 = local_spans.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
+        local_spans.len() == 1
+            && tot_bp < 400
+            && (tot_bp as f32) < 0.05 * (locus_len as f32)
+            && max_psi < 0.75
+    };
+
     let exon_tot: Vec<f32> = exons
         .iter()
         .map(|ex| ex.cov_per_sample.iter().copied().sum::<f32>().max(0.0))
@@ -6224,40 +6392,32 @@ fn detect_tandem_readthrough_contig_breaks(
                             p = (p + 20).min(bridge_end - 20);
                         }
 
-                        // Check if this bridge sits in an unspliced gene body (no non-exitron
-                        // splice junction within ±3 kb) so normal 10-20% continuous coverage
-                        // wiggles inside >5 kb single-exon lncRNAs do not sever Contiguous edges.
-                        let unspliced_local = !has_non_exitron_introns
-                            || !unique_introns.iter().any(|&(d, a)| {
-                                !effective_retained_set.contains(&(d, a))
-                                    && d < bridge_end.saturating_add(3_000)
-                                    && a > bridge_start.saturating_sub(3_000)
-                            });
+                        let is_unspliced_locus =
+                            is_unspliced_bridge_at(bridge_start, bridge_end, flank_min);
 
-                        // Spanning PE fragment veto on Contiguous bridge breaks.
-                        let f_mid = pooled_frag_mean(
-                            min_20_pos.saturating_sub(10),
-                            min_20_pos.saturating_add(10),
-                        );
-                        let f_flank_min = pooled_frag_mean(
-                            bridge_start.saturating_sub(200).max(exons[u].start),
-                            bridge_start,
-                        )
-                        .min(pooled_frag_mean(
-                            bridge_end,
-                            bridge_end.saturating_add(200).min(exons[dn].end),
-                        ));
-                        let pe_veto = if f_flank_min > 0.0 {
-                            if unspliced_local {
-                                f_mid >= 3.0 && f_mid >= 0.20 * f_flank_min
-                            } else {
-                                f_mid >= 5.0 && f_mid >= 0.35 * f_flank_min
-                            }
+                        // Spanning PE fragment veto on Contiguous bridge breaks ONLY for
+                        // predominantly unspliced domains (spliced multi-exon loci retain exact
+                        // v1.0 tandem readthrough break behavior so adjacent spliced genes never
+                        // fuse).
+                        let pe_veto = if is_unspliced_locus {
+                            let f_mid = pooled_frag_mean(
+                                min_20_pos.saturating_sub(10),
+                                min_20_pos.saturating_add(10),
+                            );
+                            let f_flank_min = pooled_frag_mean(
+                                bridge_start.saturating_sub(200).max(exons[u].start),
+                                bridge_start,
+                            )
+                            .min(pooled_frag_mean(
+                                bridge_end,
+                                bridge_end.saturating_add(200).min(exons[dn].end),
+                            ));
+                            f_flank_min > 0.0 && f_mid >= 3.0 && f_mid >= 0.20 * f_flank_min
                         } else {
                             false
                         };
 
-                        let max_trough_ratio = if unspliced_local { 0.05 } else { 0.15 };
+                        let max_trough_ratio = if is_unspliced_locus { 0.05 } else { 0.15 };
                         if !pe_veto && min_20 <= max_trough_ratio * flank_min {
                             let (tes_node, tss_node, tes_pos, tss_pos) = match strand {
                                 Strand::Minus => (dn, u, exons[dn].start, exons[u].end),
@@ -6274,7 +6434,7 @@ fn detect_tandem_readthrough_contig_breaks(
                                     >= if deep_trough { 0.35 } else { 0.45 };
                             let pas_cleavage =
                                 has_strong_pas_at_tes(fasta, chrom_id, tes_pos, strand);
-                            if unspliced_local
+                            if is_unspliced_locus
                                 && !ttz_cleavage
                                 && !pas_cleavage
                                 && bridge_len <= MAX_REPEAT_DIP_BP
@@ -6303,7 +6463,7 @@ fn detect_tandem_readthrough_contig_breaks(
                                         nasc_10bp,
                                         calib,
                                     ));
-                            let break_ok = if unspliced_local {
+                            let break_ok = if is_unspliced_locus {
                                 (has_cleavage && has_promoter) || ttz_cleavage
                             } else {
                                 has_cleavage || has_promoter

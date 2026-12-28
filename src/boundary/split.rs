@@ -20,17 +20,23 @@ const CONDITION2_VALLEY_RATIO: f64 = 0.25;
 const CONDITION2_SINGLE_EXON_VALLEY_RATIO: f64 = 0.105;
 const CONDITION2_SINGLE_EXON_DEEP_CONTINUOUS_VALLEY_RATIO: f64 = 0.05;
 const CONDITION2_SINGLE_EXON_HIGH_CONTIG_RAW_COV: f64 = 10.0;
+const CONTINUOUS_NARROW_NOTCH_MIN_RAW_COV: f64 = 25.0;
+const CONTINUOUS_NARROW_NOTCH_200BP_RATIO: f64 = 0.15;
 const CONDITION2_SINGLE_EXON_ZERO_GAP_BP: u32 = 25;
 const CONDITION2_SINGLE_EXON_SPAN_MEAN_RATIO: f64 = 0.45;
-const UNSPLICED_BRIDGE_LOCAL_JUNC_PAD_BP: u32 = 3_000;
+const REAL_SPLICED_INTRON_MIN_PSI: f64 = 0.50;
+const REAL_SPLICED_INTRON_MIN_FLANK_FRAC: f64 = 0.05;
+const UNSPLICED_LOCAL_SPLICED_RADIUS_BP: u32 = 10_000;
+const UNSPLICED_LOCAL_MIN_JUNC_VS_FLANK_FRAC: f64 = 0.02;
+const MINOR_ALT_SPLICE_MAX_BP: u32 = 400;
+const MINOR_ALT_SPLICE_MAX_LOCUS_FRAC: f64 = 0.05;
+const MINOR_ALT_SPLICE_MAX_PSI: f64 = 0.75;
 const PE_VETO_UNSPLICED_RATIO: f64 = 0.20;
 const PE_VETO_UNSPLICED_MIN_RAW: f64 = 3.0;
 const PE_VETO_SAMPLE_UNSPLICED_RATIO: f64 = 0.25;
 const PE_VETO_SAMPLE_MIN_FLANK: f64 = 4.0;
-const PE_VETO_SPLICED_RATIO: f64 = 0.35;
-const PE_VETO_SPLICED_MIN_RAW: f64 = 5.0;
+const PE_VETO_TTZ_OVERRIDE_MIN_RAW: f64 = 5.0;
 const PE_VETO_TTZ_OVERRIDE_RATIO: f64 = 0.50;
-const MAJOR_JUNC_MIN_DEPTH_FRAC: f64 = 0.05;
 const CHIMERIC_LONG_JUNC_MIN_BP: u32 = 25_000;
 const CHIMERIC_LONG_JUNC_MAX_READS: u32 = 4;
 const CHIMERIC_LONG_JUNC_MIN_LOCAL_DEPTH: f64 = 100.0;
@@ -1595,35 +1601,72 @@ fn find_locus_splits_with_frags(
     let mean_cov_win =
         |ws: u32, we: u32| -> f64 { pool.mean_cov(ws.max(loc_start), we.min(loc_end)) };
 
-    // Identify substantial splice junctions (excluding <5% minor cryptic exitrons inside
-    // continuous unspliced coverage) so we can classify each candidate split `pos` locally
-    // as an unspliced bridge (no substantial splice junction within ±3 kb) vs a spliced boundary.
+    // Collect genuinely spliced-out introns (PSI = w / (w + intron_cov) >= 0.50 AND
+    // w >= 0.05 * exon_flank_max). This cleanly excludes retained cryptic exitrons inside
+    // continuous lncRNAs (MALAT1 PSI <= 0.13, NEAT1_2 <= 0.38) and ultra-low-fraction (<5% flank)
+    // long-range multimapper chimeras bridging into unspliced lncRNAs (e.g. 2.5-read 797 kb
+    // chimera into 300x NORAD).
+    // At each candidate split `pos` with flanking depth `flank_min_mean`,
+    // `is_unspliced_domain_at(pos, flank_min_mean)` checks whether any substantial real
+    // spliced-out intron (w >= 2% of local flank depth) lies within ±10 kb of `pos`:
+    //  - covers long 3' UTR readthrough fusions on spliced multi-exon genes (up to 10 kb bridges
+    //    => exact v1.0 split behavior, ZERO fusion regression!),
+    //  - prevents distant neighboring spliced genes (>10 kb away in an un-split total-RNA
+    //    component, e.g. FRMD8 near NEAT1_2) or trace 5'-tip isoform introns (<2% of main-body
+    //    depth, e.g. 5-read 5'-tip MALAT1 splice vs 5,000x body) from disabling split protection.
     let n_rna_f = n_rna.max(1) as f64;
-    let major_juncs: Vec<(u32, u32)> = locus_junc_entries
-        .iter()
-        .filter_map(|&(d, a, w_norm)| {
-            let lf = mean_cov_win(d.saturating_sub(50), d) * n_rna_f;
-            let rf = mean_cov_win(a, a.saturating_add(50)) * n_rna_f;
-            let flank_max = lf.max(rf);
-            let intron_cov = mean_cov_win(d, a) * n_rna_f;
-            let w = w_norm as f64;
-            if flank_max <= 0.0
-                || w >= MAJOR_JUNC_MIN_DEPTH_FRAC * flank_max
-                || intron_cov <= 2.0 * w
-            {
-                Some((d, a))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let is_unspliced_bridge = |pos: u32| -> bool {
-        if major_juncs.is_empty() {
+    let mut real_spliced_juncs: Vec<(u32, u32, f64, f64)> = Vec::new();
+    for &(d, a, w_norm) in &locus_junc_entries {
+        if a <= d || w_norm <= 0.0 {
+            continue;
+        }
+        let ilen = a - d;
+        let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
+        let intron_cov = mean_cov_win(ic_s, ic_e) * n_rna_f;
+        let lf = mean_cov_win(d.saturating_sub(50), d) * n_rna_f;
+        let rf = mean_cov_win(a, a.saturating_add(50)) * n_rna_f;
+        let flank_max = lf.max(rf);
+        let w = w_norm as f64;
+        let psi = w / (w + intron_cov);
+        if psi >= REAL_SPLICED_INTRON_MIN_PSI
+            && (flank_max <= 0.0 || w >= REAL_SPLICED_INTRON_MIN_FLANK_FRAC * flank_max)
+        {
+            real_spliced_juncs.push((d, a, w, psi));
+        }
+    }
+    let locus_len = loc_end.saturating_sub(loc_start).max(1);
+    let is_unspliced_domain_at = |pos: u32, flank_min_mean: f64| -> bool {
+        if real_spliced_juncs.is_empty() {
             return true;
         }
-        let w_lo = pos.saturating_sub(UNSPLICED_BRIDGE_LOCAL_JUNC_PAD_BP);
-        let w_hi = pos.saturating_add(UNSPLICED_BRIDGE_LOCAL_JUNC_PAD_BP);
-        !major_juncs.iter().any(|&(d, a)| d < w_hi && a > w_lo)
+        let w_lo = pos.saturating_sub(UNSPLICED_LOCAL_SPLICED_RADIUS_BP);
+        let w_hi = pos.saturating_add(UNSPLICED_LOCAL_SPLICED_RADIUS_BP);
+        let min_w = UNSPLICED_LOCAL_MIN_JUNC_VS_FLANK_FRAC * (flank_min_mean * n_rna_f);
+        let mut local_spans: Vec<(u32, u32)> = Vec::new();
+        let mut max_psi = 0.0_f64;
+        for &(d, a, w, psi) in &real_spliced_juncs {
+            if d < w_hi && a > w_lo && w >= min_w {
+                local_spans.push((d, a));
+                if psi > max_psi {
+                    max_psi = psi;
+                }
+            }
+        }
+        if local_spans.is_empty() {
+            return true;
+        }
+        let merged_local = merge_connected_intervals(local_spans);
+        let tot_bp: u32 = merged_local.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
+        merged_local.len() == 1
+            && tot_bp < MINOR_ALT_SPLICE_MAX_BP
+            && (tot_bp as f64) < MINOR_ALT_SPLICE_MAX_LOCUS_FRAC * (locus_len as f64)
+            && max_psi < MINOR_ALT_SPLICE_MAX_PSI
+    };
+
+    let raw_pool = if !strand_rles.is_empty() {
+        PooledRle::build_raw_sum(loc_start, loc_end, strand_rles, &[], &[])
+    } else {
+        PooledRle::build_raw_sum(loc_start, loc_end, &[], unstr_rles, attached_unstr_spans)
     };
 
     let has_strong_ttz_near = |pos: u32| -> bool {
@@ -1638,24 +1681,16 @@ fn find_locus_splits_with_frags(
         b_lo <= b_hi && preds.p_ttz_coarse[b_lo..=b_hi].iter().any(|&p| p >= 0.50)
     };
 
-    // Spanning proper paired-end fragment veto: do NOT sever an unspliced interior valley when
-    // independent proper PE fragments (with >=20 bp anchors on both sides) strongly bridge `pos`
-    // relative to flanking fragment plateaus (either cohort-pooled OR within any active stranded
-    // sample, protecting total-RNA-only lncRNAs like NEAT1_2 in mixed polyA+total cohorts) without
-    // strong nascent TTZ cleavage.
-    let is_pe_bridged_veto = |pos: u32, unspliced: bool| -> bool {
+    // Spanning proper paired-end fragment veto (STRICTLY on unspliced domains — never applied
+    // to spliced multi-exon loci so tandem readthrough fusions always split cleanly!).
+    let is_pe_bridged_veto = |pos: u32| -> bool {
         let Some((ref norm_f, ref raw_f)) = frag_pools else {
             return false;
         };
         let vs = pos.saturating_sub(10).max(loc_start);
         let ve = pos.saturating_add(10).min(loc_end);
         let f_raw = raw_f.mean_cov(vs, ve);
-        let min_raw = if unspliced {
-            PE_VETO_UNSPLICED_MIN_RAW
-        } else {
-            PE_VETO_SPLICED_MIN_RAW
-        };
-        if f_raw < min_raw {
+        if f_raw < PE_VETO_UNSPLICED_MIN_RAW {
             return false;
         }
         let ttz_strong = has_strong_ttz_near(pos);
@@ -1667,23 +1702,16 @@ fn find_locus_splits_with_frags(
         let f_flank_min = norm_f.mean_cov(fl_s, fl_e).min(norm_f.mean_cov(fr_s, fr_e));
         if f_flank_min > 0.0 {
             if ttz_strong {
-                if f_raw >= PE_VETO_SPLICED_MIN_RAW
+                if f_raw >= PE_VETO_TTZ_OVERRIDE_MIN_RAW
                     && f_pos >= PE_VETO_TTZ_OVERRIDE_RATIO * f_flank_min
                 {
                     return true;
                 }
-            } else {
-                let ratio = if unspliced {
-                    PE_VETO_UNSPLICED_RATIO
-                } else {
-                    PE_VETO_SPLICED_RATIO
-                };
-                if f_pos >= ratio * f_flank_min {
-                    return true;
-                }
+            } else if f_pos >= PE_VETO_UNSPLICED_RATIO * f_flank_min {
+                return true;
             }
         }
-        if unspliced && !ttz_strong {
+        if !ttz_strong {
             for (rle, _) in strand_frag_rles {
                 if rle.is_empty() {
                     continue;
@@ -1703,16 +1731,62 @@ fn find_locus_splits_with_frags(
         false
     };
 
+    // Continuous high-coverage veto (STRICTLY on unspliced domains): protect continuous >5 kb
+    // unspliced lncRNAs (e.g. MALAT1 internal A-rich/homopolymer notches even in single-end
+    // libraries) from Condition 1 & Condition 2 fragmentation when there is NO nascent TTZ and
+    // NO zero-coverage gap, and either:
+    //  (A) raw depth stays >=10x with >=5% of ref_cov (or >=10% of local ±250 bp flank), OR
+    //  (B) a narrow localized sequencing/homopolymer notch stays >=25x raw with ZERO 1-bp gaps
+    //      across ±150 bp and >=15% mean depth across the surrounding 200 bp window.
+    let is_continuous_high_cov_veto =
+        |pos: u32, ref_cov: f64, gap_ws: u32, gap_we: u32, val_half: u32, ttz_ok: bool| -> bool {
+            if ttz_ok || ref_cov <= 0.0 {
+                return false;
+            }
+            if pool.has_zero_gap(gap_ws, gap_we, CONDITION2_SINGLE_EXON_ZERO_GAP_BP) {
+                return false;
+            }
+            let vs = pos.saturating_sub(val_half).max(loc_start);
+            let ve = pos.saturating_add(val_half).min(loc_end);
+            let raw_val = raw_pool.mean_cov(vs, ve);
+            if raw_val < CONDITION2_SINGLE_EXON_HIGH_CONTIG_RAW_COV {
+                return false;
+            }
+            let val_mean = mean_cov_win(vs, ve);
+            let local_flank_min = mean_cov_win(pos.saturating_sub(250), pos.saturating_sub(25))
+                .min(mean_cov_win(
+                    pos.saturating_add(25),
+                    pos.saturating_add(250),
+                ));
+            if val_mean >= CONDITION2_SINGLE_EXON_DEEP_CONTINUOUS_VALLEY_RATIO * ref_cov
+                || (local_flank_min > 0.0 && val_mean >= 0.10 * local_flank_min)
+            {
+                return true;
+            }
+            if raw_val >= CONTINUOUS_NARROW_NOTCH_MIN_RAW_COV
+                && !pool.has_zero_gap(
+                    pos.saturating_sub(150).max(loc_start),
+                    pos.saturating_add(150).min(loc_end),
+                    1,
+                )
+                && mean_cov_win(pos.saturating_sub(100), pos.saturating_add(100))
+                    >= CONTINUOUS_NARROW_NOTCH_200BP_RATIO * ref_cov
+            {
+                return true;
+            }
+            false
+        };
+
     let mut raw_splits: Vec<(u32, f64)> = Vec::new();
     let cond1_min_prob = CONDITION1_SPLICED_MIN_PROB;
 
     // Condition 1:
-    // - Spliced loci: p_split(x) >= 0.65 at an unspliced interior bridge with a 50-bp coverage
-    //   valley (`bridge_mean < 0.25 * min(left_mean, right_mean)`) not overridden by PE bridging.
-    // - Single-exon / unspliced loci: p_split(x) >= 0.65 AND local strand-ordered TES/TSS peaks
-    //   (>= 0.65) straddling `pos` within ±500 bp AND NOT PE-bridged AND either a deep coverage
-    //   valley (`bridge_mean < 0.10 * flank_min`) OR an explicit contiguous zero-coverage gap
-    //   >= 150 bp within `[pos - 250, pos + 250]`.
+    // - Spliced multi-exon loci: exact v1.0 behavior — p_split(x) >= 0.65 at an unspliced
+    //   interior bridge with a 50-bp coverage valley (`bridge_mean < 0.25 * flank_min`).
+    // - Predominantly unspliced loci: p_split(x) >= 0.65 AND local strand-ordered TES/TSS peaks
+    //   (>= 0.65) straddling `pos` within ±500 bp AND NOT PE-bridged AND either an explicit
+    //   contiguous zero-coverage gap >= 150 bp within `[pos - 250, pos + 250]` OR a deep valley
+    //   (`bridge_mean < 0.10 * flank_min`) not vetoed by continuous high-coverage protection.
     let has_local_single_exon_pair = |pos: u32| -> bool {
         let left_lo = pos
             .saturating_sub(COND1_LOCAL_SITE_HALF_SPAN)
@@ -1763,22 +1837,25 @@ fn find_locus_splits_with_frags(
         let left_mean = mean_cov_win(pos.saturating_sub(250), pos.saturating_sub(25));
         let right_mean = mean_cov_win(pos.saturating_add(25), pos.saturating_add(250));
         let flank_min = left_mean.min(right_mean);
-        let unspliced = is_unspliced_bridge(pos);
-        if flank_min <= 0.0 || is_pe_bridged_veto(pos, unspliced) {
+        if flank_min <= 0.0 {
             return false;
         }
-        if !unspliced {
+        if !is_unspliced_domain_at(pos, flank_min) {
             return bridge_mean < CONDITION1_VALLEY_RATIO * flank_min;
         }
-        if !has_local_single_exon_pair(pos) {
+        if is_pe_bridged_veto(pos) || !has_local_single_exon_pair(pos) {
             return false;
-        }
-        if bridge_mean < CONDITION1_SINGLE_EXON_VALLEY_RATIO * flank_min {
-            return true;
         }
         let gap_ws = pos.saturating_sub(250).max(loc_start);
         let gap_we = pos.saturating_add(250).min(loc_end);
-        pool.has_zero_gap(gap_ws, gap_we, CONDITION1_SINGLE_EXON_ZERO_GAP_BP)
+        if pool.has_zero_gap(gap_ws, gap_we, CONDITION1_SINGLE_EXON_ZERO_GAP_BP) {
+            return true;
+        }
+        if is_continuous_high_cov_veto(pos, flank_min, gap_ws, gap_we, 25, has_strong_ttz_near(pos))
+        {
+            return false;
+        }
+        bridge_mean < CONDITION1_SINGLE_EXON_VALLEY_RATIO * flank_min
     };
 
     if has_cond1 {
@@ -1869,14 +1946,14 @@ fn find_locus_splits_with_frags(
                         ) {
                             let valley_mean =
                                 mean_cov_win(vx.saturating_sub(20), vx.saturating_add(20));
-                            let unspliced = is_unspliced_bridge(vx);
                             let cond2_ok = if !in_interior(vx)
                                 || contains_closed(&protected_spans, vx)
-                                || is_pe_bridged_veto(vx, unspliced)
                             {
                                 false
-                            } else if !unspliced {
+                            } else if !is_unspliced_domain_at(vx, ref_cov) {
                                 valley_mean < CONDITION2_VALLEY_RATIO * ref_cov
+                            } else if is_pe_bridged_veto(vx) {
+                                false
                             } else {
                                 let ttz_ok = has_strong_ttz_near(vx);
                                 let peaks_ok = ttz_ok
@@ -1884,30 +1961,8 @@ fn find_locus_splits_with_frags(
                                         && p2 >= CONDITION1_SPLICED_MIN_PROB);
                                 let has_zero_gap =
                                     pool.has_zero_gap(x1, x2, CONDITION2_SINGLE_EXON_ZERO_GAP_BP);
-                                let raw_valley: f64 = strand_rles
-                                    .iter()
-                                    .map(|(rle, _)| {
-                                        rle_mean_raw(
-                                            rle,
-                                            vx.saturating_sub(20).max(loc_start),
-                                            vx.saturating_add(20).min(loc_end),
-                                        )
-                                    })
-                                    .sum();
-                                let local_flank_min =
-                                    mean_cov_win(vx.saturating_sub(250), vx.saturating_sub(25))
-                                        .min(mean_cov_win(
-                                            vx.saturating_add(25),
-                                            vx.saturating_add(250),
-                                        ));
-                                let continuous_high_cov_veto = !has_zero_gap
-                                    && !ttz_ok
-                                    && raw_valley >= CONDITION2_SINGLE_EXON_HIGH_CONTIG_RAW_COV
-                                    && (valley_mean
-                                        >= CONDITION2_SINGLE_EXON_DEEP_CONTINUOUS_VALLEY_RATIO
-                                            * ref_cov
-                                        || (local_flank_min > 0.0
-                                            && valley_mean >= 0.10 * local_flank_min));
+                                let continuous_high_cov_veto =
+                                    is_continuous_high_cov_veto(vx, ref_cov, x1, x2, 20, ttz_ok);
                                 let deep_valley = !continuous_high_cov_veto
                                     && (valley_mean
                                         < CONDITION2_SINGLE_EXON_VALLEY_RATIO * ref_cov
@@ -3264,7 +3319,24 @@ mod tests {
             refined_split: vec![(4000, 0.85)],
         };
 
-        // 1. Continuous high-coverage SE (>=10x raw valley, >=0.05 ratio, no zero-gap): Condition 2 VETOED!
+        // 1. Continuous high-coverage SE (>=10x raw valley, >=0.05 ratio, no zero-gap): BOTH Cond1 and Cond2 VETOED!
+        let splits_high_c1 = find_locus_splits_with_frags(
+            1000,
+            7000,
+            Strand::Plus,
+            Some(&preds),
+            &empty_juncs,
+            &[(rle_high_cov.clone(), 1.0)],
+            &[],
+            &[],
+            &[],
+            1,
+        );
+        assert!(
+            splits_high_c1.is_empty(),
+            "continuous >=15x unspliced lncRNA notch without zero-gap must NOT split via Cond1/Cond2: {splits_high_c1:?}"
+        );
+
         let mut preds_cond2 = preds.clone();
         preds_cond2.refined_split.clear();
         let splits_high = find_locus_splits_with_frags(
@@ -3281,7 +3353,7 @@ mod tests {
         );
         assert!(
             splits_high.is_empty(),
-            "continuous >=15x unspliced lncRNA notch without zero-gap must NOT split: {splits_high:?}"
+            "continuous >=15x unspliced lncRNA notch without zero-gap must NOT split via Cond2: {splits_high:?}"
         );
 
         // 2. Same locus with 1x valley (0.01 * 100x) and NO PE fragments: MUST split (tandem fusion)!
@@ -3381,5 +3453,108 @@ mod tests {
             85_000,
             3.0
         ));
+    }
+
+    #[test]
+    fn spliced_multi_exon_tandem_fusion_always_splits_while_malat1_exitron_notch_stays_intact() {
+        // Case A: Spliced multi-exon gene A [1000, 9000) with real spliced-out intron [1500, 3500)
+        // (w=100, intron_cov=1 => PSI=0.99) and a 5.5 kb 3' UTR (>3 kb away from intron!) reading
+        // through at 12% into tandem gene B [9100, 12000), EVEN WITH PE fragments bridging the gap.
+        // Because the locus has real spliced-out introns (!is_predominantly_unspliced), exact v1.0
+        // splitting MUST split it cleanly with ZERO PE/continuous veto!
+        let spliced_juncs = JuncIndex::new(vec![(1500, 3500, 100.0_f32)]);
+        let rle_tandem = vec![
+            (1000, 1500, 100.0_f32),
+            (1500, 3500, 1.0_f32),
+            (3500, 8950, 100.0_f32),
+            (8950, 9050, 12.0_f32), // 12% readthrough valley (< 25% v1.0 threshold)
+            (9050, 12000, 100.0_f32),
+        ];
+        let pe_readthrough = vec![(8700, 9300, 20.0_f32)];
+        let preds_tandem = BoundaryStrandPreds {
+            strand: Strand::Plus,
+            start: 1000,
+            end: 12000,
+            bin_size: 10,
+            p_tss_coarse: vec![0.0; 1100],
+            p_tes_coarse: vec![0.0; 1100],
+            p_split_coarse: vec![0.0; 1100],
+            p_ttz_coarse: vec![0.0; 1100],
+            state_probs_coarse: Vec::new(),
+            refined_tss: vec![(9050, 0.85)],
+            refined_tes: vec![(8950, 0.85)],
+            refined_split: vec![(9000, 0.85)],
+        };
+        let splits_tandem = find_locus_splits_with_frags(
+            1000,
+            12000,
+            Strand::Plus,
+            Some(&preds_tandem),
+            &spliced_juncs,
+            &[(rle_tandem, 1.0)],
+            &[],
+            &[(pe_readthrough, 1.0)],
+            &[],
+            1,
+        );
+        assert_eq!(
+            splits_tandem,
+            vec![9000],
+            "spliced multi-exon tandem fusion (>3 kb from intron, even with PE readthrough) must split: {splits_tandem:?}"
+        );
+
+        // Case B: Predominantly unspliced 8 kb lncRNA (MALAT1-class) with:
+        //   - a trace 5-read 5'-tip minor isoform intron (w=5, PSI=0.71, <2% of 5000x body),
+        //   - retained cryptic exitrons (PSI ~ 0.07) within 500 bp of internal notches,
+        //   - an internal ATTAAA notch at 5000 (80x / 1000x = 8%) AND
+        //   - a narrow 40 bp homopolymer notch at 3500 (40x / 5000x = 0.8%, zero 1-bp gaps,
+        //     200-bp window mean = 3200x >= 15% of 5000x),
+        // with ZERO PE fragments (pure single-end library) and strong Cond1 + Cond2 peaks.
+        // MUST NOT split at either notch!
+        let exitron_juncs = JuncIndex::new(vec![
+            (1050, 1850, 5.0_f32), // trace 5'-tip 800 bp isoform (w=5 << 2% of 5000x body)
+            (3100, 3240, 350.0_f32), // PSI = 350 / (350 + 5000) = 0.065 (retained exitron)
+            (5400, 5650, 120.0_f32), // PSI = 120 / (120 + 1000) = 0.107 (retained exitron)
+        ]);
+        let rle_malat1 = vec![
+            (1000, 1050, 10.0_f32),
+            (1050, 1850, 2.0_f32),
+            (1850, 3480, 5000.0_f32),
+            (3480, 3520, 40.0_f32), // narrow 40 bp homopolymer dip (still 40x continuous!)
+            (3520, 4600, 5000.0_f32),
+            (4600, 4970, 1000.0_f32),
+            (4970, 5030, 80.0_f32), // internal ATTAAA notch (80x / 1000x = 8% >= 5%, >= 10x raw)
+            (5030, 9000, 1000.0_f32),
+        ];
+        let preds_malat1 = BoundaryStrandPreds {
+            strand: Strand::Plus,
+            start: 1000,
+            end: 9000,
+            bin_size: 10,
+            p_tss_coarse: vec![0.0; 800],
+            p_tes_coarse: vec![0.0; 800],
+            p_split_coarse: vec![0.0; 800],
+            p_ttz_coarse: vec![0.0; 800],
+            state_probs_coarse: Vec::new(),
+            refined_tss: vec![(3530, 0.85), (5040, 0.85)],
+            refined_tes: vec![(3470, 0.85), (4960, 0.85)],
+            refined_split: vec![(3500, 0.90), (5000, 0.90)],
+        };
+        let splits_malat1 = find_locus_splits_with_frags(
+            1000,
+            9000,
+            Strand::Plus,
+            Some(&preds_malat1),
+            &exitron_juncs,
+            &[(rle_malat1, 1.0)],
+            &[],
+            &[],
+            &[],
+            1,
+        );
+        assert!(
+            splits_malat1.is_empty(),
+            "predominantly unspliced lncRNA with retained cryptic exitrons and continuous notches must NOT split: {splits_malat1:?}"
+        );
     }
 }
