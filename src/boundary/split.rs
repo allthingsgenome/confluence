@@ -89,15 +89,20 @@ pub fn partition_and_split_loci_with_junctions(
     partition_and_split_internal(tg, calib, boundary, valid_junctions).0
 }
 
-/// Augmented binary interval tree over sorted `(donor, acceptor, weight)` junctions
+/// Augmented binary interval tree over sorted `(donor, acceptor, w_all, w_str)` junctions
 /// supporting `O(log J)` overlap checks and `O(log J + K_overlap * log J)` window queries.
 struct JuncIndex {
-    juncs: Vec<(u32, u32, f32)>,
+    juncs: Vec<(u32, u32, f32, f32)>,
     tree_max_end: Vec<u32>,
 }
 
 impl JuncIndex {
-    fn new(mut juncs: Vec<(u32, u32, f32)>) -> Self {
+    #[cfg(test)]
+    fn new(juncs: Vec<(u32, u32, f32)>) -> Self {
+        Self::new_with_str(juncs.into_iter().map(|(d, a, w)| (d, a, w, w)).collect())
+    }
+
+    fn new_with_str(mut juncs: Vec<(u32, u32, f32, f32)>) -> Self {
         juncs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let n = juncs.len();
         let mut idx = Self {
@@ -143,15 +148,15 @@ impl JuncIndex {
             || (self.juncs[mid + 1].0 < qe && self.has_overlap_node(v * 2 + 1, mid + 1, r, qs, qe))
     }
 
-    /// Calls `f(donor, acceptor, weight)` for every junction overlapping `[qs, qe)` (`d < qe && a > qs`).
-    fn for_each_overlapping<F: FnMut(u32, u32, f32)>(&self, qs: u32, qe: u32, mut f: F) {
+    /// Calls `f(donor, acceptor, w_all, w_str)` for every junction overlapping `[qs, qe)` (`d < qe && a > qs`).
+    fn for_each_overlapping<F: FnMut(u32, u32, f32, f32)>(&self, qs: u32, qe: u32, mut f: F) {
         if self.juncs.is_empty() || qs >= qe {
             return;
         }
         self.visit_node(1, 0, self.juncs.len() - 1, qs, qe, &mut f);
     }
 
-    fn visit_node<F: FnMut(u32, u32, f32)>(
+    fn visit_node<F: FnMut(u32, u32, f32, f32)>(
         &self,
         v: usize,
         l: usize,
@@ -164,8 +169,8 @@ impl JuncIndex {
             return;
         }
         if l == r {
-            let (d, a, w) = self.juncs[l];
-            f(d, a, w);
+            let (d, a, w_all, w_str) = self.juncs[l];
+            f(d, a, w_all, w_str);
             return;
         }
         let mid = l + (r - l) / 2;
@@ -175,16 +180,16 @@ impl JuncIndex {
         }
     }
 
-    fn overlapping_entries(&self, qs: u32, qe: u32) -> Vec<(u32, u32, f32)> {
+    fn overlapping_entries(&self, qs: u32, qe: u32) -> Vec<(u32, u32, f32, f32)> {
         let mut out = Vec::new();
-        self.for_each_overlapping(qs, qe, |d, a, w| out.push((d, a, w)));
+        self.for_each_overlapping(qs, qe, |d, a, w_all, w_str| out.push((d, a, w_all, w_str)));
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         out
     }
 
     fn overlapping_pairs(&self, qs: u32, qe: u32) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
-        self.for_each_overlapping(qs, qe, |d, a, _| out.push((d, a)));
+        self.for_each_overlapping(qs, qe, |d, a, _, _| out.push((d, a)));
         out.sort_unstable();
         out
     }
@@ -286,15 +291,15 @@ fn partition_and_split_internal(
     let mut plus_frag_rles: Vec<SampleRle> = Vec::new();
     let mut minus_frag_rles: Vec<SampleRle> = Vec::new();
 
-    let mut plus_juncs: Vec<(u32, u32, f32)> = Vec::new();
-    let mut minus_juncs: Vec<(u32, u32, f32)> = Vec::new();
-    let mut unstr_juncs: Vec<(u32, u32, f32)> = Vec::new();
+    let mut plus_juncs: Vec<(u32, u32, f32, f32)> = Vec::new();
+    let mut minus_juncs: Vec<(u32, u32, f32, f32)> = Vec::new();
+    let mut unstr_juncs: Vec<(u32, u32, f32, f32)> = Vec::new();
 
-    let mut plus_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32)> =
+    let mut plus_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32, f32)> =
         std::collections::BTreeMap::new();
-    let mut minus_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32)> =
+    let mut minus_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32, f32)> =
         std::collections::BTreeMap::new();
-    let mut unstr_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32)> =
+    let mut unstr_junc_map: std::collections::BTreeMap<(u32, u32), (u32, f32, f32, f32)> =
         std::collections::BTreeMap::new();
 
     for s in 0..n_rna {
@@ -335,10 +340,13 @@ fn partition_and_split_internal(
                 };
                 let entry = target
                     .entry((jk.donor, jk.acceptor))
-                    .or_insert((0, 0.0, 0.0));
+                    .or_insert((0, 0.0, 0.0, 0.0));
                 entry.0 = entry.0.saturating_add(st.read_count);
                 entry.1 += w / norm_s;
                 entry.2 += w;
+                if rc.strand_mode != StrandMode::Unstranded {
+                    entry.3 += w / norm_s;
+                }
             }
         }
     }
@@ -349,7 +357,7 @@ fn partition_and_split_internal(
             (minus_junc_map, &mut minus_juncs, minus_rles.as_slice()),
             (unstr_junc_map, &mut unstr_juncs, unstr_rles.as_slice()),
         ] {
-            for ((d, a), (rcnt, w_norm, w_raw)) in map {
+            for ((d, a), (rcnt, w_norm, w_raw, w_norm_str)) in map {
                 let ilen = a - d;
                 let min_reads = if ilen > 50_000 {
                     3
@@ -370,7 +378,7 @@ fn partition_and_split_internal(
                 {
                     continue;
                 }
-                dst.push((d, a, w_norm));
+                dst.push((d, a, w_norm, w_norm_str));
             }
         }
     }
@@ -381,34 +389,34 @@ fn partition_and_split_internal(
                 continue;
             }
             match jk.strand {
-                Strand::Plus => plus_juncs.push((jk.donor, jk.acceptor, 1.0)),
-                Strand::Minus => minus_juncs.push((jk.donor, jk.acceptor, 1.0)),
-                Strand::Unstranded => unstr_juncs.push((jk.donor, jk.acceptor, 1.0)),
+                Strand::Plus => plus_juncs.push((jk.donor, jk.acceptor, 1.0, 1.0)),
+                Strand::Minus => minus_juncs.push((jk.donor, jk.acceptor, 1.0, 1.0)),
+                Strand::Unstranded => unstr_juncs.push((jk.donor, jk.acceptor, 1.0, 0.0)),
             }
         }
     }
 
     // Build initial stranded connected components (exons + junctions)
     let mut plus_spans_all = plus_cov_spans;
-    for &(d, a, _) in &plus_juncs {
+    for &(d, a, _, _) in &plus_juncs {
         plus_spans_all.push((d, a));
     }
     let plus_comps = merge_connected_intervals(plus_spans_all);
 
     let mut minus_spans_all = minus_cov_spans;
-    for &(d, a, _) in &minus_juncs {
+    for &(d, a, _, _) in &minus_juncs {
         minus_spans_all.push((d, a));
     }
     let minus_comps = merge_connected_intervals(minus_spans_all);
 
     // Build sorted junction indices for O(log J + K_overlap) queries
     unstr_juncs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let plus_junc_idx_init = JuncIndex::new(plus_juncs.clone());
-    let minus_junc_idx_init = JuncIndex::new(minus_juncs.clone());
+    let plus_junc_idx_init = JuncIndex::new_with_str(plus_juncs.clone());
+    let minus_junc_idx_init = JuncIndex::new_with_str(minus_juncs.clone());
 
     // Build unstranded connected components and assign to overlapping/dominant local strand if available
     let mut unstr_spans_all = unstr_cov_spans;
-    for &(d, a, _) in &unstr_juncs {
+    for &(d, a, _, _) in &unstr_juncs {
         unstr_spans_all.push((d, a));
     }
     let unstr_comps = merge_connected_intervals(unstr_spans_all);
@@ -448,24 +456,24 @@ fn partition_and_split_internal(
 
         if p_ev > m_ev && p_ev > 0.0 {
             plus_extra_rles.push((us, ue));
-            let j_lo = unstr_juncs.partition_point(|&(d, _, _)| d < us);
-            for &(d, a, w) in &unstr_juncs[j_lo..] {
+            let j_lo = unstr_juncs.partition_point(|&(d, _, _, _)| d < us);
+            for &(d, a, w_all, w_str) in &unstr_juncs[j_lo..] {
                 if d >= ue {
                     break;
                 }
                 if a <= ue {
-                    plus_juncs.push((d, a, w));
+                    plus_juncs.push((d, a, w_all, w_str));
                 }
             }
         } else if m_ev > p_ev && m_ev > 0.0 {
             minus_extra_rles.push((us, ue));
-            let j_lo = unstr_juncs.partition_point(|&(d, _, _)| d < us);
-            for &(d, a, w) in &unstr_juncs[j_lo..] {
+            let j_lo = unstr_juncs.partition_point(|&(d, _, _, _)| d < us);
+            for &(d, a, w_all, w_str) in &unstr_juncs[j_lo..] {
                 if d >= ue {
                     break;
                 }
                 if a <= ue {
-                    minus_juncs.push((d, a, w));
+                    minus_juncs.push((d, a, w_all, w_str));
                 }
             }
         } else {
@@ -484,7 +492,7 @@ fn partition_and_split_internal(
         plus_all.extend_from_slice(&plus_extra_rles);
         merge_connected_intervals(plus_all)
     };
-    let plus_junc_idx = JuncIndex::new(plus_juncs);
+    let plus_junc_idx = JuncIndex::new_with_str(plus_juncs);
 
     let minus_loci = if minus_extra_rles.is_empty() {
         minus_comps
@@ -493,8 +501,8 @@ fn partition_and_split_internal(
         minus_all.extend_from_slice(&minus_extra_rles);
         merge_connected_intervals(minus_all)
     };
-    let minus_junc_idx = JuncIndex::new(minus_juncs);
-    let unstr_junc_idx = JuncIndex::new(unstr_juncs);
+    let minus_junc_idx = JuncIndex::new_with_str(minus_juncs);
+    let unstr_junc_idx = JuncIndex::new_with_str(unstr_juncs);
 
     // Split unspliced bridges per strand
     let mut out_loci: Vec<PartitionedLocus> = Vec::new();
@@ -637,7 +645,7 @@ fn stranded_evidence_in_window(
             score += ((ov as f64) * (d as f64)) / (*norm as f64);
         }
     }
-    junc_idx.for_each_overlapping(qs, qe, |_, _, w| {
+    junc_idx.for_each_overlapping(qs, qe, |_, _, w, _| {
         score += (w as f64) * 50.0;
     });
     score
@@ -1561,7 +1569,10 @@ fn find_locus_splits_with_frags(
     }
 
     let locus_junc_entries = junc_idx.overlapping_entries(loc_start, loc_end);
-    let locus_juncs: Vec<(u32, u32)> = locus_junc_entries.iter().map(|&(d, a, _)| (d, a)).collect();
+    let locus_juncs: Vec<(u32, u32)> = locus_junc_entries
+        .iter()
+        .map(|&(d, a, _, _)| (d, a))
+        .collect();
     let protected_spans = merge_closed_intervals(
         locus_juncs
             .iter()
@@ -1601,37 +1612,75 @@ fn find_locus_splits_with_frags(
     let mean_cov_win =
         |ws: u32, we: u32| -> f64 { pool.mean_cov(ws.max(loc_start), we.min(loc_end)) };
 
-    // Collect genuinely spliced-out introns (PSI = w / (w + intron_cov) >= 0.50 AND
-    // w >= 0.05 * exon_flank_max). This cleanly excludes retained cryptic exitrons inside
-    // continuous lncRNAs (MALAT1 PSI <= 0.13, NEAT1_2 <= 0.38) and ultra-low-fraction (<5% flank)
-    // long-range multimapper chimeras bridging into unspliced lncRNAs (e.g. 2.5-read 797 kb
-    // chimera into 300x NORAD).
-    // At each candidate split `pos` with flanking depth `flank_min_mean`,
-    // `is_unspliced_domain_at(pos, flank_min_mean)` checks whether any substantial real
-    // spliced-out intron (w >= 2% of local flank depth) lies within ±10 kb of `pos`:
-    //  - covers long 3' UTR readthrough fusions on spliced multi-exon genes (up to 10 kb bridges
-    //    => exact v1.0 split behavior, ZERO fusion regression!),
-    //  - prevents distant neighboring spliced genes (>10 kb away in an un-split total-RNA
-    //    component, e.g. FRMD8 near NEAT1_2) or trace 5'-tip isoform introns (<2% of main-body
-    //    depth, e.g. 5-read 5'-tip MALAT1 splice vs 5,000x body) from disabling split protection.
+    // Aggregate duplicate (d, a) entries (e.g. stranded + attached unstranded junctions) with
+    // strictly matched (w_all, w_str) numerators and denominators so real spliced-out introns of
+    // stranded multi-exon genes are NEVER diluted by 150x unstranded polyA coverage lacking XS
+    // tags, AND unstranded cryptic exitron reads never inflate stranded-only PSI!
     let n_rna_f = n_rna.max(1) as f64;
-    let mut real_spliced_juncs: Vec<(u32, u32, f64, f64)> = Vec::new();
-    for &(d, a, w_norm) in &locus_junc_entries {
-        if a <= d || w_norm <= 0.0 {
-            continue;
+    let mut agg_juncs: std::collections::BTreeMap<(u32, u32), (f64, f64)> =
+        std::collections::BTreeMap::new();
+    for &(d, a, w_all, w_str) in &locus_junc_entries {
+        if a > d && w_all > 0.0 {
+            let e = agg_juncs.entry((d, a)).or_insert((0.0, 0.0));
+            e.0 += w_all as f64;
+            e.1 += w_str as f64;
         }
+    }
+    let strand_only_pool = if !strand_rles.is_empty() && !attached_unstr_spans.is_empty() {
+        Some(PooledRle::build(
+            loc_start,
+            loc_end,
+            strand_rles,
+            &[],
+            &[],
+            n_rna,
+        ))
+    } else {
+        None
+    };
+
+    let mut real_spliced_juncs: Vec<(u32, u32, f64, f64, f64)> = Vec::new();
+    for ((d, a), (w_all, w_str)) in agg_juncs {
         let ilen = a - d;
         let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
         let intron_cov = mean_cov_win(ic_s, ic_e) * n_rna_f;
         let lf = mean_cov_win(d.saturating_sub(50), d) * n_rna_f;
         let rf = mean_cov_win(a, a.saturating_add(50)) * n_rna_f;
         let flank_max = lf.max(rf);
-        let w = w_norm as f64;
-        let psi = w / (w + intron_cov);
-        if psi >= REAL_SPLICED_INTRON_MIN_PSI
-            && (flank_max <= 0.0 || w >= REAL_SPLICED_INTRON_MIN_FLANK_FRAC * flank_max)
-        {
-            real_spliced_juncs.push((d, a, w, psi));
+        let psi_all = w_all / (w_all + intron_cov);
+        let ok_all = psi_all >= REAL_SPLICED_INTRON_MIN_PSI
+            && (flank_max <= 0.0 || w_all >= REAL_SPLICED_INTRON_MIN_FLANK_FRAC * flank_max);
+
+        let (ok_str, psi_str) = if let Some(ref sp) = strand_only_pool {
+            if w_str > 0.0 {
+                let ic_str = sp.mean_cov(ic_s.max(loc_start), ic_e.min(loc_end)) * n_rna_f;
+                let lf_str =
+                    sp.mean_cov(d.saturating_sub(50).max(loc_start), d.min(loc_end)) * n_rna_f;
+                let rf_str =
+                    sp.mean_cov(a.max(loc_start), a.saturating_add(50).min(loc_end)) * n_rna_f;
+                let f_str = lf_str.max(rf_str);
+                let p_str = w_str / (w_str + ic_str);
+                (
+                    f_str > 0.0
+                        && p_str >= REAL_SPLICED_INTRON_MIN_PSI
+                        && w_str >= REAL_SPLICED_INTRON_MIN_FLANK_FRAC * f_str,
+                    p_str,
+                )
+            } else {
+                (false, 0.0)
+            }
+        } else {
+            (false, 0.0)
+        };
+
+        if ok_all || ok_str {
+            let best_psi = match (ok_all, ok_str) {
+                (true, true) => psi_all.max(psi_str),
+                (true, false) => psi_all,
+                (false, true) => psi_str,
+                (false, false) => 0.0,
+            };
+            real_spliced_juncs.push((d, a, w_all, w_str, best_psi));
         }
     }
     let locus_len = loc_end.saturating_sub(loc_start).max(1);
@@ -1641,11 +1690,25 @@ fn find_locus_splits_with_frags(
         }
         let w_lo = pos.saturating_sub(UNSPLICED_LOCAL_SPLICED_RADIUS_BP);
         let w_hi = pos.saturating_add(UNSPLICED_LOCAL_SPLICED_RADIUS_BP);
-        let min_w = UNSPLICED_LOCAL_MIN_JUNC_VS_FLANK_FRAC * (flank_min_mean * n_rna_f);
+        let min_w_all = UNSPLICED_LOCAL_MIN_JUNC_VS_FLANK_FRAC * (flank_min_mean * n_rna_f);
+        let min_w_str = strand_only_pool.as_ref().and_then(|sp| {
+            let sl = sp.mean_cov(
+                pos.saturating_sub(250).max(loc_start),
+                pos.saturating_sub(25).max(loc_start),
+            );
+            let sr = sp.mean_cov(
+                pos.saturating_add(25).min(loc_end),
+                pos.saturating_add(250).min(loc_end),
+            );
+            let smin = sl.min(sr);
+            (smin > 0.0).then_some(UNSPLICED_LOCAL_MIN_JUNC_VS_FLANK_FRAC * (smin * n_rna_f))
+        });
         let mut local_spans: Vec<(u32, u32)> = Vec::new();
         let mut max_psi = 0.0_f64;
-        for &(d, a, w, psi) in &real_spliced_juncs {
-            if d < w_hi && a > w_lo && w >= min_w {
+        for &(d, a, w_all, w_str, psi) in &real_spliced_juncs {
+            let weight_ok =
+                w_all >= min_w_all || min_w_str.is_some_and(|ms| w_str > 0.0 && w_str >= ms);
+            if d < w_hi && a > w_lo && weight_ok {
                 local_spans.push((d, a));
                 if psi > max_psi {
                     max_psi = psi;
@@ -3555,6 +3618,45 @@ mod tests {
         assert!(
             splits_malat1.is_empty(),
             "predominantly unspliced lncRNA with retained cryptic exitrons and continuous notches must NOT split: {splits_malat1:?}"
+        );
+
+        // Case C (#98 Blocker 1 regression): mixed unstranded (150x, no XS junction tags) +
+        // stranded (10x) multi-exon gene pair. The stranded sample contributes w=6 across intron
+        // [1500, 3500) while the attached unstranded polyA sample contributes 150x exon coverage
+        // (so w / pool_flank = 6 / 160 = 3.75% < 5%, whereas w / strand_flank = 6 / 10 = 60%!).
+        // Evaluating real_spliced_juncs on strand_only_pool MUST recognize the spliced gene and
+        // split the tandem readthrough bridge at 9000 cleanly!
+        let mixed_juncs = JuncIndex::new(vec![(1500, 3500, 6.0_f32)]);
+        let str_rle = vec![
+            (1000, 1500, 10.0_f32),
+            (1500, 3500, 0.2_f32),
+            (3500, 8950, 10.0_f32),
+            (8950, 9050, 1.0_f32),
+            (9050, 12000, 10.0_f32),
+        ];
+        let unstr_rle = vec![
+            (1000, 1500, 150.0_f32),
+            (1500, 3500, 0.5_f32),
+            (3500, 8950, 150.0_f32),
+            (8950, 9050, 15.0_f32),
+            (9050, 12000, 150.0_f32),
+        ];
+        let splits_mixed = find_locus_splits_with_frags(
+            1000,
+            12000,
+            Strand::Plus,
+            Some(&preds_tandem),
+            &mixed_juncs,
+            &[(str_rle, 1.0)],
+            &[(unstr_rle, 1.0)],
+            &[],
+            &[(1000, 12000)],
+            2,
+        );
+        assert_eq!(
+            splits_mixed,
+            vec![9000],
+            "mixed 150x unstranded + 10x stranded multi-exon tandem fusion must split cleanly: {splits_mixed:?}"
         );
     }
 }

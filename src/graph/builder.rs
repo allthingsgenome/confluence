@@ -806,57 +806,90 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
             }
         }
     }
-    // Collect genuinely spliced-out introns (PSI = w / (w + ic) >= 0.50 AND w >= 0.05 * flank_max),
-    // excluding constitutive minor cryptic exitrons and retained introns. Spliced multi-exon loci
-    // retain exact v1.0 mappability-dip and tandem contig-break behavior (zero chimeric fusion
-    // regression), while trace 5'-tip isoform introns (<2% of flanking bridge depth) do not disable
-    // continuous-lncRNA protection inside ultra-deep >5 kb unspliced bodies (e.g. MALAT1).
-    let real_spliced_juncs: Vec<(u32, u32, f32, f32)> = {
+    // Collect genuinely spliced-out introns (PSI = w / (w + ic) >= 0.50 AND w >= 0.05 * flank_max)
+    // across BOTH all samples (preserving unstranded polyA reads on already strand-resolved
+    // `unique_introns`!) AND stranded-only samples (preventing deep unstranded polyA coverage
+    // lacking XS tags from diluting stranded-only junction support). Excludes constitutive minor
+    // cryptic exitrons and retained introns.
+    let real_spliced_juncs: Vec<(u32, u32, f32, f32, f32)> = {
         let req_stranded = strand != Strand::Unstranded
             && calib
                 .rna
                 .iter()
                 .any(|r| r.strand_mode != StrandMode::Unstranded);
-        let mut out: Vec<(u32, u32, f32, f32)> = Vec::new();
+        let mut out: Vec<(u32, u32, f32, f32, f32)> = Vec::new();
         for &(d, a) in &unique_introns {
             if a <= d || effective_retained_set.contains(&(d, a)) {
                 continue;
             }
-            let mut tot_w = 0.0_f32;
-            let mut tot_ic = 0.0_f32;
-            let mut tot_lf = 0.0_f32;
-            let mut tot_rf = 0.0_f32;
+            let mut tot_w_all = 0.0_f32;
+            let mut tot_ic_all = 0.0_f32;
+            let mut tot_lf_all = 0.0_f32;
+            let mut tot_rf_all = 0.0_f32;
+            let mut tot_w_str = 0.0_f32;
+            let mut tot_ic_str = 0.0_f32;
+            let mut tot_lf_str = 0.0_f32;
+            let mut tot_rf_str = 0.0_f32;
             let ilen = a - d;
             let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
             for (s, slice) in sense_slices.iter().enumerate() {
-                if req_stranded
-                    && calib
-                        .rna
-                        .get(s)
-                        .map(|r| r.strand_mode)
-                        .unwrap_or(StrandMode::Unstranded)
-                        == StrandMode::Unstranded
-                {
-                    continue;
-                }
                 let w = junc_cov_map
                     .get(&(d, a))
                     .and_then(|v| v.get(s))
                     .copied()
                     .unwrap_or(0.0);
-                if w.is_finite() && w > 0.0 {
-                    tot_w += w;
+                let w_pos = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+                let ic = rle_mean(slice, ic_s, ic_e);
+                let lf = rle_mean(slice, d.saturating_sub(50), d);
+                let rf = rle_mean(slice, a, a.saturating_add(50));
+                tot_w_all += w_pos;
+                tot_ic_all += ic;
+                tot_lf_all += lf;
+                tot_rf_all += rf;
+                let is_str = !req_stranded
+                    || calib
+                        .rna
+                        .get(s)
+                        .map(|r| r.strand_mode)
+                        .unwrap_or(StrandMode::Unstranded)
+                        != StrandMode::Unstranded;
+                if is_str {
+                    tot_w_str += w_pos;
+                    tot_ic_str += ic;
+                    tot_lf_str += lf;
+                    tot_rf_str += rf;
                 }
-                tot_ic += rle_mean(slice, ic_s, ic_e);
-                tot_lf += rle_mean(slice, d.saturating_sub(50), d);
-                tot_rf += rle_mean(slice, a, a.saturating_add(50));
             }
-            if tot_w > 0.0 {
-                let psi = tot_w / (tot_w + tot_ic);
-                let flank_max = tot_lf.max(tot_rf);
-                if psi >= 0.50 && (flank_max <= 0.0 || tot_w >= 0.05 * flank_max) {
-                    out.push((d, a, tot_w, psi));
-                }
+            let flank_all = tot_lf_all.max(tot_rf_all);
+            let psi_all = if tot_w_all > 0.0 {
+                tot_w_all / (tot_w_all + tot_ic_all)
+            } else {
+                0.0
+            };
+            let ok_all = tot_w_all > 0.0
+                && psi_all >= 0.50
+                && (flank_all <= 0.0 || tot_w_all >= 0.05 * flank_all);
+
+            let flank_str = tot_lf_str.max(tot_rf_str);
+            let psi_str = if tot_w_str > 0.0 {
+                tot_w_str / (tot_w_str + tot_ic_str)
+            } else {
+                0.0
+            };
+            let ok_str = req_stranded
+                && tot_w_str > 0.0
+                && flank_str > 0.0
+                && psi_str >= 0.50
+                && tot_w_str >= 0.05 * flank_str;
+
+            if ok_all || ok_str {
+                let best_psi = match (ok_all, ok_str) {
+                    (true, true) => psi_all.max(psi_str),
+                    (true, false) => psi_all,
+                    (false, true) => psi_str,
+                    (false, false) => 0.0,
+                };
+                out.push((d, a, tot_w_all, tot_w_str, best_psi));
             }
         }
         out
@@ -866,11 +899,11 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
     } else {
         let mut spans: Vec<(u32, u32)> = real_spliced_juncs
             .iter()
-            .map(|&(d, a, _, _)| (d, a))
+            .map(|&(d, a, _, _, _)| (d, a))
             .collect();
         let max_psi = real_spliced_juncs
             .iter()
-            .map(|&(_, _, _, psi)| psi)
+            .map(|&(_, _, _, _, psi)| psi)
             .fold(0.0_f32, f32::max);
         coalesce_spans(&mut spans);
         let tot_bp: u32 = spans.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
@@ -910,62 +943,78 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
 
     // Add BoundaryNet TSS / TES peaks (avoiding < 5 bp slivers next to splice/guide anchors,
     // and guarding continuous exons against spurious internal cuts lacking a real coverage drop-off).
-    // For internal TES gentle-override suppression, require absence of any substantial splice
-    // intron (PSI >= 0.25 and w >= 2% of local depth, e.g. excluding MALAT1 cryptic exitrons
-    // PSI <= 0.13 and trace 5'-tip splices < 2% of body depth while preserving NEAT1_1's 5'
-    // spliced isoform at PSI ~ 0.30-0.38).
-    let substantial_cut_introns: Vec<(u32, u32, f32)> = {
-        let req_stranded = strand != Strand::Unstranded
-            && calib
-                .rna
-                .iter()
-                .any(|r| r.strand_mode != StrandMode::Unstranded);
-        let mut out = Vec::new();
-        for &(d, a) in &unique_introns {
-            if a <= d || constitutive_exitrons.contains(&(d, a)) {
-                continue;
-            }
-            let mut tot_w = 0.0_f32;
-            let mut tot_ic = 0.0_f32;
-            let ilen = a - d;
-            let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
-            for (s, slice) in sense_slices.iter().enumerate() {
-                if req_stranded
-                    && calib
-                        .rna
-                        .get(s)
-                        .map(|r| r.strand_mode)
-                        .unwrap_or(StrandMode::Unstranded)
-                        == StrandMode::Unstranded
-                {
-                    continue;
-                }
-                let w = junc_cov_map
-                    .get(&(d, a))
-                    .and_then(|v| v.get(s))
-                    .copied()
-                    .unwrap_or(0.0);
-                if w.is_finite() && w > 0.0 {
-                    tot_w += w;
-                }
-                tot_ic += rle_mean(slice, ic_s, ic_e);
-            }
-            if tot_w > 0.0 && (tot_w / (tot_w + tot_ic)) >= 0.25 {
-                out.push((d, a, tot_w));
-            }
-        }
-        out
-    };
-    let is_unspliced_at_cut_pos = |pos: u32, local_cov: f32| -> bool {
-        if substantial_cut_introns.is_empty() {
+    // Classify unspliced domains at each candidate internal cut using `real_spliced_juncs`
+    // (PSI >= 0.50, ±12 kb, ignoring trace <2%-body 5'-tip splices and accounting for mixed
+    // stranded+unstranded cohorts via min(all_cov, stranded_cov_if_pos)).
+    let locus_len_cut = eff_end.saturating_sub(eff_start).max(1);
+    let req_str_cut = strand != Strand::Unstranded
+        && calib
+            .rna
+            .iter()
+            .any(|r| r.strand_mode != StrandMode::Unstranded);
+    let is_unspliced_at_cut_pos = |pos: u32, all_cov: f32, str_cov: f32| -> bool {
+        if real_spliced_juncs.is_empty() {
             return true;
         }
         let w_lo = pos.saturating_sub(12_000);
         let w_hi = pos.saturating_add(12_000);
-        let min_w = 0.02 * local_cov;
-        !substantial_cut_introns
-            .iter()
-            .any(|&(d, a, tot_w)| d < w_hi && a > w_lo && tot_w >= min_w)
+        let min_w_all = 0.02 * all_cov;
+        let min_w_str = if req_str_cut && str_cov > 0.0 {
+            Some(0.02 * str_cov)
+        } else {
+            None
+        };
+        let mut local_spans: Vec<(u32, u32)> = Vec::new();
+        let mut max_psi = 0.0_f32;
+        for &(d, a, tot_w_all, tot_w_str, psi) in &real_spliced_juncs {
+            let weight_ok = tot_w_all >= min_w_all
+                || min_w_str.is_some_and(|ms| tot_w_str > 0.0 && tot_w_str >= ms);
+            if d < w_hi && a > w_lo && weight_ok {
+                local_spans.push((d, a));
+                if psi > max_psi {
+                    max_psi = psi;
+                }
+            }
+        }
+        if local_spans.is_empty() {
+            return true;
+        }
+        coalesce_spans(&mut local_spans);
+        let tot_bp: u32 = local_spans.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
+        local_spans.len() == 1
+            && tot_bp < 400
+            && (tot_bp as f32) < 0.05 * (locus_len_cut as f32)
+            && max_psi < 0.75
+    };
+    let local_in_covs_pair = |pos: u32, is_tss: bool| -> (f32, f32) {
+        let is_left_outside = match (strand, is_tss) {
+            (Strand::Minus, true) => false,
+            (Strand::Minus, false) => true,
+            (_, true) => true,
+            (_, false) => false,
+        };
+        let (is_s, is_e) = if is_left_outside {
+            (pos, pos.saturating_add(50).min(eff_end))
+        } else {
+            (pos.saturating_sub(50).max(eff_start), pos)
+        };
+        let mut all_c = 0.0_f32;
+        let mut str_c = 0.0_f32;
+        for (s, sl) in sense_slices.iter().enumerate() {
+            let v = rle_mean(sl, is_s, is_e);
+            all_c += v;
+            if !req_str_cut
+                || calib
+                    .rna
+                    .get(s)
+                    .map(|r| r.strand_mode)
+                    .unwrap_or(StrandMode::Unstranded)
+                    != StrandMode::Unstranded
+            {
+                str_c += v;
+            }
+        }
+        (all_c, str_c)
     };
     let mut kept_tss_cuts: BTreeSet<u32> = BTreeSet::new();
     let mut kept_tes_cuts: BTreeSet<u32> = BTreeSet::new();
@@ -981,12 +1030,16 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                     &proj.nasc_10bp,
                     calib,
                 );
+            let (all_c, str_c) = local_in_covs_pair(pk.pos, true);
+            let unspliced_at_cut = is_unspliced_at_cut_pos(pk.pos, all_c, str_c);
             should_keep_internal_boundary_cut(
                 pk.pos,
                 pk.prob,
                 true,
-                false,
+                unspliced_at_cut,
                 strand,
+                chrom_id,
+                fasta,
                 has_nascent_locus,
                 0.0,
                 local_nasc_pause,
@@ -994,6 +1047,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 &fixed_anchors,
                 &sense_slices,
                 &tss_peaks,
+                None,
                 &proj.starts_5p,
                 calib,
                 &polya_ctx,
@@ -1021,21 +1075,16 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 0.0
             };
             let strong_pas = has_strong_pas_at_tes(fasta, chrom_id, pk.pos, strand);
-            let local_in_cov: f32 = {
-                let (is_s, is_e) = if strand == Strand::Minus {
-                    (pk.pos, pk.pos.saturating_add(50).min(eff_end))
-                } else {
-                    (pk.pos.saturating_sub(50).max(eff_start), pk.pos)
-                };
-                sense_slices.iter().map(|sl| rle_mean(sl, is_s, is_e)).sum()
-            };
-            let unspliced_at_cut = is_unspliced_at_cut_pos(pk.pos, local_in_cov);
+            let (all_c, str_c) = local_in_covs_pair(pk.pos, false);
+            let unspliced_at_cut = is_unspliced_at_cut_pos(pk.pos, all_c, str_c);
             should_keep_internal_boundary_cut(
                 pk.pos,
                 pk.prob,
                 false,
                 unspliced_at_cut,
                 strand,
+                chrom_id,
+                fasta,
                 has_nascent_locus,
                 local_ttz_drop,
                 false,
@@ -1043,6 +1092,7 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
                 &fixed_anchors,
                 &sense_slices,
                 &tss_peaks,
+                Some(&kept_tss_cuts),
                 &proj.starts_5p,
                 calib,
                 &polya_ctx,
@@ -4319,6 +4369,8 @@ fn should_keep_internal_boundary_cut(
     is_tss: bool,
     is_unspliced_at_cut: bool,
     strand: Strand,
+    chrom_id: usize,
+    fasta: Option<&FastaStore>,
     has_nascent_locus: bool,
     local_ttz_drop: f32,
     has_local_nascent_tss_pause: bool,
@@ -4326,6 +4378,7 @@ fn should_keep_internal_boundary_cut(
     fixed_anchors: &BTreeSet<u32>,
     sense_slices: &[&[(u32, u32, f32)]],
     tss_peaks: &[BoundaryPeak],
+    kept_tss_cuts: Option<&BTreeSet<u32>>,
     starts_5p: &[Vec<(u32, f32)>],
     calib: &CohortCalibration,
     polya_ctx: &CohortPolyaWeights,
@@ -4402,6 +4455,176 @@ fn should_keep_internal_boundary_cut(
         pooled_out += eff_w[s] * out_covs[s];
     }
 
+    // Protect continuous high-depth unspliced lncRNA bodies from spurious internal TSS cuts:
+    //  (A) continuous >=25x upstream RNA (e.g. MALAT1:65501851) without nascent TSS pause;
+    //  (B1-TSS) rebound edge immediately downstream of a strict FASTA microsatellite/homopolymer
+    //           mappability shadow (e.g. NEAT1_2:65437235..65437255 right after `(TA)_35`) where
+    //           upstream [-500..-100] coverage matches >=70% of downstream (>=10x raw).
+    let raw_out_50: f32 = out_covs.iter().copied().sum();
+    if is_tss && is_unspliced_at_cut && !has_local_nascent_tss_pause && pooled_in > 0.0 {
+        let (up_s, up_e) = if is_left_outside {
+            (
+                pos.saturating_sub(250).max(prev_anchor),
+                pos.saturating_sub(50).max(prev_anchor),
+            )
+        } else {
+            (
+                pos.saturating_add(50).min(next_anchor),
+                pos.saturating_add(250).min(next_anchor),
+            )
+        };
+        let up_50_250 = if up_e.saturating_sub(up_s) >= 20 {
+            sense_slices
+                .iter()
+                .enumerate()
+                .map(|(s, sl)| eff_w[s] * rle_mean(sl, up_s, up_e))
+                .sum::<f32>()
+        } else {
+            0.0
+        };
+        if raw_out_50 >= 25.0
+            && (pooled_out >= 0.50 * pooled_in
+                || (up_50_250 >= 0.50 * pooled_in && pooled_out >= 0.20 * pooled_in))
+        {
+            return false;
+        }
+        // Rule B1-TSS: strict FASTA repeat shadow immediately upstream of rebound TSS
+        if pooled_out < 0.35 * pooled_in {
+            let (rep_s, rep_e) = if is_left_outside {
+                (pos.saturating_sub(90).max(prev_anchor), pos)
+            } else {
+                (pos, pos.saturating_add(90).min(next_anchor))
+            };
+            if has_strict_repeat_shadow(fasta, chrom_id, rep_s, rep_e) {
+                let (reb_lo, reb_hi) = if is_left_outside {
+                    (
+                        pos.saturating_sub(500).max(prev_anchor),
+                        pos.saturating_sub(100).max(prev_anchor),
+                    )
+                } else {
+                    (
+                        pos.saturating_add(100).min(next_anchor),
+                        pos.saturating_add(500).min(next_anchor),
+                    )
+                };
+                let mut up_100_cov = 0.0_f32;
+                let mut up_100_raw = 0.0_f32;
+                if reb_hi.saturating_sub(reb_lo) >= 50 {
+                    let mut ws = reb_lo;
+                    while ws + 50 <= reb_hi {
+                        let we = (ws + 100).min(reb_hi);
+                        let mut wc = 0.0_f32;
+                        let mut rc_sum = 0.0_f32;
+                        for (s, sl) in sense_slices.iter().enumerate() {
+                            let m = rle_mean(sl, ws, we);
+                            wc += eff_w[s] * m;
+                            rc_sum += m;
+                        }
+                        if wc > up_100_cov {
+                            up_100_cov = wc;
+                            up_100_raw = rc_sum;
+                        }
+                        if we == reb_hi {
+                            break;
+                        }
+                        ws = ws.saturating_add(50);
+                    }
+                }
+                if up_100_raw >= 10.0 && up_100_cov >= 0.70 * pooled_in {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Protect continuous unspliced lncRNA bodies from internal TES cuts at:
+    //  (B1) strict FASTA microsatellite/homopolymer/N mappability shadows within 90 bp downstream
+    //       (e.g. NEAT1_2 `(TA)_35` repeat at chr11:65437184..65437253) with deep drop (<35%),
+    //       no strong canonical PAS, no nascent TTZ, and >=70% rebound within +100..+500 bp;
+    //  (B2) narrow continuous non-zero dips (<35% local 50-bp notch, >=15x raw, zero >=10-bp gaps)
+    //       where coverage surges >=105% of upstream (>=50x raw) within +100..+500 bp without a
+    //       kept downstream TSS promoter (e.g. MALAT1:65502393 1,582x -> 22x -> 2,738x).
+    if !is_tss
+        && is_unspliced_at_cut
+        && !(has_nascent_locus && local_ttz_drop >= 0.55)
+        && pooled_in > 0.0
+        && pooled_out < 0.35 * pooled_in
+    {
+        let (reb_lo, reb_hi) = if !is_left_outside {
+            (
+                pos.saturating_add(100).min(next_anchor),
+                pos.saturating_add(500).min(next_anchor),
+            )
+        } else {
+            (
+                pos.saturating_sub(500).max(prev_anchor),
+                pos.saturating_sub(100).max(prev_anchor),
+            )
+        };
+        let mut reb_100_cov = 0.0_f32;
+        let mut reb_100_raw = 0.0_f32;
+        if reb_hi.saturating_sub(reb_lo) >= 50 {
+            let mut ws = reb_lo;
+            while ws + 50 <= reb_hi {
+                let we = (ws + 100).min(reb_hi);
+                let mut wc = 0.0_f32;
+                let mut rc_sum = 0.0_f32;
+                for (s, sl) in sense_slices.iter().enumerate() {
+                    let m = rle_mean(sl, ws, we);
+                    wc += eff_w[s] * m;
+                    rc_sum += m;
+                }
+                if wc > reb_100_cov {
+                    reb_100_cov = wc;
+                    reb_100_raw = rc_sum;
+                }
+                if we == reb_hi {
+                    break;
+                }
+                ws = ws.saturating_add(50);
+            }
+        }
+        // Sub-case B1: strict FASTA repeat shadow + no strong PAS + >=70% rebound.
+        // Intentionally not blocked by a paired fake BoundaryNet TSS on the rebound edge of the
+        // same repeat (which Rule B1-TSS also suppresses).
+        if !has_strong_pas && reb_100_raw >= 10.0 && reb_100_cov >= 0.70 * pooled_in {
+            let (dip_s, dip_e) = if !is_left_outside {
+                (pos, pos.saturating_add(90).min(next_anchor))
+            } else {
+                (pos.saturating_sub(90).max(prev_anchor), pos)
+            };
+            if has_strict_repeat_shadow(fasta, chrom_id, dip_s, dip_e) {
+                return false;
+            }
+        }
+        // Sub-case B2: narrow unbroken continuous dip (<35% notch, >=15x raw) + >=105% surge
+        // without a surviving downstream TSS cut.
+        if raw_out_50 >= 15.0 && reb_100_raw >= 50.0 && reb_100_cov >= 1.05 * pooled_in {
+            let (tss_lo, tss_hi) = if !is_left_outside {
+                (pos, pos.saturating_add(350).min(next_anchor))
+            } else {
+                (pos.saturating_sub(350).max(prev_anchor), pos)
+            };
+            let has_strong_dn_tss = match kept_tss_cuts {
+                Some(kept) => kept.range(tss_lo..=tss_hi).next().is_some(),
+                None => tss_peaks
+                    .iter()
+                    .any(|pk| pk.pos >= tss_lo && pk.pos <= tss_hi && pk.prob >= 0.55),
+            };
+            if !has_strong_dn_tss {
+                let (chk_s, chk_e) = if !is_left_outside {
+                    (pos, pos.saturating_add(250).min(next_anchor))
+                } else {
+                    (pos.saturating_sub(250).max(prev_anchor), pos)
+                };
+                let pooled_dip = build_pooled_cov(sense_slices, chk_s, chk_e);
+                if !rle_has_zero_gap(&pooled_dip, chk_s, chk_e, 10) {
+                    return false;
+                }
+            }
+        }
+    }
+
     let mut effective_allow_soft_drop = allow_soft_drop;
     let mut allow_gentle_step = is_tss
         && allow_soft_drop
@@ -4449,7 +4672,6 @@ fn should_keep_internal_boundary_cut(
     // (`local_cleavage_override` and `sustained_apa_step`) when downstream coverage stays
     // continuous at >= 55% of upstream (50 bp) and >= 50% (50-250 bp) with >= 50x raw depth and
     // no nascent TTZ cleavage. Steeper (> 45%) drops and all spliced 3'-UTR APA remain untouched.
-    let raw_out_50: f32 = out_covs.iter().copied().sum();
     let suppress_gentle_unspliced_override = if !is_tss
         && is_unspliced_at_cut
         && !(has_nascent_locus && local_ttz_drop >= 0.55)
@@ -4606,6 +4828,76 @@ const MAX_REPEAT_DIP_BP: u32 = 120;
 const MAPPABILITY_DIP_MIN_FLANK_COV: f32 = 5.0;
 const MAPPABILITY_DIP_MIN_BALANCE: f32 = 0.25;
 const MAPPABILITY_DIP_PEAK_VETO: f32 = 0.35;
+
+/// Returns `true` iff `[s, e)` contains a strict mappability-breaking low-complexity repeat
+/// (`>= 24 bp` window with `>= 50%` N, `>= 85%` single-base homopolymer, `>= 85%` 2-bp periodic
+/// dinucleotide microsatellite e.g. `(TA)_n`/`(CA)_n`, or `>= 90%` 3-bp/4-bp simple tandem repeat).
+/// Intentionally stricter than `is_low_complexity_repeat_gap` (excludes generic 2-base G+T /
+/// purine-pyrimidine stretches so normal non-repeat exon sequence never triggers cut suppression).
+fn has_strict_repeat_shadow(fasta: Option<&FastaStore>, chrom_id: usize, s: u32, e: u32) -> bool {
+    let Some(fa) = fasta else {
+        return false;
+    };
+    let len = e.saturating_sub(s) as usize;
+    if !(20..=(MAX_REPEAT_DIP_BP as usize)).contains(&len) {
+        return false;
+    }
+    let Some(seq) = fa.get_seq(chrom_id, s, e) else {
+        return false;
+    };
+    if seq.len() < 20 {
+        return false;
+    }
+    let check_strict = |w: &[u8]| -> bool {
+        let n = w.len();
+        if n < 20 {
+            return false;
+        }
+        let mut counts = [0usize; 5];
+        for &b in w {
+            match b.to_ascii_uppercase() {
+                b'A' => counts[0] += 1,
+                b'C' => counts[1] += 1,
+                b'G' => counts[2] += 1,
+                b'T' => counts[3] += 1,
+                _ => counts[4] += 1,
+            }
+        }
+        if counts[4] * 2 >= n {
+            return true;
+        }
+        let max1 = counts[0].max(counts[1]).max(counts[2]).max(counts[3]);
+        if max1 * 20 >= n * 17 {
+            return true;
+        }
+        let p2 = (2..n)
+            .filter(|&i| w[i].eq_ignore_ascii_case(&w[i - 2]))
+            .count();
+        if p2 * 20 >= (n - 2) * 17 {
+            return true;
+        }
+        for period in [3usize, 4usize] {
+            if n >= period * 5 {
+                let matches = (period..n)
+                    .filter(|&i| w[i].eq_ignore_ascii_case(&w[i - period]))
+                    .count();
+                if matches * 10 >= (n - period) * 9 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let win = 24usize.min(seq.len());
+    let mut off = 0usize;
+    while off + win <= seq.len() {
+        if check_strict(&seq[off..off + win]) {
+            return true;
+        }
+        off += 4;
+    }
+    seq.len() >= win && check_strict(&seq[seq.len() - win..])
+}
 
 /// Returns `true` iff `[gap_l, gap_r)` in the reference FASTA is (or contains within its
 /// read-length unmappability shadow) a low-complexity homopolymer, dinucleotide/short tandem
@@ -4929,64 +5221,95 @@ fn bridge_mappability_dips(
     let default_rc = RnaCalibration::default();
     let frag_slices: Vec<&[(u32, u32, f32)]> =
         proj.frag_spans.iter().map(|v| v.as_slice()).collect();
-    // Collect real spliced-out same-strand introns (cnt >= 2 and PSI = w / (w + ic) >= 0.50
-    // across eligible stranded samples) so aggressive PE / micro-gap / repeat-dip bridging ONLY
-    // bridges predominantly unspliced spans (e.g. MALAT1, NEAT1_2, NORAD, KCNQ1OT1) and NEVER
-    // merges two adjacent spliced multi-exon genes across an intergenic gap.
+    // Collect real spliced-out same-strand introns (cnt >= 2 and PSI = w / (w + ic) >= 0.50,
+    // including exact strand-resolved XS-tagged junctions from unstranded samples while never
+    // mistaking opposite-strand host introns for sense junctions) so aggressive PE / micro-gap /
+    // repeat-dip bridging ONLY bridges predominantly unspliced spans and NEVER merges adjacent
+    // spliced multi-exon genes across an intergenic gap.
     let has_any_stranded_rna = calib
         .rna
         .iter()
         .any(|r| r.strand_mode != StrandMode::Unstranded);
-    let mut junc_agg: BTreeMap<(u32, u32), (u32, f32)> = BTreeMap::new();
+    let mut junc_agg: BTreeMap<(u32, u32), (u32, f32, f32)> = BTreeMap::new();
     for s in 0..proj.n_rna {
-        if has_any_stranded_rna
-            && calib
+        let is_str = !has_any_stranded_rna
+            || calib
                 .rna
                 .get(s)
                 .map(|r| r.strand_mode)
                 .unwrap_or(StrandMode::Unstranded)
-                == StrandMode::Unstranded
-        {
-            continue;
-        }
+                != StrandMode::Unstranded;
         for (jk, st) in &proj.juncs_per_sample[s] {
             if jk.donor < jk.acceptor && st.read_count > 0 && jk.strand == proj.strand {
-                let e = junc_agg.entry((jk.donor, jk.acceptor)).or_insert((0, 0.0));
+                let e = junc_agg
+                    .entry((jk.donor, jk.acceptor))
+                    .or_insert((0, 0.0, 0.0));
                 e.0 = e.0.saturating_add(st.read_count);
                 e.1 += st.total_weight();
+                if is_str {
+                    e.2 += st.total_weight();
+                }
             }
         }
     }
     let real_spliced_juncs: Vec<(u32, u32, f32)> = junc_agg
         .into_iter()
-        .filter_map(|((d, a), (cnt, tot_w))| {
-            if cnt < 2 || tot_w <= 0.0 {
+        .filter_map(|((d, a), (cnt, tot_w_all, tot_w_str))| {
+            if cnt < 2 || tot_w_all <= 0.0 {
                 return None;
             }
             let ilen = a - d;
             let (ic_s, ic_e) = if ilen >= 40 { (d + 10, a - 10) } else { (d, a) };
-            let mut tot_ic = 0.0_f32;
-            let mut tot_lf = 0.0_f32;
-            let mut tot_rf = 0.0_f32;
+            let mut tot_ic_all = 0.0_f32;
+            let mut tot_lf_all = 0.0_f32;
+            let mut tot_rf_all = 0.0_f32;
+            let mut tot_ic_str = 0.0_f32;
+            let mut tot_lf_str = 0.0_f32;
+            let mut tot_rf_str = 0.0_f32;
             for (s, scov) in proj.sense_covs.iter().enumerate().take(proj.n_rna) {
-                if has_any_stranded_rna
-                    && calib
+                let ic = rle_mean(scov, ic_s, ic_e);
+                let lf = rle_mean(scov, d.saturating_sub(50), d);
+                let rf = rle_mean(scov, a, a.saturating_add(50));
+                tot_ic_all += ic;
+                tot_lf_all += lf;
+                tot_rf_all += rf;
+                if !has_any_stranded_rna
+                    || calib
                         .rna
                         .get(s)
                         .map(|r| r.strand_mode)
                         .unwrap_or(StrandMode::Unstranded)
-                        == StrandMode::Unstranded
+                        != StrandMode::Unstranded
                 {
-                    continue;
+                    tot_ic_str += ic;
+                    tot_lf_str += lf;
+                    tot_rf_str += rf;
                 }
-                tot_ic += rle_mean(scov, ic_s, ic_e);
-                tot_lf += rle_mean(scov, d.saturating_sub(50), d);
-                tot_rf += rle_mean(scov, a, a.saturating_add(50));
             }
-            let psi = tot_w / (tot_w + tot_ic);
-            let flank_max = tot_lf.max(tot_rf);
-            if psi >= 0.50 && (flank_max <= 0.0 || tot_w >= 0.05 * flank_max) {
-                Some((d, a, psi))
+            let flank_all = tot_lf_all.max(tot_rf_all);
+            let psi_all = tot_w_all / (tot_w_all + tot_ic_all);
+            let ok_all = psi_all >= 0.50 && (flank_all <= 0.0 || tot_w_all >= 0.05 * flank_all);
+
+            let flank_str = tot_lf_str.max(tot_rf_str);
+            let psi_str = if tot_w_str > 0.0 {
+                tot_w_str / (tot_w_str + tot_ic_str)
+            } else {
+                0.0
+            };
+            let ok_str = has_any_stranded_rna
+                && tot_w_str > 0.0
+                && flank_str > 0.0
+                && psi_str >= 0.50
+                && tot_w_str >= 0.05 * flank_str;
+
+            if ok_all || ok_str {
+                let best_psi = match (ok_all, ok_str) {
+                    (true, true) => psi_all.max(psi_str),
+                    (true, false) => psi_all,
+                    (false, true) => psi_str,
+                    (false, false) => 0.0,
+                };
+                Some((d, a, best_psi))
             } else {
                 None
             }
@@ -5070,6 +5393,25 @@ fn bridge_mappability_dips(
                     })
                 };
 
+                let has_pooled_balanced = |min_floor: f32, mu_mult: f32, min_bal: f32| -> bool {
+                    let mut sum_lc = 0.0_f32;
+                    let mut sum_rc = 0.0_f32;
+                    let mut sum_mu = 0.0_f32;
+                    for (si, scov) in proj.sense_covs.iter().enumerate().take(proj.n_rna) {
+                        let rc = calib.rna.get(si).unwrap_or(&default_rc);
+                        if rc.strand_mode == StrandMode::Unstranded {
+                            continue;
+                        }
+                        sum_mu += rc.mu_bg;
+                        sum_lc += rle_mean(scov, gap_l.saturating_sub(200).max(last.0), gap_l);
+                        sum_rc += rle_mean(scov, gap_r, gap_r.saturating_add(200).min(e));
+                    }
+                    let min_cov = (mu_mult * sum_mu).max(min_floor);
+                    sum_lc >= min_cov
+                        && sum_rc >= min_cov
+                        && sum_lc.min(sum_rc) >= min_bal * sum_lc.max(sum_rc)
+                };
+
                 let frag_br = if both_unspliced {
                     sum_frag_bridge_across_gap(&frag_slices, gap_l, gap_r, calib, true)
                 } else {
@@ -5112,17 +5454,21 @@ fn bridge_mappability_dips(
                         gap_l.saturating_sub(25),
                         gap_r.saturating_add(25),
                         MAPPABILITY_DIP_PEAK_VETO,
-                    ) && has_balanced(3.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE))
-                        || (!has_opposing_boundary_pair_across_gap(
-                            bpreds,
-                            &proj.sorted_refined_tss,
-                            &proj.sorted_refined_tes,
-                            proj.strand,
-                            gap_l,
-                            gap_r,
-                            35,
-                            0.65,
-                        ) && has_balanced(5.0, 15.0, 0.30)));
+                    ) && (has_balanced(3.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE)
+                        || has_pooled_balanced(5.0, 10.0, 0.35)))
+                        || (!bio_cleavage
+                            && !has_opposing_boundary_pair_across_gap(
+                                bpreds,
+                                &proj.sorted_refined_tss,
+                                &proj.sorted_refined_tes,
+                                proj.strand,
+                                gap_l,
+                                gap_r,
+                                35,
+                                0.65,
+                            )
+                            && (has_balanced(5.0, 15.0, 0.30)
+                                || has_pooled_balanced(8.0, 15.0, 0.40))));
 
                 let std_dip_bridged = !pe_bridged
                     && !micro_gap_bridged
@@ -5149,7 +5495,9 @@ fn bridge_mappability_dips(
                     && !bio_cleavage
                     && is_low_complexity_repeat_gap(fasta, proj.chrom_id, gap_l, gap_r)
                     && (has_balanced(4.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE)
-                        || (frag_br >= 0.5 && has_balanced(2.5, 5.0, 0.20)));
+                        || (frag_br >= 0.5 && has_balanced(2.5, 5.0, 0.20))
+                        || (has_strict_repeat_shadow(fasta, proj.chrom_id, gap_l, gap_r)
+                            && has_pooled_balanced(5.0, 10.0, 0.30)));
 
                 if pe_bridged || micro_gap_bridged || std_dip_bridged || repeat_dip_bridged {
                     last.1 = last.1.max(e);
@@ -5227,6 +5575,26 @@ fn bridge_pooled_cov_mappability_dips(
                     })
                 };
 
+                let has_pooled_balanced_stranded =
+                    |min_floor: f32, mu_mult: f32, min_bal: f32| -> bool {
+                        let mut sum_lc = 0.0_f32;
+                        let mut sum_rc = 0.0_f32;
+                        let mut sum_mu = 0.0_f32;
+                        for (si, slice) in sense_slices.iter().enumerate() {
+                            let rc = calib.rna.get(si).unwrap_or(&default_rc);
+                            if req_stranded && rc.strand_mode == StrandMode::Unstranded {
+                                continue;
+                            }
+                            sum_mu += rc.mu_bg;
+                            sum_lc += rle_mean(slice, gap_l.saturating_sub(200).max(last.0), gap_l);
+                            sum_rc += rle_mean(slice, gap_r, gap_r.saturating_add(200).min(e));
+                        }
+                        let min_cov = (mu_mult * sum_mu).max(min_floor);
+                        sum_lc >= min_cov
+                            && sum_rc >= min_cov
+                            && sum_lc.min(sum_rc) >= min_bal * sum_lc.max(sum_rc)
+                    };
+
                 let frag_br = if is_unspliced_locus {
                     sum_frag_bridge_across_gap(frag_slices, gap_l, gap_r, calib, req_stranded)
                 } else {
@@ -5262,17 +5630,21 @@ fn bridge_pooled_cov_mappability_dips(
                         gap_l.saturating_sub(25),
                         gap_r.saturating_add(25),
                         MAPPABILITY_DIP_PEAK_VETO,
-                    ) && has_balanced_stranded(3.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE))
-                        || (!has_opposing_boundary_pair_across_gap(
-                            bpreds,
-                            sorted_refined_tss,
-                            sorted_refined_tes,
-                            strand,
-                            gap_l,
-                            gap_r,
-                            35,
-                            0.65,
-                        ) && has_balanced_stranded(5.0, 15.0, 0.30)));
+                    ) && (has_balanced_stranded(3.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE)
+                        || has_pooled_balanced_stranded(5.0, 10.0, 0.35)))
+                        || (!bio_cleavage
+                            && !has_opposing_boundary_pair_across_gap(
+                                bpreds,
+                                sorted_refined_tss,
+                                sorted_refined_tes,
+                                strand,
+                                gap_l,
+                                gap_r,
+                                35,
+                                0.65,
+                            )
+                            && (has_balanced_stranded(5.0, 15.0, 0.30)
+                                || has_pooled_balanced_stranded(8.0, 15.0, 0.40))));
 
                 let std_dip_bridged = !pe_bridged
                     && !micro_gap_bridged
@@ -5299,7 +5671,9 @@ fn bridge_pooled_cov_mappability_dips(
                     && !bio_cleavage
                     && is_low_complexity_repeat_gap(fasta, chrom_id, gap_l, gap_r)
                     && (has_balanced_stranded(4.0, 10.0, MAPPABILITY_DIP_MIN_BALANCE)
-                        || (frag_br >= 0.5 && has_balanced_stranded(2.5, 5.0, 0.20)));
+                        || (frag_br >= 0.5 && has_balanced_stranded(2.5, 5.0, 0.20))
+                        || (has_strict_repeat_shadow(fasta, chrom_id, gap_l, gap_r)
+                            && has_pooled_balanced_stranded(5.0, 10.0, 0.30)));
 
                 if pe_bridged || micro_gap_bridged || std_dip_bridged || repeat_dip_bridged {
                     last.1 = last.1.max(e);
@@ -6438,7 +6812,7 @@ fn detect_tandem_readthrough_contig_breaks(
     nasc_10bp: &[Vec<(u32, f32)>],
     nascent_ttz_drop_per_node: &[f32],
     unique_introns: &[(u32, u32)],
-    real_spliced_juncs: &[(u32, u32, f32, f32)],
+    real_spliced_juncs: &[(u32, u32, f32, f32, f32)],
     local_guides: &[GuideTranscript],
     sense_slices: &[&[(u32, u32, f32)]],
     frag_slices: &[&[(u32, u32, f32)]],
@@ -6451,38 +6825,71 @@ fn detect_tandem_readthrough_contig_breaks(
         return broken;
     }
 
+    let req_stranded_frags = strand != Strand::Unstranded
+        && calib
+            .rna
+            .iter()
+            .any(|r| r.strand_mode != StrandMode::Unstranded);
     let locus_len = eff_end.saturating_sub(eff_start).max(1);
-    let is_unspliced_bridge_at = |b_start: u32, b_end: u32, flank_min: f32| -> bool {
-        if real_spliced_juncs.is_empty() {
-            return true;
-        }
-        let w_lo = b_start.saturating_sub(12_000);
-        let w_hi = b_end.saturating_add(12_000);
-        let min_w = 0.02 * flank_min;
-        let mut local_spans: Vec<(u32, u32)> = Vec::new();
-        let mut max_psi = 0.0_f32;
-        for &(d, a, tot_w, psi) in real_spliced_juncs {
-            if d < w_hi && a > w_lo && tot_w >= min_w {
-                local_spans.push((d, a));
-                if psi > max_psi {
-                    max_psi = psi;
+    let is_unspliced_bridge_at =
+        |b_start: u32, b_end: u32, flank_min: f32, str_flank_min: f32| -> bool {
+            if real_spliced_juncs.is_empty() {
+                return true;
+            }
+            let w_lo = b_start.saturating_sub(12_000);
+            let w_hi = b_end.saturating_add(12_000);
+            let min_w_all = 0.02 * flank_min;
+            let min_w_str = if req_stranded_frags && str_flank_min > 0.0 {
+                Some(0.02 * str_flank_min)
+            } else {
+                None
+            };
+            let mut local_spans: Vec<(u32, u32)> = Vec::new();
+            let mut max_psi = 0.0_f32;
+            for &(d, a, tot_w_all, tot_w_str, psi) in real_spliced_juncs {
+                let weight_ok = tot_w_all >= min_w_all
+                    || min_w_str.is_some_and(|ms| tot_w_str > 0.0 && tot_w_str >= ms);
+                if d < w_hi && a > w_lo && weight_ok {
+                    local_spans.push((d, a));
+                    if psi > max_psi {
+                        max_psi = psi;
+                    }
                 }
             }
-        }
-        if local_spans.is_empty() {
-            return true;
-        }
-        coalesce_spans(&mut local_spans);
-        let tot_bp: u32 = local_spans.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
-        local_spans.len() == 1
-            && tot_bp < 400
-            && (tot_bp as f32) < 0.05 * (locus_len as f32)
-            && max_psi < 0.75
-    };
+            if local_spans.is_empty() {
+                return true;
+            }
+            coalesce_spans(&mut local_spans);
+            let tot_bp: u32 = local_spans.iter().map(|&(d, a)| a.saturating_sub(d)).sum();
+            local_spans.len() == 1
+                && tot_bp < 400
+                && (tot_bp as f32) < 0.05 * (locus_len as f32)
+                && max_psi < 0.75
+        };
 
     let exon_tot: Vec<f32> = exons
         .iter()
         .map(|ex| ex.cov_per_sample.iter().copied().sum::<f32>().max(0.0))
+        .collect();
+    let exon_str_tot: Vec<f32> = exons
+        .iter()
+        .map(|ex| {
+            ex.cov_per_sample
+                .iter()
+                .enumerate()
+                .filter(|&(si, _)| {
+                    !req_stranded_frags
+                        || calib
+                            .rna
+                            .get(si)
+                            .map(|r| r.strand_mode)
+                            .unwrap_or(StrandMode::Unstranded)
+                            != StrandMode::Unstranded
+                })
+                .map(|(_, &v)| v)
+                .sum::<f32>()
+                .max(0.0)
+        })
         .collect();
     let pooled_mean = |a: u32, b: u32| -> f32 {
         if b <= a {
@@ -6490,11 +6897,6 @@ fn detect_tandem_readthrough_contig_breaks(
         }
         sense_slices.iter().map(|s| rle_mean(s, a, b)).sum()
     };
-    let req_stranded_frags = strand != Strand::Unstranded
-        && calib
-            .rna
-            .iter()
-            .any(|r| r.strand_mode != StrandMode::Unstranded);
     let pooled_frag_mean = |a: u32, b: u32| -> f32 {
         if b <= a {
             return 0.0;
@@ -6560,8 +6962,13 @@ fn detect_tandem_readthrough_contig_breaks(
                             p = (p + 20).min(bridge_end - 20);
                         }
 
-                        let is_unspliced_locus =
-                            is_unspliced_bridge_at(bridge_start, bridge_end, flank_min);
+                        let str_flank_min = exon_str_tot[u].min(exon_str_tot[dn]);
+                        let is_unspliced_locus = is_unspliced_bridge_at(
+                            bridge_start,
+                            bridge_end,
+                            flank_min,
+                            str_flank_min,
+                        );
 
                         // Spanning PE fragment veto on Contiguous bridge breaks ONLY for
                         // predominantly unspliced domains (spliced multi-exon loci retain exact
@@ -8641,6 +9048,8 @@ mod tests {
                 true,
                 false,
                 Strand::Plus,
+                0,
+                None,
                 false,
                 0.0,
                 false,
@@ -8648,6 +9057,7 @@ mod tests {
                 &fixed_anchors,
                 &sense_slices,
                 &[],
+                None,
                 &starts_5p,
                 &calib,
                 &polya_ctx,
@@ -8655,9 +9065,17 @@ mod tests {
             "1-of-6 tissue sharp internal TSS cut must survive despite 5 continuous tissues"
         );
 
-        // Regression test (#95 Blocker 2): mixed polyA + total cohort on a non-polyA unspliced
-        // lncRNA (MALAT1-class) with trace 2.5x polyA oligo-dT leakage (0.17% of 1,500x total RNA)
-        // dropping to 0x at an internal ATTAAA motif while total RNA stays continuous 1,550x -> 1,000x.
+        // Regression test (#95 & #98 Blockers 2-3): mixed polyA + total cohort on a non-polyA
+        // unspliced lncRNA (MALAT1/NEAT1_2-class) testing:
+        //  (a) trace 2.5x polyA leakage vs 1,550x total RNA does NOT mark polyA active;
+        //  (b) gentle 1,550x -> 1,000x internal ATTAAA cut is suppressed;
+        //  (c) spurious internal TSS cut in continuous >=25x upstream RNA (MALAT1:65501851) is suppressed;
+        //  (d) narrow unbroken dip (1,582x -> 22x -> 2,738x, MALAT1:65502393) is suppressed even if
+        //      a rejected raw TSS peak sits on the rebound, while a surviving kept TSS preserves it;
+        //  (e) FASTA (TA)_35 repeat mappability shadow suppresses BOTH the pre-repeat TES AND the
+        //      paired post-repeat rebound TSS, while normal G+T-rich DNA (MALAT1:65501862) is NOT
+        //      treated as a repeat shadow;
+        //  (f) spliced 3'-UTR APA and sharp proximal cleavage (NEAT1_1: 1,550x -> 100x) stay preserved!
         let mut calib_mixed = CohortCalibration::default();
         calib_mixed.rna.push(RnaCalibration {
             sample_name: "polya".into(),
@@ -8690,6 +9108,7 @@ mod tests {
         let malat1_slices: Vec<&[(u32, u32, f32)]> = vec![&malat1_polya, &malat1_total];
         let malat1_anchors: BTreeSet<u32> = [10_000, 18_000].into_iter().collect();
         let empty_5p: Vec<Vec<(u32, f32)>> = vec![Vec::new(); 2];
+        let empty_kept_tss: BTreeSet<u32> = BTreeSet::new();
         assert!(
             !should_keep_internal_boundary_cut(
                 14_000,
@@ -8697,6 +9116,8 @@ mod tests {
                 false,
                 true, // unspliced continuous lncRNA body
                 Strand::Plus,
+                0,
+                None,
                 false,
                 0.0,
                 false,
@@ -8704,12 +9125,158 @@ mod tests {
                 &malat1_anchors,
                 &malat1_slices,
                 &[],
+                Some(&empty_kept_tss),
                 &empty_5p,
                 &calib_mixed,
                 &polya_ctx_mixed,
             ),
             "gentle 1,550x->1,000x internal ATTAAA modulation inside unspliced lncRNA must NOT sever contig"
         );
+        // Spurious internal TSS at 14_001 inside continuous 1,550x upstream RNA must be suppressed!
+        assert!(
+            !should_keep_internal_boundary_cut(
+                14_001,
+                0.85,
+                true, // is_tss
+                true, // unspliced continuous lncRNA body
+                Strand::Plus,
+                0,
+                None,
+                false,
+                0.0,
+                false,
+                false,
+                &malat1_anchors,
+                &malat1_slices,
+                &[],
+                None,
+                &empty_5p,
+                &calib_mixed,
+                &polya_ctx_mixed,
+            ),
+            "spurious internal TSS inside 1,550x continuous unspliced lncRNA must be suppressed"
+        );
+        // Narrow unbroken dip (1,582x -> 22x -> 2,738x, MALAT1:65502393) suppressed even when a
+        // rejected raw TSS peak sits on the rebound, but preserved if a real kept TSS survives!
+        let notch_total = vec![
+            (10_000, 14_000, 1582.0_f32),
+            (14_000, 14_100, 22.0_f32),
+            (14_100, 18_000, 2738.0_f32),
+        ];
+        let notch_slices: Vec<&[(u32, u32, f32)]> = vec![&malat1_polya, &notch_total];
+        let fake_rebound_tss = vec![BoundaryPeak {
+            pos: 14_110,
+            prob: 0.80,
+        }];
+        assert!(
+            !should_keep_internal_boundary_cut(
+                14_000,
+                0.85,
+                false,
+                true,
+                Strand::Plus,
+                0,
+                None,
+                false,
+                0.0,
+                false,
+                true,
+                &malat1_anchors,
+                &notch_slices,
+                &fake_rebound_tss,
+                Some(&empty_kept_tss),
+                &empty_5p,
+                &calib_mixed,
+                &polya_ctx_mixed,
+            ),
+            "narrow unbroken 1,582x->22x->2,738x dip without a kept downstream TSS must NOT sever unspliced lncRNA"
+        );
+        // FASTA (TA)_35 repeat mappability shadow (NEAT1_2:65437151..65437250): BOTH pre-repeat TES
+        // AND paired post-repeat rebound TSS suppressed, while normal G+T-rich DNA is NOT a shadow!
+        {
+            let tmp_rep = tempfile::tempdir().unwrap();
+            let fa_p = tmp_rep.path().join("rep.fa");
+            let fai_p = tmp_rep.path().join("rep.fa.fai");
+            let bases = *b"ACGT";
+            let mut rseq: Vec<u8> = (0..20_000usize)
+                .map(|i| bases[(i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 3])
+                .collect();
+            for k in 0..35 {
+                rseq[14_030 + 2 * k] = b'T';
+                rseq[14_030 + 2 * k + 1] = b'A';
+            }
+            // Embed actual MALAT1:65501862..65501952 G+T-rich sequence at 16_000..16_090
+            let malat1_gt = b"GGCAGTGGCCTGTTACGGTTGGGATTGGTGGGGTGGGTTTAGGTAATTGTTTAGTTTATGATTGCAGATAAACTCATGCCAGAGAACTTA";
+            rseq[16_000..16_000 + malat1_gt.len()].copy_from_slice(malat1_gt);
+            std::fs::write(
+                &fa_p,
+                format!(">chr1\n{}\n", String::from_utf8(rseq).unwrap()),
+            )
+            .unwrap();
+            std::fs::write(&fai_p, "chr1\t20000\t6\t20000\t20001\n").unwrap();
+            let fa_rep = FastaStore::open(&fa_p).unwrap();
+            assert!(has_strict_repeat_shadow(Some(&fa_rep), 0, 14_000, 14_090));
+            assert!(
+                !has_strict_repeat_shadow(Some(&fa_rep), 0, 16_000, 16_090),
+                "normal G+T-rich MALAT1 exon sequence must NOT trigger strict repeat shadow"
+            );
+            let rep_total = vec![
+                (10_000, 14_000, 102.0_f32),
+                (14_000, 14_110, 2.0_f32),
+                (14_110, 18_000, 102.0_f32),
+            ];
+            let rep_slices: Vec<&[(u32, u32, f32)]> = vec![&malat1_polya, &rep_total];
+            let paired_rebound_tss = vec![BoundaryPeak {
+                pos: 14_110,
+                prob: 0.90,
+            }];
+            assert!(
+                !should_keep_internal_boundary_cut(
+                    14_000,
+                    0.85,
+                    false,
+                    true,
+                    Strand::Plus,
+                    0,
+                    Some(&fa_rep),
+                    false,
+                    0.0,
+                    false,
+                    false, // no canonical PAS at (TA)_35 shadow
+                    &malat1_anchors,
+                    &rep_slices,
+                    &paired_rebound_tss,
+                    Some(&empty_kept_tss),
+                    &empty_5p,
+                    &calib_mixed,
+                    &polya_ctx_mixed,
+                ),
+                "FASTA (TA)_35 repeat shadow TES with paired rebound TSS must be suppressed"
+            );
+            assert!(
+                !should_keep_internal_boundary_cut(
+                    14_110,
+                    0.90,
+                    true, // paired rebound TSS right after (TA)_35
+                    true,
+                    Strand::Plus,
+                    0,
+                    Some(&fa_rep),
+                    false,
+                    0.0,
+                    false,
+                    false,
+                    &malat1_anchors,
+                    &rep_slices,
+                    &paired_rebound_tss,
+                    None,
+                    &empty_5p,
+                    &calib_mixed,
+                    &polya_ctx_mixed,
+                ),
+                "FASTA (TA)_35 repeat shadow rebound TSS must also be suppressed"
+            );
+        }
         // Same cut inside a spliced multi-exon 3' UTR (is_unspliced_at_cut = false) STILL keeps APA cut!
         assert!(
             should_keep_internal_boundary_cut(
@@ -8718,6 +9285,8 @@ mod tests {
                 false,
                 false, // spliced multi-exon 3' UTR APA
                 Strand::Plus,
+                0,
+                None,
                 false,
                 0.0,
                 false,
@@ -8725,6 +9294,7 @@ mod tests {
                 &malat1_anchors,
                 &malat1_slices,
                 &[],
+                Some(&empty_kept_tss),
                 &empty_5p,
                 &calib_mixed,
                 &polya_ctx_mixed,
@@ -8741,6 +9311,8 @@ mod tests {
                 false,
                 true,
                 Strand::Plus,
+                0,
+                None,
                 false,
                 0.0,
                 false,
@@ -8748,6 +9320,7 @@ mod tests {
                 &malat1_anchors,
                 &neat1_slices,
                 &[],
+                Some(&empty_kept_tss),
                 &empty_5p,
                 &calib_mixed,
                 &polya_ctx_mixed,
