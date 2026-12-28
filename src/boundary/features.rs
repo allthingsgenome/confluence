@@ -20,6 +20,9 @@ const SAMPLE_DISSIM_MIN_NORM: f64 = 1e-3;
 const ACTIVE_REGION_PAD_BP: u32 = 1000;
 const NASC_NEIGHBOR_MAX_DIST_BP: u32 = 200;
 
+pub(crate) const BIN_FLAG_RNA_SENSE: u8 = 1 << 0;
+pub(crate) const BIN_FLAG_NASC_SENSE: u8 = 1 << 1;
+
 /// Reusable scratch buffers for allocation-free coarse and fine feature extraction.
 #[derive(Default)]
 pub struct FeatureScratch {
@@ -88,6 +91,20 @@ pub struct ClusterFineCache<'a> {
     nasc_anti_1bp_slices: Vec<Cow<'a, [(u32, f32)]>>,
     nasc_sense_rle_slices: Vec<&'a [(u32, u32, f32)]>,
     nasc_anti_rle_slices: Vec<&'a [(u32, u32, f32)]>,
+}
+
+impl<'a> ClusterFineCache<'a> {
+    /// Clears all borrowed slice references so a thread-local cache can safely outlive a chunk.
+    pub(crate) fn clear_borrowed_slices(&mut self) {
+        self.rna_cov_slices.clear();
+        self.nasc_sense_10bp_slices.clear();
+        self.nasc_anti_10bp_slices.clear();
+        self.nasc_sense_1bp_slices.clear();
+        self.nasc_anti_1bp_slices.clear();
+        self.nasc_sense_rle_slices.clear();
+        self.nasc_anti_rle_slices.clear();
+        self.any_nasc_in_rna_span = false;
+    }
 }
 
 /// Pre-projected per-strand signals for a `TileGroup` so repeated coarse and fine
@@ -342,15 +359,14 @@ impl<'a> BoundaryFeatureExtractor<'a> {
     }
 
     /// Finds active padded `[start, end)` sub-regions within `[tg.start, tg.end)` so silent
-    /// intergenic deserts are skipped while retaining `±1 kb` flanking context.
+    /// intergenic deserts and disconnected pure-antisense ghost islands are skipped while keeping
+    /// exact flanking and antisense context boundaries for every sense-active gene.
     pub fn find_active_regions(&self) -> Vec<(u32, u32)> {
         let tg_start = self.tg.start;
         let tg_end = self.tg.end;
         if tg_start >= tg_end {
             return Vec::new();
         }
-
-        let mut padded: Vec<(u32, u32)> = Vec::new();
 
         // Coalesces consecutive overlapping padded intervals within each sorted slice on-the-fly
         // so millions of dense reads/points never materialize a huge temporary Vec.
@@ -376,6 +392,8 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             }
             out.push((s, e));
         };
+
+        let mut padded: Vec<(u32, u32)> = Vec::new();
 
         for s in 0..self.n_rna {
             let mu_bg = self.calib.rna.get(s).map(|c| c.mu_bg).unwrap_or(0.05);
@@ -431,6 +449,9 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             }
         }
 
+        // Collect active sense and opposite-strand nascent bins so faint divergent PROMPT/eRNA
+        // pairs near strong opposite-strand nascent genes keep full Ch 10 context; post-merge
+        // filtering still drops disconnected pure-antisense islands with zero sense signal.
         for m in 0..self.n_nasc {
             let (nf, uq, res) = self
                 .calib
@@ -443,7 +464,6 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                 NascentResolution::FragmentBody => (2.0 * nf).max(0.16 * uq).max(0.5),
                 NascentResolution::SingleNt3Prime => strong_thresh,
             };
-
             let push_nasc_bins = |bins: &[(u32, f32)], out: &mut Vec<(u32, u32)>| {
                 let idx0 = out.len();
                 for (i, &(b, v)) in bins.iter().enumerate() {
@@ -483,14 +503,15 @@ impl<'a> BoundaryFeatureExtractor<'a> {
                             }
                         }
                     };
-                    if keep {
-                        if let Some((ps, pe)) = pad_span(b, b.saturating_add(COARSE_BIN_SIZE)) {
-                            push_sorted(out, idx0, ps, pe);
-                        }
+                    if !keep {
+                        continue;
+                    }
+                    let be = b.saturating_add(COARSE_BIN_SIZE);
+                    if let Some((ps, pe)) = pad_span(b, be) {
+                        push_sorted(out, idx0, ps, pe);
                     }
                 }
             };
-
             push_nasc_bins(&self.nasc_sense_10bp[m], &mut padded);
             push_nasc_bins(&self.nasc_anti_10bp[m], &mut padded);
         }
@@ -510,7 +531,115 @@ impl<'a> BoundaryFeatureExtractor<'a> {
             }
             merged.push((s, e));
         }
+
+        // Post-merge filter: skips disconnected pure-antisense islands with zero sense signal
+        // without altering active-region boundaries or total-RNA classification for any
+        // sense-active gene.
+        merged.retain(|&(rs, re)| self.has_any_sense_signal(rs, re));
         merged
+    }
+
+    fn has_any_sense_signal(&self, rs: u32, re: u32) -> bool {
+        for bins in self.nasc_sense_10bp.iter().take(self.n_nasc) {
+            if slice_points(bins, rs, re).iter().any(|&(_, v)| v > 0.0) {
+                return true;
+            }
+        }
+        for s in 0..self.n_rna {
+            if slice_points(&self.rna_donors[s], rs, re)
+                .iter()
+                .any(|&(_, w)| w > 0.0)
+                || slice_points(&self.rna_acceptors[s], rs, re)
+                    .iter()
+                    .any(|&(_, w)| w > 0.0)
+            {
+                return true;
+            }
+        }
+        for rle in self.rna_sense_cov.iter().take(self.n_rna) {
+            for &(a, b, w) in slice_rle(rle, rs, re) {
+                if w > 0.0 && a < b && a.max(rs) < b.min(re) {
+                    return true;
+                }
+            }
+        }
+        for s in 0..self.n_rna {
+            if slice_points(&self.rna_starts_5p[s], rs, re)
+                .iter()
+                .any(|&(_, w)| w >= 1.0)
+                || slice_points(&self.rna_ends_3p[s], rs, re)
+                    .iter()
+                    .any(|&(_, w)| w >= 1.0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Populates a compact per-coarse-bin sense signal bitmask over
+    /// `[chunk_s, chunk_s + chunk_len * 10)` for sparse coarse light-cone masking and
+    /// sense-gated fine 1-bp window selection.
+    pub(crate) fn fill_chunk_bin_flags(&self, chunk_s: u32, chunk_len: usize, out: &mut Vec<u8>) {
+        out.resize(chunk_len, 0);
+        out[..chunk_len].fill(0);
+        if chunk_len == 0 {
+            return;
+        }
+        let chunk_e = chunk_s.saturating_add((chunk_len as u32) * COARSE_BIN_SIZE);
+
+        for s in 0..self.n_rna {
+            let rle = slice_rle(&self.rna_sense_cov[s], chunk_s, chunk_e);
+            for &(a, b, w) in rle {
+                if w <= 0.0 || a >= b {
+                    continue;
+                }
+                let cs = a.max(chunk_s);
+                let ce = b.min(chunk_e);
+                if cs >= ce {
+                    continue;
+                }
+                let b0 = ((cs - chunk_s) / COARSE_BIN_SIZE) as usize;
+                let b1 = ((ce - chunk_s).div_ceil(COARSE_BIN_SIZE) as usize).min(chunk_len);
+                for slot in &mut out[b0..b1] {
+                    *slot |= BIN_FLAG_RNA_SENSE;
+                }
+            }
+            for pts in [&self.rna_starts_5p[s], &self.rna_ends_3p[s]] {
+                let sl = slice_points(pts, chunk_s, chunk_e);
+                for &(p, w) in sl {
+                    if w >= 1.0 {
+                        let b = ((p - chunk_s) / COARSE_BIN_SIZE) as usize;
+                        if b < chunk_len {
+                            out[b] |= BIN_FLAG_RNA_SENSE;
+                        }
+                    }
+                }
+            }
+            for pts in [&self.rna_donors[s], &self.rna_acceptors[s]] {
+                let sl = slice_points(pts, chunk_s, chunk_e);
+                for &(p, w) in sl {
+                    if w > 0.0 {
+                        let b = ((p - chunk_s) / COARSE_BIN_SIZE) as usize;
+                        if b < chunk_len {
+                            out[b] |= BIN_FLAG_RNA_SENSE;
+                        }
+                    }
+                }
+            }
+        }
+
+        for bins in self.nasc_sense_10bp.iter().take(self.n_nasc) {
+            let sl = slice_points(bins, chunk_s, chunk_e);
+            for &(p, v) in sl {
+                if v > 0.0 {
+                    let b = ((p - chunk_s) / COARSE_BIN_SIZE) as usize;
+                    if b < chunk_len {
+                        out[b] |= BIN_FLAG_NASC_SENSE;
+                    }
+                }
+            }
+        }
     }
 
     /// Extracts coarse 10-bp features `[16, n_bins]` in genomic bin order over `[reg_start, reg_end)`.

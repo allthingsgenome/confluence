@@ -391,8 +391,70 @@ mod tests {
             assert!(pr >= BOUNDARY_PEAK_THRESHOLD);
             assert!((49_000..51_500).contains(&p));
         }
-        // Minus strand had only antisense coverage in active region -> still runs active region
-        assert!(out.minus.is_some());
+        // Minus strand has only opposite-strand (antisense) coverage with zero sense signal ->
+        // skipped by post-merge standalone region filter so ghost opposite-strand loci are not run.
+        assert!(out.minus.is_none());
+    }
+
+    #[test]
+    fn active_regions_keep_all_sense_reads_and_skip_pure_antisense_ghosts() {
+        let mut chrom_reg = ChromRegistry::new();
+        let chr1 = chrom_reg.get_or_insert("chr1", 100_000);
+        let mut store = SketchStore::new(1, 0).unwrap();
+        store.register_chrom_lengths(&chrom_reg);
+
+        let mut rna = RnaTileBuilder::new(0);
+        // 1) Low-depth single unspliced sense read at [10_000, 10_100): preserved (zero SE/lncRNA drift).
+        rna.ingest_read(&make_read(
+            chr1,
+            10_000,
+            10_100,
+            vec![(10_000, 10_100)],
+            vec![],
+            RawOrient::R1Rev,
+            1,
+        ));
+        // 2) Single spliced read at [30_000, 31_000): preserved.
+        rna.ingest_read(&make_read(
+            chr1,
+            30_000,
+            31_000,
+            vec![(30_000, 30_080), (30_920, 31_000)],
+            vec![(30_080, 30_920)],
+            RawOrient::R1Rev,
+            1,
+        ));
+        // 3) Multi-fragment unspliced exon at [60_000, 60_200): preserved.
+        for _ in 0..3 {
+            rna.ingest_read(&make_read(
+                chr1,
+                60_000,
+                60_200,
+                vec![(60_000, 60_200)],
+                vec![],
+                RawOrient::R1Rev,
+                1,
+            ));
+        }
+        rna.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            strand_mode: StrandMode::Rf,
+            norm_factor: 1.0,
+            ..Default::default()
+        });
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+        let ext_plus = BoundaryFeatureExtractor::new(&tg, Strand::Plus, &calib);
+        let regs_plus = ext_plus.find_active_regions();
+        assert_eq!(regs_plus.len(), 3);
+        assert_eq!(regs_plus[0], (9_000, 11_100));
+        assert_eq!(regs_plus[1], (29_000, 32_000));
+        assert_eq!(regs_plus[2], (59_000, 61_200));
+
+        // Disconnected pure-antisense strand must yield zero active regions.
+        let ext_minus = BoundaryFeatureExtractor::new(&tg, Strand::Minus, &calib);
+        assert!(ext_minus.find_active_regions().is_empty());
     }
 
     #[test]

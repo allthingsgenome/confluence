@@ -307,6 +307,23 @@ pub fn layer_norm_into(
     assert!(weight.len() >= dim && bias.len() >= dim);
     assert!(input.len() >= dim && out.len() >= dim);
     #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && (dim == 64 || dim == 128) {
+        // SAFETY: AVX-512F+FMA verified at runtime and buffer lengths asserted above.
+        unsafe {
+            avx512::layer_norm_batch(
+                dim,
+                eps,
+                weight,
+                bias,
+                input.as_ptr(),
+                out.as_mut_ptr(),
+                1,
+                false,
+            )
+        };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() && dim >= 8 {
         // SAFETY: AVX2+FMA verified at runtime and buffer lengths asserted above.
         unsafe { avx2::layer_norm_into(dim, eps, weight, bias, input, out) };
@@ -322,6 +339,15 @@ pub fn layer_norm_inplace(dim: usize, eps: f32, weight: &[f32], bias: &[f32], da
     }
     assert!(weight.len() >= dim && bias.len() >= dim);
     assert!(data.len() >= dim);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512f_fma() && (dim == 64 || dim == 128) {
+        // SAFETY: AVX-512F+FMA verified at runtime and buffer lengths asserted above.
+        unsafe {
+            let p = data.as_mut_ptr();
+            avx512::layer_norm_batch(dim, eps, weight, bias, p, p, 1, false);
+        };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() && dim >= 8 {
         // SAFETY: AVX2+FMA verified at runtime and buffer lengths asserted above.
@@ -3181,13 +3207,13 @@ mod avx512 {
             let w2_base = w1_base.add(in_dim * 16);
             let w3_base = w2_base.add(in_dim * 16);
             let oc0 = ob * 16;
-            let b0 = _mm512_loadu_ps(bp.add(oc0));
-            let b1 = _mm512_loadu_ps(bp.add(oc0 + 16));
-            let b2 = _mm512_loadu_ps(bp.add(oc0 + 32));
-            let b3 = _mm512_loadu_ps(bp.add(oc0 + 48));
 
             let mut t = 0usize;
             while t + 6 <= n_tokens {
+                let b0 = _mm512_loadu_ps(bp.add(oc0));
+                let b1 = _mm512_loadu_ps(bp.add(oc0 + 16));
+                let b2 = _mm512_loadu_ps(bp.add(oc0 + 32));
+                let b3 = _mm512_loadu_ps(bp.add(oc0 + 48));
                 let mut a00 = b0;
                 let mut a01 = b1;
                 let mut a02 = b2;
@@ -3218,6 +3244,7 @@ mod avx512 {
                 let xt3 = xt2.add(in_dim);
                 let xt4 = xt3.add(in_dim);
                 let xt5 = xt4.add(in_dim);
+                // 24 acc + 4 w + 2 pipelined x = 30 ZMM <= 32 ZMM (zero stack spills).
                 for ic in 0..in_dim {
                     let w_off = ic * 16;
                     let w0 = _mm512_loadu_ps(w0_base.add(w_off));
@@ -3226,10 +3253,6 @@ mod avx512 {
                     let w3 = _mm512_loadu_ps(w3_base.add(w_off));
                     let x0 = _mm512_set1_ps(*xt0.add(ic));
                     let x1 = _mm512_set1_ps(*xt1.add(ic));
-                    let x2 = _mm512_set1_ps(*xt2.add(ic));
-                    let x3 = _mm512_set1_ps(*xt3.add(ic));
-                    let x4 = _mm512_set1_ps(*xt4.add(ic));
-                    let x5 = _mm512_set1_ps(*xt5.add(ic));
                     a00 = _mm512_fmadd_ps(w0, x0, a00);
                     a01 = _mm512_fmadd_ps(w1, x0, a01);
                     a02 = _mm512_fmadd_ps(w2, x0, a02);
@@ -3238,6 +3261,8 @@ mod avx512 {
                     a11 = _mm512_fmadd_ps(w1, x1, a11);
                     a12 = _mm512_fmadd_ps(w2, x1, a12);
                     a13 = _mm512_fmadd_ps(w3, x1, a13);
+                    let x2 = _mm512_set1_ps(*xt2.add(ic));
+                    let x3 = _mm512_set1_ps(*xt3.add(ic));
                     a20 = _mm512_fmadd_ps(w0, x2, a20);
                     a21 = _mm512_fmadd_ps(w1, x2, a21);
                     a22 = _mm512_fmadd_ps(w2, x2, a22);
@@ -3246,6 +3271,8 @@ mod avx512 {
                     a31 = _mm512_fmadd_ps(w1, x3, a31);
                     a32 = _mm512_fmadd_ps(w2, x3, a32);
                     a33 = _mm512_fmadd_ps(w3, x3, a33);
+                    let x4 = _mm512_set1_ps(*xt4.add(ic));
+                    let x5 = _mm512_set1_ps(*xt5.add(ic));
                     a40 = _mm512_fmadd_ps(w0, x4, a40);
                     a41 = _mm512_fmadd_ps(w1, x4, a41);
                     a42 = _mm512_fmadd_ps(w2, x4, a42);
@@ -3320,23 +3347,308 @@ mod avx512 {
                 }
                 t += 6;
             }
+            if t < n_tokens {
+                let b0 = _mm512_loadu_ps(bp.add(oc0));
+                let b1 = _mm512_loadu_ps(bp.add(oc0 + 16));
+                let b2 = _mm512_loadu_ps(bp.add(oc0 + 32));
+                let b3 = _mm512_loadu_ps(bp.add(oc0 + 48));
+                while t + 4 <= n_tokens {
+                    let mut a00 = b0;
+                    let mut a01 = b1;
+                    let mut a02 = b2;
+                    let mut a03 = b3;
+                    let mut a10 = b0;
+                    let mut a11 = b1;
+                    let mut a12 = b2;
+                    let mut a13 = b3;
+                    let mut a20 = b0;
+                    let mut a21 = b1;
+                    let mut a22 = b2;
+                    let mut a23 = b3;
+                    let mut a30 = b0;
+                    let mut a31 = b1;
+                    let mut a32 = b2;
+                    let mut a33 = b3;
+                    let xt0 = xp.add(t * in_dim);
+                    let xt1 = xt0.add(in_dim);
+                    let xt2 = xt1.add(in_dim);
+                    let xt3 = xt2.add(in_dim);
+                    for ic in 0..in_dim {
+                        let w_off = ic * 16;
+                        let w0 = _mm512_loadu_ps(w0_base.add(w_off));
+                        let w1 = _mm512_loadu_ps(w1_base.add(w_off));
+                        let w2 = _mm512_loadu_ps(w2_base.add(w_off));
+                        let w3 = _mm512_loadu_ps(w3_base.add(w_off));
+                        let x0 = _mm512_set1_ps(*xt0.add(ic));
+                        let x1 = _mm512_set1_ps(*xt1.add(ic));
+                        let x2 = _mm512_set1_ps(*xt2.add(ic));
+                        let x3 = _mm512_set1_ps(*xt3.add(ic));
+                        a00 = _mm512_fmadd_ps(w0, x0, a00);
+                        a01 = _mm512_fmadd_ps(w1, x0, a01);
+                        a02 = _mm512_fmadd_ps(w2, x0, a02);
+                        a03 = _mm512_fmadd_ps(w3, x0, a03);
+                        a10 = _mm512_fmadd_ps(w0, x1, a10);
+                        a11 = _mm512_fmadd_ps(w1, x1, a11);
+                        a12 = _mm512_fmadd_ps(w2, x1, a12);
+                        a13 = _mm512_fmadd_ps(w3, x1, a13);
+                        a20 = _mm512_fmadd_ps(w0, x2, a20);
+                        a21 = _mm512_fmadd_ps(w1, x2, a21);
+                        a22 = _mm512_fmadd_ps(w2, x2, a22);
+                        a23 = _mm512_fmadd_ps(w3, x2, a23);
+                        a30 = _mm512_fmadd_ps(w0, x3, a30);
+                        a31 = _mm512_fmadd_ps(w1, x3, a31);
+                        a32 = _mm512_fmadd_ps(w2, x3, a32);
+                        a33 = _mm512_fmadd_ps(w3, x3, a33);
+                    }
+                    let ot0 = op.add(t * out_dim + oc0);
+                    let ot1 = ot0.add(out_dim);
+                    let ot2 = ot1.add(out_dim);
+                    let ot3 = ot2.add(out_dim);
+                    if FUSE == 1 {
+                        let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
+                        _mm512_storeu_ps(ot0, y00);
+                        _mm512_storeu_ps(ot0.add(16), y01);
+                        _mm512_storeu_ps(ot0.add(32), y02);
+                        _mm512_storeu_ps(ot0.add(48), y03);
+                        let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
+                        _mm512_storeu_ps(ot1, y10);
+                        _mm512_storeu_ps(ot1.add(16), y11);
+                        _mm512_storeu_ps(ot1.add(32), y12);
+                        _mm512_storeu_ps(ot1.add(48), y13);
+                        let (y20, y21, y22, y23) = silu_4x_512(a20, a21, a22, a23);
+                        _mm512_storeu_ps(ot2, y20);
+                        _mm512_storeu_ps(ot2.add(16), y21);
+                        _mm512_storeu_ps(ot2.add(32), y22);
+                        _mm512_storeu_ps(ot2.add(48), y23);
+                        let (y30, y31, y32, y33) = silu_4x_512(a30, a31, a32, a33);
+                        _mm512_storeu_ps(ot3, y30);
+                        _mm512_storeu_ps(ot3.add(16), y31);
+                        _mm512_storeu_ps(ot3.add(32), y32);
+                        _mm512_storeu_ps(ot3.add(48), y33);
+                    } else {
+                        emit_linear16::<FUSE>(ot0, a00);
+                        emit_linear16::<FUSE>(ot0.add(16), a01);
+                        emit_linear16::<FUSE>(ot0.add(32), a02);
+                        emit_linear16::<FUSE>(ot0.add(48), a03);
+                        emit_linear16::<FUSE>(ot1, a10);
+                        emit_linear16::<FUSE>(ot1.add(16), a11);
+                        emit_linear16::<FUSE>(ot1.add(32), a12);
+                        emit_linear16::<FUSE>(ot1.add(48), a13);
+                        emit_linear16::<FUSE>(ot2, a20);
+                        emit_linear16::<FUSE>(ot2.add(16), a21);
+                        emit_linear16::<FUSE>(ot2.add(32), a22);
+                        emit_linear16::<FUSE>(ot2.add(48), a23);
+                        emit_linear16::<FUSE>(ot3, a30);
+                        emit_linear16::<FUSE>(ot3.add(16), a31);
+                        emit_linear16::<FUSE>(ot3.add(32), a32);
+                        emit_linear16::<FUSE>(ot3.add(48), a33);
+                    }
+                    t += 4;
+                }
+                while t + 2 <= n_tokens {
+                    let mut a00 = b0;
+                    let mut a01 = b1;
+                    let mut a02 = b2;
+                    let mut a03 = b3;
+                    let mut a10 = b0;
+                    let mut a11 = b1;
+                    let mut a12 = b2;
+                    let mut a13 = b3;
+                    let xt0 = xp.add(t * in_dim);
+                    let xt1 = xt0.add(in_dim);
+                    for ic in 0..in_dim {
+                        let w_off = ic * 16;
+                        let w0 = _mm512_loadu_ps(w0_base.add(w_off));
+                        let w1 = _mm512_loadu_ps(w1_base.add(w_off));
+                        let w2 = _mm512_loadu_ps(w2_base.add(w_off));
+                        let w3 = _mm512_loadu_ps(w3_base.add(w_off));
+                        let x0 = _mm512_set1_ps(*xt0.add(ic));
+                        let x1 = _mm512_set1_ps(*xt1.add(ic));
+                        a00 = _mm512_fmadd_ps(w0, x0, a00);
+                        a01 = _mm512_fmadd_ps(w1, x0, a01);
+                        a02 = _mm512_fmadd_ps(w2, x0, a02);
+                        a03 = _mm512_fmadd_ps(w3, x0, a03);
+                        a10 = _mm512_fmadd_ps(w0, x1, a10);
+                        a11 = _mm512_fmadd_ps(w1, x1, a11);
+                        a12 = _mm512_fmadd_ps(w2, x1, a12);
+                        a13 = _mm512_fmadd_ps(w3, x1, a13);
+                    }
+                    let ot0 = op.add(t * out_dim + oc0);
+                    let ot1 = ot0.add(out_dim);
+                    if FUSE == 1 {
+                        let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
+                        _mm512_storeu_ps(ot0, y00);
+                        _mm512_storeu_ps(ot0.add(16), y01);
+                        _mm512_storeu_ps(ot0.add(32), y02);
+                        _mm512_storeu_ps(ot0.add(48), y03);
+                        let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
+                        _mm512_storeu_ps(ot1, y10);
+                        _mm512_storeu_ps(ot1.add(16), y11);
+                        _mm512_storeu_ps(ot1.add(32), y12);
+                        _mm512_storeu_ps(ot1.add(48), y13);
+                    } else {
+                        emit_linear16::<FUSE>(ot0, a00);
+                        emit_linear16::<FUSE>(ot0.add(16), a01);
+                        emit_linear16::<FUSE>(ot0.add(32), a02);
+                        emit_linear16::<FUSE>(ot0.add(48), a03);
+                        emit_linear16::<FUSE>(ot1, a10);
+                        emit_linear16::<FUSE>(ot1.add(16), a11);
+                        emit_linear16::<FUSE>(ot1.add(32), a12);
+                        emit_linear16::<FUSE>(ot1.add(48), a13);
+                    }
+                    t += 2;
+                }
+                if t < n_tokens {
+                    let mut a0 = b0;
+                    let mut a1 = b1;
+                    let mut a2 = b2;
+                    let mut a3 = b3;
+                    let xt = xp.add(t * in_dim);
+                    for ic in 0..in_dim {
+                        let w_off = ic * 16;
+                        let x = _mm512_set1_ps(*xt.add(ic));
+                        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w0_base.add(w_off)), x, a0);
+                        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(w1_base.add(w_off)), x, a1);
+                        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(w2_base.add(w_off)), x, a2);
+                        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(w3_base.add(w_off)), x, a3);
+                    }
+                    let ot = op.add(t * out_dim + oc0);
+                    if FUSE == 1 {
+                        let (y0, y1, y2, y3) = silu_4x_512(a0, a1, a2, a3);
+                        _mm512_storeu_ps(ot, y0);
+                        _mm512_storeu_ps(ot.add(16), y1);
+                        _mm512_storeu_ps(ot.add(32), y2);
+                        _mm512_storeu_ps(ot.add(48), y3);
+                    } else {
+                        emit_linear16::<FUSE>(ot, a0);
+                        emit_linear16::<FUSE>(ot.add(16), a1);
+                        emit_linear16::<FUSE>(ot.add(32), a2);
+                        emit_linear16::<FUSE>(ot.add(48), a3);
+                    }
+                }
+            }
+            ob += 4;
+        }
+        // Register-blocked 2-block (32-col) microkernel for out_dim % 64 >= 32 (e.g. out_dim = 32, 96, 160).
+        while ob + 2 <= n_blk {
+            let w0_base = pw.add(ob * in_dim * 16);
+            let w1_base = w0_base.add(in_dim * 16);
+            let oc0 = ob * 16;
+            let b0 = _mm512_loadu_ps(bp.add(oc0));
+            let b1 = _mm512_loadu_ps(bp.add(oc0 + 16));
+            let mut t = 0usize;
+            while t + 8 <= n_tokens {
+                let mut a00 = b0;
+                let mut a01 = b1;
+                let mut a10 = b0;
+                let mut a11 = b1;
+                let mut a20 = b0;
+                let mut a21 = b1;
+                let mut a30 = b0;
+                let mut a31 = b1;
+                let mut a40 = b0;
+                let mut a41 = b1;
+                let mut a50 = b0;
+                let mut a51 = b1;
+                let mut a60 = b0;
+                let mut a61 = b1;
+                let mut a70 = b0;
+                let mut a71 = b1;
+                let xt0 = xp.add(t * in_dim);
+                let xt1 = xt0.add(in_dim);
+                let xt2 = xt1.add(in_dim);
+                let xt3 = xt2.add(in_dim);
+                let xt4 = xt3.add(in_dim);
+                let xt5 = xt4.add(in_dim);
+                let xt6 = xt5.add(in_dim);
+                let xt7 = xt6.add(in_dim);
+                for ic in 0..in_dim {
+                    let w_off = ic * 16;
+                    let w0 = _mm512_loadu_ps(w0_base.add(w_off));
+                    let w1 = _mm512_loadu_ps(w1_base.add(w_off));
+                    let x0 = _mm512_set1_ps(*xt0.add(ic));
+                    let x1 = _mm512_set1_ps(*xt1.add(ic));
+                    a00 = _mm512_fmadd_ps(w0, x0, a00);
+                    a01 = _mm512_fmadd_ps(w1, x0, a01);
+                    a10 = _mm512_fmadd_ps(w0, x1, a10);
+                    a11 = _mm512_fmadd_ps(w1, x1, a11);
+                    let x2 = _mm512_set1_ps(*xt2.add(ic));
+                    let x3 = _mm512_set1_ps(*xt3.add(ic));
+                    a20 = _mm512_fmadd_ps(w0, x2, a20);
+                    a21 = _mm512_fmadd_ps(w1, x2, a21);
+                    a30 = _mm512_fmadd_ps(w0, x3, a30);
+                    a31 = _mm512_fmadd_ps(w1, x3, a31);
+                    let x4 = _mm512_set1_ps(*xt4.add(ic));
+                    let x5 = _mm512_set1_ps(*xt5.add(ic));
+                    a40 = _mm512_fmadd_ps(w0, x4, a40);
+                    a41 = _mm512_fmadd_ps(w1, x4, a41);
+                    a50 = _mm512_fmadd_ps(w0, x5, a50);
+                    a51 = _mm512_fmadd_ps(w1, x5, a51);
+                    let x6 = _mm512_set1_ps(*xt6.add(ic));
+                    let x7 = _mm512_set1_ps(*xt7.add(ic));
+                    a60 = _mm512_fmadd_ps(w0, x6, a60);
+                    a61 = _mm512_fmadd_ps(w1, x6, a61);
+                    a70 = _mm512_fmadd_ps(w0, x7, a70);
+                    a71 = _mm512_fmadd_ps(w1, x7, a71);
+                }
+                let ot0 = op.add(t * out_dim + oc0);
+                let ot1 = ot0.add(out_dim);
+                let ot2 = ot1.add(out_dim);
+                let ot3 = ot2.add(out_dim);
+                let ot4 = ot3.add(out_dim);
+                let ot5 = ot4.add(out_dim);
+                let ot6 = ot5.add(out_dim);
+                let ot7 = ot6.add(out_dim);
+                if FUSE == 1 {
+                    let (y00, y01, y10, y11) = silu_4x_512(a00, a01, a10, a11);
+                    _mm512_storeu_ps(ot0, y00);
+                    _mm512_storeu_ps(ot0.add(16), y01);
+                    _mm512_storeu_ps(ot1, y10);
+                    _mm512_storeu_ps(ot1.add(16), y11);
+                    let (y20, y21, y30, y31) = silu_4x_512(a20, a21, a30, a31);
+                    _mm512_storeu_ps(ot2, y20);
+                    _mm512_storeu_ps(ot2.add(16), y21);
+                    _mm512_storeu_ps(ot3, y30);
+                    _mm512_storeu_ps(ot3.add(16), y31);
+                    let (y40, y41, y50, y51) = silu_4x_512(a40, a41, a50, a51);
+                    _mm512_storeu_ps(ot4, y40);
+                    _mm512_storeu_ps(ot4.add(16), y41);
+                    _mm512_storeu_ps(ot5, y50);
+                    _mm512_storeu_ps(ot5.add(16), y51);
+                    let (y60, y61, y70, y71) = silu_4x_512(a60, a61, a70, a71);
+                    _mm512_storeu_ps(ot6, y60);
+                    _mm512_storeu_ps(ot6.add(16), y61);
+                    _mm512_storeu_ps(ot7, y70);
+                    _mm512_storeu_ps(ot7.add(16), y71);
+                } else {
+                    emit_linear16::<FUSE>(ot0, a00);
+                    emit_linear16::<FUSE>(ot0.add(16), a01);
+                    emit_linear16::<FUSE>(ot1, a10);
+                    emit_linear16::<FUSE>(ot1.add(16), a11);
+                    emit_linear16::<FUSE>(ot2, a20);
+                    emit_linear16::<FUSE>(ot2.add(16), a21);
+                    emit_linear16::<FUSE>(ot3, a30);
+                    emit_linear16::<FUSE>(ot3.add(16), a31);
+                    emit_linear16::<FUSE>(ot4, a40);
+                    emit_linear16::<FUSE>(ot4.add(16), a41);
+                    emit_linear16::<FUSE>(ot5, a50);
+                    emit_linear16::<FUSE>(ot5.add(16), a51);
+                    emit_linear16::<FUSE>(ot6, a60);
+                    emit_linear16::<FUSE>(ot6.add(16), a61);
+                    emit_linear16::<FUSE>(ot7, a70);
+                    emit_linear16::<FUSE>(ot7.add(16), a71);
+                }
+                t += 8;
+            }
             while t + 4 <= n_tokens {
                 let mut a00 = b0;
                 let mut a01 = b1;
-                let mut a02 = b2;
-                let mut a03 = b3;
                 let mut a10 = b0;
                 let mut a11 = b1;
-                let mut a12 = b2;
-                let mut a13 = b3;
                 let mut a20 = b0;
                 let mut a21 = b1;
-                let mut a22 = b2;
-                let mut a23 = b3;
                 let mut a30 = b0;
                 let mut a31 = b1;
-                let mut a32 = b2;
-                let mut a33 = b3;
                 let xt0 = xp.add(t * in_dim);
                 let xt1 = xt0.add(in_dim);
                 let xt2 = xt1.add(in_dim);
@@ -3345,162 +3657,103 @@ mod avx512 {
                     let w_off = ic * 16;
                     let w0 = _mm512_loadu_ps(w0_base.add(w_off));
                     let w1 = _mm512_loadu_ps(w1_base.add(w_off));
-                    let w2 = _mm512_loadu_ps(w2_base.add(w_off));
-                    let w3 = _mm512_loadu_ps(w3_base.add(w_off));
                     let x0 = _mm512_set1_ps(*xt0.add(ic));
                     let x1 = _mm512_set1_ps(*xt1.add(ic));
                     let x2 = _mm512_set1_ps(*xt2.add(ic));
                     let x3 = _mm512_set1_ps(*xt3.add(ic));
                     a00 = _mm512_fmadd_ps(w0, x0, a00);
                     a01 = _mm512_fmadd_ps(w1, x0, a01);
-                    a02 = _mm512_fmadd_ps(w2, x0, a02);
-                    a03 = _mm512_fmadd_ps(w3, x0, a03);
                     a10 = _mm512_fmadd_ps(w0, x1, a10);
                     a11 = _mm512_fmadd_ps(w1, x1, a11);
-                    a12 = _mm512_fmadd_ps(w2, x1, a12);
-                    a13 = _mm512_fmadd_ps(w3, x1, a13);
                     a20 = _mm512_fmadd_ps(w0, x2, a20);
                     a21 = _mm512_fmadd_ps(w1, x2, a21);
-                    a22 = _mm512_fmadd_ps(w2, x2, a22);
-                    a23 = _mm512_fmadd_ps(w3, x2, a23);
                     a30 = _mm512_fmadd_ps(w0, x3, a30);
                     a31 = _mm512_fmadd_ps(w1, x3, a31);
-                    a32 = _mm512_fmadd_ps(w2, x3, a32);
-                    a33 = _mm512_fmadd_ps(w3, x3, a33);
                 }
                 let ot0 = op.add(t * out_dim + oc0);
                 let ot1 = ot0.add(out_dim);
                 let ot2 = ot1.add(out_dim);
                 let ot3 = ot2.add(out_dim);
                 if FUSE == 1 {
-                    let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
+                    let (y00, y01, y10, y11) = silu_4x_512(a00, a01, a10, a11);
                     _mm512_storeu_ps(ot0, y00);
                     _mm512_storeu_ps(ot0.add(16), y01);
-                    _mm512_storeu_ps(ot0.add(32), y02);
-                    _mm512_storeu_ps(ot0.add(48), y03);
-                    let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
                     _mm512_storeu_ps(ot1, y10);
                     _mm512_storeu_ps(ot1.add(16), y11);
-                    _mm512_storeu_ps(ot1.add(32), y12);
-                    _mm512_storeu_ps(ot1.add(48), y13);
-                    let (y20, y21, y22, y23) = silu_4x_512(a20, a21, a22, a23);
+                    let (y20, y21, y30, y31) = silu_4x_512(a20, a21, a30, a31);
                     _mm512_storeu_ps(ot2, y20);
                     _mm512_storeu_ps(ot2.add(16), y21);
-                    _mm512_storeu_ps(ot2.add(32), y22);
-                    _mm512_storeu_ps(ot2.add(48), y23);
-                    let (y30, y31, y32, y33) = silu_4x_512(a30, a31, a32, a33);
                     _mm512_storeu_ps(ot3, y30);
                     _mm512_storeu_ps(ot3.add(16), y31);
-                    _mm512_storeu_ps(ot3.add(32), y32);
-                    _mm512_storeu_ps(ot3.add(48), y33);
                 } else {
                     emit_linear16::<FUSE>(ot0, a00);
                     emit_linear16::<FUSE>(ot0.add(16), a01);
-                    emit_linear16::<FUSE>(ot0.add(32), a02);
-                    emit_linear16::<FUSE>(ot0.add(48), a03);
                     emit_linear16::<FUSE>(ot1, a10);
                     emit_linear16::<FUSE>(ot1.add(16), a11);
-                    emit_linear16::<FUSE>(ot1.add(32), a12);
-                    emit_linear16::<FUSE>(ot1.add(48), a13);
                     emit_linear16::<FUSE>(ot2, a20);
                     emit_linear16::<FUSE>(ot2.add(16), a21);
-                    emit_linear16::<FUSE>(ot2.add(32), a22);
-                    emit_linear16::<FUSE>(ot2.add(48), a23);
                     emit_linear16::<FUSE>(ot3, a30);
                     emit_linear16::<FUSE>(ot3.add(16), a31);
-                    emit_linear16::<FUSE>(ot3.add(32), a32);
-                    emit_linear16::<FUSE>(ot3.add(48), a33);
                 }
                 t += 4;
             }
-            while t + 2 <= n_tokens {
-                let mut a00 = b0;
-                let mut a01 = b1;
-                let mut a02 = b2;
-                let mut a03 = b3;
-                let mut a10 = b0;
-                let mut a11 = b1;
-                let mut a12 = b2;
-                let mut a13 = b3;
-                let xt0 = xp.add(t * in_dim);
-                let xt1 = xt0.add(in_dim);
-                for ic in 0..in_dim {
-                    let w_off = ic * 16;
-                    let w0 = _mm512_loadu_ps(w0_base.add(w_off));
-                    let w1 = _mm512_loadu_ps(w1_base.add(w_off));
-                    let w2 = _mm512_loadu_ps(w2_base.add(w_off));
-                    let w3 = _mm512_loadu_ps(w3_base.add(w_off));
-                    let x0 = _mm512_set1_ps(*xt0.add(ic));
-                    let x1 = _mm512_set1_ps(*xt1.add(ic));
-                    a00 = _mm512_fmadd_ps(w0, x0, a00);
-                    a01 = _mm512_fmadd_ps(w1, x0, a01);
-                    a02 = _mm512_fmadd_ps(w2, x0, a02);
-                    a03 = _mm512_fmadd_ps(w3, x0, a03);
-                    a10 = _mm512_fmadd_ps(w0, x1, a10);
-                    a11 = _mm512_fmadd_ps(w1, x1, a11);
-                    a12 = _mm512_fmadd_ps(w2, x1, a12);
-                    a13 = _mm512_fmadd_ps(w3, x1, a13);
-                }
-                let ot0 = op.add(t * out_dim + oc0);
-                let ot1 = ot0.add(out_dim);
-                if FUSE == 1 {
-                    let (y00, y01, y02, y03) = silu_4x_512(a00, a01, a02, a03);
-                    _mm512_storeu_ps(ot0, y00);
-                    _mm512_storeu_ps(ot0.add(16), y01);
-                    _mm512_storeu_ps(ot0.add(32), y02);
-                    _mm512_storeu_ps(ot0.add(48), y03);
-                    let (y10, y11, y12, y13) = silu_4x_512(a10, a11, a12, a13);
-                    _mm512_storeu_ps(ot1, y10);
-                    _mm512_storeu_ps(ot1.add(16), y11);
-                    _mm512_storeu_ps(ot1.add(32), y12);
-                    _mm512_storeu_ps(ot1.add(48), y13);
-                } else {
-                    emit_linear16::<FUSE>(ot0, a00);
-                    emit_linear16::<FUSE>(ot0.add(16), a01);
-                    emit_linear16::<FUSE>(ot0.add(32), a02);
-                    emit_linear16::<FUSE>(ot0.add(48), a03);
-                    emit_linear16::<FUSE>(ot1, a10);
-                    emit_linear16::<FUSE>(ot1.add(16), a11);
-                    emit_linear16::<FUSE>(ot1.add(32), a12);
-                    emit_linear16::<FUSE>(ot1.add(48), a13);
-                }
-                t += 2;
-            }
-            if t < n_tokens {
+            while t < n_tokens {
                 let mut a0 = b0;
                 let mut a1 = b1;
-                let mut a2 = b2;
-                let mut a3 = b3;
                 let xt = xp.add(t * in_dim);
                 for ic in 0..in_dim {
                     let w_off = ic * 16;
                     let x = _mm512_set1_ps(*xt.add(ic));
                     a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w0_base.add(w_off)), x, a0);
                     a1 = _mm512_fmadd_ps(_mm512_loadu_ps(w1_base.add(w_off)), x, a1);
-                    a2 = _mm512_fmadd_ps(_mm512_loadu_ps(w2_base.add(w_off)), x, a2);
-                    a3 = _mm512_fmadd_ps(_mm512_loadu_ps(w3_base.add(w_off)), x, a3);
                 }
                 let ot = op.add(t * out_dim + oc0);
-                if FUSE == 1 {
-                    let (y0, y1, y2, y3) = silu_4x_512(a0, a1, a2, a3);
-                    _mm512_storeu_ps(ot, y0);
-                    _mm512_storeu_ps(ot.add(16), y1);
-                    _mm512_storeu_ps(ot.add(32), y2);
-                    _mm512_storeu_ps(ot.add(48), y3);
-                } else {
-                    emit_linear16::<FUSE>(ot, a0);
-                    emit_linear16::<FUSE>(ot.add(16), a1);
-                    emit_linear16::<FUSE>(ot.add(32), a2);
-                    emit_linear16::<FUSE>(ot.add(48), a3);
-                }
+                emit_linear16::<FUSE>(ot, a0);
+                emit_linear16::<FUSE>(ot.add(16), a1);
+                t += 1;
             }
-            ob += 4;
+            ob += 2;
         }
         while ob < n_blk {
             let w_base = pw.add(ob * in_dim * 16);
             let oc0 = ob * 16;
             let b0 = _mm512_loadu_ps(bp.add(oc0));
-            for t in 0..n_tokens {
+            let mut t = 0usize;
+            while t + 4 <= n_tokens {
+                let mut a0 = b0;
+                let mut a1 = b0;
+                let mut a2 = b0;
+                let mut a3 = b0;
+                let xt0 = xp.add(t * in_dim);
+                let xt1 = xt0.add(in_dim);
+                let xt2 = xt1.add(in_dim);
+                let xt3 = xt2.add(in_dim);
+                for ic in 0..in_dim {
+                    let w0 = _mm512_loadu_ps(w_base.add(ic * 16));
+                    a0 = _mm512_fmadd_ps(w0, _mm512_set1_ps(*xt0.add(ic)), a0);
+                    a1 = _mm512_fmadd_ps(w0, _mm512_set1_ps(*xt1.add(ic)), a1);
+                    a2 = _mm512_fmadd_ps(w0, _mm512_set1_ps(*xt2.add(ic)), a2);
+                    a3 = _mm512_fmadd_ps(w0, _mm512_set1_ps(*xt3.add(ic)), a3);
+                }
+                let ot0 = op.add(t * out_dim + oc0);
+                let ot1 = ot0.add(out_dim);
+                let ot2 = ot1.add(out_dim);
+                let ot3 = ot2.add(out_dim);
+                if FUSE == 1 {
+                    let (y0, y1, y2, y3) = silu_4x_512(a0, a1, a2, a3);
+                    _mm512_storeu_ps(ot0, y0);
+                    _mm512_storeu_ps(ot1, y1);
+                    _mm512_storeu_ps(ot2, y2);
+                    _mm512_storeu_ps(ot3, y3);
+                } else {
+                    emit_linear16::<FUSE>(ot0, a0);
+                    emit_linear16::<FUSE>(ot1, a1);
+                    emit_linear16::<FUSE>(ot2, a2);
+                    emit_linear16::<FUSE>(ot3, a3);
+                }
+                t += 4;
+            }
+            while t < n_tokens {
                 let mut a0 = b0;
                 let xt = xp.add(t * in_dim);
                 for ic in 0..in_dim {
@@ -3511,6 +3764,7 @@ mod avx512 {
                     );
                 }
                 emit_linear16::<FUSE>(op.add(t * out_dim + oc0), a0);
+                t += 1;
             }
             ob += 1;
         }
