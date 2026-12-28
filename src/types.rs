@@ -538,21 +538,22 @@ impl Default for LongReadCalibration {
 
 impl LongReadCalibration {
     /// Returns true when Pass-1 error/indel/junction-jitter statistics indicate a noisy long-read
-    /// protocol (e.g. ONT cDNA/dRNA) rather than high-accuracy PacBio HiFi/Iso-Seq.
+    /// protocol (e.g. ONT cDNA/dRNA) rather than PacBio HiFi or Sequel Iso-Seq (`~0.1-0.9%` indel).
     #[inline]
     pub fn is_noisy_long_read(&self) -> bool {
-        self.mean_error_rate >= 0.010
-            || self.mean_indel_rate >= 0.008
-            || (self.junc_singleton_frac >= 0.50 && self.junc_jitter_frac >= 0.12)
+        self.mean_error_rate >= 0.018
+            || self.mean_indel_rate >= 0.015
+            || (self.junc_singleton_frac >= 0.55 && self.junc_jitter_frac >= 0.14)
+            || (self.unstranded_frac >= 0.35 && self.junc_singleton_frac >= 0.50)
     }
 
     /// Continuous noise severity in `[0.0, 1.0]` combining edit/indel rate and junction jitter.
     #[inline]
     pub fn noise_severity(&self) -> f32 {
-        let err_s = ((self.mean_error_rate - 0.004) / 0.020).clamp(0.0, 1.0);
-        let ind_s = ((self.mean_indel_rate - 0.003) / 0.018).clamp(0.0, 1.0);
-        let j_s = if self.junc_singleton_frac >= 0.45 {
-            ((self.junc_jitter_frac - 0.08) / 0.12).clamp(0.0, 1.0)
+        let err_s = ((self.mean_error_rate - 0.010) / 0.025).clamp(0.0, 1.0);
+        let ind_s = ((self.mean_indel_rate - 0.008) / 0.020).clamp(0.0, 1.0);
+        let j_s = if self.junc_singleton_frac >= 0.50 {
+            ((self.junc_jitter_frac - 0.10) / 0.12).clamp(0.0, 1.0)
         } else {
             0.0
         };

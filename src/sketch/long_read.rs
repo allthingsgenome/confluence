@@ -1716,6 +1716,30 @@ mod tests {
         );
         assert!(cal_pb.mean_indel_rate < 0.005);
 
+        // 2b) PacBio Sequel Iso-Seq profile (~0.82% error/indel, 0% unstranded, ~43% singletons)
+        // must NOT be misclassified as noisy ONT!
+        let mut pb_sequel = LongReadCalibAccumulator::new("pb_sequel");
+        for i in 0..40u32 {
+            let mut r = make_lr(
+                2000 + (i / 2) * 500,
+                1000,
+                RawOrient::R1Fwd,
+                Some(Strand::Plus),
+                true,
+                if i < 5 { 10 } else { 0 },
+                0,
+            );
+            r.introns = smallvec![(2500 + (i / 2) * 500, 3000 + (i / 2) * 500)];
+            r.mismatches = 9;
+            r.indel_bp = 8;
+            pb_sequel.observe_read(&r);
+        }
+        let cal_sequel = pb_sequel.finalize();
+        assert!(
+            !cal_sequel.is_noisy_long_read(),
+            "PacBio Sequel (~0.8-0.9% indel) must NOT be flagged noisy ONT: {cal_sequel:?}"
+        );
+
         // 3) polya_tes_ends tracking + v2 binary/zstd codec roundtrip!
         let mut builder = LongReadTileBuilder::new(0);
         for i in 0..4u32 {

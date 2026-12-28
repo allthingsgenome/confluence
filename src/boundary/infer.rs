@@ -585,24 +585,6 @@ pub fn predict_strand_boundaries_with_fine(
         }
     }
 
-    // Post-BoundaryNet 3' TES Bayes log-odds update from verified long-read 3' termini
-    // (strictly skipped when `--long` is not passed -> 0-byte diff in short-read-only mode!).
-    if run_fine && !tg.long_read_samples.is_empty() && strand != Strand::Unstranded {
-        apply_long_read_tes_bayes_prior(
-            tg,
-            strand,
-            calib,
-            fasta,
-            preds_start,
-            preds_end,
-            total_bins,
-            &mut p_tes_coarse,
-            &p_ttz_coarse,
-            &state_probs_coarse,
-            &mut all_refined_tes,
-        );
-    }
-
     let refined_tss = nms_dedup_peaks(all_refined_tss);
     let refined_tes = nms_dedup_peaks(all_refined_tes);
     let refined_split = nms_dedup_peaks(all_refined_split);
@@ -623,6 +605,43 @@ pub fn predict_strand_boundaries_with_fine(
     })
 }
 
+/// Applies the calibrated post-`BoundaryNet` verified long-read 3' TES Bayes log-odds prior to
+/// `boundary_out` strictly AFTER locus splitting (`partition_and_split_loci_mut`) and nascent
+/// TU decoding (`decode_nascent_tus_with_loci`) so neither gene splitting nor nascent TUs are
+/// perturbed, and short-read-only runs (`tg.long_read_samples.is_empty()`) are a 0-byte no-op.
+pub fn apply_long_read_tes_bayes_prior_to_output(
+    tg: &TileGroup,
+    calib: &CohortCalibration,
+    fasta: Option<&FastaStore>,
+    boundary_out: &mut BoundaryOutput,
+) {
+    if tg.long_read_samples.is_empty() {
+        return;
+    }
+    for strand_preds in [boundary_out.plus.as_mut(), boundary_out.minus.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        if strand_preds.strand == Strand::Unstranded {
+            continue;
+        }
+        let total_bins = strand_preds.p_tes_coarse.len();
+        apply_long_read_tes_bayes_prior(
+            tg,
+            strand_preds.strand,
+            calib,
+            fasta,
+            strand_preds.start,
+            strand_preds.end,
+            total_bins,
+            &mut strand_preds.p_tes_coarse,
+            &strand_preds.p_ttz_coarse,
+            &strand_preds.state_probs_coarse,
+            &mut strand_preds.refined_tes,
+        );
+    }
+}
+
 #[inline]
 fn bayes_update_prob(p: f32, delta_logodds: f32) -> f32 {
     let pc = p.clamp(1e-6, 1.0 - 1e-6);
@@ -632,7 +651,8 @@ fn bayes_update_prob(p: f32, delta_logodds: f32) -> f32 {
 
 /// Applies calibrated post-`BoundaryNet` 3' TES Bayes log-odds updates from verified
 /// long-read 3' termini (passing the genomic A-tract internal-priming veto unless rescued by
-/// nascent TTZ cleavage drop) to both `p_tes_coarse` and `all_refined_tes`.
+/// nascent TTZ cleavage drop) ONLY onto already-detected TES peaks (`all_refined_tes` within
+/// `±40 bp` or `p_tes_coarse >= 0.40`), preserving splice-graph exon partitioning 100%.
 #[allow(clippy::too_many_arguments)]
 fn apply_long_read_tes_bayes_prior(
     tg: &TileGroup,
@@ -645,7 +665,7 @@ fn apply_long_read_tes_bayes_prior(
     p_tes_coarse: &mut [f32],
     p_ttz_coarse: &[f32],
     state_probs_coarse: &[[f32; 4]],
-    all_refined_tes: &mut Vec<(u32, f32)>,
+    all_refined_tes: &mut [(u32, f32)],
 ) {
     let clusters = extract_verified_lr_tes_clusters(tg, strand, calib, fasta);
     if clusters.is_empty() || total_bins == 0 {
@@ -655,7 +675,6 @@ fn apply_long_read_tes_bayes_prior(
     // Sort existing refined TES peaks once for deterministic O(log P) proximity lookup.
     all_refined_tes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
 
-    let mut injected: Vec<(u32, f32)> = Vec::new();
     const REFINE_MATCH_RAD: u32 = 40;
 
     for cl in &clusters {
@@ -684,36 +703,19 @@ fn apply_long_read_tes_bayes_prior(
         let hi =
             all_refined_tes.partition_point(|&(p, _)| p <= cl.pos.saturating_add(REFINE_MATCH_RAD));
         let has_refined_near = lo < hi;
-        let has_strong_coarse = orig_coarse >= 0.35
-            && (cl.polya_support >= 1.0 || (cl.has_pas && cl.total_support >= 4.0));
 
-        // Only apply post-BoundaryNet Bayes log-odds update where BoundaryNet already sees
-        // TES boundary evidence (refined peak within ±40 bp, or coarse >= 0.35 with poly(A)/PAS
-        // verification). Never invent brand-new TES peaks inside flat gene bodies where
-        // BoundaryNet is silent, preventing spurious locus splitting in `split.rs`!
-        if !has_refined_near && !has_strong_coarse {
-            continue;
-        }
-
-        p_tes_coarse[b] = bayes_update_prob(orig_coarse.max(0.05), delta);
-
+        // Probability-only calibration on already-detected BoundaryNet TES peaks/bins
+        // (never creates new internal exon cuts or splits inside `builder.rs`!).
         if has_refined_near {
             for item in &mut all_refined_tes[lo..hi] {
                 item.1 = bayes_update_prob(item.1, delta);
             }
-            // Note: exact 1-bp terminal coordinate snapping is performed post-graph-construction
-            // in `snap_hybrid_terminal_tes_anchors` so we never create spurious 10-35 bp sliver
-            // contiguous exons inside `builder.rs` that perturb NMF flow decomposition!
-        } else {
-            let p_new = bayes_update_prob(orig_coarse.max(0.10), delta);
-            if p_new >= BOUNDARY_PEAK_THRESHOLD {
-                injected.push((cl.pos, p_new));
+            if orig_coarse >= BOUNDARY_PEAK_THRESHOLD {
+                p_tes_coarse[b] = bayes_update_prob(orig_coarse, delta);
             }
+        } else if orig_coarse >= BOUNDARY_PEAK_THRESHOLD {
+            p_tes_coarse[b] = bayes_update_prob(orig_coarse, delta);
         }
-    }
-
-    if !injected.is_empty() {
-        all_refined_tes.extend(injected);
     }
 }
 

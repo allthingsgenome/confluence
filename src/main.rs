@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use confluence::boundary::{
-    decode_nascent_tus, decode_nascent_tus_with_loci, partition_and_split_loci_mut,
-    predict_strand_boundaries_with_fine,
+    apply_long_read_tes_bayes_prior_to_output, decode_nascent_tus, decode_nascent_tus_with_loci,
+    partition_and_split_loci_mut, predict_strand_boundaries_with_fine,
 };
 use confluence::calibrate::{
     build_merged_rna_targets_arc, finalize_cohort_calibration, NascentCalibAccumulator,
@@ -785,6 +785,15 @@ fn run() -> Result<()> {
                                     0
                                 };
                                 drop(loci);
+
+                                if n_long > 0 {
+                                    apply_long_read_tes_bayes_prior_to_output(
+                                        &tg,
+                                        &calib,
+                                        fasta.as_deref(),
+                                        &mut boundary_out,
+                                    );
+                                }
 
                                 let local_guides = guides_by_chrom
                                     .get(chrom_id)

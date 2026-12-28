@@ -16,7 +16,8 @@ pub use hsmm::{
 };
 pub use hsmm_joint::{decode_joint_two_strand_hsmm, JointNascentState};
 pub use infer::{
-    predict_strand_boundaries, predict_strand_boundaries_with_fine, predict_tile_boundaries,
+    apply_long_read_tes_bayes_prior_to_output, predict_strand_boundaries,
+    predict_strand_boundaries_with_fine, predict_tile_boundaries,
 };
 pub use priors::FastaPriors;
 pub use split::{
