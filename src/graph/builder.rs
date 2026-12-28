@@ -972,6 +972,108 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
         }
     }
 
+    // Identify ultra-low-fraction (<~2.4%-PSI, >=40:1 unspliced-to-spliced) trace cryptic
+    // exitrons inside deep (>=100x flank, >=50x interior) verified unspliced domains so we do
+    // NOT emit spurious `EdgeKind::Splice` edges for them (e.g. secondary-only 1.3%-PSI MALAT1
+    // exitrons where IRLS can otherwise dump 70x splice-weight flow onto a 2-exon parasite and
+    // starve the intact full-length single-exon lncRNA). Preserves `fixed_anchors`/`cutpoints`
+    // and `constitutive_exitrons` so boundary guards and contiguous traversal stay invariant;
+    // never runs on spliced multi-exon genes (`constitutive_exitrons` is empty there), `-G`
+    // guide introns, or real 1-of-N tissue-specific spliced isoforms (>=3.2% PSI in active sample).
+    let mut trace_cryptic_exitrons: FastHashSet<(u32, u32)> = FastHashSet::default();
+    if !constitutive_exitrons.is_empty() {
+        let mut guide_intron_set: FastHashSet<(u32, u32)> = FastHashSet::default();
+        for g in &local_guides {
+            for &(gd, ga) in &g.introns {
+                guide_intron_set.insert((gd, ga));
+            }
+        }
+        for &(d, a) in &constitutive_exitrons {
+            if guide_intron_set.contains(&(d, a)) {
+                continue;
+            }
+            let junc_vec = junc_cov_map.get(&(d, a));
+            let mut tot_junc = 0.0_f32;
+            let mut tot_seg = 0.0_f32;
+            let mut tot_flank = 0.0_f32;
+            let mut tot_junc_all = 0.0_f32;
+            let mut tot_seg_all = 0.0_f32;
+            let mut any_deep = false;
+            let mut max_norm_flank = 0.0_f32;
+            let mut per_sample_stats: SmallVec<[(f32, f32, f32, f32); 16]> =
+                SmallVec::with_capacity(n_rna);
+            for (s, sl) in sense_slices.iter().enumerate() {
+                let seg_s = rle_mean(sl, d, a);
+                let lf_s = rle_mean(sl, d.saturating_sub(50), d);
+                let rf_s = rle_mean(sl, a, a.saturating_add(50));
+                let flank_s = lf_s.min(rf_s);
+                let junc_s = junc_vec
+                    .and_then(|v| v.get(s))
+                    .copied()
+                    .filter(|c| c.is_finite() && *c > 0.0)
+                    .unwrap_or(0.0);
+                let norm_f = calib
+                    .rna
+                    .get(s)
+                    .map(|r| {
+                        if r.norm_factor.is_finite() {
+                            r.norm_factor.max(1.0)
+                        } else {
+                            1.0
+                        }
+                    })
+                    .unwrap_or(1.0);
+                let norm_flank = flank_s / norm_f;
+                tot_junc_all += junc_s;
+                tot_seg_all += seg_s;
+                let is_elig = !req_str_cut
+                    || calib
+                        .rna
+                        .get(s)
+                        .map(|r| r.strand_mode)
+                        .unwrap_or(StrandMode::Unstranded)
+                        != StrandMode::Unstranded;
+                if is_elig {
+                    tot_junc += junc_s;
+                    tot_seg += seg_s;
+                    tot_flank += flank_s;
+                    if seg_s >= 50.0 && flank_s >= 100.0 {
+                        any_deep = true;
+                    }
+                    if norm_flank > max_norm_flank {
+                        max_norm_flank = norm_flank;
+                    }
+                }
+                per_sample_stats.push((seg_s, flank_s, junc_s, norm_flank));
+            }
+            if !any_deep
+                || tot_junc_all <= 0.0
+                || tot_seg < 40.0 * tot_junc
+                || tot_flank < 40.0 * tot_junc
+                || tot_seg_all < 40.0 * tot_junc_all
+            {
+                continue;
+            }
+            let min_active_norm = 0.05 * max_norm_flank;
+            let all_active_trace =
+                per_sample_stats
+                    .iter()
+                    .all(|&(seg_s, flank_s, junc_s, norm_flank)| {
+                        if junc_s <= 0.0
+                            || norm_flank < min_active_norm
+                            || (flank_s < 10.0 && junc_s < 5.0)
+                        {
+                            true
+                        } else {
+                            seg_s >= 30.0 * junc_s && flank_s >= 30.0 * junc_s
+                        }
+                    });
+            if all_active_trace {
+                trace_cryptic_exitrons.insert((d, a));
+            }
+        }
+    }
+
     // Coverage island start/end boundaries inside locus (where pooled coverage > 0),
     // bridging narrow (<= 50 bp), PE-bridged (<= 150 bp), and (for unspliced loci)
     // micro-gap / low-complexity repeat dips inside continuous exons.
@@ -1406,6 +1508,9 @@ pub fn build_splice_graph_from_projected_with_excluded_bg(
 
     let mut junc_to_edge_id: FastHashMap<(u32, u32), usize> = FastHashMap::default();
     for fj in &filtered_juncs {
+        if trace_cryptic_exitrons.contains(&(fj.key.donor, fj.key.acceptor)) {
+            continue;
+        }
         let Some(&u) = end_to_node.get(&fj.key.donor) else {
             continue;
         };
@@ -10101,6 +10206,120 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == EdgeKind::SourceToExon && e.to == rebound_node.id),
             "no SourceToExon edge should enter rebound acceptor 14_243"
+        );
+    }
+
+    #[test]
+    fn trace_cryptic_exitron_in_deep_unspliced_lncrna_suppressed_from_splice_edges() {
+        let mut reg = ChromRegistry::new();
+        let chr1 = reg.get_or_insert("chr1", 40_000);
+        let mut store = SketchStore::new(1, 0).unwrap();
+        store.register_chrom_lengths(&reg);
+
+        // Deep 200x continuous unspliced Plus lncRNA [10_000, 18_000) with:
+        //  - 1.5%-PSI trace cryptic exitron (11_500, 13_000) (3 reads in 200x body -> 66:1 ratio)
+        //  - 8.3%-PSI real alternative splice (15_000, 15_400) (18 reads in 200x body -> 11:1 ratio)
+        let mut s0 = RnaTileBuilder::new(0);
+        for _ in 0..200 {
+            let mut r = test_read(chr1, vec![(10_000, 18_000)], vec![], vec![], vec![]);
+            r.raw_orient = RawOrient::R1Rev;
+            s0.ingest_read(&r);
+        }
+        for _ in 0..3 {
+            let mut r = test_read(
+                chr1,
+                vec![(11_450, 11_500), (13_000, 13_050)],
+                vec![(11_500, 13_000)],
+                vec![25],
+                vec![25],
+            );
+            r.raw_orient = RawOrient::R1Rev;
+            s0.ingest_read(&r);
+        }
+        for _ in 0..18 {
+            let mut r = test_read(
+                chr1,
+                vec![(14_950, 15_000), (15_400, 15_450)],
+                vec![(15_000, 15_400)],
+                vec![25],
+                vec![25],
+            );
+            r.raw_orient = RawOrient::R1Rev;
+            s0.ingest_read(&r);
+        }
+        s0.finish_into_store(&mut store).unwrap();
+
+        let mut calib = CohortCalibration::default();
+        calib.rna.push(RnaCalibration {
+            sample_name: "rf_total".to_string(),
+            strand_mode: StrandMode::Rf,
+            pre_mrna_ratio: 0.15,
+            mu_bg: 0.05,
+            norm_factor: 1.0,
+            ..Default::default()
+        });
+        let tg = store.materialize_tile_group(chr1, &[0], &calib).unwrap();
+        let pp = ProjectedStrandSignals::build(&tg, Strand::Plus, &calib, None);
+
+        let g = build_splice_graph_from_projected_with_excluded_bg(
+            &pp,
+            chr1,
+            10_000,
+            18_000,
+            None,
+            &[],
+            &[],
+            &calib,
+            None,
+            &[],
+        );
+        let splice_coords: Vec<(u32, u32)> = g
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Splice)
+            .map(|e| (g.exons[e.from].end, g.exons[e.to].start))
+            .collect();
+        assert!(
+            !splice_coords.contains(&(11_500, 13_000)),
+            "1.5%-PSI trace cryptic exitron (11_500, 13_000) in 200x unspliced lncRNA must be suppressed from Splice edges: {splice_coords:?}"
+        );
+        assert!(
+            splice_coords.contains(&(15_000, 15_400)),
+            "8.3%-PSI alternative splice (15_000, 15_400) must remain preserved as a Splice edge: {splice_coords:?}"
+        );
+
+        // When provided as a -G guide intron, even a 1.5%-PSI intron MUST remain preserved!
+        let guide = GuideTranscript {
+            chrom_id: chr1,
+            strand: Strand::Plus,
+            start: 10_000,
+            end: 18_000,
+            exons: vec![(10_000, 11_500), (13_000, 18_000)],
+            introns: vec![(11_500, 13_000)],
+            reference_id: "G_EXITRON".to_string(),
+            ref_gene_name: "MALAT1_SYNTH".to_string(),
+        };
+        let g_guided = build_splice_graph_from_projected_with_excluded_bg(
+            &pp,
+            chr1,
+            10_000,
+            18_000,
+            None,
+            &[],
+            &[guide],
+            &calib,
+            None,
+            &[],
+        );
+        let guided_splices: Vec<(u32, u32)> = g_guided
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Splice)
+            .map(|e| (g_guided.exons[e.from].end, g_guided.exons[e.to].start))
+            .collect();
+        assert!(
+            guided_splices.contains(&(11_500, 13_000)),
+            "-G guide intron (11_500, 13_000) must remain preserved: {guided_splices:?}"
         );
     }
 }
