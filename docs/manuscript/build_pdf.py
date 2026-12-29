@@ -541,7 +541,7 @@ def markdown_to_typst(md_text: str) -> str:
 )
 #v(10pt)
 #par(first-line-indent: 0pt, justify: false, spacing: 0.4em)[
-  #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 7.9pt, weight: "bold", tracking: 0.09em, fill: rgb("#169873"))[PREPRINT · COMPUTATIONAL TRANSCRIPTOMICS · CONFLUENCE v1.0]
+  #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 7.9pt, weight: "bold", tracking: 0.09em, fill: rgb("#169873"))[PREPRINT · COMPUTATIONAL TRANSCRIPTOMICS · CONFLUENCE v2.0]
 ]
 #v(3pt)
 #par(first-line-indent: 0pt, justify: false, leading: 0.50em, spacing: 0.6em)[

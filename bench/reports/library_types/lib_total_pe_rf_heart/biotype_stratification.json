@@ -1,5 +1,5 @@
 {
-  "ref_gtf": "bench/data/references/grch38/gencode.v46.annotation.gtf",
+  "ref_gtf": "/home/carlos/dev/transcriptome_assembly/bench/data/references/grch38/gencode.v46.annotation.gtf",
   "chrs": [
     "chr1",
     "chr10",
@@ -149,76 +149,76 @@
       }
     },
     "confluence_rna": {
-      "pred_total": 10299,
+      "pred_total": 9399,
       "se_n_ref": 4406,
-      "se_n_pred": 472,
-      "se_sn": 1.91,
-      "se_pr": 17.8,
-      "se_f1": 3.45,
+      "se_n_pred": 508,
+      "se_sn": 2.04,
+      "se_pr": 17.52,
+      "se_f1": 3.65,
       "biotype_stratification_available": true,
-      "unannotated_pred_count": 213,
-      "lncrna_sn": 3.48,
-      "lncrna_1ex_sn": 3.41,
-      "lncrna_2ex_sn": 5.81,
-      "lncrna_3plus_ex_sn": 2.51,
-      "lncrna_pr": 34.31,
-      "lncrna_f1": 6.32,
-      "pc_sn": 12.53,
+      "unannotated_pred_count": 223,
+      "lncrna_sn": 3.44,
+      "lncrna_1ex_sn": 4.09,
+      "lncrna_2ex_sn": 5.29,
+      "lncrna_3plus_ex_sn": 2.6,
+      "lncrna_pr": 35.53,
+      "lncrna_f1": 6.27,
+      "pc_sn": 12.41,
       "pc_1ex_sn": 10.61,
-      "pc_2ex_sn": 7.67,
-      "pc_3plus_ex_sn": 13.19,
-      "pc_pr": 36.39,
-      "pc_f1": 18.64,
-      "lnc_to_pc_recall_ratio": 0.2777,
-      "lnc_ctx_intergenic_sn": 2.52,
-      "lnc_ctx_divergent_sn": 8.29,
-      "lnc_ctx_antisense_sn": 4.18,
+      "pc_2ex_sn": 6.77,
+      "pc_3plus_ex_sn": 13.17,
+      "pc_pr": 39.77,
+      "pc_f1": 18.92,
+      "lnc_to_pc_recall_ratio": 0.2772,
+      "lnc_ctx_intergenic_sn": 2.54,
+      "lnc_ctx_divergent_sn": 8.42,
+      "lnc_ctx_antisense_sn": 3.88,
       "lnc_ctx_sense_sn": 2.73,
-      "lnc_ctx_proximal_other_sn": 1.05,
-      "se_ref_matched": 84,
-      "se_pred_matched": 84,
+      "lnc_ctx_proximal_other_sn": 2.09,
+      "se_ref_matched": 90,
+      "se_pred_matched": 89,
       "locus_pred_distribution": {
-        "protein_coding": 9195,
-        "lncRNA": 752,
-        "other": 139,
-        "intergenic_unannotated": 113,
-        "unannotated_antisense": 100
+        "protein_coding": 8332,
+        "lncRNA": 712,
+        "other": 132,
+        "intergenic_unannotated": 109,
+        "unannotated_antisense": 114
       },
       "biotypes": {
         "lncRNA": {
           "ref_tx": 8280,
-          "tp_ref_tx": 288,
-          "tx_recall_pct": 3.48,
-          "locus_pred_tx": 752,
-          "locus_tp_pred": 258,
-          "locus_precision_pct": 34.31,
-          "locus_f1_pct": 6.32,
+          "tp_ref_tx": 285,
+          "tx_recall_pct": 3.44,
+          "locus_pred_tx": 712,
+          "locus_tp_pred": 253,
+          "locus_precision_pct": 35.53,
+          "locus_f1_pct": 6.27,
           "exon_strat": {
             "1ex": {
               "ref_tx": 587,
-              "tp_ref_tx": 20,
-              "recall_pct": 3.41
+              "tp_ref_tx": 24,
+              "recall_pct": 4.09
             },
             "2ex": {
               "ref_tx": 2270,
-              "tp_ref_tx": 132,
-              "recall_pct": 5.81
+              "tp_ref_tx": 120,
+              "recall_pct": 5.29
             },
             "3plus_ex": {
               "ref_tx": 5423,
-              "tp_ref_tx": 136,
-              "recall_pct": 2.51
+              "tp_ref_tx": 141,
+              "recall_pct": 2.6
             }
           }
         },
         "protein_coding": {
           "ref_tx": 27518,
-          "tp_ref_tx": 3448,
-          "tx_recall_pct": 12.53,
-          "locus_pred_tx": 9195,
-          "locus_tp_pred": 3346,
-          "locus_precision_pct": 36.39,
-          "locus_f1_pct": 18.64,
+          "tp_ref_tx": 3415,
+          "tx_recall_pct": 12.41,
+          "locus_pred_tx": 8332,
+          "locus_tp_pred": 3314,
+          "locus_precision_pct": 39.77,
+          "locus_f1_pct": 18.92,
           "exon_strat": {
             "1ex": {
               "ref_tx": 330,
@@ -227,40 +227,40 @@
             },
             "2ex": {
               "ref_tx": 3118,
-              "tp_ref_tx": 239,
-              "recall_pct": 7.67
+              "tp_ref_tx": 211,
+              "recall_pct": 6.77
             },
             "3plus_ex": {
               "ref_tx": 24070,
-              "tp_ref_tx": 3174,
-              "recall_pct": 13.19
+              "tp_ref_tx": 3169,
+              "recall_pct": 13.17
             }
           }
         },
         "other": {
           "ref_tx": 4169,
-          "tp_ref_tx": 39,
-          "tx_recall_pct": 0.94,
-          "locus_pred_tx": 139,
-          "locus_tp_pred": 41,
-          "locus_precision_pct": 29.5
+          "tp_ref_tx": 40,
+          "tx_recall_pct": 0.96,
+          "locus_pred_tx": 132,
+          "locus_tp_pred": 39,
+          "locus_precision_pct": 29.55
         }
       },
       "lnc_context": {
         "intergenic": {
           "ref_tx": 4411,
-          "tp_ref_tx": 111,
-          "recall_pct": 2.52
+          "tp_ref_tx": 112,
+          "recall_pct": 2.54
         },
         "divergent": {
           "ref_tx": 736,
-          "tp_ref_tx": 61,
-          "recall_pct": 8.29
+          "tp_ref_tx": 62,
+          "recall_pct": 8.42
         },
         "antisense": {
           "ref_tx": 2319,
-          "tp_ref_tx": 97,
-          "recall_pct": 4.18
+          "tp_ref_tx": 90,
+          "recall_pct": 3.88
         },
         "sense": {
           "ref_tx": 623,
@@ -269,8 +269,8 @@
         },
         "proximal_other": {
           "ref_tx": 191,
-          "tp_ref_tx": 2,
-          "recall_pct": 1.05
+          "tp_ref_tx": 4,
+          "recall_pct": 2.09
         }
       }
     },

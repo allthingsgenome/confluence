@@ -1,5 +1,5 @@
 {
-  "ref_gtf": "bench/data/references/dm6/dm6.ensGene.gtf",
+  "ref_gtf": "/home/carlos/dev/transcriptome_assembly/bench/data/references/dm6/dm6.ensGene.gtf",
   "chrs": null,
   "biotype_stratification_available": false,
   "ref_counts": {
@@ -43,12 +43,12 @@
       "se_pred_matched": 9
     },
     "confluence_joint": {
-      "pred_total": 6429,
+      "pred_total": 6442,
       "se_n_ref": 5787,
-      "se_n_pred": 4005,
-      "se_sn": 1.43,
-      "se_pr": 1.87,
-      "se_f1": 1.62,
+      "se_n_pred": 4290,
+      "se_sn": 1.56,
+      "se_pr": 1.89,
+      "se_f1": 1.71,
       "biotype_stratification_available": false,
       "unannotated_pred_count": null,
       "lncrna_sn": null,
@@ -69,16 +69,16 @@
       "lnc_ctx_antisense_sn": null,
       "lnc_ctx_sense_sn": null,
       "lnc_ctx_proximal_other_sn": null,
-      "se_ref_matched": 83,
-      "se_pred_matched": 75
+      "se_ref_matched": 90,
+      "se_pred_matched": 81
     },
     "confluence_rna": {
-      "pred_total": 7358,
+      "pred_total": 7080,
       "se_n_ref": 5787,
-      "se_n_pred": 5282,
-      "se_sn": 1.42,
-      "se_pr": 1.48,
-      "se_f1": 1.45,
+      "se_n_pred": 4973,
+      "se_sn": 1.35,
+      "se_pr": 1.45,
+      "se_f1": 1.4,
       "biotype_stratification_available": false,
       "unannotated_pred_count": null,
       "lncrna_sn": null,
@@ -99,8 +99,8 @@
       "lnc_ctx_antisense_sn": null,
       "lnc_ctx_sense_sn": null,
       "lnc_ctx_proximal_other_sn": null,
-      "se_ref_matched": 82,
-      "se_pred_matched": 78
+      "se_ref_matched": 78,
+      "se_pred_matched": 72
     },
     "psiclass": {
       "pred_total": 10301,

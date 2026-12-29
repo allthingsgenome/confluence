@@ -6,9 +6,9 @@
     "ref_exonic_bp": 10434,
     "Confluence": {
       "found": true,
-      "n_tx": 3,
-      "max_exonic_bp": 3266,
-      "max_span_bp": 3266,
+      "n_tx": 6,
+      "max_exonic_bp": 8249,
+      "max_span_bp": 8249,
       "exons": 1
     },
     "StringTie3 (Best)": {
@@ -53,7 +53,7 @@
       "max_span_bp": 1651,
       "exons": 1
     },
-    "pct_Confluence": 31.301514280237683,
+    "pct_Confluence": 79.05884608012268,
     "pct_StringTie3": 66.12995974698103,
     "pct_Scallop2": 0.0,
     "pct_PsiCLASS": 0.0
@@ -65,9 +65,9 @@
     "ref_exonic_bp": 5401,
     "Confluence": {
       "found": true,
-      "n_tx": 2,
-      "max_exonic_bp": 1337,
-      "max_span_bp": 1337,
+      "n_tx": 1,
+      "max_exonic_bp": 5327,
+      "max_span_bp": 5327,
       "exons": 1
     },
     "StringTie3 (Best)": {
@@ -112,7 +112,7 @@
       "max_span_bp": 4097,
       "exons": 1
     },
-    "pct_Confluence": 24.75467506017404,
+    "pct_Confluence": 98.62988335493426,
     "pct_StringTie3": 98.64839844473245,
     "pct_Scallop2": 98.64839844473245,
     "pct_PsiCLASS": 0.0
@@ -124,10 +124,10 @@
     "ref_exonic_bp": 22743,
     "Confluence": {
       "found": true,
-      "n_tx": 4,
-      "max_exonic_bp": 7553,
-      "max_span_bp": 7553,
-      "exons": 1
+      "n_tx": 3,
+      "max_exonic_bp": 20081,
+      "max_span_bp": 20404,
+      "exons": 2
     },
     "StringTie3 (Best)": {
       "found": true,
@@ -171,7 +171,7 @@
       "max_span_bp": 2114,
       "exons": 1
     },
-    "pct_Confluence": 33.210218528778086,
+    "pct_Confluence": 88.29529965264037,
     "pct_StringTie3": 99.23492942883524,
     "pct_Scallop2": 16.312711603570328,
     "pct_PsiCLASS": 64.02849228333993
@@ -183,10 +183,10 @@
     "ref_exonic_bp": 19245,
     "Confluence": {
       "found": true,
-      "n_tx": 11,
-      "max_exonic_bp": 19170,
-      "max_span_bp": 32040,
-      "exons": 5
+      "n_tx": 16,
+      "max_exonic_bp": 18931,
+      "max_span_bp": 31664,
+      "exons": 6
     },
     "StringTie3 (Best)": {
       "found": true,
@@ -224,7 +224,7 @@
       "max_span_bp": 32082,
       "exons": 7
     },
-    "pct_Confluence": 99.61028838659392,
+    "pct_Confluence": 98.36840737853989,
     "pct_StringTie3": 100.0,
     "pct_Scallop2": null,
     "pct_PsiCLASS": 46.21460119511561
@@ -236,7 +236,7 @@
     "ref_exonic_bp": 19245,
     "Confluence": {
       "found": true,
-      "n_tx": 3,
+      "n_tx": 8,
       "max_exonic_bp": 12180,
       "max_span_bp": 25003,
       "exons": 6

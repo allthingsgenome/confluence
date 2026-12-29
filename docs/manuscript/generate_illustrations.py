@@ -533,12 +533,12 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
 
     ax.text(
         50.0, 98.2,
-        "Confluence v1.0 Overview: Two-Pass Self-Calibrating Transcriptome Assembly",
+        "Confluence v2.0 Overview: Two-Pass Self-Calibrating Transcriptome Assembly",
         fontsize=12.8, fontweight="bold", color=TEXT_PRIMARY, ha="center", va="top",
     )
     ax.text(
         50.0, 94.8,
-        "Tri-modal workflow from short-read RNA-seq, optional long reads, and nascent tracks to certified isoforms, kinetics, and regulatory links",
+        "Tri-modal workflow from short-read RNA-seq, optional long reads, and nascent tracks to SNV-phased isoforms, kinetics, and regulatory links",
         fontsize=8.4, color=TEXT_SECONDARY, ha="center", va="top", style="italic",
     )
 
@@ -638,7 +638,7 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     ax.text(x0 + 12.15, by0 - 0.8, "Total RNA", fontsize=6.5, color=BASELINE_STRINGTIE3_G, ha="center", va="top", fontweight="semibold", zorder=4)
     ax.text(x0 + 17.0, by0 + 4.0, "Exon vs.\nintron\nfloor", fontsize=6.2, color=TEXT_MUTED, ha="center", va="center", linespacing=1.15, zorder=4)
 
-    ax.text(x0 + 0.5 * p1_w, 56.3, "Infers strand, noise, pre-mRNA, LR & Pol II scale", fontsize=6.2, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4)
+    ax.text(x0 + 0.5 * p1_w, 56.3, "Infers strand, active depth, SNVs, LR noise & Pol II", fontsize=6.1, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4)
 
     # --- Vignette a3: 2 Mb Genomic Tile Sketches ---
     x0 = p1_xs[2]
@@ -773,8 +773,8 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
         ax.plot([px_m, px_m], [18.5, max(36.8, y_dot + 0.5)], color=col_m, lw=0.85, ls="--", alpha=0.75, zorder=3)
         ax.scatter([px_m], [y_dot], s=32, marker="o", color=col_m, edgecolors="none", alpha=0.9, zorder=6)
         ax.text(lx_m, ly_m, lbl_m, fontsize=6.7, fontweight="bold", color=col_m, ha="center", va="center", zorder=6)
-    ax.text(x0 + 0.5 * p2_w, 13.8, "24-ch LN + FiLM · polyA prior", fontsize=6.2, color=COBALT_MID_DARK, ha="center", va="center", zorder=4)
-    ax.text(x0 + 0.5 * p2_w, 7.0, "10.3 kb coarse → 1-bp TSS,\ncleavage TES & split valleys", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 13.8, "24-ch sparse light-cone + AVX-512", fontsize=6.1, color=COBALT_MID_DARK, ha="center", va="center", zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 7.0, "10.3 kb coarse → 1-bp TSS,\npoly(A) TES & split valleys", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
 
     # --- Vignette b2: Fusion Splitting & Nascent TUs ---
     x0 = p2_xs[1]
@@ -821,7 +821,7 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
     ax.add_patch(mpatches.Rectangle((x0 + 2.8, 14.8), 3.4, 2.0, facecolor=BASELINE_STRINGTIE3_TOTAL, alpha=0.32, edgecolor="none", zorder=3))
     ax.plot([x0 + 2.0, x0 + 15.6], [17.6, 17.6], color=BASELINE_STRINGTIE3_G, lw=1.0, ls="--", zorder=4)
     ax.text(x0 + 11.4, 16.1, "Pre-mRNA floor", fontsize=6.3, color=BASELINE_STRINGTIE3_G, fontweight="semibold", ha="center", va="center", zorder=4)
-    ax.text(x0 + 0.5 * p2_w, 7.0, "Snaps long reads (±12 bp),\nfilters pre-mRNA & noise", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 7.0, "ONT consensus, depth floor,\n& unspliced lncRNA guards", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
 
     # --- Vignette b4: Multi-Sample Covariation NMF-Flow ---
     x0 = p2_xs[3]
@@ -854,11 +854,11 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
             ax.add_patch(mpatches.Rectangle((bx_c, by_f), bw, bh, facecolor=bc, alpha=0.85, edgecolor="none", zorder=3))
         ax.text(x0 + sx, by_f - 0.9, f"S{s_idx + 1}", fontsize=6.3, color=BASELINE_ALETSCH if s_idx == 4 else TEXT_MUTED, fontweight="bold" if s_idx == 4 else "normal", ha="center", va="top", zorder=4)
     ax.text(x0 + 14.8, by_f + 7.2, "1-of-N", fontsize=6.3, fontweight="bold", color=BASELINE_ALETSCH, ha="center", va="bottom", zorder=5)
-    ax.text(x0 + 0.5 * p2_w, 7.0, "Exact FDSC, safe certs,\n1-of-N phasing & kinetics", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
+    ax.text(x0 + 0.5 * p2_w, 7.0, "SNV phasing, exact FDSC,\nsafe certs & kinetics", fontsize=6.3, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", linespacing=1.2, zorder=4)
 
     # --- Vignette b5: Locus Gate & Final Outputs ---
     x0 = p2_xs[4]
-    ax.text(x0 + 1.2, 37.8, "PathScorerNet + res-cal gate", fontsize=6.5, fontweight="semibold", color=COBALT_DARK, ha="left", va="center", zorder=4)
+    ax.text(x0 + 1.2, 37.8, "Unified 48-dim PathScorerNet", fontsize=6.4, fontweight="semibold", color=COBALT_DARK, ha="left", va="center", zorder=4)
     bar_x0 = x0 + 2.0
     bar_max = 12.6
     gate_x = bar_x0 + 0.45 * bar_max
@@ -945,7 +945,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
         ax_a.plot([rx1, rx2], [ry_r, ry_r], color=rcol, lw=0.85, ls="--", alpha=0.65, zorder=3)
         ax_a.add_patch(mpatches.Rectangle((rx1, ry_r - 0.55), 4.2, 1.1, facecolor=rcol, alpha=0.82, edgecolor="none", zorder=4))
         ax_a.add_patch(mpatches.Rectangle((rx2 - 4.2, ry_r - 0.55), 4.2, 1.1, facecolor=rcol, alpha=0.82, edgecolor="none", zorder=4))
-    ax_a.text(50.0, 66.9, "Short paired-end reads cannot bridge Ex3; cohort covariation or optional --long anchors resolve distant bubbles", fontsize=6.7, color=TEXT_MUTED, ha="center", va="bottom", style="italic", zorder=5)
+    ax_a.text(50.0, 66.9, "Short reads cannot bridge Ex3; het-SNVs (−f), cohort covariation, or optional --long anchors resolve distant bubbles", fontsize=6.6, color=TEXT_MUTED, ha="center", va="bottom", style="italic", zorder=5)
 
     # ---- Step 2: Cohort Expression Covariation & Single-Sample Residual ----
     draw_card(ax_a, 1.2, 29.8, 97.6, 33.4, facecolor="white", edgecolor=CARD_BORDER, lw=0.95, rounding=1.3, zorder=1)
@@ -981,8 +981,8 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
 
     ax_a.text(
         50.0, 31.4,
-        "SVD covariation + replicate Laplacian phase shared isoforms (S1–S4); per-sample seeds & residuals protect 1-of-N (S5)",
-        fontsize=6.7, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
+        "Diploid SNV haplotypes + SVD covariation phase shared isoforms (S1–S4); per-sample seeds protect 1-of-N (S5)",
+        fontsize=6.6, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
     # ---- Step 3: Resolved Full-Length Isoform Catalog ----
@@ -1019,7 +1019,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
     ax_b.text(-0.02, 1.015, "b", transform=ax_b.transAxes, fontsize=13.0, fontweight="bold", color=TEXT_PRIMARY)
     ax_b.text(
         50.0, 99.0,
-        "BoundaryNet, PathScorerNet & Residual Calibration",
+        "Sparse BoundaryNet & Unified 48-dim PathScorerNet",
         fontsize=10.2, fontweight="bold", color=TEXT_PRIMARY, ha="center", va="top",
     )
 
@@ -1086,13 +1086,13 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
 
     ax_b.text(
         50.0, 52.8,
-        "24-ch pointwise LayerNorm + FiLM (zero raw DNA in weights) sharpens TSS, TES & split peaks to 1 bp",
-        fontsize=6.8, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
+        "24-ch sparse light-cone FiLM + AVX-512 (zero raw DNA in weights) sharpens TSS, TES & split peaks to 1 bp",
+        fontsize=6.7, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
     # ---- Bottom Card: Sibling Competition Inside Each Locus (PathScorerNet) ----
     draw_card(ax_b, 1.2, 1.8, 97.6, 46.6, facecolor=COBALT_SOFT_BG, edgecolor=COBALT_MID, lw=1.1, rounding=1.3, alpha=0.72, zorder=1)
-    ax_b.text(3.6, 46.4, "2. Pairwise-Biased Competition & Residual Gate (PathScorerNet)", fontsize=8.2, fontweight="bold", color=COBALT_DARKEST, ha="left", va="top", zorder=4)
+    ax_b.text(3.6, 46.4, "2. MultiViewPool + 2-Layer Locus Competition (Unified PathScorerNet)", fontsize=8.0, fontweight="bold", color=COBALT_DARKEST, ha="left", va="top", zorder=4)
 
     draw_card(ax_b, 3.6, 9.2, 50.6, 33.4, facecolor="white", edgecolor=CARD_BORDER, lw=0.9, rounding=0.9, zorder=2)
     ax_b.text(28.9, 41.3, "Competing Candidate Transcripts in One Locus", fontsize=7.4, fontweight="bold", color=COBALT_DARK, ha="center", va="top", zorder=4)
@@ -1120,11 +1120,11 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
                 ax_b, (x_arc, cands[i][0]), (x_arc, cands[j][0]),
                 color=COBALT_MID, lw=0.85, rad=rad, mutation_scale=5.6, arrowstyle="<->", zorder=5,
             )
-    ax_b.text(59.4, 28.8, "Pairwise\nbias attn", fontsize=6.5, fontweight="bold", color=COBALT_DARK, ha="center", va="center", linespacing=1.14, zorder=5)
+    ax_b.text(59.4, 28.8, "2-layer\npair-bias", fontsize=6.5, fontweight="bold", color=COBALT_DARK, ha="center", va="center", linespacing=1.14, zorder=5)
     draw_arrow(ax_b, (54.4, 23.0), (64.4, 23.0), color=COBALT_DARKEST, lw=1.4, mutation_scale=9.5, zorder=5)
 
     draw_card(ax_b, 64.6, 9.2, 31.6, 33.4, facecolor="white", edgecolor=COBALT_DARKEST, lw=0.95, rounding=0.9, zorder=2)
-    ax_b.text(80.4, 41.5, "Scorer + Res-Cal & EF1", fontsize=6.8, fontweight="bold", color=COBALT_DARKEST, ha="center", va="top", zorder=4)
+    ax_b.text(80.4, 41.5, "LocusCompHead & EF1", fontsize=6.8, fontweight="bold", color=COBALT_DARKEST, ha="center", va="top", zorder=4)
 
     px0 = 66.0
     pmax = 19.6
@@ -1150,13 +1150,13 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
 
     ax_b.text(
         50.0, 3.6,
-        "36-dim mechanistic features + 4-dim pairwise structural attention bias & bounded residual MLPs feed Expected-F1 gating",
-        fontsize=6.7, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
+        "48-dim features + min-junction MultiViewPool + 2-layer Set-Transformer & end-to-end LocusCompHead (zero post-hoc MLPs)",
+        fontsize=6.5, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
     fig.suptitle(
-        "Core Algorithmic Innovations in Confluence v1.0: Safe-NMF-Flow, BoundaryNet & PathScorerNet",
-        fontsize=12.0,
+        "Core Algorithmic Innovations in Confluence v2.0: SNV-Phased Safe-NMF-Flow, BoundaryNet & Unified PathScorerNet",
+        fontsize=11.6,
         fontweight="bold",
         y=1.01,
     )

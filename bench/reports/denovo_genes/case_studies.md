@@ -10,15 +10,15 @@ NCBI RefSeq, GRCh38 genome FASTA (canonical splice motifs, upstream PAS hexamer,
 | Case | Cohort (SOTA ME Missed) | Locus (GRCh38) | Class | Exons / Len | PacBio Iso-Seq | CAGE/PRO-cap TSS | PolyASite TES / PAS | ENCODE cCRE V4 | phyloP100 (241w) / phastCons100 (max ex) | RefSeq | Nascent Pol II | Other Cohorts |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | **CS1** | `hepg2_full` (0/5) | `chr15:84,354,308-84,358,515 (+)` | `u` | 4 ex / 2,696 nt | Exact IC (`ENCFF231EVD:ENCLB940BIET000261455`, 1 BAM reads) | n/a | — | — | 0.04 (241w:0.91) / 0.31 (0.40) | `LOC102724093` (`LOC102724093`) | — | 0 exact / 0 locus |
-| **CS2** | `hepg2_full` (0/5) | `chr20:30,570,712-30,579,988 (-)` | `u` | 2 ex / 847 nt | Exact IC (`ENCFF231EVD:ENCLB940BIET000320942`, 2 BAM reads) | n/a | 265 bp | `dELS` (0 bp) | -0.07 (241w:-0.08) / 0.01 (0.02) | `LOC107987280` (`XR_007067755.1`) | — | 0 exact / 0 locus |
-| **CS3** | `hepg2_full` (0/5) | `chr10:76,018,605-76,033,597 (-)` | `i` | 2 ex / 474 nt | Exact IC (`ENCFF382WAU:ENCLB663CCAT000221101`) | 0 bp | `ATTAAA` | `dELS` (30 bp) | 0.29 (241w:0.11) / 0.24 (0.47) | Novel to RefSeq | — | 0 exact / 0 locus |
-| **CS4** | `hepg2_full` (0/5) | `chr16:1,940,063-1,944,630 (+)` | `x` | 2 ex / 2,275 nt | Exact IC (`ENCFF382WAU:ENCLB663CCAT000250064`) | n/a | 2 bp / `AATAAA` | `dELS` (0 bp) | -0.26 (241w:-0.08) / 0.04 (0.05) | `LOC124903625` (`XR_007064940.1`) | — | 0 exact / 0 locus |
-| **CS5** | `k562_test_chrs` (0/3) | `chrX:71,775,293-71,784,707 (-)` | `u` | 3 ex / 4,269 nt | Exact IC (`ENCFF207OOQ:ENCLB986KGXT000311175`, 1 BAM reads) | n/a | — | — | -0.15 (241w:-0.07) / 0.07 (0.26) | `LOC100132741` (`NR_034004.1`) | 26 sense reads | 0 exact / 0 locus |
-| **CS6** | `k562_test_chrs` (0/3) | `chr1:43,120,080-43,139,570 (+)` | `u` | 3 ex / 2,533 nt | Exact IC (`ENCFF584GRG:ENCLB743TEQT000212089`, 1 BAM reads) | n/a | 383 bp / `AATAAA` | `dELS` (69 bp) | 0.03 (241w:0.02) / 0.06 (0.15) | Novel to RefSeq | 40 sense reads | 1 exact / 3 locus |
+| **CS2** | `hepg2_full` (0/5) | `chr10:76,018,605-76,033,597 (-)` | `i` | 2 ex / 474 nt | Exact IC (`ENCFF382WAU:ENCLB663CCAT000221101`) | 0 bp | `ATTAAA` | `dELS` (30 bp) | 0.29 (241w:0.11) / 0.24 (0.47) | Novel to RefSeq | — | 0 exact / 0 locus |
+| **CS3** | `hepg2_full` (0/5) | `chr16:1,940,063-1,944,630 (+)` | `x` | 2 ex / 2,275 nt | Exact IC (`ENCFF382WAU:ENCLB663CCAT000250064`) | n/a | 2 bp / `AATAAA` | `dELS` (0 bp) | -0.26 (241w:-0.08) / 0.04 (0.05) | `LOC124903625` (`XR_007064940.1`) | — | 0 exact / 0 locus |
+| **CS4** | `hepg2_full` (0/5) | `chr2:112,582,574-112,584,806 (-)` | `x` | 2 ex / 2,076 nt | Exact IC (`ENCFF382WAU:ENCLB663CCAT000286039`, 1 BAM reads) | 2 bp | 416 bp | `PLS` (139 bp) | -0.17 (241w:-0.09) / 0.02 (0.02) | `LOC101927330` (`XR_923203.3`) | — | 0 exact / 0 locus |
+| **CS5** | `k562_test_chrs` (0/3) | `chrX:71,775,293-71,784,707 (-)` | `u` | 3 ex / 4,269 nt | Exact IC (`ENCFF207OOQ:ENCLB986KGXT000311175`, 1 BAM reads) | n/a | — | — | -0.15 (241w:-0.07) / 0.07 (0.26) | `LOC100132741` (`NR_034004.1`) | 26 sense reads | 0 exact / 1 locus |
+| **CS6** | `k562_test_chrs` (0/3) | `chr1:43,120,080-43,139,570 (+)` | `u` | 3 ex / 2,533 nt | Exact IC (`ENCFF584GRG:ENCLB743TEQT000212089`, 1 BAM reads) | n/a | 383 bp / `AATAAA` | `dELS` (69 bp) | 0.03 (241w:0.02) / 0.06 (0.15) | Novel to RefSeq | 40 sense reads | 1 exact / 4 locus |
 | **CS7** | `a549_test_chrs` (0/4) | `chr1:241,639,809-241,651,234 (+)` | `x` | 2 ex / 325 nt | n/a | 14 bp | — | `PLS` (168 bp) | 0.91 (241w:1.29) / 0.37 (0.55) | Novel to RefSeq | 187 sense reads | 0 exact / 0 locus |
-| **CS8** | `a549_test_chrs` (0/4) | `chr1:156,925,774-156,927,769 (-)` | `x` | 2 ex / 393 nt | n/a | 55 bp | 201 bp | `dELS` (0 bp) | 0.91 (241w:1.83) / 0.40 (0.49) | Novel to RefSeq | 128 sense reads | 1 exact / 1 locus |
+| **CS8** | `a549_test_chrs` (0/4) | `chr1:156,925,774-156,927,769 (-)` | `x` | 2 ex / 393 nt | n/a | 55 bp | 201 bp | `dELS` (0 bp) | 0.91 (241w:1.83) / 0.40 (0.49) | Novel to RefSeq | 128 sense reads | 1 exact / 2 locus |
 
-## CS1: `CONF.G9860.1` in `hepg2_full` (chr15:84,354,308-84,358,515 `+`, class `u`)
+## CS1: `CONF.G10767.1` in `hepg2_full` (chr15:84,354,308-84,358,515 `+`, class `u`)
 
 - **Genomic coordinates (1-based closed GRCh38)**: `chr15:84354308-84358515` (`+`), 4 exons, spliced length 2,696 nt, genomic span 4,208 bp
 - **Exon chain**: `84354308-84354847, 84355114-84355174, 84356211-84356313, 84356524-84358515`
@@ -30,25 +30,9 @@ NCBI RefSeq, GRCh38 genome FASTA (canonical splice motifs, upstream PAS hexamer,
 - **NCBI RefSeq**: Independently annotated as `LOC102724093` (`LOC102724093`, `other`, exact_ic=`False`)
 - **Coding potential**: longest canonical ORF = `366 nt` (`121 aa`)
 - **Cross-cohort expression**: exact intron chain in `[]`; locus overlap in `[]`
-- **Confluence assembly & kinetics metadata**: `{"cov": "1.41", "TPM": "0.25", "FPKM": "0.30", "conf": "0.2487", "samples_active": "2", "identifiability": "1.000", "safe_core_frac": "1.000"}`
+- **Confluence assembly & kinetics metadata**: `{"cov": "1.41", "TPM": "0.23", "FPKM": "0.30", "conf": "0.1988", "samples_active": "2", "identifiability": "1.000", "safe_core_frac": "1.000"}`
 
-## CS2: `CONF.G12791.1` in `hepg2_full` (chr20:30,570,712-30,579,988 `-`, class `u`)
-
-- **Genomic coordinates (1-based closed GRCh38)**: `chr20:30570712-30579988` (`-`), 2 exons, spliced length 847 nt, genomic span 9,277 bp
-- **Exon chain**: `30570712-30570885, 30579316-30579988`
-- **Splice motifs (GRCh38 FASTA)**: `GT-AG` (100% canonical)
-- **GENCODE v46 context**: Zero same-strand exon overlap; `nearest:ENSG00000290901(lncRNA)(+,14285bp)`
-- **SOTA baselines (`stringtie_default, stringtie_total, scallop2, psiclass, aletsch`)**: Strictly **0/5** valid SOTA assemblers reconstruct any overlapping multi-exon transcript (single-exon fragment overlap: `['psiclass', 'aletsch']`)
-- **PacBio Iso-Seq**: exact_ic=`True` (`ENCFF231EVD:ENCLB940BIET000320942`), junctions=`1/1`, raw PacBio BAM spliced reads=`2`
-- **3′ PolyA (PolyASite 2.0)**: `265 bp` from TES (`20:30570447:- (chr20:30570444-30570466)`, PAS=`none`, downstream 20bp A-count=`6`)
-- **ENCODE cCRE V4**: `dELS` (`EH38E2105970`, `chr20:30579909-30580258`, distance `0 bp` to 5′ TSS)
-- **Evolutionary conservation**: Zoonomia 241-way mammalian mean phyloP=`-0.07663` (max exon `-0.06875`); UCSC 100-way vertebrate mean phyloP=`-0.06527` (max exon `-0.02673`), mean phastCons=`0.0144` (max exon `0.01732`), phastConsElements100way exonic bp frac=`0.0%`
-- **NCBI RefSeq**: Independently annotated as `LOC107987280` (`XR_007067755.1`, `predicted_ncrna`, exact_ic=`True`)
-- **Coding potential**: longest canonical ORF = `297 nt` (`98 aa`)
-- **Cross-cohort expression**: exact intron chain in `[]`; locus overlap in `[]`
-- **Confluence assembly & kinetics metadata**: `{"cov": "1.95", "TPM": "0.10", "FPKM": "0.17", "conf": "0.2261", "samples_active": "1", "identifiability": "1.000", "safe_core_frac": "1.000"}`
-
-## CS3: `CONF.G7063.1` in `hepg2_full` (chr10:76,018,605-76,033,597 `-`, class `i`)
+## CS2: `CONF.G7710.1` in `hepg2_full` (chr10:76,018,605-76,033,597 `-`, class `i`)
 
 - **Genomic coordinates (1-based closed GRCh38)**: `chr10:76018605-76033597` (`-`), 2 exons, spliced length 474 nt, genomic span 14,993 bp
 - **Exon chain**: `76018605-76018878, 76033398-76033597`
@@ -62,9 +46,9 @@ NCBI RefSeq, GRCh38 genome FASTA (canonical splice motifs, upstream PAS hexamer,
 - **NCBI RefSeq**: Unannotated in both GENCODE v46 and NCBI RefSeq
 - **Coding potential**: longest canonical ORF = `126 nt` (`41 aa`)
 - **Cross-cohort expression**: exact intron chain in `[]`; locus overlap in `[]`
-- **Confluence assembly & kinetics metadata**: `{"cov": "4.56", "TPM": "0.80", "FPKM": "1.18", "conf": "0.2261", "samples_active": "2", "identifiability": "1.000", "safe_core_frac": "1.000"}`
+- **Confluence assembly & kinetics metadata**: `{"cov": "4.56", "TPM": "0.67", "FPKM": "1.18", "conf": "0.2723", "samples_active": "2", "identifiability": "1.000", "safe_core_frac": "1.000"}`
 
-## CS4: `CONF.G10003.1` in `hepg2_full` (chr16:1,940,063-1,944,630 `+`, class `x`)
+## CS3: `CONF.G10918.1` in `hepg2_full` (chr16:1,940,063-1,944,630 `+`, class `x`)
 
 - **Genomic coordinates (1-based closed GRCh38)**: `chr16:1940063-1944630` (`+`), 2 exons, spliced length 2,275 nt, genomic span 4,568 bp
 - **Exon chain**: `1940063-1940691, 1942985-1944630`
@@ -78,9 +62,26 @@ NCBI RefSeq, GRCh38 genome FASTA (canonical splice motifs, upstream PAS hexamer,
 - **NCBI RefSeq**: Independently annotated as `LOC124903625` (`XR_007064940.1`, `predicted_ncrna`, exact_ic=`False`)
 - **Coding potential**: longest canonical ORF = `519 nt` (`172 aa`)
 - **Cross-cohort expression**: exact intron chain in `[]`; locus overlap in `[]`
-- **Confluence assembly & kinetics metadata**: `{"cov": "4.28", "TPM": "0.58", "FPKM": "0.78", "conf": "0.3610", "samples_active": "2", "identifiability": "1.000", "safe_core_frac": "1.000"}`
+- **Confluence assembly & kinetics metadata**: `{"cov": "4.28", "TPM": "0.51", "FPKM": "0.78", "conf": "0.3973", "samples_active": "2", "identifiability": "1.000", "safe_core_frac": "1.000"}`
 
-## CS5: `CONF.G2982.1` in `k562_test_chrs` (chrX:71,775,293-71,784,707 `-`, class `u`)
+## CS4: `CONF.G2123.1` in `hepg2_full` (chr2:112,582,574-112,584,806 `-`, class `x`)
+
+- **Genomic coordinates (1-based closed GRCh38)**: `chr2:112582574-112584806` (`-`), 2 exons, spliced length 2,076 nt, genomic span 2,233 bp
+- **Exon chain**: `112582574-112584513, 112584671-112584806`
+- **Splice motifs (GRCh38 FASTA)**: `GT-AG` (100% canonical)
+- **GENCODE v46 context**: Zero same-strand exon overlap; `CHCHD5`
+- **SOTA baselines (`stringtie_default, stringtie_total, scallop2, psiclass, aletsch`)**: Strictly **0/5** valid SOTA assemblers reconstruct any overlapping multi-exon transcript (single-exon fragment overlap: `['psiclass', 'aletsch']`)
+- **PacBio Iso-Seq**: exact_ic=`True` (`ENCFF382WAU:ENCLB663CCAT000286039`), junctions=`1/1`, raw PacBio BAM spliced reads=`1`
+- **5′ Cap (CAGE/PRO-cap)**: `2 bp` from TSS (`ENCFF241CGD:chr2:112584808-112584815(-)`)
+- **3′ PolyA (PolyASite 2.0)**: `416 bp` from TES (`2:112582990:- (chr2:112582984-112583013)`, PAS=`none`, downstream 20bp A-count=`6`)
+- **ENCODE cCRE V4**: `PLS` (`EH38E3365385`, `chr2:112584318-112584667`, distance `139 bp` to 5′ TSS)
+- **Evolutionary conservation**: Zoonomia 241-way mammalian mean phyloP=`-0.09197` (max exon `-0.07969`); UCSC 100-way vertebrate mean phyloP=`-0.16903` (max exon `-0.16205`), mean phastCons=`0.02226` (max exon `0.02377`), phastConsElements100way exonic bp frac=`1.0%`
+- **NCBI RefSeq**: Independently annotated as `LOC101927330` (`XR_923203.3`, `predicted_ncrna`, exact_ic=`True`)
+- **Coding potential**: longest canonical ORF = `147 nt` (`48 aa`)
+- **Cross-cohort expression**: exact intron chain in `[]`; locus overlap in `[]`
+- **Confluence assembly & kinetics metadata**: `{"cov": "3.03", "TPM": "0.53", "FPKM": "0.68", "conf": "0.5649", "samples_active": "2", "identifiability": "1.000", "safe_core_frac": "1.000"}`
+
+## CS5: `CONF.G3310.2` in `k562_test_chrs` (chrX:71,775,293-71,784,707 `-`, class `u`)
 
 - **Genomic coordinates (1-based closed GRCh38)**: `chrX:71775293-71784707` (`-`), 3 exons, spliced length 4,269 nt, genomic span 9,415 bp
 - **Exon chain**: `71775293-71778903, 71780531-71780753, 71784273-71784707`
@@ -92,10 +93,10 @@ NCBI RefSeq, GRCh38 genome FASTA (canonical splice motifs, upstream PAS hexamer,
 - **NCBI RefSeq**: Independently annotated as `LOC100132741` (`NR_034004.1`, `curated_ncrna`, exact_ic=`True`)
 - **Matched Nascent Pol II**: `26` strand-matched reads (GRO-seq (GSM1480325, orthogonal to all assemblers))
 - **Coding potential**: longest canonical ORF = `285 nt` (`94 aa`)
-- **Cross-cohort expression**: exact intron chain in `[]`; locus overlap in `[]`
-- **Confluence assembly & kinetics metadata**: `{"cov": "4.04", "TPM": "2.78", "FPKM": "4.29", "conf": "0.5817", "samples_active": "4", "identifiability": "1.000", "safe_core_frac": "1.000"}`
+- **Cross-cohort expression**: exact intron chain in `[]`; locus overlap in `['testis_test_chrs']`
+- **Confluence assembly & kinetics metadata**: `{"cov": "3.62", "TPM": "1.96", "FPKM": "3.80", "conf": "0.7868", "samples_active": "4", "identifiability": "1.000", "safe_core_frac": "1.000"}`
 
-## CS6: `CONF.G568.1` in `k562_test_chrs` (chr1:43,120,080-43,139,570 `+`, class `u`)
+## CS6: `CONF.G619.1` in `k562_test_chrs` (chr1:43,120,080-43,139,570 `+`, class `u`)
 
 - **Genomic coordinates (1-based closed GRCh38)**: `chr1:43120080-43139570` (`+`), 3 exons, spliced length 2,533 nt, genomic span 19,491 bp
 - **Exon chain**: `43120080-43120272, 43135783-43135873, 43137322-43139570`
@@ -109,10 +110,10 @@ NCBI RefSeq, GRCh38 genome FASTA (canonical splice motifs, upstream PAS hexamer,
 - **NCBI RefSeq**: Unannotated in both GENCODE v46 and NCBI RefSeq
 - **Matched Nascent Pol II**: `40` strand-matched reads (GRO-seq (GSM1480325, orthogonal to all assemblers))
 - **Coding potential**: longest canonical ORF = `342 nt` (`113 aa`)
-- **Cross-cohort expression**: exact intron chain in `['h1_hesc_test_chrs']`; locus overlap in `['h1_hesc_test_chrs', 'hepg2_full', 'hetero_panel_n12']`
-- **Confluence assembly & kinetics metadata**: `{"cov": "4.01", "TPM": "3.53", "FPKM": "6.21", "conf": "0.4559", "samples_active": "4", "identifiability": "1.000", "safe_core_frac": "1.000"}`
+- **Cross-cohort expression**: exact intron chain in `['a549_test_chrs']`; locus overlap in `['h1_hesc_test_chrs', 'a549_test_chrs', 'hepg2_full', 'hetero_panel_n12']`
+- **Confluence assembly & kinetics metadata**: `{"cov": "4.01", "TPM": "2.88", "FPKM": "6.21", "conf": "0.6066", "samples_active": "4", "identifiability": "1.000", "safe_core_frac": "1.000"}`
 
-## CS7: `CONF.G1893.1` in `a549_test_chrs` (chr1:241,639,809-241,651,234 `+`, class `x`)
+## CS7: `CONF.G1989.1` in `a549_test_chrs` (chr1:241,639,809-241,651,234 `+`, class `x`)
 
 - **Genomic coordinates (1-based closed GRCh38)**: `chr1:241639809-241651234` (`+`), 2 exons, spliced length 325 nt, genomic span 11,426 bp
 - **Exon chain**: `241639809-241640023, 241651125-241651234`
@@ -126,9 +127,9 @@ NCBI RefSeq, GRCh38 genome FASTA (canonical splice motifs, upstream PAS hexamer,
 - **Matched Nascent Pol II**: `187` strand-matched reads (PRO-seq (ENCODE 6 BAMs, reverse-complement; orthogonal to confluence_rna & all SOTA))
 - **Coding potential**: longest canonical ORF = `36 nt` (`11 aa`)
 - **Cross-cohort expression**: exact intron chain in `[]`; locus overlap in `[]`
-- **Confluence assembly & kinetics metadata**: `{"cov": "0.80", "TPM": "1.60", "FPKM": "1.98", "conf": "0.2784", "samples_active": "4", "identifiability": "1.000", "safe_core_frac": "1.000", "nascent_matched": "true", "relative_half_life": "0.099", "cotx_splicing_eff": "0.963", "tss_support": "nascent_pause"}`
+- **Confluence assembly & kinetics metadata**: `{"cov": "0.80", "TPM": "1.67", "FPKM": "1.98", "conf": "0.1941", "samples_active": "4", "identifiability": "1.000", "safe_core_frac": "1.000", "nascent_matched": "true", "relative_half_life": "0.099", "cotx_splicing_eff": "0.963", "tss_support": "nascent_pause"}`
 
-## CS8: `CONF.G1350.1` in `a549_test_chrs` (chr1:156,925,774-156,927,769 `-`, class `x`)
+## CS8: `CONF.G1410.1` in `a549_test_chrs` (chr1:156,925,774-156,927,769 `-`, class `x`)
 
 - **Genomic coordinates (1-based closed GRCh38)**: `chr1:156925774-156927769` (`-`), 2 exons, spliced length 393 nt, genomic span 1,996 bp
 - **Exon chain**: `156925774-156925853, 156927457-156927769`
@@ -142,5 +143,5 @@ NCBI RefSeq, GRCh38 genome FASTA (canonical splice motifs, upstream PAS hexamer,
 - **NCBI RefSeq**: Unannotated in both GENCODE v46 and NCBI RefSeq
 - **Matched Nascent Pol II**: `128` strand-matched reads (PRO-seq (ENCODE 6 BAMs, reverse-complement; orthogonal to confluence_rna & all SOTA))
 - **Coding potential**: longest canonical ORF = `6 nt` (`1 aa`)
-- **Cross-cohort expression**: exact intron chain in `['hct116_test_chrs']`; locus overlap in `['hct116_test_chrs']`
-- **Confluence assembly & kinetics metadata**: `{"cov": "0.73", "TPM": "1.08", "FPKM": "1.33", "conf": "0.3476", "samples_active": "4", "identifiability": "1.000", "safe_core_frac": "1.000", "nascent_matched": "true", "relative_half_life": "0.068", "cotx_splicing_eff": "0.895", "tss_support": "nascent_pause"}`
+- **Cross-cohort expression**: exact intron chain in `['hct116_test_chrs']`; locus overlap in `['hct116_test_chrs', 'testis_test_chrs']`
+- **Confluence assembly & kinetics metadata**: `{"cov": "0.73", "TPM": "1.15", "FPKM": "1.33", "conf": "0.1770", "samples_active": "4", "identifiability": "1.000", "safe_core_frac": "1.000", "nascent_matched": "true", "relative_half_life": "0.068", "cotx_splicing_eff": "0.895", "tss_support": "nascent_pause"}`

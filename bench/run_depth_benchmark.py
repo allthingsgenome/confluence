@@ -1357,7 +1357,7 @@ def stage_plot() -> list[Path]:
     sn_grid = np.linspace(0.6, 12.2, 300)
     iso_specs = [
         (5.0, 3.25),
-        (10.0, 6.00),
+        (10.0, 6.65),
         (15.0, 10.60),
     ]
     for f1_iso, lbl_sn in iso_specs:
@@ -1400,13 +1400,19 @@ def stage_plot() -> list[Path]:
                   xytext=(sub_cj.loc[10, "intron_chain_sn"] + 1.35, sub_cj.loc[10, "intron_chain_pr"] + 4.4),
                   fontsize=7.2, fontweight="semibold", color="#1E88C9",
                   arrowprops=dict(arrowstyle="-", color="#1E88C9", lw=0.75))
-    ax_c.annotate("1%\n(Pr 38.3%)", xy=(sub_cj.loc[1, "intron_chain_sn"], sub_cj.loc[1, "intron_chain_pr"]),
-                  xytext=(sub_cj.loc[1, "intron_chain_sn"] + 0.55, sub_cj.loc[1, "intron_chain_pr"] + 9.2),
-                  fontsize=7.1, fontweight="semibold", color="#1E88C9", ha="left",
+    cj1_pr = float(sub_cj.loc[1, "intron_chain_pr"])
+    cj1_f1 = float(sub_cj.loc[1, "intron_chain_f1"])
+    st1_pr = float(sub_st.loc[1, "intron_chain_pr"])
+    st1_f1 = float(sub_st.loc[1, "intron_chain_f1"])
+    ax_c.annotate(f"1%\n(F1 {_fmt_hu(cj1_f1, 1)}%, Pr {_fmt_hu(cj1_pr, 1)}%)",
+                  xy=(sub_cj.loc[1, "intron_chain_sn"], cj1_pr),
+                  xytext=(sub_cj.loc[1, "intron_chain_sn"] + 1.15, cj1_pr - 6.8),
+                  fontsize=7.0, fontweight="semibold", color="#1E88C9", ha="left",
                   arrowprops=dict(arrowstyle="-|>", color="#1E88C9", lw=0.8))
-    ax_c.annotate("ST3 1%\n(Pr 22.2%)", xy=(sub_st.loc[1, "intron_chain_sn"], sub_st.loc[1, "intron_chain_pr"]),
-                  xytext=(0.72, 13.0),
-                  fontsize=7.0, color="#169873", ha="left",
+    ax_c.annotate(f"ST3 1%\n(F1 {_fmt_hu(st1_f1, 1)}%, Pr {_fmt_hu(st1_pr, 1)}%)",
+                  xy=(sub_st.loc[1, "intron_chain_sn"], st1_pr),
+                  xytext=(0.72, 12.2),
+                  fontsize=6.9, color="#169873", ha="left",
                   arrowprops=dict(arrowstyle="-|>", color="#169873", lw=0.8))
     ax_c.annotate("Aletsch 100%\n(152k tx)", xy=(sub_al.loc[100, "intron_chain_sn"], sub_al.loc[100, "intron_chain_pr"]),
                   xytext=(9.05, 26.8),
@@ -1476,12 +1482,25 @@ def stage_plot() -> list[Path]:
         sub_j["me_tss_pct_within_50bp"].to_numpy(dtype=float),
         color="#1E88C9", alpha=0.18, zorder=2,
     )
-    # Crisp rescue callout inside Panel d1 (generous headroom above 58.8%)
+    # Dynamic rescue callout inside Panel d1 (generous headroom above 58.8%)
+    me_tss_deltas = (
+        sub_j["me_tss_pct_within_50bp"].to_numpy(dtype=float)
+        - sub_r["me_tss_pct_within_50bp"].to_numpy(dtype=float)
+    )
+    all_tss_deltas = (
+        sub_j["tss_pct_within_50bp"].to_numpy(dtype=float)
+        - sub_r["tss_pct_within_50bp"].to_numpy(dtype=float)
+    )
+    gm_001 = gm[gm["depth_pct"] == 1].set_index("method")
+    d1_j1 = float(gm_001.loc["confluence_joint", "me_tss_pct_within_50bp"])
+    d1_s1 = float(gm_001.loc["stringtie_default", "me_tss_pct_within_50bp"])
+    d1_r1 = float(gm_001.loc["confluence_rna", "me_tss_pct_within_50bp"])
+    d1_delta_s1 = d1_j1 - d1_s1
     ax_d1.text(
         0.025, 0.96,
-        "Nascent 5′ TSS rescue (Joint − RNA): +6.5 to +8.4 pp\n"
-        "@ 1% depth (2.8M): 38.8% vs 24.4% ST3 (+14.4 pp)",
-        transform=ax_d1.transAxes, va="top", ha="left", fontsize=7.0,
+        f"Nascent 5′ TSS rescue (Joint − RNA): +{_fmt_hu(float(me_tss_deltas.min()), 1)} to +{_fmt_hu(float(me_tss_deltas.max()), 1)} pp\n"
+        f"@ 1% depth (2.8M): {_fmt_hu(d1_j1, 1)}% Joint vs {_fmt_hu(d1_r1, 1)}% RNA / {_fmt_hu(d1_s1, 1)}% ST3 ({d1_delta_s1:+.1f} pp)",
+        transform=ax_d1.transAxes, va="top", ha="left", fontsize=6.9,
         color="#0D4F8B", fontweight="semibold",
         bbox=dict(boxstyle="round,pad=0.22", facecolor="#F0F7FC", edgecolor="#90CDF4", lw=0.7),
         zorder=11,
@@ -1492,18 +1511,22 @@ def stage_plot() -> list[Path]:
     ax_d1.text(x100 * 1.07, d1_j100 + 0.5, f"{_fmt_hu(d1_j100, 1)}%", fontsize=7.2, fontweight="bold", color="#1E88C9", va="center", ha="left")
     ax_d1.text(x100 * 1.07, d1_r100, f"{_fmt_hu(d1_r100, 1)}%", fontsize=7.1, fontweight="semibold", color="#0D4F8B", va="center", ha="left")
 
-    # Crisp 3' TES retention callout inside Panel d2 (generous headroom above 65.7%)
+    # Dynamic 3' TES retention callout inside Panel d2
+    d2_r100 = float(gm_100.loc["confluence_rna", "me_tes_pct_within_50bp"])
+    d2_s100 = float(gm_100.loc["stringtie_default", "me_tes_pct_within_50bp"])
+    d2_r25 = float(gm_025.loc["confluence_rna", "me_tes_pct_within_50bp"])
+    d2_s25 = float(gm_025.loc["stringtie_default", "me_tes_pct_within_50bp"])
+    d2_r1 = float(gm_001.loc["confluence_rna", "me_tes_pct_within_50bp"])
+    d2_s1 = float(gm_001.loc["stringtie_default", "me_tes_pct_within_50bp"])
     ax_d2.text(
         0.025, 0.96,
-        "Sequence-aware 3′ TES retention: 65.7% → 54.6%\n"
-        "@ 1% depth (2.8M): +23.7 pp over StringTie3 (30.9%)",
-        transform=ax_d2.transAxes, va="top", ha="left", fontsize=7.0,
+        f"ME 3′ TES ±50 bp (RNA): {_fmt_hu(d2_r100, 1)}% (100%) → {_fmt_hu(d2_r25, 1)}% (25%) → {_fmt_hu(d2_r1, 1)}% (1%)\n"
+        f"Beats StringTie3 at 7/7 depths (+{_fmt_hu(d2_r100 - d2_s100, 1)} pp @ 100%, +{_fmt_hu(d2_r25 - d2_s25, 1)} pp @ 25%, +{_fmt_hu(d2_r1 - d2_s1, 1)} pp @ 1%)",
+        transform=ax_d2.transAxes, va="top", ha="left", fontsize=6.8,
         color="#0D4F8B", fontweight="semibold",
         bbox=dict(boxstyle="round,pad=0.22", facecolor="#F0F7FC", edgecolor="#90CDF4", lw=0.7),
         zorder=11,
     )
-    d2_r100 = float(gm_100.loc["confluence_rna", "me_tes_pct_within_50bp"])
-    d2_s100 = float(gm_100.loc["stringtie_default", "me_tes_pct_within_50bp"])
     ax_d2.text(x100 * 1.07, d2_r100 + 0.5, f"{_fmt_hu(d2_r100, 1)}%", fontsize=7.2, fontweight="bold", color="#0D4F8B", va="center", ha="left")
     ax_d2.text(x100 * 1.07, d2_s100, f"{_fmt_hu(d2_s100, 1)}%", fontsize=7.1, fontweight="semibold", color="#169873", va="center", ha="left")
 
@@ -1543,7 +1566,7 @@ def stage_plot() -> list[Path]:
     fig.text(
         0.51, 0.005,
         "Strictly held-out human chromosomes (chr1, chr10, chrX) deterministically downsampled via samtools view -s 42.<frac> (paired-end mates preserved).\n"
-        "Confluence Joint retains fixed GRO-cap nascent signal while RNA-seq drops 100% → 1%. Panel d shows multi-exon (ME) boundary precision (all-tx TSS rescue: +5.7 to +10.7 pp).",
+        f"Confluence Joint retains fixed GRO-cap nascent signal while RNA-seq drops 100% → 1%. Panel d shows multi-exon (ME) boundary precision (all-tx TSS rescue: +{_fmt_hu(float(all_tss_deltas.min()), 1)} to +{_fmt_hu(float(all_tss_deltas.max()), 1)} pp).",
         ha="center", va="top", fontsize=7.6, color="#718096", style="italic",
     )
 
