@@ -291,6 +291,7 @@ fn pack_pw(w: &[f32], out_c: usize, in_c: usize) -> Vec<f32> {
     dst
 }
 
+#[cfg(target_arch = "x86_64")]
 fn pack_stem_const_sums(stem_k_ic_oc: &[f32], k: usize, in_c: usize, out_c: usize) -> Vec<f32> {
     let mut dst = vec![0.0_f32; in_c * out_c];
     for kk in 0..k {
@@ -361,6 +362,7 @@ fn heads_c_to_8_lc(
 pub struct BoundaryNet {
     pub(crate) coarse_channels: usize,
     pub(crate) coarse_stem_weight: Vec<f32>,
+    #[cfg(target_arch = "x86_64")]
     pub(crate) coarse_stem_const_sums: Vec<f32>,
     pub(crate) coarse_stem_ln_weight: Vec<f32>,
     pub(crate) coarse_stem_ln_bias: Vec<f32>,
@@ -371,6 +373,7 @@ pub struct BoundaryNet {
     pub(crate) coarse_heads_bias: [f32; 8],
 
     pub(crate) fine_stem_weight: Vec<f32>,
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fine_stem_const_sums: Vec<f32>,
     pub(crate) fine_stem_ln_weight: Vec<f32>,
     pub(crate) fine_stem_ln_bias: Vec<f32>,
@@ -399,6 +402,7 @@ impl BoundaryNet {
             &[c_coarse, NUM_BOUNDARY_CHANNELS, 7],
         )?;
         let coarse_stem_weight = pack_stem(&coarse_stem_raw, c_coarse, NUM_BOUNDARY_CHANNELS, 7);
+        #[cfg(target_arch = "x86_64")]
         let coarse_stem_const_sums =
             pack_stem_const_sums(&coarse_stem_weight, 7, NUM_BOUNDARY_CHANNELS, c_coarse);
         let coarse_stem_ln_weight = w.get_tensor("coarse.stem.ln.weight", &[c_coarse])?;
@@ -457,6 +461,7 @@ impl BoundaryNet {
         let fine_stem_raw =
             w.get_tensor("fine.stem.conv.weight", &[c_fine, NUM_BOUNDARY_CHANNELS, 5])?;
         let fine_stem_weight = pack_stem(&fine_stem_raw, c_fine, NUM_BOUNDARY_CHANNELS, 5);
+        #[cfg(target_arch = "x86_64")]
         let fine_stem_const_sums =
             pack_stem_const_sums(&fine_stem_weight, 5, NUM_BOUNDARY_CHANNELS, c_fine);
         let fine_stem_ln_weight = w.get_tensor("fine.stem.ln.weight", &[c_fine])?;
@@ -487,6 +492,7 @@ impl BoundaryNet {
         Ok(Self {
             coarse_channels: c_coarse,
             coarse_stem_weight,
+            #[cfg(target_arch = "x86_64")]
             coarse_stem_const_sums,
             coarse_stem_ln_weight,
             coarse_stem_ln_bias,
@@ -496,6 +502,7 @@ impl BoundaryNet {
             coarse_heads_weight,
             coarse_heads_bias,
             fine_stem_weight,
+            #[cfg(target_arch = "x86_64")]
             fine_stem_const_sums,
             fine_stem_ln_weight,
             fine_stem_ln_bias,
