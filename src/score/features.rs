@@ -37,7 +37,7 @@ pub fn populate_path_features(
     fasta: Option<&FastaStore>,
 ) {
     let k = candidate.exons.len();
-    let n_rna = calib.num_rna();
+    let n_rna = effective_feature_samples(candidate, calib);
 
     // Ensure locus_bg_ratio is populated if caller left it <= 0.
     if !candidate.locus_bg_ratio.is_finite() || candidate.locus_bg_ratio <= 0.0 {
@@ -628,7 +628,7 @@ pub fn compute_depth_normalized_features(
     calib: &CohortCalibration,
 ) -> [f32; PATH_DEPTH_NORM_DIM] {
     let k = candidate.exons.len();
-    let n_rna = calib.num_rna();
+    let n_rna = effective_feature_samples(candidate, calib);
     if k == 0 || n_rna == 0 {
         return [0.0; PATH_DEPTH_NORM_DIM];
     }
@@ -1413,7 +1413,7 @@ pub fn compute_se_specificity_features(
     fasta: Option<&FastaStore>,
     host_intron_readthrough_frac: f32,
 ) -> [f32; 4] {
-    let n_rna = calib.num_rna();
+    let n_rna = effective_feature_samples(candidate, calib);
     let active_samples = select_active_samples(candidate, n_rna);
 
     // g[42]: polya_clip_density_3p
@@ -1572,6 +1572,23 @@ fn candidate_has_splice_edge(graph: &SpliceGraph, candidate: &CandidateTranscrip
     false
 }
 
+#[inline]
+fn effective_feature_samples(candidate: &CandidateTranscript, calib: &CohortCalibration) -> usize {
+    let n_rna = calib.num_rna();
+    if n_rna > 0 {
+        n_rna
+    } else if calib.is_pure_long_read() {
+        candidate
+            .weights_per_sample
+            .len()
+            .max(candidate.tpm_per_sample.len())
+            .max(calib.long_reads.len())
+            .max(1)
+    } else {
+        0
+    }
+}
+
 fn compute_locus_bg_ratio(
     graph: &SpliceGraph,
     candidate: &CandidateTranscript,
@@ -1580,7 +1597,7 @@ fn compute_locus_bg_ratio(
     if candidate.strand != Strand::Unstranded && candidate_has_splice_edge(graph, candidate) {
         return 1.0;
     }
-    let n_rna = calib.num_rna();
+    let n_rna = effective_feature_samples(candidate, calib);
     if n_rna == 0 || graph.locus_bg_per_sample.is_empty() {
         return 1.0;
     }
