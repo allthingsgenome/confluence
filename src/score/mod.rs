@@ -2426,4 +2426,167 @@ mod tests {
             "short-read/hybrid minor transcript must never receive pure-LR calibration penalty"
         );
     }
+
+    #[test]
+    fn pure_lr_ss_clip_subchain_and_micro_shift_calibration() {
+        use crate::types::LongReadCalibration;
+
+        let net = make_bias_scorer_net(3.0, 1.0);
+        let mut calib = make_base_calib(1);
+        calib.is_pure_long_read = true;
+        calib.long_reads = vec![LongReadCalibration {
+            sample_name: "hifi".into(),
+            read_count: 500_000,
+            median_read_len: 2000.0,
+            mean_error_rate: 0.002,
+            mean_indel_rate: 0.002,
+            ..Default::default()
+        }];
+
+        // Dominant full-length 3-intron parent (1000 reads):
+        // Exons: (1000, 1100), (2000, 2200), (3000, 3200), (4000, 4400)
+        // Introns: (1100, 2000), (2200, 3000), (3200, 4000)
+        let mut parent = make_base_candidate(
+            0,
+            1_000,
+            4_400,
+            Strand::Plus,
+            vec![
+                (1_000, 1_100),
+                (2_000, 2_200),
+                (3_000, 3_200),
+                (4_000, 4_400),
+            ],
+            vec![1000.0],
+            vec![0.99],
+        );
+        parent.long_read_support = 1000.0;
+
+        // 1) Splice-boundary soft-clip sub-chain (200 reads = 20% of parent!): starts at 1998
+        //    (2 bp from parent's skipped splice acceptor 2000!) -> MUST be strongly penalized!
+        let mut ss_clip = make_base_candidate(
+            0,
+            1_998,
+            4_400,
+            Strand::Plus,
+            vec![(1_998, 2_200), (3_000, 3_200), (4_000, 4_400)],
+            vec![200.0],
+            vec![0.98],
+        );
+        ss_clip.long_read_support = 200.0;
+
+        // 2) Biological interior alternative-promoter sub-chain (200 reads): starts at 2120
+        //    (120 bp inside exon 2, well away from splice acceptor 2000) -> MUST be preserved!
+        let mut alt_prom = make_base_candidate(
+            0,
+            2_120,
+            4_400,
+            Strand::Plus,
+            vec![(2_120, 2_200), (3_000, 3_200), (4_000, 4_400)],
+            vec![200.0],
+            vec![0.98],
+        );
+        alt_prom.long_read_support = 200.0;
+
+        // 3) Frameshifting +4 bp non-3n micro-shift artifact (12 reads = 1.2% of parent) -> pruned!
+        let mut shift_4bp = make_base_candidate(
+            0,
+            1_000,
+            4_400,
+            Strand::Plus,
+            vec![
+                (1_000, 1_104),
+                (2_000, 2_200),
+                (3_000, 3_200),
+                (4_000, 4_400),
+            ],
+            vec![12.0],
+            vec![0.95],
+        );
+        shift_4bp.long_read_support = 12.0;
+
+        // 4) Real biological +3 bp in-frame NAGNAG isoform (80 reads = 8% of parent) -> preserved!
+        let mut nagnag_3bp = make_base_candidate(
+            0,
+            1_000,
+            4_400,
+            Strand::Plus,
+            vec![
+                (1_000, 1_100),
+                (2_003, 2_200),
+                (3_000, 3_200),
+                (4_000, 4_400),
+            ],
+            vec![80.0],
+            vec![0.98],
+        );
+        nagnag_3bp.long_read_support = 80.0;
+
+        // 5) Expressed -G guide sub-chain at splice boundary -> NEVER penalized!
+        let mut guide_sub = make_base_candidate(
+            0,
+            2_000,
+            4_400,
+            Strand::Plus,
+            vec![(2_000, 2_200), (3_000, 3_200), (4_000, 4_400)],
+            vec![150.0],
+            vec![0.98],
+        );
+        guide_sub.long_read_support = 150.0;
+        guide_sub.reference_id = Some("ENST_GUIDE_SUB".into());
+
+        let scored = score_candidates(
+            vec![parent, ss_clip, alt_prom, shift_4bp, nagnag_3bp, guide_sub],
+            &net,
+            &calib,
+        );
+        let find_start_ex1 = |s0: u32, e0: u32, is_g: bool| {
+            scored
+                .iter()
+                .find(|st| {
+                    st.candidate.exons[0] == (s0, e0)
+                        && (st.candidate.reference_id.is_some() == is_g)
+                })
+                .unwrap()
+        };
+
+        let s_ss = find_start_ex1(1_998, 2_200, false);
+        let s_alt = find_start_ex1(2_120, 2_200, false);
+        let s_sh4 = find_start_ex1(1_000, 1_104, false);
+        let s_nag = scored
+            .iter()
+            .find(|st| st.candidate.exons.get(1) == Some(&(2_003, 2_200)))
+            .unwrap();
+        let s_g = find_start_ex1(2_000, 2_200, true);
+
+        assert!(
+            !s_ss.passed_cutoff && s_ss.adj_logit < -2.0,
+            "splice-boundary soft-clip subchain must be pruned; got adj={} conf={}",
+            s_ss.adj_logit,
+            s_ss.conf
+        );
+        assert!(
+            s_alt.passed_cutoff && s_alt.adj_logit > 2.0,
+            "interior alternative-promoter subchain must be preserved; got adj={} conf={}",
+            s_alt.adj_logit,
+            s_alt.conf
+        );
+        assert!(
+            !s_sh4.passed_cutoff && s_sh4.adj_logit < -2.0,
+            "1.2% frameshifting +4bp micro-shift must be pruned; got adj={} conf={}",
+            s_sh4.adj_logit,
+            s_sh4.conf
+        );
+        assert!(
+            s_nag.passed_cutoff && s_nag.adj_logit > 2.0,
+            "8% biological +3bp NAGNAG isoform must be preserved; got adj={} conf={}",
+            s_nag.adj_logit,
+            s_nag.conf
+        );
+        assert!(
+            s_g.passed_cutoff && (s_g.adj_logit - 3.0).abs() < 1e-4,
+            "expressed -G guide subchain must remain unpenalized; got adj={}",
+            s_g.adj_logit
+        );
+    }
 }

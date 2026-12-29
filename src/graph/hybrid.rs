@@ -18,8 +18,8 @@ use crate::io::fasta::FastaStore;
 use crate::nn::sigmoid;
 use crate::sketch::long_read::{extract_verified_lr_tes_clusters, LONG_READ_END_CLUSTER_TOL_BP};
 use crate::types::{
-    CohortCalibration, EdgeKind, ExonNode, GraphEdge, LongReadChain, PhasedSubpath, SpliceGraph,
-    Strand, TileGroup,
+    CohortCalibration, EdgeKind, ExonNode, GraphEdge, GuideTranscript, LongReadChain,
+    PhasedSubpath, SpliceGraph, Strand, TileGroup,
 };
 
 /// Maximum coordinate jitter (bp) when snapping noisy ONT/long-read splice sites to short-read
@@ -447,7 +447,7 @@ fn fuse_chains_into_single_graph(
 
     // 2. Pre-graph consensus splice-junction clustering & exon-end collapsing:
     //    - In noisy standalone ONT mode, repair tiny skips / indel micro-exons and snap jittered
-    //      introns via read-count mode + canonical FASTA GT-AG/GC-AG clustering.
+    //      introns via read-count mode + canonical FASTA GT-AG/GC-AG/AT-AC clustering.
     //    - In clean PacBio standalone and hybrid modes, use exact Priority-1 SR / Priority-2 FASTA
     //      snapping (`snap_and_collapse_chains`) so zero PacBio sensitivity is lost and no noisy
     //      ONT artifacts are collapsed into spurious novel hybrid introns.
@@ -457,11 +457,12 @@ fn fuse_chains_into_single_graph(
             target_strand,
             is_noisy_lr,
             has_noncanon_noise,
+            &[],
             fasta,
             chrom_id,
         )
     } else {
-        snap_and_collapse_chains(raw_chains, sr_junctions, fasta, chrom_id)
+        snap_and_collapse_chains(raw_chains, sr_junctions, is_noisy_lr, &[], fasta, chrom_id)
     };
     if snapped_chains.is_empty() {
         return;
@@ -475,6 +476,8 @@ fn fuse_chains_into_single_graph(
             target_strand,
             is_noisy_lr,
             has_noncanon_noise,
+            &[],
+            &[],
             fasta,
             chrom_id,
             true,
@@ -490,6 +493,8 @@ fn fuse_chains_into_single_graph(
         None,
         is_pure_long_read,
         is_noisy_lr,
+        &[],
+        None,
         neighbor_bounds,
         tile_group,
         calib,
@@ -505,6 +510,8 @@ fn finalize_fused_graph(
     peak_end_supps: Option<&[(f32, f32)]>,
     is_pure_long_read: bool,
     is_noisy_lr: bool,
+    locus_guides: &[&GuideTranscript],
+    guide_evidence_chains: Option<&[LongReadChain]>,
     neighbor_bounds: (u32, u32),
     tile_group: &TileGroup,
     calib: &CohortCalibration,
@@ -662,18 +669,101 @@ fn finalize_fused_graph(
         .max(1);
 
     // 4. Augment the SpliceGraph structure:
-    //    - In pure long-read mode, build exons, contiguous edges, splice edges, and valid TSS/TES.
-    //      On noisy ONT multi-exon loci, snap shared terminal exon cuts on a topology-only copy so
-    //      sibling isoforms do not spawn sliver terminal exon cuts, while preserving exact 2D-refined
-    //      per-chain `(start, end)` on `graph.long_read_chains` for collapse endpoint restoration.
+    //    - In pure long-read mode, select expressed -G guides with jitter-resistant TSS/TES
+    //      endpoints (using un-collapsed per-chain evidence when available so UTR-variants and
+    //      5'-truncation distributions are preserved), snap matching chain tips to avoid slivers,
+    //      and build DAG topology (snapping shared noisy-ONT terminal cuts on a topology-only
+    //      copy so novel chains preserve exact 2D-refined `(start, end)` on `graph.long_read_chains`).
     //    - In hybrid mode, add high-support canonical missing junctions/exons and valid TSS/TES.
     if is_pure_long_read {
+        let expressed_guides = if !locus_guides.is_empty() && target_strand != Strand::Unstranded {
+            let eg = if let Some(raw_ev) = guide_evidence_chains {
+                #[derive(Copy, Clone)]
+                struct RefChainMeta {
+                    tss: u32,
+                    tes: u32,
+                    is_5p_trunc: bool,
+                    is_prime: bool,
+                }
+                let mut ref_by_introns: HashMap<&[(u32, u32)], RefChainMeta> =
+                    HashMap::with_capacity(snapped_chains.len());
+                for (j, sc) in snapped_chains.iter().enumerate() {
+                    let (ref_tss, ref_tes) = match target_strand {
+                        Strand::Minus => (sc.end, sc.start),
+                        Strand::Plus | Strand::Unstranded => (sc.start, sc.end),
+                    };
+                    ref_by_introns.insert(
+                        sc.introns.as_slice(),
+                        RefChainMeta {
+                            tss: ref_tss,
+                            tes: ref_tes,
+                            is_5p_trunc: is_5p_truncated_flags[j],
+                            is_prime: sc.is_internal_priming_suspect,
+                        },
+                    );
+                }
+                let mut ev_buf: Vec<LongReadChain> = Vec::with_capacity(raw_ev.len());
+                let mut ev_5p_trunc: Vec<bool> = Vec::with_capacity(raw_ev.len());
+                for rc in raw_ev {
+                    let mut rc_copy = rc.clone();
+                    let (raw_tss, raw_tes) = match target_strand {
+                        Strand::Minus => (rc_copy.end, rc_copy.start),
+                        Strand::Plus | Strand::Unstranded => (rc_copy.start, rc_copy.end),
+                    };
+                    let mut trunc_flag = false;
+                    if let Some(&meta) = ref_by_introns.get(rc_copy.introns.as_slice()) {
+                        let downstream_5p = match target_strand {
+                            Strand::Minus => raw_tss.saturating_add(100) < meta.tss,
+                            Strand::Plus | Strand::Unstranded => {
+                                raw_tss > meta.tss.saturating_add(100)
+                            }
+                        };
+                        trunc_flag = meta.is_5p_trunc || downstream_5p;
+                        if meta.is_prime && raw_tes.abs_diff(meta.tes) <= 75 {
+                            rc_copy.is_internal_priming_suspect = true;
+                        }
+                    }
+                    ev_buf.push(rc_copy);
+                    ev_5p_trunc.push(trunc_flag);
+                }
+                select_and_resolve_expressed_lr_guides(
+                    locus_guides,
+                    &ev_buf,
+                    &ev_5p_trunc,
+                    target_strand,
+                    is_noisy_lr,
+                    tile_group,
+                    fasta,
+                    chrom_id,
+                )
+            } else {
+                select_and_resolve_expressed_lr_guides(
+                    locus_guides,
+                    &snapped_chains,
+                    &is_5p_truncated_flags,
+                    target_strand,
+                    is_noisy_lr,
+                    tile_group,
+                    fasta,
+                    chrom_id,
+                )
+            };
+            if !eg.is_empty() {
+                snap_chains_to_resolved_guides(&mut snapped_chains, &eg);
+            }
+            eg
+        } else {
+            Vec::new()
+        };
         let has_spliced = snapped_chains.iter().any(|c| !c.introns.is_empty());
         let topo_chains_buf;
         let topo_chains: &[LongReadChain] =
             if is_noisy_lr && has_spliced && snapped_chains.len() > 1 {
                 let mut copy = snapped_chains.clone();
                 snap_shared_terminal_exon_ends(&mut copy, target_strand);
+                if !expressed_guides.is_empty() {
+                    snap_chains_to_resolved_guides(&mut copy, &expressed_guides);
+                }
                 topo_chains_buf = copy;
                 &topo_chains_buf
             } else {
@@ -684,6 +774,7 @@ fn finalize_fused_graph(
             topo_chains,
             peak_end_supps,
             &is_5p_truncated_flags,
+            expressed_guides,
             n_samples,
             is_noisy_lr,
             tile_group,
@@ -981,10 +1072,12 @@ fn find_exact_lr_tss_mode(
             Some((bp, btw)) => {
                 tw > btw + 1e-6
                     || ((tw - btw).abs() <= 1e-6
-                        && match strand {
-                            Strand::Minus => c > bp,
-                            Strand::Plus | Strand::Unstranded => c < bp,
-                        })
+                        && (c.abs_diff(target_tss) < bp.abs_diff(target_tss)
+                            || (c.abs_diff(target_tss) == bp.abs_diff(target_tss)
+                                && match strand {
+                                    Strand::Minus => c > bp,
+                                    Strand::Plus | Strand::Unstranded => c < bp,
+                                })))
             }
         };
         if better {
@@ -1424,14 +1517,32 @@ fn refine_pure_lr_locus_chain_endpoints(
     (out, peaks)
 }
 
+#[inline]
+fn chain_overlaps_se_guide(c: &LongReadChain, se_guides: &[(u32, u32)]) -> bool {
+    if !c.introns.is_empty() || se_guides.is_empty() || c.start >= c.end {
+        return false;
+    }
+    let c_len = c.end - c.start;
+    if c_len < 100 || c.support < 1.0 {
+        return false;
+    }
+    se_guides.iter().any(|&(gs, ge)| {
+        let ov = c.end.min(ge).saturating_sub(c.start.max(gs));
+        ov.saturating_mul(2) >= c_len
+    })
+}
+
 /// Applies per-locus junction complexity cap (`MAX_PURE_LR_LOCUS_JUNCS`), caps non-canonical
-/// junction webs when canonical junctions exist, and drops noisy single-exon fragments inside
-/// spliced loci.
+/// junction webs when canonical junctions exist (prioritizing `-G` guide introns), and drops
+/// noisy single-exon fragments inside spliced loci (protecting SE guides).
+#[allow(clippy::too_many_arguments)]
 fn finalize_pure_lr_locus_chains(
     mut chains: Vec<LongReadChain>,
     strand: Strand,
     is_noisy_lr: bool,
     has_noncanon_noise: bool,
+    guide_juncs: &[(u32, u32)],
+    se_guides: &[(u32, u32)],
     fasta: Option<&FastaStore>,
     chrom_id: usize,
 ) -> Vec<LongReadChain> {
@@ -1440,7 +1551,7 @@ fn finalize_pure_lr_locus_chains(
     }
     let has_spliced = chains.iter().any(|c| !c.introns.is_empty());
     if is_noisy_lr && has_spliced {
-        chains.retain(|c| !c.introns.is_empty());
+        chains.retain(|c| !c.introns.is_empty() || chain_overlaps_se_guide(c, se_guides));
         if chains.is_empty() {
             return chains;
         }
@@ -1455,36 +1566,40 @@ fn finalize_pure_lr_locus_chains(
         }
     }
 
-    // Cap pathological non-canonical webs inside loci that already have canonical junctions.
+    // Cap pathological non-canonical webs inside loci that already have canonical junctions,
+    // while always prioritizing exact `-G` guide introns and canonical (`>= 0.5`) junctions.
     let mut noncanon_juncs: Vec<((u32, u32), f32)> = Vec::new();
     let mut has_canon_junc = false;
     if fasta.is_some() {
         for (&k, &s) in &junc_sup {
+            let is_guide = guide_juncs.binary_search(&k).is_ok();
             let canon = splice_dinucleotide_logodds(fasta, chrom_id, k.0, k.1, strand);
-            if canon >= 0.5 {
+            if is_guide || canon >= 0.5 {
                 has_canon_junc = true;
             } else {
                 noncanon_juncs.push((k, s));
             }
         }
     }
-    let max_nc_in_canon_locus = if has_noncanon_noise { 4usize } else { 12usize };
+    let max_nc_in_canon_locus = if has_noncanon_noise { 0usize } else { 12usize };
     let prune_nc_web = has_canon_junc && noncanon_juncs.len() > max_nc_in_canon_locus;
 
     if junc_sup.len() > MAX_PURE_LR_LOCUS_JUNCS || prune_nc_web {
         let mut kept: BTreeSet<(u32, u32)> = BTreeSet::new();
-        let mut canon_ranked: Vec<((u32, u32), f32, f32)> = Vec::new();
+        let mut canon_ranked: Vec<((u32, u32), f32, f32, bool)> = Vec::new();
         let mut nc_ranked: Vec<((u32, u32), f32, f32)> = Vec::new();
         for (&k, &s) in &junc_sup {
+            let is_guide = guide_juncs.binary_search(&k).is_ok();
             let canon = splice_dinucleotide_logodds(fasta, chrom_id, k.0, k.1, strand);
-            if fasta.is_none() || canon >= 0.5 {
-                canon_ranked.push((k, s, canon));
+            if is_guide || fasta.is_none() || canon >= 0.5 {
+                canon_ranked.push((k, s, canon, is_guide));
             } else {
                 nc_ranked.push((k, s, canon));
             }
         }
         canon_ranked.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
+            b.3.cmp(&a.3)
+                .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| b.2.total_cmp(&a.2))
                 .then_with(|| a.0.cmp(&b.0))
         });
@@ -1496,11 +1611,13 @@ fn finalize_pure_lr_locus_chains(
         if has_canon_junc {
             nc_ranked.truncate(max_nc_in_canon_locus);
         }
-        let max_canon = MAX_PURE_LR_LOCUS_JUNCS;
-        canon_ranked.truncate(max_canon);
+        canon_ranked.truncate(MAX_PURE_LR_LOCUS_JUNCS);
         let rem_for_nc = MAX_PURE_LR_LOCUS_JUNCS.saturating_sub(canon_ranked.len());
         nc_ranked.truncate(rem_for_nc);
-        for (k, _, _) in canon_ranked.into_iter().chain(nc_ranked) {
+        for (k, _, _, _) in canon_ranked {
+            kept.insert(k);
+        }
+        for (k, _, _) in nc_ranked {
             kept.insert(k);
         }
         chains.retain(|c| c.introns.iter().all(|intron| kept.contains(intron)));
@@ -1612,7 +1729,7 @@ fn check_se_vs_spliced_loci(
 ///    support/length/3'-concentration/A-tract-priming filters, rejecting intronic pre-mRNA/debris
 ///    and spliced-gene partial fragments while protecting genuine mono-exonic genes even when a
 ///    few noisy spliced reads overlap them.
-type LrLocusGroup = (u32, u32, Vec<LongReadChain>);
+type LrLocusGroup = (u32, u32, Vec<LongReadChain>, Option<Vec<LongReadChain>>);
 type StrandedSeLoci = (Vec<LrLocusGroup>, Vec<LrLocusGroup>, Vec<LrLocusGroup>);
 
 #[allow(clippy::too_many_arguments)]
@@ -1622,6 +1739,8 @@ fn build_pure_lr_single_exon_loci(
     unstr_se: Vec<LongReadChain>,
     plus_spliced: &[SplicedLocusSummary],
     minus_spliced: &[SplicedLocusSummary],
+    plus_se_guides: &[(u32, u32)],
+    minus_se_guides: &[(u32, u32)],
     is_noisy_lr: bool,
     tile_group: &TileGroup,
     fasta: Option<&FastaStore>,
@@ -1693,7 +1812,7 @@ fn build_pure_lr_single_exon_loci(
     }
 
     // 2. Orient remaining intergenic unstranded SE islands via unambiguous canonical PAS (AATAAA/ATTAAA).
-    let mut kept_unstr_loci: Vec<(u32, u32, Vec<LongReadChain>)> = Vec::new();
+    let mut kept_unstr_loci: Vec<LrLocusGroup> = Vec::new();
     for (ls, le, chs) in partition_chains_by_exon_blocks(remaining_unstr) {
         let tot_sup: f32 = chs.iter().map(|c| c.support).sum();
         if tot_sup < 4.0 || le.saturating_sub(ls) < 200 {
@@ -1786,6 +1905,7 @@ fn build_pure_lr_single_exon_loci(
                             five_prime_complete: 1.0,
                             is_internal_priming_suspect: false,
                         }],
+                        None,
                     ));
                 }
             }
@@ -1793,15 +1913,23 @@ fn build_pure_lr_single_exon_loci(
     }
 
     // 3. Filter and 2D-refine stranded mono-exonic islands on `+` and `-`.
+    //    When `-G` SE guides are supplied (`same_se_guides`), preserve genuine Tier-3 SE guides
+    //    (even at 1-3 reads or overlapping spliced exons with Tier-3 support) without leaking
+    //    non-guide low-support SE fragments.
     let finalize_stranded_se = |chs: Vec<LongReadChain>,
                                 strand: Strand,
-                                same_spliced: &[SplicedLocusSummary]|
-     -> Vec<(u32, u32, Vec<LongReadChain>)> {
+                                same_spliced: &[SplicedLocusSummary],
+                                same_se_guides: &[(u32, u32)]|
+     -> Vec<LrLocusGroup> {
         let mut out = Vec::new();
         for (_ls, _le, grp) in partition_chains_by_exon_blocks(chs) {
             let tot_sup: f32 = grp.iter().map(|c| c.support).sum();
             let tot_pa: f32 = grp.iter().map(|c| c.polya_support).sum();
-            if tot_sup < 2.0 {
+            let hits_se_guide = !same_se_guides.is_empty()
+                && grp
+                    .iter()
+                    .any(|c| chain_overlaps_se_guide(c, same_se_guides));
+            if tot_sup < if hits_se_guide { 1.0 } else { 2.0 } {
                 continue;
             }
             let Some(ref_ends) = estimate_2d_chain_endpoints(
@@ -1817,7 +1945,7 @@ fn build_pure_lr_single_exon_loci(
             };
             let (est_s, est_e, tes_conc) = (ref_ends.start, ref_ends.end, ref_ends.tes_conc);
             let est_len = est_e.saturating_sub(est_s);
-            if est_len < 200 {
+            if est_len < if hits_se_guide { 100 } else { 200 } {
                 continue;
             }
             let est_tes = match strand {
@@ -1828,51 +1956,74 @@ fn build_pure_lr_single_exon_loci(
             let has_canon_pas = pas_lo >= 1.5;
             let has_any_pas = pas_lo > 0.0;
 
-            // Reject internal poly(A) priming on genomic A-tracts lacking upstream PAS.
+            // Evaluate de novo SE filters (100% unchanged when `same_se_guides` is empty).
             let is_atract_no_pas = fasta
                 .is_some_and(|fa| has_downstream_genomic_a_tract(fa, chrom_id, est_tes, strand))
                 && !has_any_pas;
-            if is_atract_no_pas {
-                continue;
-            }
-
-            // Require concentrated 3' cleavage boundary (rejects flat smeared genomic DNA noise).
             let conc_ok = tes_conc >= 0.25 || tot_pa >= 2.0 || (has_canon_pas && tes_conc >= 0.15);
-            if !conc_ok {
-                continue;
-            }
-
-            // Reject intronic pre-mRNA/degradation junk and spliced-gene exonic fragments while
-            // preserving dominant true mono-exonic genes (e.g. 150 unspliced vs 3 noisy spliced).
             let (in_intr, host_sup, ov_ex, ov_ex_sup) =
                 check_se_vs_spliced_loci(est_s, est_e, same_spliced);
-            if in_intr {
-                let rescue_nested_se = tot_sup >= 10.0
+            let intr_ok = !in_intr
+                || (tot_sup >= 10.0
                     && (tot_pa >= 2.0 || has_canon_pas)
                     && tes_conc >= 0.40
-                    && tot_sup >= 0.25 * host_sup;
-                if !rescue_nested_se {
-                    continue;
-                }
-            }
-            if ov_ex {
-                let dominant_se = tot_sup >= 8.0
+                    && tot_sup >= 0.25 * host_sup);
+            let ov_ex_ok = !ov_ex
+                || (tot_sup >= 8.0
                     && tot_sup >= 2.0 * ov_ex_sup
-                    && (tot_pa >= 1.0 || has_any_pas || tot_sup >= 15.0);
-                if !dominant_se {
-                    continue;
-                }
-            }
-
+                    && (tot_pa >= 1.0 || has_any_pas || tot_sup >= 15.0));
             let min_sup_ok = if is_noisy_lr {
                 tot_sup >= 5.0 || (tot_sup >= 3.0 && (tot_pa >= 2.0 || has_canon_pas))
             } else {
                 tot_sup >= 4.0 || (tot_sup >= 3.0 && (tot_pa >= 2.0 || has_canon_pas))
             };
-            if !min_sup_ok {
+            let passes_denovo_se = tot_sup >= 2.0
+                && est_len >= 200
+                && !is_atract_no_pas
+                && conc_ok
+                && intr_ok
+                && ov_ex_ok
+                && min_sup_ok;
+
+            let passes_tier3_se_guide = if !passes_denovo_se && hits_se_guide {
+                let mut ok = false;
+                for &(gs, ge) in same_se_guides {
+                    let glen = ge.saturating_sub(gs).max(1);
+                    let ov = est_e.min(ge).saturating_sub(est_s.max(gs));
+                    if ov.saturating_mul(2) >= est_len
+                        && (ov.saturating_mul(4) >= glen || ov >= 100)
+                    {
+                        let cov_frac = (ov as f32) / (glen as f32);
+                        let inside_spliced_exon = same_spliced.iter().any(|loc| {
+                            loc.start < ge
+                                && loc.end > gs
+                                && loc.exons.iter().any(|&(es, ee)| {
+                                    es <= gs.saturating_add(25) && ge <= ee.saturating_add(25)
+                                })
+                        });
+                        if inside_spliced_exon {
+                            if (tot_sup >= 3.0 && cov_frac >= 0.60)
+                                || (tot_pa >= 1.0 && cov_frac >= 0.45)
+                            {
+                                ok = true;
+                                break;
+                            }
+                        } else if tot_sup >= 1.0 && cov_frac >= 0.30 {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                ok
+            } else {
+                false
+            };
+
+            if !passes_denovo_se && !passes_tier3_se_guide {
                 continue;
             }
 
+            let raw_se_ev = if hits_se_guide { Some(grp) } else { None };
             out.push((
                 est_s,
                 est_e,
@@ -1886,32 +2037,38 @@ fn build_pure_lr_single_exon_loci(
                     five_prime_complete: 1.0,
                     is_internal_priming_suspect: false,
                 }],
+                raw_se_ev,
             ));
         }
         out
     };
 
-    let plus_se_loci = finalize_stranded_se(plus_se, Strand::Plus, plus_spliced);
-    let minus_se_loci = finalize_stranded_se(minus_se, Strand::Minus, minus_spliced);
+    let plus_se_loci = finalize_stranded_se(plus_se, Strand::Plus, plus_spliced, plus_se_guides);
+    let minus_se_loci =
+        finalize_stranded_se(minus_se, Strand::Minus, minus_spliced, minus_se_guides);
     (plus_se_loci, minus_se_loci, kept_unstr_loci)
 }
 
 /// Builds standalone `SpliceGraph`s directly from long-read chains in a `TileGroup`
-/// (pure `--long` or `--long + --nascent` mode without short-read `--rna` inputs).
+/// (pure `--long` or `--long + --nascent` mode without short-read `--rna` inputs),
+/// optionally guided by `-G/--guide` reference transcripts (`guides`).
 ///
 /// Pipeline:
-/// 1. Strand-partition chains (`+`, `-`, intergenic `.`), inferring strand for unstranded spliced
-///    chains via FASTA canonical dinucleotides and flipping reverse-complement `CT-AC` antisense
-///    contaminated chains back to their true canonical strand.
-/// 2. Run `O(J log J)` pre-graph consensus splice-junction clustering & `1.5%` local flanking depth
-///    non-canonical junction guarding BEFORE locus partitioning so chimeric/artifact webs never
-///    merge neighboring genes into mega-loci.
-/// 3. Partition spliced chains into loci by exon-block connected components (`O(B log B)` DSU)
-///    and refine each intron chain's 5' TSS & 3' TES with 2D truncation-aware mode estimation.
+/// 1. Filter `guides` to this `TileGroup` and strand-partition chains (`+`, `-`, intergenic `.`),
+///    inferring strand for unstranded spliced chains via guide introns then FASTA canonical
+///    dinucleotides, flipping reverse-complement `CT-AC` antisense-contaminated chains back to
+///    their true canonical strand, and orienting unstranded SE chains via unique SE guides.
+/// 2. Run `O(J log J)` pre-graph guide-aware splice-junction snapping, consensus clustering, and
+///    `1.5%` local flanking depth non-canonical guarding BEFORE locus partitioning so chimeric /
+///    artifact webs never merge neighboring genes into mega-loci.
+/// 3. Partition spliced chains into loci by exon-block connected components (`O(B log B)` DSU),
+///    refine each intron chain's 5' TSS & 3' TES with 2D truncation-aware mode estimation, and
+///    inject ONLY long-read-supported expressed guides with jitter-resistant TSS/TES ends.
 /// 4. Separately orient, filter, and 2D-refine confident mono-exonic (SE) loci while rejecting
-///    intronic pre-mRNA/degradation debris and short `<200 bp` fragments.
+///    intronic pre-mRNA/degradation debris and preserving expressed Tier-3 SE guides.
 pub fn build_long_read_splice_graphs(
     tile_group: &TileGroup,
+    guides: &[GuideTranscript],
     calib: &CohortCalibration,
     fasta: Option<&FastaStore>,
 ) -> Vec<SpliceGraph> {
@@ -1923,6 +2080,67 @@ pub fn build_long_read_splice_graphs(
     let (has_noncanon_noise, has_antisense_contam) = cohort_lr_noncanon_profile(calib);
     let chrom_id = tile_group.chrom_id;
     let has_nascent_locus = !tile_group.nascent_samples.is_empty() && !calib.nascent.is_empty();
+
+    // Determine TileGroup coordinate span across valid long-read chains for fast guide filtering.
+    let mut tg_min = u32::MAX;
+    let mut tg_max = 0u32;
+    for lr in &tile_group.long_read_samples {
+        for c in &lr.chains {
+            if c.start < c.end && c.support > 0.0 && c.support.is_finite() {
+                tg_min = tg_min.min(c.start);
+                tg_max = tg_max.max(c.end);
+            }
+        }
+    }
+    if tg_min >= tg_max {
+        return Vec::new();
+    }
+
+    // Filter valid TileGroup-local guides (±2000 bp) and build strand-indexed guide introns & SE spans.
+    let win_lo = tg_min.saturating_sub(2000);
+    let win_hi = tg_max.saturating_add(2000);
+    let mut plus_guides: Vec<&GuideTranscript> = Vec::new();
+    let mut minus_guides: Vec<&GuideTranscript> = Vec::new();
+    for g in guides {
+        if g.chrom_id != chrom_id || g.start >= g.end || g.end <= win_lo || g.start >= win_hi {
+            continue;
+        }
+        if g.exons.is_empty()
+            || !g.exons.iter().all(|&(es, ee)| es < ee)
+            || !g.exons.windows(2).all(|w| w[0].1 < w[1].0)
+        {
+            continue;
+        }
+        match g.strand {
+            Strand::Plus => plus_guides.push(g),
+            Strand::Minus => minus_guides.push(g),
+            Strand::Unstranded => {}
+        }
+    }
+
+    type CoordPairList = Vec<(u32, u32)>;
+    let build_guide_indices = |gs: &[&GuideTranscript]| -> (CoordPairList, CoordPairList) {
+        let mut juncs: Vec<(u32, u32)> = Vec::new();
+        let mut ses: Vec<(u32, u32)> = Vec::new();
+        for g in gs {
+            if g.introns.is_empty() && g.exons.len() == 1 {
+                ses.push((g.start, g.end));
+            } else {
+                for &(d, a) in &g.introns {
+                    if d < a {
+                        juncs.push((d, a));
+                    }
+                }
+            }
+        }
+        juncs.sort_unstable();
+        juncs.dedup();
+        ses.sort_unstable();
+        ses.dedup();
+        (juncs, ses)
+    };
+    let (plus_guide_juncs, plus_se_guides) = build_guide_indices(&plus_guides);
+    let (minus_guide_juncs, minus_se_guides) = build_guide_indices(&minus_guides);
 
     let mut plus_spliced: Vec<LongReadChain> = Vec::new();
     let mut minus_spliced: Vec<LongReadChain> = Vec::new();
@@ -1938,6 +2156,17 @@ pub fn build_long_read_splice_graphs(
             }
             let mut copy = c.clone();
             if copy.introns.is_empty() {
+                if copy.strand == Strand::Unstranded
+                    && (!plus_se_guides.is_empty() || !minus_se_guides.is_empty())
+                {
+                    let hits_plus = chain_overlaps_se_guide(&copy, &plus_se_guides);
+                    let hits_minus = chain_overlaps_se_guide(&copy, &minus_se_guides);
+                    if hits_plus && !hits_minus {
+                        copy.strand = Strand::Plus;
+                    } else if hits_minus && !hits_plus {
+                        copy.strand = Strand::Minus;
+                    }
+                }
                 match copy.strand {
                     Strand::Plus => plus_se.push(copy),
                     Strand::Minus => minus_se.push(copy),
@@ -1945,7 +2174,46 @@ pub fn build_long_read_splice_graphs(
                 }
             } else {
                 if copy.strand == Strand::Unstranded {
-                    copy.strand = infer_unstranded_chain_strand(&copy, fasta, chrom_id);
+                    // Priority 1: guide intron hits within ±ONT_SPLICE_SNAP_TOL_BP.
+                    let plus_hits = if plus_guide_juncs.is_empty() {
+                        0usize
+                    } else {
+                        copy.introns
+                            .iter()
+                            .filter(|&&(d, a)| {
+                                find_nearest_guide_intron(
+                                    d,
+                                    a,
+                                    &plus_guide_juncs,
+                                    ONT_SPLICE_SNAP_TOL_BP,
+                                )
+                                .is_some()
+                            })
+                            .count()
+                    };
+                    let minus_hits = if minus_guide_juncs.is_empty() {
+                        0usize
+                    } else {
+                        copy.introns
+                            .iter()
+                            .filter(|&&(d, a)| {
+                                find_nearest_guide_intron(
+                                    d,
+                                    a,
+                                    &minus_guide_juncs,
+                                    ONT_SPLICE_SNAP_TOL_BP,
+                                )
+                                .is_some()
+                            })
+                            .count()
+                    };
+                    if plus_hits > minus_hits && plus_hits > 0 {
+                        copy.strand = Strand::Plus;
+                    } else if minus_hits > plus_hits && minus_hits > 0 {
+                        copy.strand = Strand::Minus;
+                    } else {
+                        copy.strand = infer_unstranded_chain_strand(&copy, fasta, chrom_id);
+                    }
                 } else {
                     reorient_antisense_long_read_chain(
                         &mut copy,
@@ -1963,48 +2231,73 @@ pub fn build_long_read_splice_graphs(
         }
     }
 
-    let process_spliced_strand =
-        |chains: Vec<LongReadChain>, strand: Strand| -> Vec<(u32, u32, Vec<LongReadChain>)> {
-            if chains.is_empty() {
-                return Vec::new();
-            }
-            if !is_noisy_lr {
-                // Clean PacBio HiFi / Sequel Iso-Seq: preserve 100% of canonical junction sensitivity
-                // while applying Confluence's 1.5% local flanking depth non-canonical guard when `-f`
-                // is supplied, and separating loci via exon-block connected components.
-                let snapped = snap_and_collapse_chains(chains, &[], fasta, chrom_id);
-                let guarded = if fasta.is_some() {
-                    filter_pure_long_read_chains_pre_graph(
-                        snapped, strand, false, false, fasta, chrom_id, false,
-                    )
-                } else {
-                    snapped
-                };
-                return partition_chains_by_exon_blocks(guarded);
-            }
-            let clustered = consensus_cluster_and_collapse_chains(
-                chains,
-                strand,
-                true,
-                has_noncanon_noise,
-                fasta,
-                chrom_id,
-            );
-            let filtered = filter_pure_long_read_chains_pre_graph(
-                clustered,
-                strand,
-                true,
-                has_noncanon_noise,
-                fasta,
-                chrom_id,
-                false,
-            );
-            partition_chains_by_exon_blocks(filtered)
-        };
+    let process_spliced_strand = |chains: Vec<LongReadChain>,
+                                  strand: Strand,
+                                  guide_juncs: &[(u32, u32)],
+                                  se_guides: &[(u32, u32)]|
+     -> Vec<(u32, u32, Vec<LongReadChain>)> {
+        if chains.is_empty() {
+            return Vec::new();
+        }
+        if !is_noisy_lr {
+            // Clean PacBio HiFi / Sequel Iso-Seq: preserve 100% of canonical & guide junction
+            // sensitivity while applying Confluence's 1.5% local flanking depth non-canonical guard
+            // when `-f` is supplied, and separating loci via exon-block connected components.
+            let snapped =
+                snap_and_collapse_chains(chains, &[], false, guide_juncs, fasta, chrom_id);
+            let guarded = if fasta.is_some() {
+                filter_pure_long_read_chains_pre_graph(
+                    snapped,
+                    strand,
+                    false,
+                    false,
+                    guide_juncs,
+                    se_guides,
+                    fasta,
+                    chrom_id,
+                    false,
+                )
+            } else {
+                snapped
+            };
+            return partition_chains_by_exon_blocks(guarded);
+        }
+        let clustered = consensus_cluster_and_collapse_chains(
+            chains,
+            strand,
+            true,
+            has_noncanon_noise,
+            guide_juncs,
+            fasta,
+            chrom_id,
+        );
+        let filtered = filter_pure_long_read_chains_pre_graph(
+            clustered,
+            strand,
+            true,
+            has_noncanon_noise,
+            guide_juncs,
+            se_guides,
+            fasta,
+            chrom_id,
+            false,
+        );
+        partition_chains_by_exon_blocks(filtered)
+    };
 
-    let plus_spliced_loci = process_spliced_strand(plus_spliced, Strand::Plus);
-    let minus_spliced_loci = process_spliced_strand(minus_spliced, Strand::Minus);
-    let unstr_spliced_loci = process_spliced_strand(unstr_spliced, Strand::Unstranded);
+    let plus_spliced_loci = process_spliced_strand(
+        plus_spliced,
+        Strand::Plus,
+        &plus_guide_juncs,
+        &plus_se_guides,
+    );
+    let minus_spliced_loci = process_spliced_strand(
+        minus_spliced,
+        Strand::Minus,
+        &minus_guide_juncs,
+        &minus_se_guides,
+    );
+    let unstr_spliced_loci = process_spliced_strand(unstr_spliced, Strand::Unstranded, &[], &[]);
 
     let plus_spl_summary = summarize_spliced_loci(&plus_spliced_loci);
     let minus_spl_summary = summarize_spliced_loci(&minus_spliced_loci);
@@ -2015,31 +2308,64 @@ pub fn build_long_read_splice_graphs(
         unstr_se,
         &plus_spl_summary,
         &minus_spl_summary,
+        &plus_se_guides,
+        &minus_se_guides,
         is_noisy_lr,
         tile_group,
         fasta,
         chrom_id,
     );
 
-    let mut plus_loci = plus_spliced_loci;
+    let mut plus_loci: Vec<LrLocusGroup> = plus_spliced_loci
+        .into_iter()
+        .map(|(s, e, c)| (s, e, c, None))
+        .collect();
     plus_loci.extend(plus_se_loci);
-    let mut minus_loci = minus_spliced_loci;
+    let mut minus_loci: Vec<LrLocusGroup> = minus_spliced_loci
+        .into_iter()
+        .map(|(s, e, c)| (s, e, c, None))
+        .collect();
     minus_loci.extend(minus_se_loci);
-    let mut unstr_loci = unstr_spliced_loci;
+    let mut unstr_loci: Vec<LrLocusGroup> = unstr_spliced_loci
+        .into_iter()
+        .map(|(s, e, c)| (s, e, c, None))
+        .collect();
     unstr_loci.extend(unstr_se_loci);
 
+    let empty_guides: Vec<&GuideTranscript> = Vec::new();
+    let empty_pairs: &[(u32, u32)] = &[];
     let mut graphs = Vec::with_capacity(plus_loci.len() + minus_loci.len() + unstr_loci.len());
-    for (strand, loci) in [
-        (Strand::Plus, plus_loci),
-        (Strand::Minus, minus_loci),
-        (Strand::Unstranded, unstr_loci),
+    for (strand, loci, strand_guides, strand_guide_juncs, strand_se_guides) in [
+        (
+            Strand::Plus,
+            plus_loci,
+            plus_guides.as_slice(),
+            plus_guide_juncs.as_slice(),
+            plus_se_guides.as_slice(),
+        ),
+        (
+            Strand::Minus,
+            minus_loci,
+            minus_guides.as_slice(),
+            minus_guide_juncs.as_slice(),
+            minus_se_guides.as_slice(),
+        ),
+        (
+            Strand::Unstranded,
+            unstr_loci,
+            empty_guides.as_slice(),
+            empty_pairs,
+            empty_pairs,
+        ),
     ] {
-        for (_ls, _le, raw_locus_chains) in loci {
+        for (_ls, _le, raw_locus_chains, raw_se_evidence) in loci {
             let mut locus_chains = finalize_pure_lr_locus_chains(
                 raw_locus_chains,
                 strand,
                 is_noisy_lr,
                 has_noncanon_noise,
+                strand_guide_juncs,
+                strand_se_guides,
                 fasta,
                 chrom_id,
             );
@@ -2048,8 +2374,21 @@ pub fn build_long_read_splice_graphs(
             }
             // Refine each distinct intron chain's 5' TSS and 3' TES with 2D truncation-aware
             // estimation before graph construction (single-exon loci are already 2D-refined).
+            // When `-G` guides overlap this locus, retain un-collapsed chain evidence so guide
+            // admission sees all empirical UTR clusters, 5'-truncation spread, and distal 3' reads.
             let mut peak_end_supps_opt: Option<Vec<(f32, f32)>> = None;
+            let mut pre_refine_chains_opt: Option<Vec<LongReadChain>> = raw_se_evidence;
             if locus_chains.iter().any(|c| !c.introns.is_empty()) {
+                if !strand_guides.is_empty() {
+                    let raw_min = locus_chains.iter().map(|c| c.start).min().unwrap_or(0);
+                    let raw_max = locus_chains.iter().map(|c| c.end).max().unwrap_or(0);
+                    if strand_guides
+                        .iter()
+                        .any(|g| g.start < raw_max && g.end > raw_min)
+                    {
+                        pre_refine_chains_opt = Some(locus_chains.clone());
+                    }
+                }
                 let (refined, peaks) = refine_pure_lr_locus_chain_endpoints(
                     locus_chains,
                     strand,
@@ -2069,6 +2408,15 @@ pub fn build_long_read_splice_graphs(
             if ls >= le {
                 continue;
             }
+            let locus_guides: Vec<&GuideTranscript> = if strand_guides.is_empty() {
+                Vec::new()
+            } else {
+                strand_guides
+                    .iter()
+                    .copied()
+                    .filter(|g| g.start < le && g.end > ls)
+                    .collect()
+            };
             let mut g = SpliceGraph {
                 chrom_id,
                 start: ls,
@@ -2084,6 +2432,8 @@ pub fn build_long_read_splice_graphs(
                 peak_end_supps_opt.as_deref(),
                 true,
                 is_noisy_lr,
+                &locus_guides,
+                pre_refine_chains_opt.as_deref(),
                 (0, u32::MAX),
                 tile_group,
                 calib,
@@ -2209,8 +2559,8 @@ pub fn snap_intron_coords(
     };
 
     let raw_score = splice_dinucleotide_logodds(Some(fa), chrom_id, donor, acceptor, strand);
-    if raw_score >= 2.0 {
-        // Already exact GT-AG canonical splice site.
+    if raw_score >= 0.5 {
+        // Already exact canonical splice site (GT-AG +2.5, GC-AG +1.0, or AT-AC +0.5).
         return (donor, acceptor);
     }
 
@@ -2309,9 +2659,95 @@ pub fn snap_intron_coords(
     }
 }
 
+/// Finds the nearest sorted guide intron `(gd, ga)` within `±tol_bp` on both donor and acceptor.
+fn find_nearest_guide_intron(
+    donor: u32,
+    acceptor: u32,
+    guide_juncs: &[(u32, u32)],
+    tol_bp: u32,
+) -> Option<(u32, u32)> {
+    if guide_juncs.is_empty() || donor >= acceptor {
+        return None;
+    }
+    if guide_juncs.binary_search(&(donor, acceptor)).is_ok() {
+        return Some((donor, acceptor));
+    }
+    let d_lo = donor.saturating_sub(tol_bp);
+    let d_hi = donor.saturating_add(tol_bp);
+    let start_idx = guide_juncs.partition_point(|&(gd, _)| gd < d_lo);
+    let mut best: Option<(u32, u32, u32, u32)> = None; // (l1, linf, gd, ga)
+    for &(gd, ga) in &guide_juncs[start_idx..] {
+        if gd > d_hi {
+            break;
+        }
+        let da = acceptor.abs_diff(ga);
+        if da > tol_bp {
+            continue;
+        }
+        let dd = donor.abs_diff(gd);
+        let l1 = dd + da;
+        let linf = dd.max(da);
+        let better = match best {
+            None => true,
+            Some((bl1, blinf, bd, ba)) => (l1, linf, gd, ga) < (bl1, blinf, bd, ba),
+        };
+        if better {
+            best = Some((l1, linf, gd, ga));
+        }
+    }
+    best.map(|(_, _, gd, ga)| (gd, ga))
+}
+
+/// NAGNAG-safe Priority-1 guide-intron snapping within `±ONT_SPLICE_SNAP_TOL_BP`:
+/// - Exact guide matches always return immediately.
+/// - Non-canonical raw introns (`raw_canon < 0.5`) snap to nearest guide intron before FASTA.
+/// - Canonical raw introns (`raw_canon >= 0.5`) on clean PacBio (`!is_noisy_lr`) are NEVER warped
+///   to a *different* guide intron (preserving real novel NAGNAG / alt-splice sites); on noisy ONT
+///   only low-support jitter (`raw_sup <= 2.0`) snaps to a nearby guide intron.
+#[allow(clippy::too_many_arguments)]
+fn snap_intron_to_guide_if_eligible(
+    donor: u32,
+    acceptor: u32,
+    strand: Strand,
+    raw_sup: f32,
+    is_noisy_lr: bool,
+    guide_juncs: &[(u32, u32)],
+    fasta: Option<&FastaStore>,
+    chrom_id: usize,
+) -> Option<(u32, u32)> {
+    if guide_juncs.is_empty() || donor >= acceptor {
+        return None;
+    }
+    if guide_juncs.binary_search(&(donor, acceptor)).is_ok() {
+        return Some((donor, acceptor));
+    }
+    let (gd, ga) = find_nearest_guide_intron(donor, acceptor, guide_juncs, ONT_SPLICE_SNAP_TOL_BP)?;
+    let eligible = if fasta.is_some() {
+        let raw_canon = splice_dinucleotide_logodds(fasta, chrom_id, donor, acceptor, strand);
+        if raw_canon < 0.5 {
+            true
+        } else if is_noisy_lr {
+            raw_sup <= 2.0
+        } else {
+            false
+        }
+    } else if is_noisy_lr {
+        raw_sup <= 2.0
+    } else {
+        raw_sup <= 1.0
+    };
+    if eligible {
+        Some((gd, ga))
+    } else {
+        None
+    }
+}
+
 fn snap_and_collapse_chains(
     raw_chains: Vec<LongReadChain>,
     sr_junctions: &[(u32, u32, f32)],
+    is_noisy_lr: bool,
+    guide_juncs: &[(u32, u32)],
     fasta: Option<&FastaStore>,
     chrom_id: usize,
 ) -> Vec<LongReadChain> {
@@ -2322,6 +2758,84 @@ fn snap_and_collapse_chains(
         polya_support: f32,
     }
 
+    // On clean PacBio HiFi/Sequel (`!is_noisy_lr`) without short-read junctions, NEVER warp
+    // well-supported (`support >= 2.0`) isolated introns via ±12 bp FASTA dinucleotide snapping,
+    // and only absorb low-support (<10 reads, <10% share) non-canonical jitter onto an already-
+    // observed canonical long-read intron (`Priority 1b`). Exact GT-AG/GC-AG/AT-AC introns are
+    // always preserved at any support via `raw_score >= 0.5` in `snap_intron_coords`.
+    let gate_clean_hifi = !is_noisy_lr && sr_junctions.is_empty();
+    let need_raw_sup = (gate_clean_hifi && fasta.is_some()) || !guide_juncs.is_empty();
+    let raw_junc_sup: HashMap<(Strand, u32, u32), f32> = if need_raw_sup {
+        let mut m = HashMap::new();
+        for c in &raw_chains {
+            for &(d, a) in &c.introns {
+                if d < a {
+                    *m.entry((c.strand, d, a)).or_insert(0.0) += c.support;
+                }
+            }
+        }
+        m
+    } else {
+        HashMap::new()
+    };
+
+    // Priority-1b index: observed canonical (GT-AG / GC-AG / AT-AC) long-read introns sorted by
+    // (donor, acceptor) per strand so low-fraction non-canonical jitter snaps onto the true
+    // observed splice site instead of a random competing ±12 bp FASTA dinucleotide.
+    let obs_canon_by_strand: HashMap<Strand, Vec<(u32, u32, f32)>> =
+        if gate_clean_hifi && fasta.is_some() {
+            let mut by_st: HashMap<Strand, Vec<(u32, u32, f32)>> = HashMap::new();
+            for (&(st, d, a), &sup) in &raw_junc_sup {
+                if sup >= 2.0 && splice_dinucleotide_logodds(fasta, chrom_id, d, a, st) >= 0.5 {
+                    by_st.entry(st).or_default().push((d, a, sup));
+                }
+            }
+            for list in by_st.values_mut() {
+                list.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+            }
+            by_st
+        } else {
+            HashMap::new()
+        };
+
+    let find_obs_canon_lr = |st: Strand, d: u32, a: u32, raw_sup: f32| -> Option<(u32, u32)> {
+        let list = obs_canon_by_strand.get(&st)?;
+        let d_lo = d.saturating_sub(ONT_SPLICE_SNAP_TOL_BP);
+        let d_hi = d.saturating_add(ONT_SPLICE_SNAP_TOL_BP);
+        let start_idx = list.partition_point(|&(cd, _, _)| cd < d_lo);
+        let mut best: Option<(u32, u32, f32, u32, u32)> = None; // (l1, linf, sup, cd, ca)
+        for &(cd, ca, csup) in &list[start_idx..] {
+            if cd > d_hi {
+                break;
+            }
+            let is_low_frac_jitter =
+                (raw_sup < 2.0 && csup > raw_sup) || (raw_sup < 10.0 && csup >= 10.0 * raw_sup);
+            if !is_low_frac_jitter {
+                continue;
+            }
+            let da = a.abs_diff(ca);
+            if da > ONT_SPLICE_SNAP_TOL_BP {
+                continue;
+            }
+            let dd = d.abs_diff(cd);
+            let l1 = dd + da;
+            let linf = dd.max(da);
+            let better = match best {
+                None => true,
+                Some((bl1, blinf, bsup, bd, ba)) => {
+                    (l1, linf) < (bl1, blinf)
+                        || ((l1, linf) == (bl1, blinf)
+                            && (csup > bsup + 1e-6
+                                || ((csup - bsup).abs() <= 1e-6 && (cd, ca) < (bd, ba))))
+                }
+            };
+            if better {
+                best = Some((l1, linf, csup, cd, ca));
+            }
+        }
+        best.map(|(_, _, _, cd, ca)| (cd, ca))
+    };
+
     type IntronKey = (Strand, SmallVec<[(u32, u32); 6]>);
     let mut grouped: BTreeMap<IntronKey, Vec<RawObs>> = BTreeMap::new();
 
@@ -2329,7 +2843,37 @@ fn snap_and_collapse_chains(
         let mut snapped_introns: SmallVec<[(u32, u32); 6]> =
             SmallVec::with_capacity(c.introns.len());
         for &(d, a) in &c.introns {
-            let (sd, sa) = snap_intron_coords(d, a, c.strand, sr_junctions, fasta, chrom_id);
+            let raw_sup = raw_junc_sup.get(&(c.strand, d, a)).copied().unwrap_or(0.0);
+            let mut resolved: Option<(u32, u32)> = None;
+            // Priority 1a: NAGNAG-safe -G guide intron snapping.
+            if sr_junctions.is_empty() && !guide_juncs.is_empty() {
+                resolved = snap_intron_to_guide_if_eligible(
+                    d,
+                    a,
+                    c.strand,
+                    raw_sup,
+                    is_noisy_lr,
+                    guide_juncs,
+                    fasta,
+                    chrom_id,
+                );
+            }
+            // Priority 1b: low-fraction non-canonical jitter snaps to an already-observed dominant
+            // canonical long-read intron within ±12 bp before random FASTA motif search.
+            if resolved.is_none()
+                && gate_clean_hifi
+                && fasta.is_some()
+                && splice_dinucleotide_logodds(fasta, chrom_id, d, a, c.strand) < 0.5
+            {
+                resolved = find_obs_canon_lr(c.strand, d, a, raw_sup);
+            }
+            let (sd, sa) = if let Some(pair) = resolved {
+                pair
+            } else if gate_clean_hifi && fasta.is_some() && raw_sup >= 2.0 {
+                (d, a)
+            } else {
+                snap_intron_coords(d, a, c.strand, sr_junctions, fasta, chrom_id)
+            };
             snapped_introns.push((sd, sa));
         }
 
@@ -2464,6 +3008,7 @@ fn clean_chain_introns(
     strand: Strand,
     raw_junc_counts: &BTreeMap<(u32, u32), f32>,
     is_noisy_lr: bool,
+    guide_juncs: &[(u32, u32)],
     fasta: Option<&FastaStore>,
     chrom_id: usize,
 ) -> SmallVec<[(u32, u32); 6]> {
@@ -2483,7 +3028,9 @@ fn clean_chain_introns(
         if i + 1 < cleaned.len() {
             let (d1, a1) = cleaned[i];
             let (d2, a2) = cleaned[i + 1];
-            if a1 < d2 && d2.saturating_sub(a1) <= MAX_SPURIOUS_MICRO_EXON_BP {
+            let is_guide_micro = guide_juncs.binary_search(&(d1, a1)).is_ok()
+                || guide_juncs.binary_search(&(d2, a2)).is_ok();
+            if !is_guide_micro && a1 < d2 && d2.saturating_sub(a1) <= MAX_SPURIOUS_MICRO_EXON_BP {
                 let s1 = raw_junc_counts.get(&(d1, a1)).copied().unwrap_or(0.0);
                 let s2 = raw_junc_counts.get(&(d2, a2)).copied().unwrap_or(0.0);
                 if s1 < 3.0 && s2 < 3.0 {
@@ -2493,7 +3040,7 @@ fn clean_chain_introns(
                     let c2 = splice_dinucleotide_logodds(fasta, chrom_id, d2, a2, strand);
                     if merged_obs >= 2.0
                         || (merged_canon >= 1.0
-                            && (c1 < 1.0 || c2 < 1.0 || (s1 <= 1.0 && s2 <= 1.0)))
+                            && (c1 < 0.5 || c2 < 0.5 || (s1 <= 1.0 && s2 <= 1.0)))
                     {
                         repaired.push((d1, a2));
                         i += 2;
@@ -2509,12 +3056,15 @@ fn clean_chain_introns(
 }
 
 /// Builds a deterministic pre-graph consensus splice-junction map `(raw_d, raw_a) -> (cd, ca)`
-/// using read-count mode + canonical FASTA `GT-AG`/`GC-AG` priority clustering within `±tol`.
+/// using guide-intron priority, read-count mode, + canonical FASTA `GT-AG`/`GC-AG`/`AT-AC`
+/// priority clustering within `±tol`.
+#[allow(clippy::too_many_arguments)]
 fn build_consensus_junction_map(
     raw_junc_counts: &BTreeMap<(u32, u32), f32>,
     strand: Strand,
     is_noisy_lr: bool,
     has_noncanon_noise: bool,
+    guide_juncs: &[(u32, u32)],
     fasta: Option<&FastaStore>,
     chrom_id: usize,
 ) -> BTreeMap<(u32, u32), (u32, u32)> {
@@ -2532,6 +3082,7 @@ fn build_consensus_junction_map(
         a: u32,
         sup: f32,
         canon: f32,
+        is_guide: bool,
         prio: f32,
     }
 
@@ -2541,6 +3092,7 @@ fn build_consensus_junction_map(
             continue;
         }
         let canon = splice_dinucleotide_logodds(fasta, chrom_id, d, a, strand);
+        let is_guide = guide_juncs.binary_search(&(d, a)).is_ok();
         let mult = if fasta.is_none() {
             1.0
         } else if canon >= 2.0 {
@@ -2551,19 +3103,21 @@ fn build_consensus_junction_map(
             1.2
         } else {
             0.5
-        };
+        } * if is_guide { 2.0 } else { 1.0 };
         items.push(JuncItem {
             d,
             a,
             sup,
             canon,
+            is_guide,
             prio: sup * mult,
         });
     }
 
     items.sort_by(|x, y| {
-        y.prio
-            .total_cmp(&x.prio)
+        y.is_guide
+            .cmp(&x.is_guide)
+            .then_with(|| y.prio.total_cmp(&x.prio))
             .then_with(|| y.sup.total_cmp(&x.sup))
             .then_with(|| y.canon.total_cmp(&x.canon))
             .then_with(|| x.d.cmp(&y.d))
@@ -2575,6 +3129,7 @@ fn build_consensus_junction_map(
         a: u32,
         sup: f32,
         canon: f32,
+        is_guide: bool,
     }
 
     let mut anchors: Vec<Anchor> = Vec::new();
@@ -2586,7 +3141,8 @@ fn build_consensus_junction_map(
                               d: u32,
                               a: u32,
                               sup: f32,
-                              canon: f32|
+                              canon: f32,
+                              is_guide: bool|
      -> Option<usize> {
         let mut best: Option<(u32, f32, usize)> = None; // (l1, anchor_sup, idx)
         let d_lo = d.saturating_sub(tol);
@@ -2602,24 +3158,30 @@ fn build_consensus_junction_map(
                 // Exact coordinate match always absorbs.
                 let absorb = if dd == 0 && da == 0 {
                     true
-                } else if fasta.is_some() && canon < 1.0 {
-                    // Non-canonical jitter snaps to an already-observed canonical anchor (or a
-                    // strong consensus anchor); on severely non-canonical libraries, never coalesce
-                    // scattered 1-read non-canonical artifacts into a fake high-support non-canonical
-                    // anchor!
+                } else if is_guide {
+                    // NEVER absorb an exact annotated guide intron into a different coordinate!
+                    false
+                } else if fasta.is_some() && canon < 0.5 {
+                    // Non-canonical jitter snaps to a guide, observed canonical, or strong
+                    // consensus anchor; on severely non-canonical libraries, never coalesce
+                    // scattered 1-read non-canonical artifacts into a fake high-support anchor!
                     if has_noncanon_noise {
-                        anc.canon >= 1.0 || (anc.sup >= sup && anc.sup >= 6.0)
+                        anc.is_guide || anc.canon >= 0.5 || (anc.sup >= sup && anc.sup >= 6.0)
                     } else {
-                        anc.canon >= 1.0 || anc.sup >= sup
+                        anc.is_guide || anc.canon >= 0.5 || anc.sup >= sup
                     }
                 } else if is_noisy_lr {
-                    // Low-support ONT jitter absorbed by a dominant nearby anchor (preserves real NAGNAG!).
-                    sup <= 2.0 && sup < 0.05 * anc.sup
+                    // Low-support ONT jitter absorbed by a dominant or guide nearby anchor (preserves real NAGNAG!).
+                    sup <= 2.0
+                        && (sup < 0.05 * anc.sup
+                            || (anc.is_guide
+                                && dd <= ONT_SPLICE_SNAP_TOL_BP
+                                && da <= ONT_SPLICE_SNAP_TOL_BP))
                 } else if fasta.is_none() {
                     // Clean PacBio without FASTA: only absorb rare 1-read jitter next to a >=10x anchor.
                     sup <= 1.0 && anc.sup >= 10.0
                 } else {
-                    // Clean PacBio with FASTA: NEVER absorb a canonical GT-AG/GC-AG junction into another!
+                    // Clean PacBio with FASTA: NEVER absorb a canonical GT-AG/GC-AG/AT-AC junction into another!
                     false
                 };
                 if !absorb {
@@ -2644,31 +3206,64 @@ fn build_consensus_junction_map(
     };
 
     for it in items {
-        if let Some(aidx) =
-            find_absorb_anchor(&anchors, &anchors_by_donor, it.d, it.a, it.sup, it.canon)
-        {
+        if let Some(aidx) = find_absorb_anchor(
+            &anchors,
+            &anchors_by_donor,
+            it.d,
+            it.a,
+            it.sup,
+            it.canon,
+            it.is_guide,
+        ) {
             anchors[aidx].sup += it.sup;
             map.insert((it.d, it.a), (anchors[aidx].d, anchors[aidx].a));
             continue;
         }
-        // Try FASTA canonical GT-AG / GC-AG motif snapping for non-canonical raw junctions ONLY on
-        // normal libraries. On severely non-canonical libraries (`has_noncanon_noise`, e.g. raw
-        // pre-Iso-Seq3 HEYA8_PacBio with ~49% non-canonical artifact splits), NEVER invent new
-        // GT-AG coordinates out of random genomic sequence within ±12 bp — only snap onto already-
-        // observed canonical anchors above so artifact webs stay non-canonical and get pruned!
-        let (sd, sa) = if !has_noncanon_noise && fasta.is_some() && it.canon < 1.0 {
-            snap_intron_coords(it.d, it.a, strand, &[], fasta, chrom_id)
+        // Priority 1: snap eligible jittered introns directly to a nearby guide intron within ±12 bp
+        // (even if the exact guide intron had 0 un-jittered reads!).
+        // Priority 2: FASTA canonical GT-AG / GC-AG motif snapping for non-canonical raw junctions
+        // ONLY on normal libraries (preserving exact GT-AG, GC-AG, and AT-AC where canon >= 0.5).
+        // On severely non-canonical libraries (`has_noncanon_noise`, e.g. raw pre-Iso-Seq3
+        // HEYA8_PacBio), NEVER invent new GT-AG coordinates out of random genomic sequence within
+        // ±12 bp — only snap onto already-observed canonical anchors above or exact guide introns!
+        let (sd, sa, new_is_guide) = if !it.is_guide && !guide_juncs.is_empty() {
+            if let Some((gd, ga)) = snap_intron_to_guide_if_eligible(
+                it.d,
+                it.a,
+                strand,
+                it.sup,
+                is_noisy_lr,
+                guide_juncs,
+                fasta,
+                chrom_id,
+            ) {
+                (gd, ga, true)
+            } else if !has_noncanon_noise && fasta.is_some() && it.canon < 0.5 {
+                let (fd, fa_pos) = snap_intron_coords(it.d, it.a, strand, &[], fasta, chrom_id);
+                (fd, fa_pos, false)
+            } else {
+                (it.d, it.a, false)
+            }
+        } else if !has_noncanon_noise && !it.is_guide && fasta.is_some() && it.canon < 0.5 {
+            let (fd, fa_pos) = snap_intron_coords(it.d, it.a, strand, &[], fasta, chrom_id);
+            (fd, fa_pos, false)
         } else {
-            (it.d, it.a)
+            (it.d, it.a, it.is_guide)
         };
         let new_canon = if (sd, sa) == (it.d, it.a) {
             it.canon
         } else {
             splice_dinucleotide_logodds(fasta, chrom_id, sd, sa, strand)
         };
-        if let Some(aidx) =
-            find_absorb_anchor(&anchors, &anchors_by_donor, sd, sa, it.sup, new_canon)
-        {
+        if let Some(aidx) = find_absorb_anchor(
+            &anchors,
+            &anchors_by_donor,
+            sd,
+            sa,
+            it.sup,
+            new_canon,
+            new_is_guide,
+        ) {
             anchors[aidx].sup += it.sup;
             map.insert((it.d, it.a), (anchors[aidx].d, anchors[aidx].a));
         } else {
@@ -2678,6 +3273,7 @@ fn build_consensus_junction_map(
                 a: sa,
                 sup: it.sup,
                 canon: new_canon,
+                is_guide: new_is_guide,
             });
             anchors_by_donor.entry(sd).or_default().push(new_idx);
             map.insert((it.d, it.a), (sd, sa));
@@ -2813,11 +3409,13 @@ fn collapse_grouped_chains(
 }
 
 /// Pre-graph consensus splice-junction & exon-end clustering for standalone long-read loci.
+#[allow(clippy::too_many_arguments)]
 fn consensus_cluster_and_collapse_chains(
     raw_chains: Vec<LongReadChain>,
     target_strand: Strand,
     is_noisy_lr: bool,
     has_noncanon_noise: bool,
+    guide_juncs: &[(u32, u32)],
     fasta: Option<&FastaStore>,
     chrom_id: usize,
 ) -> Vec<LongReadChain> {
@@ -2845,6 +3443,7 @@ fn consensus_cluster_and_collapse_chains(
             eff_strand,
             &raw_junc_counts,
             is_noisy_lr,
+            guide_juncs,
             fasta,
             chrom_id,
         );
@@ -2854,12 +3453,13 @@ fn consensus_cluster_and_collapse_chains(
         cleaned_chains.push((c, cleaned));
     }
 
-    // Pass 3: Build mode-first canonical consensus junction map (±15 bp ONT, ±12 bp PacBio).
+    // Pass 3: Build mode-first guide/canonical consensus junction map (±15 bp ONT, ±12 bp PacBio).
     let consensus_map = build_consensus_junction_map(
         &clean_junc_counts,
         target_strand,
         is_noisy_lr,
         has_noncanon_noise,
+        guide_juncs,
         fasta,
         chrom_id,
     );
@@ -2909,15 +3509,19 @@ fn consensus_cluster_and_collapse_chains(
 }
 
 /// Noise-adaptive pre-graph junction & chain filter for standalone long-read loci.
-/// Preserves 100% of clean PacBio HiFi/Iso-Seq canonical junctions (`GT-AG`/`GC-AG`/`AT-AC`),
-/// enforces Confluence's `1.5%` local flanking depth non-canonical splice guard across ALL pure
-/// `--long` libraries when `-f` FASTA is supplied, and eliminates noisy ONT/corrupted-PacBio
-/// singleton/non-canonical/stub artifacts via local competition.
+/// Preserves 100% of clean PacBio HiFi/Iso-Seq canonical junctions (`GT-AG`/`GC-AG`/`AT-AC`) and
+/// exact `-G` guide introns/SE guides, enforces Confluence's `1.5%` local flanking depth
+/// non-canonical splice guard across ALL pure `--long` libraries when `-f` FASTA is supplied,
+/// and eliminates noisy ONT/corrupted-PacBio singleton/non-canonical/stub artifacts via local
+/// competition.
+#[allow(clippy::too_many_arguments)]
 fn filter_pure_long_read_chains_pre_graph(
     chains: Vec<LongReadChain>,
     strand: Strand,
     is_noisy_lr: bool,
     has_noncanon_noise: bool,
+    guide_juncs: &[(u32, u32)],
+    se_guides: &[(u32, u32)],
     fasta: Option<&FastaStore>,
     chrom_id: usize,
     apply_locus_cap: bool,
@@ -2968,9 +3572,11 @@ fn filter_pure_long_read_chains_pre_graph(
     // 1. Noise-adaptive junction support floor using strictly LOCAL splice-site competition
     //    AND local flanking exon read depth (`1.5%` guard for non-canonical junctions)
     //    plus ONT terminal micro-exon overhang stub suppression (e.g. minimap2 7M166440N artifacts!).
-    let mut kept_juncs: Vec<((u32, u32), f32, f32)> = Vec::with_capacity(junc_sup.len());
+    //    Exact -G guide introns with support >= 1.0 are always preserved.
+    let mut kept_juncs: Vec<((u32, u32), f32, f32, bool)> = Vec::with_capacity(junc_sup.len());
     for ((d, a), sup) in &junc_sup {
         let canon = splice_dinucleotide_logodds(fasta, chrom_id, *d, *a, strand);
+        let is_guide = guide_juncs.binary_search(&(*d, *a)).is_ok();
         let dt = donor_tot.get(d).copied().unwrap_or(*sup);
         let at = acc_tot.get(a).copied().unwrap_or(*sup);
         let comp = dt.max(at);
@@ -2984,7 +3590,9 @@ fn filter_pure_long_read_chains_pre_graph(
             comp
         };
 
-        let keep = if is_noisy_lr {
+        let keep = if is_guide {
+            *sup >= 1.0
+        } else if is_noisy_lr {
             // Suppress minimap2 noisy ONT terminal micro-exon stub splices (<=12-18 bp flank).
             let stub_artifact = (max_mf <= 12 && *sup < 25.0)
                 || (max_mf <= 18
@@ -3001,8 +3609,9 @@ fn filter_pure_long_read_chains_pre_graph(
                     *sup >= 3.0 && (comp < 40.0 || *sup >= 0.02 * comp)
                 } else if has_noncanon_noise {
                     // Corrupted non-canonical library (e.g. HEYA8_PacBio): enforce strict local
-                    // flanking-depth non-canonical pruning to prevent combinatorial graph blowup.
-                    max_mf >= 20 && *sup >= 10.0_f32.max(0.05 * local_flank_depth)
+                    // flanking-depth non-canonical pruning to prevent combinatorial graph blowup
+                    // and high-support RT/alignment template-switch artifacts.
+                    max_mf >= 25 && *sup >= 30.0_f32.max(0.25 * local_flank_depth)
                 } else {
                     *sup >= 6.0_f32.max(0.05 * comp).max(0.015 * local_flank_depth)
                 }
@@ -3019,15 +3628,15 @@ fn filter_pure_long_read_chains_pre_graph(
         };
 
         if keep {
-            kept_juncs.push(((*d, *a), *sup, canon));
+            kept_juncs.push(((*d, *a), *sup, canon, is_guide));
         }
     }
 
     // 2. Optional per-locus complexity cap (only enabled when called directly on a single locus).
     if apply_locus_cap && kept_juncs.len() > MAX_PURE_LR_LOCUS_JUNCS {
         kept_juncs.sort_by(|a, b| {
-            (b.2 >= 1.0)
-                .cmp(&(a.2 >= 1.0))
+            b.3.cmp(&a.3)
+                .then_with(|| (b.2 >= 0.5).cmp(&(a.2 >= 0.5)))
                 .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| b.2.total_cmp(&a.2))
                 .then_with(|| a.0.cmp(&b.0))
@@ -3035,7 +3644,7 @@ fn filter_pure_long_read_chains_pre_graph(
         kept_juncs.truncate(MAX_PURE_LR_LOCUS_JUNCS);
     }
 
-    let kept_set: BTreeSet<(u32, u32)> = kept_juncs.iter().map(|&(k, _, _)| k).collect();
+    let kept_set: BTreeSet<(u32, u32)> = kept_juncs.iter().map(|&(k, _, _, _)| k).collect();
 
     // 3. Filter chains cleanly against kept_set and noise-adaptive single/2-exon floors.
     //    On noisy ONT, strip rejected outer micro-exon stub introns (<=18 bp terminal overhang)
@@ -3068,7 +3677,9 @@ fn filter_pure_long_read_chains_pre_graph(
             continue;
         }
         if c.introns.is_empty() {
+            let protected_se = chain_overlaps_se_guide(&c, se_guides);
             if is_noisy_lr
+                && !protected_se
                 && ((apply_locus_cap && has_any_spliced)
                     || c.support < 5.0
                     || c.end.saturating_sub(c.start) < 250)
@@ -3080,7 +3691,11 @@ fn filter_pure_long_read_chains_pre_graph(
             if !c.introns.iter().all(|intron| kept_set.contains(intron)) {
                 continue;
             }
-            if is_noisy_lr && c.introns.len() == 1 && c.support < 2.0 {
+            if is_noisy_lr
+                && c.introns.len() == 1
+                && c.support < 2.0
+                && guide_juncs.binary_search(&c.introns[0]).is_err()
+            {
                 continue;
             }
             out.push(c);
@@ -3917,12 +4532,872 @@ fn find_exact_lr_tes_mode(
     best.map(|(p, _, _)| (p, total_w, total_pa))
 }
 
+/// Sums exact 1-bp long-read 5' terminus weights (`tss_ends`) within `±tol_bp` of `center`.
+fn sum_lr_tss_in_window(tile_group: &TileGroup, strand: Strand, center: u32, tol_bp: u32) -> f32 {
+    if tile_group.long_read_samples.is_empty() || strand == Strand::Unstranded {
+        return 0.0;
+    }
+    let lo = center.saturating_sub(tol_bp);
+    let hi = center.saturating_add(tol_bp);
+    let mut total = 0.0f32;
+    for lr in &tile_group.long_read_samples {
+        let idx = lr.tss_ends.partition_point(|&(p, _, _)| {
+            let c = if strand == Strand::Minus {
+                p.saturating_add(1)
+            } else {
+                p
+            };
+            c < lo
+        });
+        for &(p, st, w) in &lr.tss_ends[idx..] {
+            let c = if strand == Strand::Minus {
+                p.saturating_add(1)
+            } else {
+                p
+            };
+            if c > hi {
+                break;
+            }
+            if st == strand && w > 0.0 {
+                total += w;
+            }
+        }
+    }
+    total
+}
+
+/// Returns `Some(k)` iff spliced chain `c` is a contiguous boundary-consistent subchain
+/// `g.introns[k..k + c.introns.len()]` of multi-exon guide `g` (zero intron retention at ends).
+fn chain_is_compatible_subchain_of_guide(c: &LongReadChain, g: &GuideTranscript) -> Option<usize> {
+    let m = c.introns.len();
+    let n = g.introns.len();
+    if m == 0 || m > n {
+        return None;
+    }
+    if c.start >= c.introns[0].0 || c.end <= c.introns[m - 1].1 {
+        return None;
+    }
+    for k in 0..=(n - m) {
+        if g.introns[k..(k + m)] != c.introns[..] {
+            continue;
+        }
+        if k > 0 && c.start < g.introns[k - 1].1.saturating_sub(15) {
+            continue;
+        }
+        if k + m < n && c.end > g.introns[k + m].0.saturating_add(15) {
+            continue;
+        }
+        return Some(k);
+    }
+    None
+}
+
+/// Clusters `(pos, sup, pa)` endpoints within `±tol_bp` by descending support, returning
+/// `(weighted_mode_pos, total_sup, total_pa)`.
+fn cluster_end_obs(obs: &[(u32, f32, f32)], tol_bp: u32) -> Vec<(u32, f32, f32)> {
+    let mut by_pos: BTreeMap<u32, (f32, f32)> = BTreeMap::new();
+    for &(p, s, pa) in obs {
+        if s > 0.0 {
+            let e = by_pos.entry(p).or_insert((0.0, 0.0));
+            e.0 += s;
+            e.1 += pa;
+        }
+    }
+    cluster_endpoint_modes(&by_pos, tol_bp)
+}
+
+/// Resolves biological TSS & TES of an admitted `-G` guide transcript with jitter resistance:
+/// - Keeps exact guide coordinates whenever empirical read ends agree within `±25 bp` OR reads
+///   are sparse / 5'-truncated / dispersed.
+/// - Overrides jittered guide ends (`|emp - g| > 25 bp`) when empirical long reads provide tight,
+///   well-supported (or poly(A)-anchored) terminus evidence disagreeing with `g`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_guide_endpoints_jitter_resistant(
+    g: &GuideTranscript,
+    tss_chains: &[&LongReadChain],
+    tes_chains: &[&LongReadChain],
+    strand: Strand,
+    is_noisy_lr: bool,
+    tile_group: &TileGroup,
+    fasta: Option<&FastaStore>,
+    chrom_id: usize,
+) -> GuideTranscript {
+    const END_AGREE_TOL: u32 = 25;
+    let (g_tss, g_tes) = match strand {
+        Strand::Minus => (g.end, g.start),
+        Strand::Plus | Strand::Unstranded => (g.start, g.end),
+    };
+
+    // Valid genomic bounds strictly outside the outermost splice sites (for multi-exon guides).
+    let valid_tes = |pos: u32| -> bool {
+        if let (Some(&(fd, _)), Some(&(_, la))) = (g.introns.first(), g.introns.last()) {
+            match strand {
+                Strand::Plus => pos > la,
+                Strand::Minus => pos < fd,
+                Strand::Unstranded => pos > la,
+            }
+        } else {
+            true
+        }
+    };
+    let valid_tss = |pos: u32| -> bool {
+        if let (Some(&(fd, _)), Some(&(_, la))) = (g.introns.first(), g.introns.last()) {
+            match strand {
+                Strand::Plus => pos < fd,
+                Strand::Minus => pos > la,
+                Strand::Unstranded => pos < fd,
+            }
+        } else {
+            true
+        }
+    };
+
+    // --- 1. Resolve 3' TES ---
+    let mut resolved_tes = g_tes;
+    let non_primed_tes: Vec<&LongReadChain> = tes_chains
+        .iter()
+        .copied()
+        .filter(|c| !c.is_internal_priming_suspect)
+        .collect();
+    if !non_primed_tes.is_empty() {
+        let tot_sup: f32 = non_primed_tes.iter().map(|c| c.support).sum();
+        if tot_sup > 0.0 {
+            let cl_tol = if is_noisy_lr { 75 } else { 35 };
+            let refine_tol = if is_noisy_lr { 60 } else { 20 };
+            let raw_obs: Vec<(u32, f32, f32)> = non_primed_tes
+                .iter()
+                .map(|c| {
+                    let pos = if strand == Strand::Minus {
+                        c.start
+                    } else {
+                        c.end
+                    };
+                    (pos, c.support, c.polya_support)
+                })
+                .collect();
+            let raw_clusters = cluster_end_obs(&raw_obs, cl_tol);
+            let mut refined_obs: Vec<(u32, f32, f32)> = Vec::with_capacity(raw_clusters.len());
+            for (center, sup, pa) in raw_clusters {
+                let pos = find_exact_lr_tes_mode(tile_group, strand, center, refine_tol)
+                    .map(|(m, _, _)| m)
+                    .filter(|&m| valid_tes(m))
+                    .unwrap_or(center);
+                refined_obs.push((pos, sup, pa));
+            }
+            let clusters = cluster_end_obs(&refined_obs, END_AGREE_TOL);
+
+            let agree_tol = if is_noisy_lr { 35 } else { END_AGREE_TOL };
+            let mut guide_near_sup = 0.0f32;
+            let mut guide_near_pa = 0.0f32;
+            for &(p, sup, pa) in &clusters {
+                if p.abs_diff(g_tes) <= agree_tol {
+                    guide_near_sup += sup;
+                    guide_near_pa += pa;
+                }
+            }
+            let raw_near_sup: f32 = raw_obs
+                .iter()
+                .filter(|&&(p, _, _)| p.abs_diff(g_tes) <= agree_tol)
+                .map(|&(_, s, _)| s)
+                .sum();
+            guide_near_sup = guide_near_sup.max(raw_near_sup);
+
+            let guide_supported = guide_near_sup >= 0.20 * tot_sup
+                || guide_near_sup >= 2.0
+                || (guide_near_sup >= 1.0 && guide_near_pa >= 1.0);
+            if !guide_supported {
+                let mut best: Option<(u32, f32, f32, f32)> = None; // (pos, sup, pa, score)
+                for &(pos, sup, pa) in &clusters {
+                    if !valid_tes(pos) {
+                        continue;
+                    }
+                    let veto_atract = pa < 2.0
+                        && fasta.is_some_and(|fa| {
+                            has_downstream_genomic_a_tract(fa, chrom_id, pos, strand)
+                                && FastaPriors::polya_hexamer_logodds(
+                                    Some(fa),
+                                    chrom_id,
+                                    pos,
+                                    strand,
+                                ) <= 0.0
+                        });
+                    if veto_atract {
+                        continue;
+                    }
+                    let score = sup + 2.0 * pa;
+                    let better = match best {
+                        None => true,
+                        Some((bp, _, _, bsc)) => {
+                            score > bsc + 1e-6
+                                || ((score - bsc).abs() <= 1e-6
+                                    && pos.abs_diff(g_tes) < bp.abs_diff(g_tes))
+                        }
+                    };
+                    if better {
+                        best = Some((pos, sup, pa, score));
+                    }
+                }
+                if let Some((emp_tes, emp_sup, emp_pa, _)) = best {
+                    let dist = emp_tes.abs_diff(g_tes);
+                    if dist > END_AGREE_TOL {
+                        let is_longer = match strand {
+                            Strand::Plus => emp_tes > g_tes,
+                            Strand::Minus => emp_tes < g_tes,
+                            Strand::Unstranded => false,
+                        };
+                        // Symmetric with Case B2 (5' TSS): for an inward (shorter) 3' TES override,
+                        // require virtually zero reads extending strictly downstream past `emp_tes`
+                        // toward `g_tes` so proximal APA / internal priming never truncates a genuine
+                        // distal GENCODE TES, while downstream-jittered guides (zero reads past true
+                        // TES) are cleanly overridden!
+                        let downstream_of_cl_sup: f32 = if is_longer {
+                            0.0
+                        } else {
+                            let is_downstream = |p: u32| -> bool {
+                                match strand {
+                                    Strand::Minus => p.saturating_add(END_AGREE_TOL) < emp_tes,
+                                    Strand::Plus | Strand::Unstranded => {
+                                        p > emp_tes.saturating_add(END_AGREE_TOL)
+                                    }
+                                }
+                            };
+                            let cl_down: f32 = clusters
+                                .iter()
+                                .filter(|&&(p, _, _)| is_downstream(p))
+                                .map(|&(_, s, _)| s)
+                                .sum();
+                            let raw_down: f32 = raw_obs
+                                .iter()
+                                .filter(|&&(p, _, _)| is_downstream(p))
+                                .map(|&(_, s, _)| s)
+                                .sum();
+                            cl_down.max(raw_down)
+                        };
+                        let inward_cliff_ok = is_longer
+                            || (downstream_of_cl_sup <= 0.04 * tot_sup
+                                && downstream_of_cl_sup < 2.0);
+                        let frac = emp_sup / tot_sup;
+                        let sane_jump = dist <= 10_000 || emp_pa >= 2.0 || emp_sup >= 5.0;
+                        let override_tes = sane_jump
+                            && inward_cliff_ok
+                            && if !is_noisy_lr {
+                                (emp_pa >= 1.0 && emp_sup >= 1.0 && frac >= 0.30)
+                                    || (emp_sup >= 2.0 && frac >= 0.35)
+                                    || (is_longer && emp_sup >= 1.0 && frac >= 0.50)
+                            } else {
+                                (emp_pa >= 2.0 && frac >= 0.25)
+                                    || (emp_sup >= 3.0 && frac >= 0.40)
+                                    || (is_longer && emp_sup >= 2.0 && frac >= 0.35)
+                            };
+                        if override_tes {
+                            resolved_tes = emp_tes;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- 2. Resolve 5' TSS (truncation-aware & jitter-resistant) ---
+    let mut resolved_tss = g_tss;
+    if !tss_chains.is_empty() {
+        let tot_sup: f32 = tss_chains.iter().map(|c| c.support).sum();
+        if tot_sup > 0.0 {
+            let cl_tol = if is_noisy_lr { 100 } else { 35 };
+            let refine_tol = if is_noisy_lr { 60 } else { 20 };
+            let raw_obs: Vec<(u32, f32, f32)> = tss_chains
+                .iter()
+                .map(|c| {
+                    let pos = if strand == Strand::Minus {
+                        c.end
+                    } else {
+                        c.start
+                    };
+                    (pos, c.support, 0.0)
+                })
+                .collect();
+            let raw_clusters = cluster_end_obs(&raw_obs, cl_tol);
+            let mut refined_obs: Vec<(u32, f32, f32)> = Vec::with_capacity(raw_clusters.len());
+            for (center, sup, _) in raw_clusters {
+                let pos = find_exact_lr_tss_mode(tile_group, strand, center, refine_tol)
+                    .map(|(m, _)| m)
+                    .filter(|&m| valid_tss(m))
+                    .unwrap_or(center);
+                refined_obs.push((pos, sup, 0.0));
+            }
+            let mut clusters = cluster_end_obs(&refined_obs, END_AGREE_TOL);
+            // Sort 5'-most first (smallest coordinate on +, largest on -).
+            clusters.sort_by(|a, b| match strand {
+                Strand::Minus => b.0.cmp(&a.0),
+                Strand::Plus | Strand::Unstranded => a.0.cmp(&b.0),
+            });
+
+            let mut guide_near_sup: f32 = clusters
+                .iter()
+                .filter(|&&(p, _, _)| p.abs_diff(g_tss) <= END_AGREE_TOL)
+                .map(|&(_, s, _)| s)
+                .sum();
+            let raw_near_sup: f32 = raw_obs
+                .iter()
+                .filter(|&&(p, _, _)| p.abs_diff(g_tss) <= END_AGREE_TOL)
+                .map(|&(_, s, _)| s)
+                .sum();
+            guide_near_sup = guide_near_sup.max(raw_near_sup);
+
+            let is_upstream_of = |a: u32, b: u32| -> bool {
+                match strand {
+                    Strand::Minus => a > b.saturating_add(END_AGREE_TOL),
+                    Strand::Plus | Strand::Unstranded => b > a.saturating_add(END_AGREE_TOL),
+                }
+            };
+
+            // Case B1: Empirical 5' cluster extends strictly UPSTREAM (longer) than g_tss.
+            // 5' RNA degradation cannot fabricate longer reads, so a well-supported upstream
+            // cluster overrides a too-short / jittered guide TSS.
+            let mut overridden = false;
+            if guide_near_sup < 0.35 * tot_sup {
+                for &(pos, sup, _) in &clusters {
+                    if !valid_tss(pos) || !is_upstream_of(pos, g_tss) {
+                        continue;
+                    }
+                    let dist = pos.abs_diff(g_tss);
+                    let frac = sup / tot_sup;
+                    let ok = if dist > 2000 {
+                        sup >= 4.0 && frac >= 0.35
+                    } else if !is_noisy_lr {
+                        (sup >= 2.0 && frac >= 0.20)
+                            || (tot_sup <= 2.0 && sup >= 1.0 && frac >= 0.50 && dist <= 500)
+                    } else {
+                        sup >= 3.0 && frac >= 0.25
+                    };
+                    if ok {
+                        resolved_tss = pos;
+                        overridden = true;
+                        break;
+                    }
+                }
+            }
+
+            // Case B2: Downstream (shorter) override ONLY for sharp, tight TSS cliffs with
+            // virtually zero reads extending upstream toward g_tss (distinguishing upstream-
+            // jittered guides from 5'-truncated reads).
+            if !overridden && guide_near_sup < 0.15 * tot_sup && guide_near_sup < 2.0 {
+                let min_5p_sup = if is_noisy_lr { 3.0 } else { 2.0 };
+                if let Some(&(pos, sup, _)) = clusters
+                    .iter()
+                    .find(|&&(p, s, _)| valid_tss(p) && s >= min_5p_sup)
+                {
+                    if pos.abs_diff(g_tss) > END_AGREE_TOL {
+                        let upstream_of_cl_sup: f32 = clusters
+                            .iter()
+                            .filter(|&&(p, _, _)| is_upstream_of(p, pos))
+                            .map(|&(_, s, _)| s)
+                            .sum();
+                        if upstream_of_cl_sup <= 0.05 * tot_sup {
+                            let frac = sup / tot_sup;
+                            let tight_15bp = {
+                                let raw_1bp = sum_lr_tss_in_window(tile_group, strand, pos, 15);
+                                if raw_1bp > 0.0 {
+                                    raw_1bp
+                                } else {
+                                    raw_obs
+                                        .iter()
+                                        .filter(|&&(p, _, _)| p.abs_diff(pos) <= END_AGREE_TOL)
+                                        .map(|&(_, s, _)| s)
+                                        .sum()
+                                }
+                            };
+                            let ok = if !is_noisy_lr {
+                                sup >= 2.0 && frac >= 0.30
+                            } else {
+                                (sup >= 4.0 && frac >= 0.35)
+                                    || (sup >= 3.0 && tight_15bp >= 3.0 && frac >= 0.25)
+                            };
+                            if ok {
+                                resolved_tss = pos;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (resolved_start, resolved_end) = match strand {
+        Strand::Minus => (resolved_tes, resolved_tss),
+        Strand::Plus | Strand::Unstranded => (resolved_tss, resolved_tes),
+    };
+
+    let mut out = g.clone();
+    if !out.exons.is_empty() && resolved_start < resolved_end {
+        let mut new_exons = out.exons.clone();
+        new_exons[0].0 = resolved_start;
+        new_exons.last_mut().unwrap().1 = resolved_end;
+        let valid = new_exons.iter().all(|&(es, ee)| es < ee)
+            && new_exons.windows(2).all(|w| w[0].1 < w[1].0);
+        if valid {
+            out.start = resolved_start;
+            out.end = resolved_end;
+            out.exons = new_exons;
+        }
+    }
+    out
+}
+
+/// Selects ONLY genuinely expressed `-G` guides supported by long reads in this locus (zero
+/// unexpressed decoy leakage) and resolves jitter-resistant TSS/TES endpoints:
+/// - **Tier 1 (Exact Multi-Exon FSM):** exact intron chain match (`support >= 1.0`), deduplicating
+///   GENCODE UTR-variants to the closest guide per well-supported empirical `(TSS, TES)` cluster.
+/// - **Tier 2A (Stitched Full-Intron-Span Rescue):** rescues long multi-intron guides (`>= 2`
+///   introns) with 100% intron coverage by compatible subchains AND `>= 1` unexplained subchain
+///   (blocking shared-intron decoys!).
+/// - **Tier 3 (Single-Exon Guides):** admits mono-exonic guides backed by overlapping unspliced
+///   reads with an anti-fragment guard inside expressed spliced exons.
+#[allow(clippy::too_many_arguments)]
+fn select_and_resolve_expressed_lr_guides(
+    locus_guides: &[&GuideTranscript],
+    chains: &[LongReadChain],
+    is_5p_truncated: &[bool],
+    strand: Strand,
+    is_noisy_lr: bool,
+    tile_group: &TileGroup,
+    fasta: Option<&FastaStore>,
+    chrom_id: usize,
+) -> Vec<GuideTranscript> {
+    if locus_guides.is_empty() || chains.is_empty() || strand == Strand::Unstranded {
+        return Vec::new();
+    }
+
+    let mut admitted: Vec<GuideTranscript> = Vec::new();
+    let mut admitted_ids: BTreeSet<&str> = BTreeSet::new();
+
+    // --- Tier 1: Exact Multi-Exon FSM ---
+    let mut me_by_introns: BTreeMap<&[(u32, u32)], Vec<&GuideTranscript>> = BTreeMap::new();
+    let mut se_candidates: Vec<&GuideTranscript> = Vec::new();
+    for &g in locus_guides {
+        if g.introns.is_empty() {
+            if g.exons.len() == 1 {
+                se_candidates.push(g);
+            }
+        } else {
+            me_by_introns
+                .entry(g.introns.as_slice())
+                .or_default()
+                .push(g);
+        }
+    }
+
+    // Index chains by exact intron slice for O(1) lookup per guide intron chain.
+    let mut chains_by_introns: BTreeMap<&[(u32, u32)], Vec<usize>> = BTreeMap::new();
+    let mut last_intron_fsm_count: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for (ci, c) in chains.iter().enumerate() {
+        if !c.introns.is_empty() {
+            chains_by_introns
+                .entry(c.introns.as_slice())
+                .or_default()
+                .push(ci);
+        }
+    }
+    for g_introns in me_by_introns.keys() {
+        if chains_by_introns.contains_key(g_introns) {
+            if let Some(&li) = g_introns.last() {
+                *last_intron_fsm_count.entry(li).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut tier1_guides: Vec<&GuideTranscript> = Vec::new();
+    for (g_introns, mut grp) in me_by_introns {
+        let Some(c_idxs) = chains_by_introns.get(g_introns) else {
+            continue;
+        };
+        let fsm_sup: f32 = c_idxs.iter().map(|&ci| chains[ci].support).sum();
+        if fsm_sup < 1.0 {
+            continue;
+        }
+        grp.sort_by(|a, b| a.reference_id.cmp(&b.reference_id));
+
+        // Group FSM chains into distinct empirical (TSS, TES) clusters (>150 bp apart).
+        let mut ord: Vec<usize> = c_idxs.clone();
+        ord.sort_by(|&a, &b| {
+            chains[b]
+                .support
+                .total_cmp(&chains[a].support)
+                .then_with(|| chains[a].start.cmp(&chains[b].start))
+                .then_with(|| chains[a].end.cmp(&chains[b].end))
+        });
+
+        struct EndCluster {
+            rep_start: u32,
+            rep_end: u32,
+            sup: f32,
+            has_full: bool,
+            members: Vec<usize>,
+        }
+        let mut end_clusters: Vec<EndCluster> = Vec::new();
+        for ci in ord {
+            let c = &chains[ci];
+            let full = !is_5p_truncated[ci] && !c.is_internal_priming_suspect;
+            if let Some(cl) = end_clusters.iter_mut().find(|cl| {
+                c.start.abs_diff(cl.rep_start) <= 150 && c.end.abs_diff(cl.rep_end) <= 150
+            }) {
+                cl.sup += c.support;
+                cl.has_full |= full;
+                cl.members.push(ci);
+            } else {
+                end_clusters.push(EndCluster {
+                    rep_start: c.start,
+                    rep_end: c.end,
+                    sup: c.support,
+                    has_full: full,
+                    members: vec![ci],
+                });
+            }
+        }
+        end_clusters.sort_by(|a, b| {
+            b.sup
+                .total_cmp(&a.sup)
+                .then_with(|| a.rep_start.cmp(&b.rep_start))
+                .then_with(|| a.rep_end.cmp(&b.rep_end))
+        });
+
+        // Keep primary cluster plus any secondary distinct-UTR cluster with >=2 reads & >=15% share.
+        let mut kept_clusters: Vec<EndCluster> = Vec::new();
+        for (idx, cl) in end_clusters.into_iter().enumerate() {
+            if idx == 0 || (cl.has_full && cl.sup >= 2.0 && cl.sup >= 0.15 * fsm_sup) {
+                kept_clusters.push(cl);
+            } else if let Some(first) = kept_clusters.first_mut() {
+                first.sup += cl.sup;
+                first.members.extend(cl.members);
+            }
+        }
+
+        let unique_last_intron = g_introns
+            .last()
+            .and_then(|li| last_intron_fsm_count.get(li))
+            .copied()
+            .unwrap_or(0)
+            <= 1;
+
+        // Map each kept empirical cluster to its closest annotated guide in `grp`, pooling all
+        // clusters assigned to the SAME guide so proximal + distal reads of a single-isoform
+        // guide are never dropped before `resolve_guide_endpoints_jitter_resistant`!
+        let mut by_guide: BTreeMap<usize, (f32, Vec<usize>)> = BTreeMap::new();
+        for cl in kept_clusters {
+            let best_idx = grp
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = a.start.abs_diff(cl.rep_start) + a.end.abs_diff(cl.rep_end);
+                    let db = b.start.abs_diff(cl.rep_start) + b.end.abs_diff(cl.rep_end);
+                    da.cmp(&db)
+                        .then_with(|| a.reference_id.cmp(&b.reference_id))
+                })
+                .map(|(gi, _)| gi)
+                .unwrap_or(0);
+            let entry = by_guide.entry(best_idx).or_insert((0.0, Vec::new()));
+            entry.0 += cl.sup;
+            entry.1.extend(cl.members);
+        }
+
+        for (best_idx, (cl_sup, cl_members)) in by_guide {
+            let best_g = grp[best_idx];
+            if !admitted_ids.insert(best_g.reference_id.as_str()) {
+                continue;
+            }
+            tier1_guides.push(best_g);
+
+            let tss_refs: Vec<&LongReadChain> = cl_members.iter().map(|&ci| &chains[ci]).collect();
+            let mut tes_refs: Vec<&LongReadChain> = tss_refs.clone();
+            // When no competing Tier-1 isoform shares the last intron, include compatible 5'-truncated
+            // suffix chains for stronger 3' poly(A)/TES evidence on noisy ONT.
+            if unique_last_intron && (cl_sup < 2.0 || is_noisy_lr) {
+                for c in chains {
+                    if c.introns.len() < best_g.introns.len() {
+                        if let Some(k) = chain_is_compatible_subchain_of_guide(c, best_g) {
+                            if k + c.introns.len() == best_g.introns.len() {
+                                tes_refs.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+            admitted.push(resolve_guide_endpoints_jitter_resistant(
+                best_g,
+                &tss_refs,
+                &tes_refs,
+                strand,
+                is_noisy_lr,
+                tile_group,
+                fasta,
+                chrom_id,
+            ));
+        }
+    }
+
+    // --- Tier 2A: Stitched Full-Intron-Span Rescue (anti-decoy unexplained-subchain gated) ---
+    let mut explained = vec![false; chains.len()];
+    for (ci, c) in chains.iter().enumerate() {
+        if c.introns.is_empty() {
+            continue;
+        }
+        if tier1_guides
+            .iter()
+            .any(|g| chain_is_compatible_subchain_of_guide(c, g).is_some())
+        {
+            explained[ci] = true;
+        }
+    }
+
+    struct Tier2Cand<'a> {
+        g: &'a GuideTranscript,
+        unexp_sup: f32,
+        tot_sup: f32,
+        compat: Vec<(usize, usize)>, // (chain_idx, start_intron_k)
+    }
+    let mut tier2_cands: Vec<Tier2Cand<'_>> = Vec::new();
+    for &g in locus_guides {
+        if g.introns.len() < 2 || admitted_ids.contains(g.reference_id.as_str()) {
+            continue;
+        }
+        let n_int = g.introns.len();
+        let mut cov_int = vec![false; n_int];
+        let mut compat: Vec<(usize, usize)> = Vec::new();
+        let mut unexp_sup = 0.0f32;
+        let mut tot_sup = 0.0f32;
+        for (ci, c) in chains.iter().enumerate() {
+            if let Some(k) = chain_is_compatible_subchain_of_guide(c, g) {
+                for slot in &mut cov_int[k..(k + c.introns.len())] {
+                    *slot = true;
+                }
+                compat.push((ci, k));
+                tot_sup += c.support;
+                if !explained[ci] {
+                    unexp_sup += c.support;
+                }
+            }
+        }
+        if unexp_sup > 0.0 && cov_int.iter().all(|&b| b) {
+            tier2_cands.push(Tier2Cand {
+                g,
+                unexp_sup,
+                tot_sup,
+                compat,
+            });
+        }
+    }
+    tier2_cands.sort_by(|a, b| {
+        b.unexp_sup
+            .total_cmp(&a.unexp_sup)
+            .then_with(|| b.g.introns.len().cmp(&a.g.introns.len()))
+            .then_with(|| b.tot_sup.total_cmp(&a.tot_sup))
+            .then_with(|| a.g.reference_id.cmp(&b.g.reference_id))
+    });
+    for cand in tier2_cands {
+        if !cand.compat.iter().any(|&(ci, _)| !explained[ci]) {
+            continue;
+        }
+        if !admitted_ids.insert(cand.g.reference_id.as_str()) {
+            continue;
+        }
+        for &(ci, _) in &cand.compat {
+            explained[ci] = true;
+        }
+        let n_int = cand.g.introns.len();
+        let tss_refs: Vec<&LongReadChain> = cand
+            .compat
+            .iter()
+            .filter(|&&(_, k)| k == 0)
+            .map(|&(ci, _)| &chains[ci])
+            .collect();
+        let tes_refs: Vec<&LongReadChain> = cand
+            .compat
+            .iter()
+            .filter(|&&(ci, k)| k + chains[ci].introns.len() == n_int)
+            .map(|&(ci, _)| &chains[ci])
+            .collect();
+        admitted.push(resolve_guide_endpoints_jitter_resistant(
+            cand.g,
+            &tss_refs,
+            &tes_refs,
+            strand,
+            is_noisy_lr,
+            tile_group,
+            fasta,
+            chrom_id,
+        ));
+    }
+
+    // --- Tier 3: Single-Exon Guides ---
+    let se_chains: Vec<&LongReadChain> = chains
+        .iter()
+        .filter(|c| c.introns.is_empty() && !c.is_internal_priming_suspect && c.support >= 1.0)
+        .collect();
+    if !se_candidates.is_empty() && !se_chains.is_empty() {
+        let has_spliced = chains.iter().any(|c| !c.introns.is_empty());
+        let mut spliced_exons: Vec<(u32, u32)> = Vec::new();
+        if has_spliced {
+            for c in chains {
+                if !c.introns.is_empty() {
+                    spliced_exons.extend(chain_exons(c));
+                }
+            }
+        }
+        struct SeCand<'a> {
+            g: &'a GuideTranscript,
+            max_cov_frac: f32,
+            se_sup: f32,
+            end_dist: u32,
+            ov_chains: Vec<&'a LongReadChain>,
+        }
+        let mut qual_se: Vec<SeCand<'_>> = Vec::new();
+        for g in se_candidates {
+            let glen = g.end.saturating_sub(g.start).max(1);
+            let mut ov_chains: Vec<&LongReadChain> = Vec::new();
+            let mut se_sup = 0.0f32;
+            let mut se_pa = 0.0f32;
+            let mut max_cov_frac = 0.0f32;
+            let mut best_dist = u32::MAX;
+            for &c in &se_chains {
+                let clen = c.end.saturating_sub(c.start).max(1);
+                let ov = c.end.min(g.end).saturating_sub(c.start.max(g.start));
+                if ov.saturating_mul(2) >= clen && (ov.saturating_mul(4) >= glen || ov >= 100) {
+                    ov_chains.push(c);
+                    se_sup += c.support;
+                    se_pa += c.polya_support;
+                    max_cov_frac = max_cov_frac.max((ov as f32) / (glen as f32));
+                    let d = c.start.abs_diff(g.start) + c.end.abs_diff(g.end);
+                    best_dist = best_dist.min(d);
+                }
+            }
+            if ov_chains.is_empty() {
+                continue;
+            }
+            let inside_spliced_exon = has_spliced
+                && spliced_exons.iter().any(|&(es, ee)| {
+                    es <= g.start.saturating_add(25) && g.end <= ee.saturating_add(25)
+                });
+            let ok = if inside_spliced_exon {
+                (se_sup >= 3.0 && max_cov_frac >= 0.60) || (se_pa >= 1.0 && max_cov_frac >= 0.45)
+            } else {
+                se_sup >= 1.0 && max_cov_frac >= 0.30
+            };
+            if ok {
+                qual_se.push(SeCand {
+                    g,
+                    max_cov_frac,
+                    se_sup,
+                    end_dist: best_dist,
+                    ov_chains,
+                });
+            }
+        }
+        qual_se.sort_by(|a, b| {
+            b.max_cov_frac
+                .total_cmp(&a.max_cov_frac)
+                .then_with(|| b.se_sup.total_cmp(&a.se_sup))
+                .then_with(|| a.end_dist.cmp(&b.end_dist))
+                .then_with(|| a.g.reference_id.cmp(&b.g.reference_id))
+        });
+        let mut kept_se_spans: Vec<(u32, u32)> = Vec::new();
+        for cand in qual_se {
+            let glen = cand.g.end.saturating_sub(cand.g.start).max(1);
+            let dup = kept_se_spans.iter().any(|&(ks, ke)| {
+                let klen = ke.saturating_sub(ks).max(1);
+                let ov = cand.g.end.min(ke).saturating_sub(cand.g.start.max(ks));
+                ov.saturating_mul(2) >= glen.min(klen)
+            });
+            if dup || !admitted_ids.insert(cand.g.reference_id.as_str()) {
+                continue;
+            }
+            kept_se_spans.push((cand.g.start, cand.g.end));
+            admitted.push(resolve_guide_endpoints_jitter_resistant(
+                cand.g,
+                &cand.ov_chains,
+                &cand.ov_chains,
+                strand,
+                is_noisy_lr,
+                tile_group,
+                fasta,
+                chrom_id,
+            ));
+        }
+    }
+
+    // Deduplicate by exact resolved exon list so map_guide_to_edges never seeds duplicate paths.
+    admitted.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.introns.cmp(&b.introns))
+            .then_with(|| a.reference_id.cmp(&b.reference_id))
+    });
+    let mut seen_exons: BTreeSet<Vec<(u32, u32)>> = BTreeSet::new();
+    admitted.retain(|g| seen_exons.insert(g.exons.clone()));
+    admitted
+}
+
+/// Snaps chain terminal tips within `±25 bp` of a matching resolved guide's endpoints so exact
+/// guide tips never fragment into tiny 1–25 bp low-coverage sliver exons.
+fn snap_chains_to_resolved_guides(
+    chains: &mut [LongReadChain],
+    expressed_guides: &[GuideTranscript],
+) {
+    const TIP_SNAP_TOL: u32 = 25;
+    for c in chains.iter_mut() {
+        if !c.introns.is_empty() {
+            let best_g = expressed_guides
+                .iter()
+                .filter(|g| g.introns.as_slice() == c.introns.as_slice())
+                .min_by_key(|g| g.start.abs_diff(c.start) + g.end.abs_diff(c.end));
+            if let Some(g) = best_g {
+                let fd = c.introns[0].0;
+                let la = c.introns.last().unwrap().1;
+                if c.start.abs_diff(g.start) <= TIP_SNAP_TOL && g.start < fd {
+                    c.start = g.start;
+                }
+                if c.end.abs_diff(g.end) <= TIP_SNAP_TOL && g.end > la {
+                    c.end = g.end;
+                }
+            }
+        } else {
+            let clen = c.end.saturating_sub(c.start).max(1);
+            let best_se = expressed_guides
+                .iter()
+                .filter(|g| g.introns.is_empty() && g.exons.len() == 1)
+                .filter(|g| {
+                    let glen = g.end.saturating_sub(g.start).max(1);
+                    let ov = c.end.min(g.end).saturating_sub(c.start.max(g.start));
+                    ov.saturating_mul(2) >= clen && ov.saturating_mul(2) >= glen
+                })
+                .min_by_key(|g| g.start.abs_diff(c.start) + g.end.abs_diff(c.end));
+            if let Some(g) = best_se {
+                let new_s = if c.start.abs_diff(g.start) <= TIP_SNAP_TOL {
+                    g.start
+                } else {
+                    c.start
+                };
+                let new_e = if c.end.abs_diff(g.end) <= TIP_SNAP_TOL {
+                    g.end
+                } else {
+                    c.end
+                };
+                if new_s < new_e {
+                    c.start = new_s;
+                    c.end = new_e;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pure_long_read_graph_topology(
     graph: &mut SpliceGraph,
     chains: &[LongReadChain],
     peak_end_supps: Option<&[(f32, f32)]>,
     is_5p_truncated: &[bool],
+    expressed_guides: Vec<GuideTranscript>,
     n_samples: usize,
     is_noisy_lr: bool,
     tile_group: &TileGroup,
@@ -3976,12 +5451,31 @@ fn build_pure_long_read_graph_topology(
         }
     }
 
-    if raw_blocks.is_empty() {
+    if raw_blocks.is_empty() && expressed_guides.is_empty() {
         return;
     }
 
-    // Merge covered intervals to identify contiguous exonic islands.
+    // Collect mandatory guide exon spans, cuts, splice junctions, and protected terminal ends.
     let mut cov_spans: Vec<(u32, u32)> = raw_blocks.iter().map(|&(s, e, _)| (s, e)).collect();
+    let mut guide_terminal_cuts: BTreeSet<u32> = BTreeSet::new();
+    let mut guide_starts: BTreeSet<u32> = BTreeSet::new();
+    let mut guide_ends: BTreeSet<u32> = BTreeSet::new();
+    for g in &expressed_guides {
+        for &(es, ee) in &g.exons {
+            cov_spans.push((es, ee));
+        }
+        for &(d, a) in &g.introns {
+            splice_cuts.insert(d);
+            splice_cuts.insert(a);
+            intron_support.entry((d, a)).or_insert(1.0);
+        }
+        guide_terminal_cuts.insert(g.start);
+        guide_terminal_cuts.insert(g.end);
+        guide_starts.insert(g.start);
+        guide_ends.insert(g.end);
+    }
+
+    // Merge covered intervals to identify contiguous exonic islands.
     cov_spans.sort_unstable();
     let mut merged_islands: Vec<(u32, u32)> = Vec::new();
     for (s, e) in cov_spans {
@@ -4001,6 +5495,20 @@ fn build_pure_long_read_graph_topology(
     let mut cuts: BTreeSet<u32> = splice_cuts.clone();
     let mut valid_tss_coords: BTreeSet<u32> = BTreeSet::new();
     let mut valid_tes_coords: BTreeSet<u32> = BTreeSet::new();
+    for g in &expressed_guides {
+        cuts.insert(g.start);
+        cuts.insert(g.end);
+        match strand {
+            Strand::Minus => {
+                valid_tss_coords.insert(g.end);
+                valid_tes_coords.insert(g.start);
+            }
+            Strand::Plus | Strand::Unstranded => {
+                valid_tss_coords.insert(g.start);
+                valid_tes_coords.insert(g.end);
+            }
+        }
+    }
     let tss_tol: u32 = 100;
     let tes_tol: u32 = 75;
     let tss_modes: Vec<(u32, f32, f32)>;
@@ -4049,7 +5557,7 @@ fn build_pure_long_read_graph_topology(
                 }
             }
         }
-        let base_node_est = merged_islands.len() + splice_cuts.len();
+        let base_node_est = merged_islands.len() + splice_cuts.len() + guide_terminal_cuts.len();
         let max_internal_cuts = MAX_PURE_LR_EXON_NODES.saturating_sub(base_node_est);
         if internal_cand_cuts.len() > max_internal_cuts {
             internal_cand_cuts.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -4064,17 +5572,17 @@ fn build_pure_long_read_graph_topology(
         let mut raw_internal: Vec<(f32, u32)> = Vec::new();
         for (&p, &(sup, _)) in &raw_tss {
             valid_tss_coords.insert(p);
-            if !splice_cuts.contains(&p) {
+            if !splice_cuts.contains(&p) && !guide_terminal_cuts.contains(&p) {
                 raw_internal.push((sup, p));
             }
         }
         for (&p, &(sup, pa)) in &raw_tes {
             valid_tes_coords.insert(p);
-            if !splice_cuts.contains(&p) {
+            if !splice_cuts.contains(&p) && !guide_terminal_cuts.contains(&p) {
                 raw_internal.push((sup + pa, p));
             }
         }
-        let base_node_est = merged_islands.len() + splice_cuts.len();
+        let base_node_est = merged_islands.len() + splice_cuts.len() + guide_terminal_cuts.len();
         let max_internal_cuts = MAX_PURE_LR_EXON_NODES.saturating_sub(base_node_est);
         if raw_internal.len() > max_internal_cuts {
             raw_internal.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -4138,7 +5646,7 @@ fn build_pure_long_read_graph_topology(
     let mut in_deg = vec![0usize; num_exons];
     let mut out_deg = vec![0usize; num_exons];
 
-    // Contiguous edges where at least one long-read exon block spans the boundary.
+    // Contiguous edges where at least one long-read exon block or expressed guide exon spans the boundary.
     for i in 0..num_exons.saturating_sub(1) {
         if exons[i].end == exons[i + 1].start {
             let bpos = exons[i].end;
@@ -4147,13 +5655,16 @@ fn build_pure_long_read_graph_topology(
                 .filter(|&&(bs, be, _)| bs < bpos && bpos < be)
                 .map(|&(_, _, supp)| supp)
                 .sum();
-            if span_cov > 0.0 {
+            let guide_spans = expressed_guides
+                .iter()
+                .any(|g| g.exons.iter().any(|&(gs, ge)| gs < bpos && bpos < ge));
+            if span_cov > 0.0 || guide_spans {
                 edges.push(GraphEdge {
                     id: edges.len(),
                     from: i,
                     to: i + 1,
                     kind: EdgeKind::Contiguous,
-                    cov_per_sample: vec![span_cov; n_samples],
+                    cov_per_sample: vec![span_cov.max(0.25); n_samples],
                     eff_len: 1.0,
                     overhang_entropy: 0.0,
                     junc_canonical_logodds: 0.0,
@@ -4167,7 +5678,7 @@ fn build_pure_long_read_graph_topology(
         }
     }
 
-    // Splice edges from consensus snapped introns.
+    // Splice edges from consensus snapped introns (and expressed guide introns).
     for ((d, a), supp) in intron_support {
         let (Some(&u), Some(&v)) = (end_to_node.get(&d), start_to_node.get(&a)) else {
             continue;
@@ -4194,14 +5705,14 @@ fn build_pure_long_read_graph_topology(
     }
 
     // On noisy ONT (`is_noisy_lr`), snap outer terminal 3' exon boundaries back to exact 1-bp
-    // long-read 3' terminus mode after ±75 bp chain-level endpoint clustering. Clean PacBio keeps
-    // exact v1.0.0 chain endpoints without re-shifting!
+    // long-read 3' terminus mode after ±75 bp chain-level endpoint clustering. Skip boundaries
+    // already resolved for expressed guides so `map_guide_to_edges` always matches exact nodes!
     if is_noisy_lr {
         let snap_rad = 50;
         for i in 0..num_exons {
             let is_outer_tes = match strand {
-                Strand::Minus => in_deg[i] == 0,
-                Strand::Plus => out_deg[i] == 0,
+                Strand::Minus => in_deg[i] == 0 && !guide_starts.contains(&exons[i].start),
+                Strand::Plus => out_deg[i] == 0 && !guide_ends.contains(&exons[i].end),
                 Strand::Unstranded => false,
             };
             if !is_outer_tes {
@@ -4476,6 +5987,7 @@ fn build_pure_long_read_graph_topology(
     graph.exon_first100_5p_cov = exon_first100_5p_cov;
     graph.exon_polya_clip_3p = exon_polya_clip_3p;
     graph.is_pure_long_read = true;
+    graph.guide_transcripts = expressed_guides;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6470,7 +7982,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pure_graphs = build_long_read_splice_graphs(&tg_pure, &pure_calib, Some(&fa));
+        let pure_graphs = build_long_read_splice_graphs(&tg_pure, &[], &pure_calib, Some(&fa));
         assert_eq!(pure_graphs.len(), 1);
         let pg = &pure_graphs[0];
         assert_eq!(pg.exons.len(), 3);
@@ -6880,7 +8392,7 @@ mod tests {
             ..Default::default()
         };
 
-        let graphs = build_long_read_splice_graphs(&tg, &noisy_calib, Some(&fa));
+        let graphs = build_long_read_splice_graphs(&tg, &[], &noisy_calib, Some(&fa));
         // Must yield EXACTLY 2 distinct Plus-strand graphs (host + nested), ZERO Unstranded ghosts!
         assert_eq!(
             graphs.len(),
@@ -7159,7 +8671,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let bad_graphs = build_long_read_splice_graphs(&tg_bad, &bad_calib, Some(&fa));
+        let bad_graphs = build_long_read_splice_graphs(&tg_bad, &[], &bad_calib, Some(&fa));
         assert_eq!(
             bad_graphs.len(),
             1,
@@ -7227,7 +8739,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let clean_graphs = build_long_read_splice_graphs(&tg_clean, &clean_calib, Some(&fa));
+        let clean_graphs = build_long_read_splice_graphs(&tg_clean, &[], &clean_calib, Some(&fa));
         assert_eq!(clean_graphs.len(), 1);
         let juncs: Vec<(u32, u32)> = clean_graphs[0]
             .edges
@@ -7382,7 +8894,7 @@ mod tests {
             ..Default::default()
         };
 
-        let graphs = build_long_read_splice_graphs(&tg, &noisy_calib, Some(&fa));
+        let graphs = build_long_read_splice_graphs(&tg, &[], &noisy_calib, Some(&fa));
         let se_graphs: Vec<&SpliceGraph> = graphs
             .iter()
             .filter(|g| !g.edges.iter().any(|e| e.kind == EdgeKind::Splice))
@@ -7548,5 +9060,522 @@ mod tests {
         .expect("must estimate 2D PacBio endpoints");
         assert_eq!(pb_res.start, 1000);
         assert_eq!(pb_res.end, 3000);
+    }
+
+    #[test]
+    fn snap_intron_coords_preserves_gc_ag_and_at_ac_and_gates_clean_hifi() {
+        let mut seq = vec![b'A'; 2000];
+        let put = |buf: &mut [u8], pos: usize, s: &[u8]| {
+            buf[pos..pos + s.len()].copy_from_slice(s);
+        };
+
+        // 1) Plus-strand exact GC-AG at (200, 400) with decoy GT-AG 3 bp away at (203, 403).
+        put(&mut seq, 200, b"GC");
+        put(&mut seq, 398, b"AG");
+        put(&mut seq, 203, b"GT");
+        put(&mut seq, 401, b"AG");
+
+        // 2) Plus-strand exact AT-AC at (600, 800) with decoy GT-AG 2 bp away at (602, 802).
+        put(&mut seq, 600, b"AT");
+        put(&mut seq, 798, b"AC");
+        put(&mut seq, 602, b"GT");
+        put(&mut seq, 800, b"AG");
+
+        // 3) Minus-strand exact GC-AG (CT..GC on + ref) at (1000, 1200) with decoy CT..AC at (1003, 1203).
+        put(&mut seq, 1000, b"CT");
+        put(&mut seq, 1198, b"GC");
+        put(&mut seq, 1003, b"CT");
+        put(&mut seq, 1201, b"AC");
+
+        // 4) Minus-strand exact AT-AC (GT..AT on + ref) at (1300, 1500) with decoy CT..AC at (1302, 1502).
+        put(&mut seq, 1300, b"GT");
+        put(&mut seq, 1498, b"AT");
+        put(&mut seq, 1302, b"CT");
+        put(&mut seq, 1500, b"AC");
+
+        // 5) Non-canonical TT-CC at (1600, 1800) with nearby canonical GT-AG at (1603, 1803)
+        //    and another GT-AG at (1607, 1807) for Priority-1b observed-canonical snapping test.
+        put(&mut seq, 1600, b"TT");
+        put(&mut seq, 1798, b"CC");
+        put(&mut seq, 1603, b"GT");
+        put(&mut seq, 1801, b"AG");
+        put(&mut seq, 1607, b"GT");
+        put(&mut seq, 1805, b"AG");
+
+        let (_td, fa) = make_fasta_store(&seq);
+
+        // Exact GC-AG and AT-AC must NEVER be warped on either strand!
+        assert_eq!(
+            snap_intron_coords(200, 400, Strand::Plus, &[], Some(&fa), 0),
+            (200, 400)
+        );
+        assert_eq!(
+            snap_intron_coords(600, 800, Strand::Plus, &[], Some(&fa), 0),
+            (600, 800)
+        );
+        assert_eq!(
+            snap_intron_coords(1000, 1200, Strand::Minus, &[], Some(&fa), 0),
+            (1000, 1200)
+        );
+        assert_eq!(
+            snap_intron_coords(1300, 1500, Strand::Minus, &[], Some(&fa), 0),
+            (1300, 1500)
+        );
+        // Non-canonical TT-CC snaps to nearest GT-AG at (1603, 1803).
+        assert_eq!(
+            snap_intron_coords(1600, 1800, Strand::Plus, &[], Some(&fa), 0),
+            (1603, 1803)
+        );
+
+        // Clean HiFi gating in snap_and_collapse_chains:
+        // (a) Well-supported (support >= 2.0) isolated non-canonical TT-CC is NOT warped!
+        let hifi_ge2 = snap_and_collapse_chains(
+            vec![LongReadChain {
+                start: 1550,
+                end: 1900,
+                strand: Strand::Plus,
+                introns: smallvec![(1600, 1800)],
+                support: 3.0,
+                polya_support: 1.0,
+                five_prime_complete: 1.0,
+                is_internal_priming_suspect: false,
+            }],
+            &[],
+            false,
+            &[],
+            Some(&fa),
+            0,
+        );
+        assert_eq!(hifi_ge2[0].introns.as_slice(), &[(1600, 1800)]);
+
+        // (b) Singleton (support = 1.0) non-canonical TT-CC IS snapped to (1603, 1803).
+        let hifi_sing = snap_and_collapse_chains(
+            vec![LongReadChain {
+                start: 1550,
+                end: 1900,
+                strand: Strand::Plus,
+                introns: smallvec![(1600, 1800)],
+                support: 1.0,
+                polya_support: 0.0,
+                five_prime_complete: 1.0,
+                is_internal_priming_suspect: false,
+            }],
+            &[],
+            false,
+            &[],
+            Some(&fa),
+            0,
+        );
+        assert_eq!(hifi_sing[0].introns.as_slice(), &[(1603, 1803)]);
+
+        // (c) Priority-1b: low-fraction non-canonical jitter (sup = 2.0) next to a dominant
+        //     observed canonical intron at (1607, 1807) (sup = 30.0) snaps to (1607, 1807),
+        //     NOT to the closer unobserved FASTA decoy (1603, 1803)!
+        let hifi_p1b = snap_and_collapse_chains(
+            vec![
+                LongReadChain {
+                    start: 1550,
+                    end: 1900,
+                    strand: Strand::Plus,
+                    introns: smallvec![(1607, 1807)],
+                    support: 30.0,
+                    polya_support: 10.0,
+                    five_prime_complete: 1.0,
+                    is_internal_priming_suspect: false,
+                },
+                LongReadChain {
+                    start: 1550,
+                    end: 1900,
+                    strand: Strand::Plus,
+                    introns: smallvec![(1600, 1800)],
+                    support: 2.0,
+                    polya_support: 0.0,
+                    five_prime_complete: 1.0,
+                    is_internal_priming_suspect: false,
+                },
+            ],
+            &[],
+            false,
+            &[],
+            Some(&fa),
+            0,
+        );
+        assert_eq!(hifi_p1b.len(), 1);
+        assert_eq!(hifi_p1b[0].introns.as_slice(), &[(1607, 1807)]);
+        assert!((hifi_p1b[0].support - 32.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pure_lr_guide_seeding_anti_decoy_jitter_ends_and_novel() {
+        use crate::flow::solve_nmf_flow;
+
+        let mut seq = vec![b'C'; 9000];
+        let set_gtag = |buf: &mut [u8], d: usize, a: usize| {
+            buf[d..d + 2].copy_from_slice(b"GT");
+            buf[a - 2..a].copy_from_slice(b"AG");
+        };
+        // Locus 1 (anti-decoy + novel + Priority-1 guide intron snap):
+        set_gtag(&mut seq, 200, 400);
+        set_gtag(&mut seq, 500, 700);
+        set_gtag(&mut seq, 550, 700);
+        set_gtag(&mut seq, 800, 1000);
+        set_gtag(&mut seq, 520, 700); // novel isoform intron (withheld)
+                                      // Locus 2 (Tier-2A stitched full-intron-span rescue):
+        set_gtag(&mut seq, 2200, 2400);
+        set_gtag(&mut seq, 2500, 2700);
+        set_gtag(&mut seq, 2800, 3000);
+        // Locus 3 (Jittered guide ends vs empirical reads):
+        set_gtag(&mut seq, 4200, 4400);
+        // Locus 4 (Exact guide ends within ±25 bp):
+        set_gtag(&mut seq, 5200, 5400);
+        // Locus 5 (Sparse 5'-truncated read falls back to guide TSS):
+        set_gtag(&mut seq, 6200, 6400);
+        let (_td, fa) = make_fasta_store(&seq);
+
+        let mk_guide = |id: &str, exons: Vec<(u32, u32)>| -> GuideTranscript {
+            let introns: Vec<(u32, u32)> = exons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+            GuideTranscript {
+                chrom_id: 0,
+                start: exons.first().unwrap().0,
+                end: exons.last().unwrap().1,
+                strand: Strand::Plus,
+                reference_id: id.into(),
+                ref_gene_name: id.into(),
+                exons,
+                introns,
+            }
+        };
+
+        let guides = vec![
+            // Locus 1: expressed A & B, plus unexpressed shared-intron DECOY D!
+            mk_guide("G_EXP_A", vec![(100, 200), (400, 500), (700, 850)]),
+            mk_guide(
+                "G_EXP_B",
+                vec![(100, 200), (400, 550), (700, 800), (1000, 1150)],
+            ),
+            // Decoy D combines introns from A (500,700) and B (800,1000) — 100% of its introns
+            // exist in expressed isoforms, yet D itself is unexpressed!
+            mk_guide(
+                "G_DECOY_SHARED",
+                vec![(100, 200), (400, 500), (700, 800), (1000, 1150)],
+            ),
+            // Locus 2: 3-intron guide rescued via two overlapping compatible subchains (Tier 2A).
+            mk_guide(
+                "G_STITCH",
+                vec![(2100, 2200), (2400, 2500), (2700, 2800), (3000, 3150)],
+            ),
+            // Locus 3: Jittered guide ends (TSS shifted -120 bp upstream, TES shifted +140 bp downstream).
+            mk_guide("G_JITTER", vec![(3880, 4200), (4400, 4940)]),
+            // Locus 4: Exact guide ends within ±25 bp of reads.
+            mk_guide("G_EXACT", vec![(5000, 5200), (5400, 5800)]),
+            // Locus 5: Sparse 5'-truncated read (1 read starting 150 bp downstream) -> keep guide TSS!
+            mk_guide("G_TRUNC_RESCUE", vec![(6000, 6200), (6400, 6800)]),
+            // Locus 6: Single-exon guide (tested with unstranded unspliced read!).
+            mk_guide("G_SE", vec![(7200, 7900)]),
+        ];
+
+        let mk_chain = |s: u32,
+                        e: u32,
+                        st: Strand,
+                        introns: Vec<(u32, u32)>,
+                        sup: f32,
+                        pa: f32|
+         -> LongReadChain {
+            LongReadChain {
+                start: s,
+                end: e,
+                strand: st,
+                introns: SmallVec::from_vec(introns),
+                support: sup,
+                polya_support: pa,
+                five_prime_complete: 1.0,
+                is_internal_priming_suspect: false,
+            }
+        };
+
+        let tg = TileGroup {
+            chrom_id: 0,
+            start: 0,
+            end: 9000,
+            tile_indices: vec![0],
+            long_read_samples: vec![LongReadTileSketch {
+                chains: vec![
+                    // Locus 1: G_EXP_A (with 1 jittered non-canonical read snapping to (200,400)),
+                    // G_EXP_B, and novel withheld isoform [(200,400), (520,700)].
+                    mk_chain(
+                        100,
+                        850,
+                        Strand::Plus,
+                        vec![(200, 400), (500, 700)],
+                        10.0,
+                        5.0,
+                    ),
+                    mk_chain(
+                        100,
+                        850,
+                        Strand::Plus,
+                        vec![(202, 402), (500, 700)],
+                        1.0,
+                        1.0,
+                    ),
+                    mk_chain(
+                        100,
+                        1150,
+                        Strand::Plus,
+                        vec![(200, 400), (550, 700), (800, 1000)],
+                        10.0,
+                        5.0,
+                    ),
+                    mk_chain(
+                        100,
+                        850,
+                        Strand::Plus,
+                        vec![(200, 400), (520, 700)],
+                        8.0,
+                        4.0,
+                    ),
+                    // Locus 2: Two unexplained compatible subchains covering G_STITCH.
+                    mk_chain(
+                        2100,
+                        2750,
+                        Strand::Plus,
+                        vec![(2200, 2400), (2500, 2700)],
+                        6.0,
+                        0.0,
+                    ),
+                    mk_chain(
+                        2450,
+                        3150,
+                        Strand::Plus,
+                        vec![(2500, 2700), (2800, 3000)],
+                        6.0,
+                        4.0,
+                    ),
+                    // Locus 3: 8 tight poly(A) reads at (4000, 4800) disagreeing with jittered G_JITTER (3880, 4940)!
+                    mk_chain(4000, 4800, Strand::Plus, vec![(4200, 4400)], 8.0, 6.0),
+                    // Locus 4: Reads at (5012, 5790) within ±25 bp of G_EXACT (5000, 5800).
+                    mk_chain(5012, 5790, Strand::Plus, vec![(5200, 5400)], 6.0, 4.0),
+                    // Locus 5: Single 5'-truncated read at (6150, 6795) -> guide TSS 6000 preserved!
+                    mk_chain(6150, 6795, Strand::Plus, vec![(6200, 6400)], 1.0, 1.0),
+                    // Locus 6: Unstranded unspliced read overlapping G_SE (7200, 7900).
+                    mk_chain(7210, 7895, Strand::Unstranded, vec![], 5.0, 3.0),
+                ],
+                tss_ends: vec![(4000, Strand::Plus, 8.0)],
+                tes_ends: vec![(4799, Strand::Plus, 8.0)],
+                polya_tes_ends: vec![(4799, Strand::Plus, 6.0)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut calib = CohortCalibration::default();
+        calib.long_reads.push(LongReadCalibration::default());
+
+        let graphs = build_long_read_splice_graphs(&tg, &guides, &calib, Some(&fa));
+        let mut all_cands = Vec::new();
+        for g in &graphs {
+            // Confirm G_DECOY_SHARED is NEVER admitted into any graph's guide_transcripts!
+            assert!(
+                !g.guide_transcripts
+                    .iter()
+                    .any(|gt| gt.reference_id == "G_DECOY_SHARED"),
+                "unexpressed shared-intron decoy must never be admitted"
+            );
+            all_cands.extend(solve_nmf_flow(g, &calib));
+        }
+
+        let find_ref = |rid: &str| {
+            all_cands
+                .iter()
+                .find(|c| c.reference_id.as_deref() == Some(rid))
+        };
+
+        // 1) Expressed guides A & B present, decoy D absent, novel withheld isoform present!
+        assert!(find_ref("G_EXP_A").is_some(), "G_EXP_A must be emitted");
+        assert!(find_ref("G_EXP_B").is_some(), "G_EXP_B must be emitted");
+        assert!(
+            find_ref("G_DECOY_SHARED").is_none(),
+            "G_DECOY_SHARED must NOT be emitted"
+        );
+        assert!(
+            all_cands
+                .iter()
+                .any(|c| c.reference_id.is_none() && c.introns == vec![(200, 400), (520, 700)]),
+            "novel withheld isoform must co-assemble alongside expressed guides"
+        );
+
+        // 2) Tier-2A stitched rescue of G_STITCH!
+        let stitch = find_ref("G_STITCH").expect("G_STITCH must be rescued via Tier 2A");
+        assert_eq!(
+            stitch.introns,
+            vec![(2200, 2400), (2500, 2700), (2800, 3000)]
+        );
+
+        // 3) Jitter-resistant endpoints: empirical (4000, 4800) overrides jittered (3880, 4940)!
+        let jitter = find_ref("G_JITTER").expect("G_JITTER must be emitted");
+        assert_eq!(jitter.exons.first().unwrap().0, 4000);
+        assert_eq!(jitter.exons.last().unwrap().1, 4800);
+
+        // 4) Exact guide ends within ±25 bp preserved!
+        let exact = find_ref("G_EXACT").expect("G_EXACT must be emitted");
+        assert_eq!(exact.exons.first().unwrap().0, 5000);
+        assert_eq!(exact.exons.last().unwrap().1, 5800);
+
+        // 5) Sparse 5'-truncated read falls back to guide TSS 6000!
+        let trunc = find_ref("G_TRUNC_RESCUE").expect("G_TRUNC_RESCUE must be emitted");
+        assert_eq!(trunc.exons.first().unwrap().0, 6000);
+        assert_eq!(trunc.exons.last().unwrap().1, 6800);
+
+        // 6) Unstranded SE read oriented to Plus via G_SE and emitted!
+        let se = find_ref("G_SE").expect("G_SE must be emitted");
+        assert_eq!(se.strand, Strand::Plus);
+        assert_eq!(se.exons, vec![(7200, 7900)]);
+    }
+
+    #[test]
+    fn pure_lr_integrated_guide_symmetric_tes_2d_novel_se_and_gc_ag_canon() {
+        use crate::flow::solve_nmf_flow;
+
+        // Reference (10,000 bp) filled with 'C':
+        // - Locus 1 (Plus): GC-AG intron (200, 400), AT-AC intron (500, 700), novel GT-AG (540, 700)
+        //   Guide G_DISTAL has distal TES = 1800; 20 reads end proximally at 1100 (APA/internal
+        //   priming) while 4 reads extend to distal TES = 1800 -> symmetric 3' TES guard must KEEP
+        //   distal g_tes = 1800 (NOT truncate to 1100!), while novel isoform (540, 700) in the SAME
+        //   locus gets 2D-refined endpoints (100, 950) via `collapse_multi_exon_group`!
+        // - Locus 2 (Plus): Jittered guide G_JITTER_TES (3000..4200, intron 3200..3400) where ALL
+        //   10 reads end at 3900 with ZERO downstream reads -> cleanly overridden to 3900!
+        // - Locus 3 (Plus): SE guide G_SE_DISTAL (6000..7500) where 15 reads end proximally at 6600
+        //   and 4 reads reach 7500 -> raw SE evidence preserves exact distal g_tes = 7500 with ZERO
+        //   duplicate SE loci!
+        let mut seq = vec![b'C'; 10_000];
+        seq[200..202].copy_from_slice(b"GC");
+        seq[398..400].copy_from_slice(b"AG");
+        seq[500..502].copy_from_slice(b"AT");
+        seq[698..700].copy_from_slice(b"AC");
+        seq[540..542].copy_from_slice(b"GT");
+        seq[3200..3202].copy_from_slice(b"GT");
+        seq[3398..3400].copy_from_slice(b"AG");
+        seq[925..931].copy_from_slice(b"AATAAA");
+        let (_td, fa) = make_fasta_store(&seq);
+
+        let mk_guide = |id: &str, exons: Vec<(u32, u32)>| -> GuideTranscript {
+            let introns: Vec<(u32, u32)> = exons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+            GuideTranscript {
+                chrom_id: 0,
+                start: exons.first().unwrap().0,
+                end: exons.last().unwrap().1,
+                strand: Strand::Plus,
+                reference_id: id.into(),
+                ref_gene_name: id.into(),
+                exons,
+                introns,
+            }
+        };
+        let guides = vec![
+            mk_guide("G_DISTAL", vec![(100, 200), (400, 500), (700, 1800)]),
+            mk_guide("G_JITTER_TES", vec![(3000, 3200), (3400, 4200)]),
+            mk_guide("G_SE_DISTAL", vec![(6000, 7500)]),
+        ];
+        let mk_chain =
+            |s: u32, e: u32, introns: Vec<(u32, u32)>, sup: f32, pa: f32| -> LongReadChain {
+                LongReadChain {
+                    start: s,
+                    end: e,
+                    strand: Strand::Plus,
+                    introns: SmallVec::from_vec(introns),
+                    support: sup,
+                    polya_support: pa,
+                    five_prime_complete: 1.0,
+                    is_internal_priming_suspect: false,
+                }
+            };
+
+        let tg = TileGroup {
+            chrom_id: 0,
+            start: 0,
+            end: 10_000,
+            tile_indices: vec![0],
+            long_read_samples: vec![LongReadTileSketch {
+                chains: vec![
+                    // Locus 1: G_DISTAL with proximal cluster at 1100 (20x) + distal reads at 1800 (4x)
+                    mk_chain(100, 1100, vec![(200, 400), (500, 700)], 20.0, 10.0),
+                    mk_chain(100, 1800, vec![(200, 400), (500, 700)], 4.0, 2.0),
+                    // Locus 1: Novel withheld isoform in same locus with 5'-truncated reads + PAS at 950
+                    mk_chain(100, 950, vec![(200, 400), (540, 700)], 6.0, 5.0),
+                    mk_chain(145, 950, vec![(200, 400), (540, 700)], 6.0, 3.0),
+                    // Locus 2: Tight empirical TES at 3900 (10x) vs jittered guide TES 4200 (0 downstream!)
+                    mk_chain(3000, 3900, vec![(3200, 3400)], 10.0, 8.0),
+                    // Locus 3: SE reads with proximal cluster 6600 (15x) + distal reads at 7500 (4x)
+                    mk_chain(6000, 6600, vec![], 15.0, 5.0),
+                    mk_chain(6000, 7500, vec![], 4.0, 2.0),
+                ],
+                tss_ends: vec![(100, Strand::Plus, 24.0), (3000, Strand::Plus, 10.0)],
+                tes_ends: vec![
+                    (949, Strand::Plus, 12.0),
+                    (1099, Strand::Plus, 20.0),
+                    (1799, Strand::Plus, 4.0),
+                    (3899, Strand::Plus, 10.0),
+                    (6599, Strand::Plus, 15.0),
+                    (7499, Strand::Plus, 4.0),
+                ],
+                polya_tes_ends: vec![
+                    (949, Strand::Plus, 8.0),
+                    (1799, Strand::Plus, 2.0),
+                    (3899, Strand::Plus, 8.0),
+                    (7499, Strand::Plus, 2.0),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut calib = CohortCalibration {
+            is_pure_long_read: true,
+            ..Default::default()
+        };
+        calib.long_reads.push(LongReadCalibration {
+            read_count: 10_000,
+            mean_indel_rate: 0.025, // ONT regime
+            junc_jitter_frac: 0.15,
+            ..Default::default()
+        });
+
+        let graphs = build_long_read_splice_graphs(&tg, &guides, &calib, Some(&fa));
+        let mut all_cands = Vec::new();
+        for g in &graphs {
+            assert!(g.is_pure_long_read);
+            all_cands.extend(solve_nmf_flow(g, &calib));
+        }
+
+        // 1) G_DISTAL keeps GC-AG & AT-AC AND exact distal TES = 1800 (not truncated to 1100)!
+        let distal = all_cands
+            .iter()
+            .find(|c| c.reference_id.as_deref() == Some("G_DISTAL"))
+            .expect("G_DISTAL must be emitted");
+        assert_eq!(distal.introns, vec![(200, 400), (500, 700)]);
+        assert_eq!(distal.exons.last().unwrap().1, 1800);
+
+        // 2) Novel isoform in same locus preserves 2D-refined TSS=100, TES=950!
+        let novel = all_cands
+            .iter()
+            .find(|c| c.reference_id.is_none() && c.introns == vec![(200, 400), (540, 700)])
+            .expect("novel isoform in same locus must be emitted");
+        assert_eq!(novel.exons.first().unwrap().0, 100);
+        assert_eq!(novel.exons.last().unwrap().1, 950);
+
+        // 3) Jittered guide G_JITTER_TES (zero reads past 3900) is STILL overridden to 3900!
+        let jitter = all_cands
+            .iter()
+            .find(|c| c.reference_id.as_deref() == Some("G_JITTER_TES"))
+            .expect("G_JITTER_TES must be emitted");
+        assert_eq!(jitter.exons.last().unwrap().1, 3900);
+
+        // 4) SE guide G_SE_DISTAL emitted ONCE (zero duplicates) with distal TES = 7500 preserved!
+        let se_matches: Vec<_> = all_cands
+            .iter()
+            .filter(|c| c.reference_id.as_deref() == Some("G_SE_DISTAL"))
+            .collect();
+        assert_eq!(se_matches.len(), 1, "SE guide must never be duplicated");
+        assert_eq!(se_matches[0].exons, vec![(6000, 7500)]);
     }
 }

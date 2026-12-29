@@ -49,6 +49,14 @@ const PURE_LR_SUB_EPS: f32 = 0.38;
 const PURE_LR_SUB_LAMBDA: f32 = 2.00;
 const PURE_LR_SUB_DAMP_SCALE: f32 = 0.08;
 const PURE_LR_LRS_GAP_LAMBDA: f32 = 1.60;
+const PURE_LR_SS_CLIP_TOL_BP: u32 = 25;
+const PURE_LR_SS_CLIP_MAX_REL: f32 = 0.60;
+const PURE_LR_SS_CLIP_LAMBDA: f32 = 5.50;
+const PURE_LR_MICRO_SHIFT_TOL_BP: u32 = 12;
+const PURE_LR_SHIFT_NON3N_MAX_REL: f32 = 0.06;
+const PURE_LR_SHIFT_NON3N_LAMBDA: f32 = 3.50;
+const PURE_LR_SHIFT_3N_MAX_REL: f32 = 0.025;
+const PURE_LR_SHIFT_3N_LAMBDA: f32 = 3.00;
 const TWO_EXON_STRATUM_MIN_TAU: f32 = 0.19;
 const TWO_EXON_SPLICED_MAX_TAU: f32 = 0.18;
 const DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
@@ -315,6 +323,7 @@ pub fn score_candidates(
         }
     }
 
+    let is_pure_lr = calib.is_pure_long_read();
     let mut pre: Vec<(CandidateTranscript, f32, f32, f32, bool)> =
         Vec::with_capacity(candidates.len());
     for (c, (raw_logit, scaled_logit)) in candidates.into_iter().zip(raw_and_scaled) {
@@ -376,7 +385,7 @@ pub fn score_candidates(
         };
         let adj_logit = scaled_logit - bg_penalty;
         let p_present = sigmoid(adj_logit);
-        let is_expressed_guide = is_expressed_guide_candidate(&c);
+        let is_expressed_guide = is_expressed_guide_candidate(&c, is_pure_lr);
         pre.push((c, raw_logit, adj_logit, p_present, is_expressed_guide));
     }
 
@@ -390,7 +399,6 @@ pub fn score_candidates(
 
     // Standalone `--long` Empirical Bayes locus-depth calibration & sub-chain fragment guard
     // (strictly gated on `calib.is_pure_long_read()`; short-read and hybrid are 100% untouched).
-    let is_pure_lr = calib.is_pure_long_read();
     if is_pure_lr {
         apply_pure_long_read_locus_calibration(&mut pre, &groups, calib);
     }
@@ -782,6 +790,66 @@ pub fn score_nascent_tus(
     scored
 }
 
+/// Returns `true` when `sub_introns` is a strict contiguous sub-slice of `par_introns` AND
+/// the truncated 5'/3' outer boundary of `sub` terminates right at (`<= 25 bp`) the parent's
+/// adjacent skipped splice site — the signature of minimap2 short-terminal-exon soft-clipping.
+#[inline]
+fn is_splice_boundary_clipped_subchain(
+    sub_start: u32,
+    sub_end: u32,
+    sub_introns: &[(u32, u32)],
+    par_introns: &[(u32, u32)],
+) -> bool {
+    let m = sub_introns.len();
+    let n = par_introns.len();
+    if m == 0 || m >= n {
+        return false;
+    }
+    for k in 0..=(n - m) {
+        if par_introns[k..(k + m)] != sub_introns[..] {
+            continue;
+        }
+        let left_clip = k > 0 && sub_start.abs_diff(par_introns[k - 1].1) <= PURE_LR_SS_CLIP_TOL_BP;
+        let right_clip =
+            k + m < n && sub_end.abs_diff(par_introns[k + m].0) <= PURE_LR_SS_CLIP_TOL_BP;
+        if left_clip || right_clip {
+            return true;
+        }
+    }
+    false
+}
+
+/// If `a` and `b` share the exact same intron count (`>= 1`), are not identical, and every
+/// differing intron shifts by at most `±12 bp` on donor and acceptor, returns `Some(all_3n)`
+/// where `true` indicates all shifts are in-frame multiples of 3 bp (potential biological NAGNAG)
+/// and `false` indicates a frameshifting aligner indel micro-shift.
+#[inline]
+fn classify_splice_micro_shift(a: &[(u32, u32)], b: &[(u32, u32)]) -> Option<bool> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut any_diff = false;
+    let mut all_3n = true;
+    for (&(d1, a1), &(d2, a2)) in a.iter().zip(b.iter()) {
+        let dd = d1.abs_diff(d2);
+        let da = a1.abs_diff(a2);
+        if dd > PURE_LR_MICRO_SHIFT_TOL_BP || da > PURE_LR_MICRO_SHIFT_TOL_BP {
+            return None;
+        }
+        if dd > 0 || da > 0 {
+            any_diff = true;
+            if (dd % 3 != 0) || (da % 3 != 0) {
+                all_3n = false;
+            }
+        }
+    }
+    if any_diff {
+        Some(all_3n)
+    } else {
+        None
+    }
+}
+
 #[derive(Copy, Clone)]
 struct PureLrPenaltyInput {
     w_cov: f32,
@@ -790,6 +858,9 @@ struct PureLrPenaltyInput {
     loc_sum: f32,
     loc_max: f32,
     sub_parent: f32,
+    ss_clip_parent: f32,
+    shift_non3n_parent: f32,
+    shift_3n_parent: f32,
     sev: f32,
     fl_locus: bool,
 }
@@ -824,6 +895,41 @@ fn compute_pure_lr_locus_penalty(inp: PureLrPenaltyInput) -> f32 {
         0.0
     };
 
+    // 2b. Splice-boundary soft-clip sub-chain penalty: when a non-guide sub-chain terminates right
+    //     at (`<= 25 bp`) a stronger parent's skipped internal splice site (minimap2 short-first-
+    //     exon soft-clip artifact), apply an undamped Empirical Bayes penalty even when the clipped
+    //     fraction reaches 10-55% on ultra-long multi-exon genes.
+    let pen_ss_clip = if inp.ss_clip_parent > w_ev && inp.loc_sum > PURE_LR_SPARSE_LOCUS_DEPTH {
+        let rel_ss = (w_ev / inp.ss_clip_parent.max(1e-6)).clamp(0.0, 1.0);
+        if rel_ss < PURE_LR_SS_CLIP_MAX_REL {
+            PURE_LR_SS_CLIP_LAMBDA
+                * ((1.5 * inp.ss_clip_parent) / w_ev).ln_1p()
+                * (1.0 - rel_ss).max(0.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    // 2c. Low-fraction `±1..12 bp` splice-site micro-shift aligner jitter penalty:
+    //     suppresses frameshifting non-3n shifts (`< 6%` of dominant sibling) and ultra-low
+    //     in-frame 3n jitter (`< 2.5%`), while preserving real biological NAGNAG (`>= 2.5%`).
+    let pen_shift = if inp.loc_sum > PURE_LR_SPARSE_LOCUS_DEPTH {
+        if inp.shift_non3n_parent > 0.0
+            && w_ev < PURE_LR_SHIFT_NON3N_MAX_REL * inp.shift_non3n_parent
+        {
+            PURE_LR_SHIFT_NON3N_LAMBDA * ((0.18 * inp.shift_non3n_parent) / w_ev).ln_1p()
+        } else if inp.shift_3n_parent > 0.0 && w_ev < PURE_LR_SHIFT_3N_MAX_REL * inp.shift_3n_parent
+        {
+            PURE_LR_SHIFT_3N_LAMBDA * ((0.06 * inp.shift_3n_parent) / w_ev).ln_1p()
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
     // 3. Full-length locus flow-stealing / unphased recombinant penalty (`lrs << cov`)
     let pen_lrs = if inp.fl_locus
         && inp.loc_sum > PURE_LR_SPARSE_LOCUS_DEPTH
@@ -836,7 +942,7 @@ fn compute_pure_lr_locus_penalty(inp: PureLrPenaltyInput) -> f32 {
         0.0
     };
 
-    pen_bg + pen_sub + pen_lrs
+    pen_bg + pen_sub.max(pen_ss_clip) + pen_shift + pen_lrs
 }
 
 /// Apply Empirical Bayes locus-depth calibration and sub-chain truncation pruning strictly
@@ -981,15 +1087,52 @@ fn apply_pure_long_read_locus_calibration(
                 continue;
             }
 
+            let ci_start = c_i.exons.first().map(|e| e.0).unwrap_or(c_i.start);
+            let ci_end = c_i.exons.last().map(|e| e.1).unwrap_or(c_i.end);
+
             let mut sub_parent_cov = 0.0_f32;
+            let mut ss_clip_parent_cov = 0.0_f32;
+            let mut shift_non3n_parent_cov = 0.0_f32;
+            let mut shift_3n_parent_cov = 0.0_f32;
+            let mut sub_rel: Vec<(usize, bool)> = Vec::new();
+            let mut shift_rel: Vec<(usize, bool)> = Vec::new();
             for j in 0..m {
-                if i == j || introns_list[j].len() <= introns_list[i].len() {
+                if i == j {
                     continue;
                 }
-                if is_contiguous_intron_subchain(&introns_list[i], &introns_list[j])
-                    && w_cov[j] > sub_parent_cov
-                {
-                    sub_parent_cov = w_cov[j];
+                if introns_list[j].len() > introns_list[i].len() {
+                    if is_contiguous_intron_subchain(&introns_list[i], &introns_list[j]) {
+                        let is_ss_clip = is_splice_boundary_clipped_subchain(
+                            ci_start,
+                            ci_end,
+                            &introns_list[i],
+                            &introns_list[j],
+                        );
+                        if has_multi_sample {
+                            sub_rel.push((j, is_ss_clip));
+                        }
+                        if w_cov[j] > sub_parent_cov {
+                            sub_parent_cov = w_cov[j];
+                        }
+                        if is_ss_clip && w_cov[j] > ss_clip_parent_cov {
+                            ss_clip_parent_cov = w_cov[j];
+                        }
+                    }
+                } else if introns_list[j].len() == introns_list[i].len() {
+                    if let Some(is_3n) =
+                        classify_splice_micro_shift(&introns_list[i], &introns_list[j])
+                    {
+                        if has_multi_sample {
+                            shift_rel.push((j, is_3n));
+                        }
+                        if is_3n {
+                            if w_cov[j] > shift_3n_parent_cov {
+                                shift_3n_parent_cov = w_cov[j];
+                            }
+                        } else if w_cov[j] > shift_non3n_parent_cov {
+                            shift_non3n_parent_cov = w_cov[j];
+                        }
+                    }
                 }
             }
 
@@ -1022,19 +1165,39 @@ fn apply_pure_long_read_locus_calibration(
                         .map(|lc| lc.excess_noise_weight())
                         .unwrap_or(sev_locus);
                     let mut sub_p_s = 0.0_f32;
-                    for j in 0..m {
-                        if i == j || introns_list[j].len() <= introns_list[i].len() {
-                            continue;
-                        }
-                        if is_contiguous_intron_subchain(&introns_list[i], &introns_list[j]) {
-                            let arr_j = if use_multi_weights {
-                                &pre[grp[j]].0.weights_per_sample
-                            } else {
-                                &pre[grp[j]].0.lr_support_per_sample
-                            };
-                            let w_js = arr_j.get(s).copied().unwrap_or(0.0);
-                            if w_js.is_finite() && w_js > sub_p_s {
+                    let mut ss_clip_p_s = 0.0_f32;
+                    for &(j, is_ss_clip) in &sub_rel {
+                        let arr_j = if use_multi_weights {
+                            &pre[grp[j]].0.weights_per_sample
+                        } else {
+                            &pre[grp[j]].0.lr_support_per_sample
+                        };
+                        let w_js = arr_j.get(s).copied().unwrap_or(0.0);
+                        if w_js.is_finite() {
+                            if w_js > sub_p_s {
                                 sub_p_s = w_js;
+                            }
+                            if is_ss_clip && w_js > ss_clip_p_s {
+                                ss_clip_p_s = w_js;
+                            }
+                        }
+                    }
+                    let mut shift_non3n_p_s = 0.0_f32;
+                    let mut shift_3n_p_s = 0.0_f32;
+                    for &(j, is_3n) in &shift_rel {
+                        let arr_j = if use_multi_weights {
+                            &pre[grp[j]].0.weights_per_sample
+                        } else {
+                            &pre[grp[j]].0.lr_support_per_sample
+                        };
+                        let w_js = arr_j.get(s).copied().unwrap_or(0.0);
+                        if w_js.is_finite() {
+                            if is_3n {
+                                if w_js > shift_3n_p_s {
+                                    shift_3n_p_s = w_js;
+                                }
+                            } else if w_js > shift_non3n_p_s {
+                                shift_non3n_p_s = w_js;
                             }
                         }
                     }
@@ -1061,6 +1224,9 @@ fn apply_pure_long_read_locus_calibration(
                         loc_sum: loc_sum_s,
                         loc_max: loc_max_s,
                         sub_parent: sub_p_eff,
+                        ss_clip_parent: ss_clip_p_s,
+                        shift_non3n_parent: shift_non3n_p_s,
+                        shift_3n_parent: shift_3n_p_s,
                         sev: sev_s,
                         fl_locus: false,
                     });
@@ -1079,6 +1245,9 @@ fn apply_pure_long_read_locus_calibration(
                         loc_sum: loc_sum_cov,
                         loc_max: loc_max_cov,
                         sub_parent: sub_parent_cov,
+                        ss_clip_parent: ss_clip_parent_cov,
+                        shift_non3n_parent: shift_non3n_parent_cov,
+                        shift_3n_parent: shift_3n_parent_cov,
                         sev: sev_locus,
                         fl_locus,
                     })
@@ -1091,6 +1260,9 @@ fn apply_pure_long_read_locus_calibration(
                     loc_sum: loc_sum_cov,
                     loc_max: loc_max_cov,
                     sub_parent: sub_parent_cov,
+                    ss_clip_parent: ss_clip_parent_cov,
+                    shift_non3n_parent: shift_non3n_parent_cov,
+                    shift_3n_parent: shift_3n_parent_cov,
                     sev: sev_pool,
                     fl_locus,
                 })
@@ -1111,10 +1283,10 @@ fn apply_pure_long_read_locus_calibration(
 }
 
 #[inline]
-fn is_expressed_guide_candidate(candidate: &CandidateTranscript) -> bool {
+fn is_expressed_guide_candidate(candidate: &CandidateTranscript, is_pure_lr: bool) -> bool {
     candidate.reference_id.is_some()
         && candidate.cov_mean >= 0.25
-        && candidate.tpm_mean > 0.0
+        && (candidate.tpm_mean > 0.0 || is_pure_lr)
         && candidate.weights_per_sample.iter().any(|&w| w >= 0.25)
 }
 
