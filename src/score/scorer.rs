@@ -285,6 +285,7 @@ pub fn score_candidates(
         }
     }
 
+    let is_pure_lr = calib.num_rna() == 0 && !calib.long_reads.is_empty();
     let mut pre: Vec<(CandidateTranscript, f32, f32, f32, bool)> =
         Vec::with_capacity(candidates.len());
     for (c, (raw_logit, scaled_logit)) in candidates.into_iter().zip(raw_and_scaled) {
@@ -346,7 +347,7 @@ pub fn score_candidates(
         };
         let adj_logit = scaled_logit - bg_penalty;
         let p_present = sigmoid(adj_logit);
-        let is_expressed_guide = is_expressed_guide_candidate(&c);
+        let is_expressed_guide = is_expressed_guide_candidate(&c, is_pure_lr);
         pre.push((c, raw_logit, adj_logit, p_present, is_expressed_guide));
     }
 
@@ -741,10 +742,10 @@ pub fn score_nascent_tus(
 }
 
 #[inline]
-fn is_expressed_guide_candidate(candidate: &CandidateTranscript) -> bool {
+fn is_expressed_guide_candidate(candidate: &CandidateTranscript, is_pure_lr: bool) -> bool {
     candidate.reference_id.is_some()
         && candidate.cov_mean >= 0.25
-        && candidate.tpm_mean > 0.0
+        && (candidate.tpm_mean > 0.0 || is_pure_lr)
         && candidate.weights_per_sample.iter().any(|&w| w >= 0.25)
 }
 

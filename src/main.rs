@@ -913,9 +913,17 @@ fn run() -> Result<()> {
                                 } else {
                                     0
                                 };
+                                let local_guides = guides_by_chrom
+                                    .get(chrom_id)
+                                    .map(|v| v.as_slice())
+                                    .unwrap_or(&[]);
                                 let t_gr = Instant::now();
-                                let g_list =
-                                    build_long_read_splice_graphs(&tg, &calib, fasta.as_deref());
+                                let g_list = build_long_read_splice_graphs(
+                                    &tg,
+                                    local_guides,
+                                    &calib,
+                                    fasta.as_deref(),
+                                );
                                 let gr_ns = t_gr.elapsed().as_nanos() as u64;
                                 prof.p2_graph_build_ns.fetch_add(gr_ns, Ordering::Relaxed);
                                 (0u64, hsmm_ns, (g_list, gr_ns))

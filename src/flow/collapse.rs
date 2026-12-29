@@ -153,6 +153,12 @@ impl CrossoverPhasingIndex {
         if !graph.phased_subpaths.is_empty() {
             strong_by_a.resize_with(n_edges, Vec::new);
             strong_by_b.resize_with(n_edges, Vec::new);
+            let n_samp_max = graph
+                .edges
+                .first()
+                .map(|e| e.cov_per_sample.len())
+                .unwrap_or(1);
+            let mut seen_uncond_pair: HashSet<(usize, usize)> = HashSet::new();
             for (q_idx, q) in graph.phased_subpaths.iter().enumerate() {
                 let q_cnt: f32 = q.counts_per_sample.iter().sum();
                 q_cnts.push(q_cnt);
@@ -164,6 +170,7 @@ impl CrossoverPhasingIndex {
                 if q_cnt < min_abs {
                     continue;
                 }
+                let is_uncond = n_samp_max <= 1 || q.is_long_read;
                 for i in 0..q.edge_seq.len() {
                     let a = q.edge_seq[i];
                     let Some(ea) = graph.edges.get(a) else {
@@ -182,6 +189,9 @@ impl CrossoverPhasingIndex {
                         }
                         let min_cov = ca.min(edge_cov_sum[b]).max(1.0);
                         if q.is_long_read || q.is_snv_phased || q_cnt >= 0.15 * min_cov {
+                            if is_uncond && !seen_uncond_pair.insert((a, b)) {
+                                continue;
+                            }
                             strong_by_a[a].push((b, eb.from, q_idx));
                             strong_by_b[b].push((a, ea.to, q_idx));
                         }
