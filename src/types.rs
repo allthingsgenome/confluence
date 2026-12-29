@@ -578,6 +578,15 @@ pub struct LongReadCalibration {
     /// Fraction of sampled unique splice junctions within `±15 bp` of a strictly higher-support junction.
     #[serde(default)]
     pub junc_jitter_frac: f32,
+    /// Fraction of sampled spliced junction observations whose dinucleotides on the assigned strand
+    /// are non-canonical (not GT-AG / GC-AG / AT-AC), populated when `-f` FASTA is supplied.
+    #[serde(default)]
+    pub noncanon_junc_frac: f32,
+    /// Fraction of sampled spliced junction observations that are reverse-complement canonical
+    /// (`CT-AC` / `CT-GC` / `GT-AT`) on the assigned strand, indicating antisense/unoriented `-u f`
+    /// strand contamination when `-f` FASTA is supplied.
+    #[serde(default)]
+    pub antisense_flip_junc_frac: f32,
 }
 
 impl Default for LongReadCalibration {
@@ -594,22 +603,42 @@ impl Default for LongReadCalibration {
             unstranded_frac: 0.0,
             junc_singleton_frac: 0.0,
             junc_jitter_frac: 0.0,
+            noncanon_junc_frac: 0.0,
+            antisense_flip_junc_frac: 0.0,
         }
     }
 }
 
 impl LongReadCalibration {
-    /// Returns true when Pass-1 error/indel/junction-jitter statistics indicate a noisy long-read
-    /// protocol (e.g. ONT cDNA/dRNA) rather than PacBio HiFi or Sequel Iso-Seq (`~0.1-0.9%` indel).
+    /// Returns true when Pass-1 FASTA splice-motif inspection detected elevated non-canonical
+    /// junction rates or reverse-complement (`CT-AC`) antisense-strand contamination (e.g. raw
+    /// unoriented cDNA aligned with `minimap2 -u f`).
+    #[inline]
+    pub fn has_noncanon_junction_noise(&self) -> bool {
+        self.noncanon_junc_frac >= 0.08 || self.antisense_flip_junc_frac >= 0.05
+    }
+
+    /// Returns true when Pass-1 FASTA splice-motif inspection detected reverse-complement
+    /// canonical (`CT-AC` / `CT-GC` / `GT-AT`) antisense-strand contamination.
+    #[inline]
+    pub fn has_antisense_flip_contamination(&self) -> bool {
+        self.antisense_flip_junc_frac >= 0.05
+    }
+
+    /// Returns true when Pass-1 error/indel/junction-jitter/motif statistics indicate a noisy
+    /// long-read protocol (e.g. ONT cDNA/dRNA or corrupted non-canonical PacBio) rather than
+    /// clean PacBio HiFi or Sequel Iso-Seq (`~0.1-0.9%` indel, `>98%` canonical).
     #[inline]
     pub fn is_noisy_long_read(&self) -> bool {
         self.mean_error_rate >= 0.018
             || self.mean_indel_rate >= 0.015
+            || self.has_noncanon_junction_noise()
             || (self.junc_singleton_frac >= 0.55 && self.junc_jitter_frac >= 0.14)
             || (self.unstranded_frac >= 0.35 && self.junc_singleton_frac >= 0.50)
     }
 
-    /// Continuous noise severity in `[0.0, 1.0]` combining edit/indel rate and junction jitter.
+    /// Continuous noise severity in `[0.0, 1.0]` combining edit/indel rate, junction jitter,
+    /// and non-canonical / antisense-flip junction contamination.
     #[inline]
     pub fn noise_severity(&self) -> f32 {
         let err_s = ((self.mean_error_rate - 0.010) / 0.025).clamp(0.0, 1.0);
@@ -619,7 +648,9 @@ impl LongReadCalibration {
         } else {
             0.0
         };
-        err_s.max(ind_s).max(j_s)
+        let nc_s = ((self.noncanon_junc_frac - 0.04) / 0.15).clamp(0.0, 1.0);
+        let af_s = ((self.antisense_flip_junc_frac - 0.02) / 0.10).clamp(0.0, 1.0);
+        err_s.max(ind_s).max(j_s).max(nc_s).max(af_s)
     }
 
     /// Excess sequencing noise above clean PacBio HiFi/Iso-Seq in `[0.0, 1.0]`:
@@ -1205,6 +1236,10 @@ pub struct SpliceGraph {
     /// within `±15 bp` of each exon's biological 3' end (Stage 2 `g[42]` `polya_clip_density_3p`).
     #[serde(default)]
     pub exon_polya_clip_3p: Vec<Vec<f32>>,
+    /// True strictly when this graph was constructed in standalone long-read mode (`n_rna == 0`)
+    /// via `build_long_read_splice_graphs` (always `false` in short-read and hybrid modes).
+    #[serde(default)]
+    pub is_pure_long_read: bool,
 }
 
 /// Isoform-resolved coupled nascent-mature kinetic metrics (Track C Pillar 1).

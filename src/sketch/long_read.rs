@@ -2,6 +2,7 @@
 //! deterministic binary+zstd spill codec, and tile merging (PacBio HiFi / Iso-Seq & ONT).
 
 use crate::boundary::priors::FastaPriors;
+use crate::graph::filters::splice_dinucleotide_logodds;
 use crate::io::fasta::FastaStore;
 use crate::sketch::store::SketchStore;
 use crate::types::{
@@ -51,6 +52,7 @@ pub struct LongReadCalibAccumulator {
     coarse_len_hist: Vec<u64>,
     overflow_len_cnt: u64,
     sampled_juncs: FastHashMap<(usize, u32, u32), u32>,
+    sampled_stranded_juncs: FastHashMap<(usize, u32, u32, Strand), u32>,
 }
 
 impl LongReadCalibAccumulator {
@@ -73,6 +75,7 @@ impl LongReadCalibAccumulator {
             coarse_len_hist: vec![0u64; COARSE_LEN_BINS],
             overflow_len_cnt: 0,
             sampled_juncs: FastHashMap::default(),
+            sampled_stranded_juncs: FastHashMap::default(),
         }
     }
 
@@ -112,6 +115,7 @@ impl LongReadCalibAccumulator {
 
         if !read.introns.is_empty() {
             self.spliced_reads += 1;
+            let resolved_strand = resolve_long_read_strand(read, false);
             for &(d, a) in &read.introns {
                 if d < a {
                     let key = (read.chrom_id, d, a);
@@ -119,6 +123,14 @@ impl LongReadCalibAccumulator {
                         *cnt = cnt.saturating_add(1);
                     } else if self.sampled_juncs.len() < MAX_CALIB_JUNCS {
                         self.sampled_juncs.insert(key, 1);
+                    }
+                    if resolved_strand != Strand::Unstranded {
+                        let skey = (read.chrom_id, d, a, resolved_strand);
+                        if let Some(cnt) = self.sampled_stranded_juncs.get_mut(&skey) {
+                            *cnt = cnt.saturating_add(1);
+                        } else if self.sampled_stranded_juncs.len() < MAX_CALIB_JUNCS {
+                            self.sampled_stranded_juncs.insert(skey, 1);
+                        }
                     }
                 }
             }
@@ -165,8 +177,15 @@ impl LongReadCalibAccumulator {
         }
     }
 
-    /// Finalize streaming statistics into a deterministic `LongReadCalibration`.
+    /// Finalize streaming statistics into a deterministic `LongReadCalibration` without FASTA.
     pub fn finalize(self) -> LongReadCalibration {
+        self.finalize_with_fasta(None)
+    }
+
+    /// Finalize streaming statistics into a deterministic `LongReadCalibration`, measuring
+    /// non-canonical and reverse-complement (`CT-AC`) antisense-flip splice fractions when
+    /// `-f` FASTA is supplied.
+    pub fn finalize_with_fasta(self, fasta: Option<&FastaStore>) -> LongReadCalibration {
         if self.read_count == 0 {
             return LongReadCalibration {
                 sample_name: self.sample_name,
@@ -188,6 +207,55 @@ impl LongReadCalibAccumulator {
             0.0
         };
         let mean_error_rate = raw_err_rate.max(mean_indel_rate);
+
+        // Compute read-weighted non-canonical and reverse-complement (CT-AC / CT-GC / GT-AT)
+        // splice junction fractions when FASTA is supplied. Sort by (chrom, donor, acceptor) and
+        // cap at <= 4,000 uniformly strided junctions so Pass-1 stays deterministic and < 10 ms.
+        const MAX_CALIB_FASTA_JUNCS: usize = 4_000;
+        let (noncanon_junc_frac, antisense_flip_junc_frac) = if let Some(fa) = fasta {
+            let mut sj: Vec<(usize, u32, u32, Strand, u32)> = self
+                .sampled_stranded_juncs
+                .into_iter()
+                .filter_map(|((c, d, a, st), cnt)| {
+                    if st != Strand::Unstranded && a >= d.saturating_add(4) && cnt > 0 {
+                        Some((c, d, a, st, cnt))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            sj.sort_unstable_by_key(|&(c, d, a, st, _)| (c, d, a, st));
+            let step = (sj.len() / MAX_CALIB_FASTA_JUNCS).max(1);
+            let mut tot_obs: u64 = 0;
+            let mut nc_obs: u64 = 0;
+            let mut rc_obs: u64 = 0;
+            for &(c, d, a, st, cnt) in sj.iter().step_by(step) {
+                let fwd_lo = splice_dinucleotide_logodds(Some(fa), c, d, a, st);
+                if fwd_lo == 0.0 {
+                    // Unmapped contig / N bases — skip neutral dinucleotides.
+                    continue;
+                }
+                let cnt_u64 = cnt as u64;
+                tot_obs = tot_obs.saturating_add(cnt_u64);
+                if fwd_lo < 0.5 {
+                    nc_obs = nc_obs.saturating_add(cnt_u64);
+                    let rev_lo = splice_dinucleotide_logodds(Some(fa), c, d, a, st.flip());
+                    if rev_lo >= 0.5 {
+                        rc_obs = rc_obs.saturating_add(cnt_u64);
+                    }
+                }
+            }
+            if tot_obs >= 20 {
+                (
+                    (nc_obs as f64 / tot_obs as f64).clamp(0.0, 1.0) as f32,
+                    (rc_obs as f64 / tot_obs as f64).clamp(0.0, 1.0) as f32,
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
 
         // Compute deterministic junction singleton & ±15 bp jitter rates on sampled junctions.
         let (junc_singleton_frac, junc_jitter_frac) = if self.sampled_juncs.is_empty() {
@@ -270,6 +338,8 @@ impl LongReadCalibAccumulator {
             unstranded_frac,
             junc_singleton_frac,
             junc_jitter_frac,
+            noncanon_junc_frac,
+            antisense_flip_junc_frac,
         }
     }
 
@@ -1832,5 +1902,99 @@ mod tests {
         assert!(
             extract_verified_lr_tes_clusters(&empty_tg, Strand::Plus, &calib, Some(&fa)).is_empty()
         );
+    }
+
+    #[test]
+    fn long_read_calib_fasta_detects_noncanon_and_ct_ac_antisense_flip_even_at_low_indel() {
+        use crate::types::ChromRegistry;
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        // Reference (5000 bp) containing:
+        // - Canonical Plus GT-AG intron: (500, 900)
+        // - Reverse-complement CT-AC intron on Plus (canonical GT-AG on Minus): (1500, 1900)
+        // - Non-canonical TG-CC artifact intron: (2500, 2900)
+        let mut seq = vec![b'A'; 5000];
+        seq[500..502].copy_from_slice(b"GT");
+        seq[898..900].copy_from_slice(b"AG");
+        seq[1500..1502].copy_from_slice(b"CT");
+        seq[1898..1900].copy_from_slice(b"AC");
+        seq[2500..2502].copy_from_slice(b"TG");
+        seq[2898..2900].copy_from_slice(b"CC");
+
+        let dir = TempDir::new().unwrap();
+        let fa_path = dir.path().join("ref.fa");
+        let fai_path = dir.path().join("ref.fa.fai");
+        {
+            let mut f = std::fs::File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        {
+            let mut f = std::fs::File::create(&fai_path).unwrap();
+            writeln!(
+                f,
+                "chr1\t{}\t6\t{}\t{}",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            )
+            .unwrap();
+        }
+        let mut reg = ChromRegistry::new();
+        reg.get_or_insert("chr1", seq.len() as u32);
+        let fa = FastaStore::open_with_registry(&fa_path, &reg).unwrap();
+
+        // 1) Corrupted HEYA8_PacBio-like library: 0.1% indel rate (looks like HiFi!) YET 50%
+        //    non-canonical junctions (20% CT-AC antisense flips + 30% TG-CC artifacts).
+        let mut corrupted = LongReadCalibAccumulator::new("heya8_pb_like");
+        for i in 0..40u32 {
+            let mut r = make_lr(400, 1000, RawOrient::R1Fwd, Some(Strand::Plus), true, 0, 0);
+            r.mismatches = 1;
+            r.indel_bp = 1; // 0.1% base indel rate!
+            r.introns = if i < 20 {
+                smallvec![(500, 900)] // GT-AG (50%)
+            } else if i < 28 {
+                smallvec![(1500, 1900)] // CT-AC reverse complement (20%)
+            } else {
+                smallvec![(2500, 2900)] // TG-CC non-canonical artifact (30%)
+            };
+            corrupted.observe_read(&r);
+        }
+        let cal_bad = corrupted.finalize_with_fasta(Some(&fa));
+        assert!(cal_bad.mean_indel_rate < 0.005);
+        assert!(
+            (cal_bad.noncanon_junc_frac - 0.50).abs() < 1e-3,
+            "expected ~0.50 non-canonical frac, got {}",
+            cal_bad.noncanon_junc_frac
+        );
+        assert!(
+            (cal_bad.antisense_flip_junc_frac - 0.20).abs() < 1e-3,
+            "expected ~0.20 antisense flip frac, got {}",
+            cal_bad.antisense_flip_junc_frac
+        );
+        assert!(cal_bad.has_noncanon_junction_noise());
+        assert!(cal_bad.has_antisense_flip_contamination());
+        assert!(
+            cal_bad.is_noisy_long_read(),
+            "corrupted non-canonical low-indel PacBio must trigger is_noisy_long_read()"
+        );
+
+        // 2) Clean PacBio HiFi library: 100% canonical GT-AG -> zero non-canonical/antisense noise!
+        let mut clean = LongReadCalibAccumulator::new("clean_pb");
+        for _ in 0..40u32 {
+            let mut r = make_lr(400, 1000, RawOrient::R1Fwd, Some(Strand::Plus), true, 0, 0);
+            r.mismatches = 1;
+            r.indel_bp = 1;
+            r.introns = smallvec![(500, 900)];
+            clean.observe_read(&r);
+        }
+        let cal_ok = clean.finalize_with_fasta(Some(&fa));
+        assert_eq!(cal_ok.noncanon_junc_frac, 0.0);
+        assert_eq!(cal_ok.antisense_flip_junc_frac, 0.0);
+        assert!(!cal_ok.has_noncanon_junction_noise());
+        assert!(!cal_ok.has_antisense_flip_contamination());
+        assert!(!cal_ok.is_noisy_long_read());
     }
 }

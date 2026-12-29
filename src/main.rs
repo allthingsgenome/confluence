@@ -1813,7 +1813,7 @@ fn stream_long_read_sample(
 
     builder.finish_into_store_concurrent(store)?;
 
-    Ok(cal.finalize())
+    Ok(cal.finalize_with_fasta(fasta))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2731,8 +2731,18 @@ fn cohort_calibration_to_pretty_json(calib: &CohortCalibration) -> Result<String
             )?;
             writeln!(
                 out,
-                "      \"junc_jitter_frac\": {}",
+                "      \"junc_jitter_frac\": {},",
                 fmt_json_f32(lc.junc_jitter_frac)
+            )?;
+            writeln!(
+                out,
+                "      \"noncanon_junc_frac\": {},",
+                fmt_json_f32(lc.noncanon_junc_frac)
+            )?;
+            writeln!(
+                out,
+                "      \"antisense_flip_junc_frac\": {}",
+                fmt_json_f32(lc.antisense_flip_junc_frac)
             )?;
             writeln!(out, "    }}{comma}")?;
         }

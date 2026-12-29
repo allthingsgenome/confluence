@@ -1963,7 +1963,47 @@ fn collapse_multi_exon_group(
         return;
     }
 
-    let (canon_tss, canon_tes) = tss_tes_coords(graph.strand, rep_start, rep_end);
+    // In pure standalone `--long` de novo mode (`graph.is_pure_long_read`), align outer terminal
+    // 5'/3' exon boundaries back to the 2D truncation-aware chain-specific consensus `(start, end)`
+    // in `graph.long_read_chains` matching this exact intron chain so sibling isoforms sharing a
+    // first or last exon never swap TSS/TES or get dragged onto a truncated internal cut.
+    let mut final_exons = rep.exons.clone();
+    if graph.is_pure_long_read && !final_exons.is_empty() && !graph.long_read_chains.is_empty() {
+        let best_chain = graph
+            .long_read_chains
+            .iter()
+            .filter(|c| {
+                c.introns.as_slice() == introns.as_slice()
+                    && c.support > 0.0
+                    && (graph.strand == Strand::Unstranded
+                        || c.strand == Strand::Unstranded
+                        || c.strand == graph.strand)
+            })
+            .max_by(|a, b| {
+                a.support
+                    .total_cmp(&b.support)
+                    .then_with(|| a.polya_support.total_cmp(&b.polya_support))
+                    .then_with(|| a.start.cmp(&b.start))
+                    .then_with(|| a.end.cmp(&b.end))
+            });
+        if let Some(mc) = best_chain {
+            let first_donor = introns.first().map(|&(d, _)| d);
+            let last_acc = introns.last().map(|&(_, a)| a);
+            if first_donor.is_none_or(|fd| mc.start < fd) && mc.start < final_exons[0].1 {
+                final_exons[0].0 = mc.start;
+            }
+            let last_idx = final_exons.len() - 1;
+            if last_acc.is_none_or(|la| mc.end > la) && mc.end > final_exons[last_idx].0 {
+                final_exons[last_idx].1 = mc.end;
+            }
+        }
+    }
+
+    let (canon_tss, canon_tes) = tss_tes_coords(
+        graph.strand,
+        final_exons.first().unwrap().0,
+        final_exons.last().unwrap().1,
+    );
 
     let mut alt_tss = Vec::new();
     let mut alt_tes = Vec::new();
@@ -1990,7 +2030,7 @@ fn collapse_multi_exon_group(
     out.push(finalize_candidate(
         graph,
         calib,
-        rep.exons.clone(),
+        final_exons,
         introns,
         w_sum,
         best_delta,
