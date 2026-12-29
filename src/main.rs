@@ -35,11 +35,12 @@ use confluence::sketch::{
 };
 use confluence::types::{
     CandidateTranscript, ChromRegistry, CohortCalibration, EdgeKind, GuideTranscript,
-    LongReadCalibration, LongReadInputSpec, NascentCalibration, NascentInputKind, NascentInputSpec,
-    NascentPolarity, NascentResolution, NascentTu, RnaCalibration, RnaInputSpec, Strand,
-    StrandMode, TILE_SIZE,
+    LongReadCalibration, LongReadInputSpec, LongReadTileSketch, NascentCalibration,
+    NascentInputKind, NascentInputSpec, NascentPolarity, NascentResolution, NascentTu,
+    RnaCalibration, RnaInputSpec, SpliceGraph, Strand, StrandMode, TILE_SIZE,
 };
 use rayon::prelude::*;
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -626,6 +627,7 @@ fn run() -> Result<()> {
     // For pure long-read mode (`--long` without `--rna`), attach a synthetic pooled sample
     // calibration entry so NMF-Flow, PathScorerNet, and quant writers operate seamlessly.
     if n_rna == 0 && n_long > 0 {
+        calib.is_pure_long_read = true;
         let total_lr_bp: f64 = calib
             .long_reads
             .iter()
@@ -922,6 +924,16 @@ fn run() -> Result<()> {
                             };
                             let (graphs, tg_graph_ns) = graphs;
 
+                            // For multi-sample standalone `--long` (`n_rna == 0 && n_long > 1`),
+                            // capture compact per-sample long-read chain support per locus before
+                            // releasing `tg` so locus-depth calibration preserves 1-of-N isoforms.
+                            let per_graph_lr_chains: Vec<Vec<PureLrSampleChain>> =
+                                if n_rna == 0 && n_long > 1 && !graphs.is_empty() {
+                                    extract_pure_lr_sample_chains(&graphs, &tg.long_read_samples)
+                                } else {
+                                    Vec::new()
+                                };
+
                             let nascent_tus = std::mem::take(&mut boundary_out.nascent_tus);
                             drop(boundary_out);
                             drop(tg);
@@ -943,7 +955,8 @@ fn run() -> Result<()> {
                             let mut top_loci: Vec<LocusProfile> = Vec::with_capacity(11);
 
                             let solve_one = |orig_idx: usize,
-                                             graph: confluence::types::SpliceGraph|
+                                             graph: confluence::types::SpliceGraph,
+                                             sample_chains: Vec<PureLrSampleChain>|
                              -> LocusResult {
                                 let g_start = graph.start;
                                 let g_end = graph.end;
@@ -957,6 +970,18 @@ fn run() -> Result<()> {
 
                                 let t_fl = Instant::now();
                                 let mut locus_cands = solve_nmf_flow(&graph, &calib);
+                                if n_rna == 0
+                                    && n_long > 1
+                                    && !locus_cands.is_empty()
+                                    && !sample_chains.is_empty()
+                                {
+                                    populate_pure_lr_support_per_sample(
+                                        &mut locus_cands,
+                                        &sample_chains,
+                                        n_long,
+                                    );
+                                }
+                                drop(sample_chains);
                                 if n_nascent > 0 && !locus_cands.is_empty() {
                                     solve_locus_kinetics(&graph, &calib, &mut locus_cands);
                                 }
@@ -1007,11 +1032,22 @@ fn run() -> Result<()> {
                                 }
                             };
 
+                            let mut per_graph_lr_chains = per_graph_lr_chains;
+                            if per_graph_lr_chains.len() < n_loci {
+                                per_graph_lr_chains.resize_with(n_loci, Vec::new);
+                            }
+
                             if n_loci > 1 {
                                 let mut indexed_graphs: Vec<(
                                     usize,
                                     confluence::types::SpliceGraph,
-                                )> = graphs.into_iter().enumerate().collect();
+                                    Vec<PureLrSampleChain>,
+                                )> = graphs
+                                    .into_iter()
+                                    .zip(per_graph_lr_chains)
+                                    .enumerate()
+                                    .map(|(orig_idx, (g, sc))| (orig_idx, g, sc))
+                                    .collect();
                                 // Complex multi-junction loci first for nested work-stealing across pass2_pool.
                                 indexed_graphs.sort_by(|a, b| {
                                     let ca = a.1.exons.len() + 2 * a.1.edges.len();
@@ -1025,7 +1061,7 @@ fn run() -> Result<()> {
 
                                 let mut locus_results: Vec<LocusResult> = indexed_graphs
                                     .into_par_iter()
-                                    .map(|(orig_idx, graph)| solve_one(orig_idx, graph))
+                                    .map(|(orig_idx, graph, sc)| solve_one(orig_idx, graph, sc))
                                     .collect();
 
                                 // Restore exact canonical locus order for bit-for-bit determinism.
@@ -1039,8 +1075,10 @@ fn run() -> Result<()> {
                                     push_top_k(&mut top_loci, r.prof, 10, |l| l.total_ns);
                                 }
                             } else {
-                                for (orig_idx, graph) in graphs.into_iter().enumerate() {
-                                    let r = solve_one(orig_idx, graph);
+                                for (orig_idx, (graph, sc)) in
+                                    graphs.into_iter().zip(per_graph_lr_chains).enumerate()
+                                {
+                                    let r = solve_one(orig_idx, graph, sc);
                                     tg_flow_ns += r.flow_ns;
                                     tg_scorer_ns += r.scorer_ns;
                                     if !r.cands.is_empty() {
@@ -1333,6 +1371,169 @@ fn run() -> Result<()> {
     );
 
     Ok(())
+}
+
+const PURE_LR_SAMPLE_CHAIN_SNAP_TOL_BP: u32 = 15;
+
+struct PureLrSampleChain {
+    sample_idx: usize,
+    start: u32,
+    end: u32,
+    strand: Strand,
+    introns: SmallVec<[(u32, u32); 6]>,
+    support: f32,
+}
+
+fn extract_pure_lr_sample_chains(
+    graphs: &[SpliceGraph],
+    lr_samples: &[LongReadTileSketch],
+) -> Vec<Vec<PureLrSampleChain>> {
+    let n_graphs = graphs.len();
+    let mut per_graph: Vec<Vec<PureLrSampleChain>> = (0..n_graphs).map(|_| Vec::new()).collect();
+    if n_graphs == 0 || lr_samples.is_empty() {
+        return per_graph;
+    }
+
+    // Order graph spans by start coordinate with running prefix max_end for O(log G) lookup.
+    let mut order: Vec<usize> = (0..n_graphs).collect();
+    order.sort_unstable_by_key(|&gi| (graphs[gi].start, graphs[gi].end, gi));
+    let mut prefix_max_end: Vec<u32> = Vec::with_capacity(n_graphs);
+    let mut cur_max = 0u32;
+    for &gi in &order {
+        cur_max = cur_max.max(graphs[gi].end);
+        prefix_max_end.push(cur_max);
+    }
+
+    for (s_idx, sample) in lr_samples.iter().enumerate() {
+        for ch in &sample.chains {
+            if ch.is_internal_priming_suspect
+                || !ch.support.is_finite()
+                || ch.support <= 0.0
+                || ch.start >= ch.end
+            {
+                continue;
+            }
+            // All graphs overlapping [ch.start, ch.end) must have g.start < ch.end.
+            let hi = order.partition_point(|&gi| graphs[gi].start < ch.end);
+            let mut pos = hi;
+            while pos > 0 {
+                pos -= 1;
+                if prefix_max_end[pos] <= ch.start {
+                    break;
+                }
+                let gi = order[pos];
+                let g = &graphs[gi];
+                if g.end <= ch.start {
+                    continue;
+                }
+                if g.strand != Strand::Unstranded
+                    && ch.strand != Strand::Unstranded
+                    && ch.strand != g.strand
+                {
+                    continue;
+                }
+                per_graph[gi].push(PureLrSampleChain {
+                    sample_idx: s_idx,
+                    start: ch.start,
+                    end: ch.end,
+                    strand: ch.strand,
+                    introns: ch.introns.clone(),
+                    support: ch.support,
+                });
+            }
+        }
+    }
+
+    per_graph
+}
+
+fn populate_pure_lr_support_per_sample(
+    locus_cands: &mut [CandidateTranscript],
+    sample_chains: &[PureLrSampleChain],
+    n_long: usize,
+) {
+    if locus_cands.is_empty() || sample_chains.is_empty() || n_long <= 1 {
+        return;
+    }
+    let mut locus_depth = vec![0.0_f32; n_long];
+    for ch in sample_chains {
+        if ch.sample_idx < n_long && ch.support.is_finite() && ch.support > 0.0 {
+            locus_depth[ch.sample_idx] += ch.support;
+        }
+    }
+    for cand in locus_cands.iter_mut() {
+        cand.lr_support_per_sample = vec![0.0_f32; n_long];
+        cand.lr_locus_depth_per_sample = locus_depth.clone();
+    }
+
+    // Best-match assignment per raw sample chain so exact intron matches beat ±15 bp
+    // neighbors (e.g. NAGNAG alt-3'SS) without double-counting molecules across siblings.
+    for ch in sample_chains {
+        if ch.sample_idx >= n_long {
+            continue;
+        }
+        if !ch.introns.is_empty() {
+            let mut best: Option<(u64, usize)> = None;
+            for (ci, cand) in locus_cands.iter().enumerate() {
+                if cand.introns.len() != ch.introns.len() {
+                    continue;
+                }
+                if cand.strand != Strand::Unstranded
+                    && ch.strand != Strand::Unstranded
+                    && cand.strand != ch.strand
+                {
+                    continue;
+                }
+                let mut total_diff = 0u64;
+                let mut ok = true;
+                for (&(cd, ca), &(td, ta)) in ch.introns.iter().zip(cand.introns.iter()) {
+                    let dd = cd.abs_diff(td);
+                    let da = ca.abs_diff(ta);
+                    if dd > PURE_LR_SAMPLE_CHAIN_SNAP_TOL_BP
+                        || da > PURE_LR_SAMPLE_CHAIN_SNAP_TOL_BP
+                    {
+                        ok = false;
+                        break;
+                    }
+                    total_diff += (dd as u64) + (da as u64);
+                }
+                if ok && best.is_none_or(|(bd, bi)| (total_diff, ci) < (bd, bi)) {
+                    best = Some((total_diff, ci));
+                }
+            }
+            if let Some((_, ci)) = best {
+                locus_cands[ci].lr_support_per_sample[ch.sample_idx] += ch.support;
+            }
+        } else {
+            let ch_len = ch.end.saturating_sub(ch.start).max(1) as f32;
+            let mut best: Option<(u32, usize)> = None;
+            for (ci, cand) in locus_cands.iter().enumerate() {
+                if !cand.introns.is_empty() {
+                    continue;
+                }
+                if cand.strand != Strand::Unstranded
+                    && ch.strand != Strand::Unstranded
+                    && cand.strand != ch.strand
+                {
+                    continue;
+                }
+                let ov = cand
+                    .end
+                    .min(ch.end)
+                    .saturating_sub(cand.start.max(ch.start));
+                let tx_len = cand.end.saturating_sub(cand.start).max(1) as f32;
+                if (ov as f32) / tx_len >= 0.5 && (ov as f32) / ch_len >= 0.5 {
+                    let dist = cand.start.abs_diff(ch.start) + cand.end.abs_diff(ch.end);
+                    if best.is_none_or(|(bd, bi)| (dist, ci) < (bd, bi)) {
+                        best = Some((dist, ci));
+                    }
+                }
+            }
+            if let Some((_, ci)) = best {
+                locus_cands[ci].lr_support_per_sample[ch.sample_idx] += ch.support;
+            }
+        }
+    }
 }
 
 #[inline]

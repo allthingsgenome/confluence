@@ -431,7 +431,25 @@ pub fn refit_post_cutoff_quantification(
     transcripts: &mut [ScoredTranscript],
     calib: &CohortCalibration,
 ) {
-    let n_rna = calib.num_rna();
+    let is_pure_lr = calib.is_pure_long_read();
+    let n_rna = if calib.num_rna() > 0 {
+        calib.num_rna()
+    } else if is_pure_lr {
+        transcripts
+            .iter()
+            .map(|st| {
+                st.candidate
+                    .weights_per_sample
+                    .len()
+                    .max(st.candidate.tpm_per_sample.len())
+            })
+            .max()
+            .unwrap_or(0)
+            .max(calib.long_reads.len())
+            .max(1)
+    } else {
+        0
+    };
     if n_rna == 0 || transcripts.is_empty() {
         return;
     }
@@ -513,9 +531,16 @@ pub fn refit_post_cutoff_quantification(
             for s in 0..n_rna {
                 let w = c.weights_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
                 if w.is_finite() && w > 0.0 {
-                    let rc = calib.rna.get(s).unwrap_or(&default_rc);
-                    let l_eff = effective_transcript_length(len_u, rc.insert_median);
-                    let rate = (w * len_f) / l_eff;
+                    // In standalone long-read mode, each full-length read directly represents
+                    // one molecule (`rate = w`); short-read/hybrid retain exact effective-length
+                    // (`L_eff = max(1, L - insert_median + 1)`) normalization.
+                    let rate = if is_pure_lr {
+                        w
+                    } else {
+                        let rc = calib.rna.get(s).unwrap_or(&default_rc);
+                        let l_eff = effective_transcript_length(len_u, rc.insert_median);
+                        (w * len_f) / l_eff
+                    };
                     sum_rate[s] += rate;
                     sum_bp[s] += w * len_f;
                 }
@@ -542,8 +567,12 @@ pub fn refit_post_cutoff_quantification(
                 let w = if w.is_finite() { w } else { 0.0 };
                 let p = c.present_prob_per_sample.get(s).copied().unwrap_or(0.0);
                 let rc = calib.rna.get(s).unwrap_or(&default_rc);
-                let l_eff = effective_transcript_length(len_u, rc.insert_median);
-                let rate = (w * len_f) / l_eff;
+                let rate = if is_pure_lr {
+                    w
+                } else {
+                    let l_eff = effective_transcript_length(len_u, rc.insert_median);
+                    (w * len_f) / l_eff
+                };
 
                 let tpm = if sum_rate[s] > 0.0 {
                     (rate / sum_rate[s]) * 1_000_000.0
@@ -2361,5 +2390,114 @@ mod tests {
         scored.reverse();
         write_kinetics_tsv(&out2, &scored, &reg, &["rna0".into()], &["pro0".into()]).unwrap();
         assert_eq!(std::fs::read(&out1).unwrap(), std::fs::read(&out2).unwrap());
+    }
+
+    #[test]
+    fn refit_post_cutoff_pure_long_read_uses_molecule_proportional_tpm_and_preserves_sr() {
+        use crate::types::LongReadCalibration;
+
+        let mk_scored = |short_len: u32, long_len: u32| -> Vec<ScoredTranscript> {
+            vec![
+                ScoredTranscript {
+                    candidate: CandidateTranscript {
+                        chrom_id: 0,
+                        start: 1_000,
+                        end: 1_000 + short_len,
+                        strand: Strand::Plus,
+                        exons: vec![(1_000, 1_000 + short_len)],
+                        weights_per_sample: vec![10.0],
+                        present_prob_per_sample: vec![0.99],
+                        samples_active: 1,
+                        cov_mean: 10.0,
+                        ..Default::default()
+                    },
+                    raw_logit: 3.0,
+                    adj_logit: 3.0,
+                    conf: 0.95,
+                    passed_cutoff: true,
+                    gene_id: "CONF.G1".into(),
+                    transcript_id: "CONF.G1.1".into(),
+                },
+                ScoredTranscript {
+                    candidate: CandidateTranscript {
+                        chrom_id: 0,
+                        start: 50_000,
+                        end: 50_000 + long_len,
+                        strand: Strand::Plus,
+                        exons: vec![(50_000, 50_000 + long_len)],
+                        weights_per_sample: vec![10.0],
+                        present_prob_per_sample: vec![0.99],
+                        samples_active: 1,
+                        cov_mean: 10.0,
+                        ..Default::default()
+                    },
+                    raw_logit: 3.0,
+                    adj_logit: 3.0,
+                    conf: 0.95,
+                    passed_cutoff: true,
+                    gene_id: "CONF.G2".into(),
+                    transcript_id: "CONF.G2.1".into(),
+                },
+            ]
+        };
+
+        // Pure long-read CLI mode (`is_pure_long_read = true`, synthetic `rna[0]` with `insert_median = 200`):
+        // Equal molecule counts (10 vs 10 reads) on 300 bp vs 3000 bp transcripts MUST yield equal 500k TPM!
+        let calib_lr = CohortCalibration {
+            rna: vec![RnaCalibration {
+                sample_name: "lr0".into(),
+                insert_median: 200.0,
+                mapped_bp: 1e7,
+                ..Default::default()
+            }],
+            long_reads: vec![LongReadCalibration {
+                sample_name: "lr0".into(),
+                read_count: 10_000,
+                ..Default::default()
+            }],
+            is_pure_long_read: true,
+            ..Default::default()
+        };
+        let mut lr_scored = mk_scored(300, 3_000);
+        refit_post_cutoff_quantification(&mut lr_scored, &calib_lr);
+        assert!(
+            (lr_scored[0].candidate.tpm_mean - 500_000.0).abs() < 1.0
+                && (lr_scored[1].candidate.tpm_mean - 500_000.0).abs() < 1.0,
+            "pure --long refit must be molecule-proportional (500k/500k), got ({}, {})",
+            lr_scored[0].candidate.tpm_mean,
+            lr_scored[1].candidate.tpm_mean
+        );
+
+        // Also works when `calib.rna` is completely empty in pure long-read API calls
+        let calib_lr_empty_rna = CohortCalibration {
+            rna: Vec::new(),
+            long_reads: vec![LongReadCalibration {
+                sample_name: "lr0".into(),
+                read_count: 10_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut lr_api = mk_scored(300, 3_000);
+        refit_post_cutoff_quantification(&mut lr_api, &calib_lr_empty_rna);
+        assert!(
+            (lr_api[0].candidate.tpm_mean - 500_000.0).abs() < 1.0
+                && (lr_api[1].candidate.tpm_mean - 500_000.0).abs() < 1.0
+        );
+
+        // Short-read mode (`is_pure_long_read == false`): retains exact effective-length normalization
+        // (`rate = w * L / L_eff`), so 300 bp transcript with `insert_median=200` has L_eff=101 -> higher TPM!
+        let mut calib_sr = calib_lr.clone();
+        calib_sr.is_pure_long_read = false;
+        calib_sr.long_reads.clear();
+        let mut sr_scored = mk_scored(300, 3_000);
+        refit_post_cutoff_quantification(&mut sr_scored, &calib_sr);
+        assert!(
+            sr_scored[0].candidate.tpm_mean > 700_000.0
+                && sr_scored[1].candidate.tpm_mean < 300_000.0,
+            "short-read refit must preserve effective-length normalization; got ({}, {})",
+            sr_scored[0].candidate.tpm_mean,
+            sr_scored[1].candidate.tpm_mean
+        );
     }
 }

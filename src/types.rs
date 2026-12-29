@@ -621,6 +621,25 @@ impl LongReadCalibration {
         };
         err_s.max(ind_s).max(j_s)
     }
+
+    /// Excess sequencing noise above clean PacBio HiFi/Iso-Seq in `[0.0, 1.0]`:
+    /// `0.0` for clean HiFi (`noise_severity <= 0.30`), rising smoothly to `1.0` for noisy ONT.
+    /// Also accounts for short 3'-anchored pore-truncated direct-RNA libraries (`polya_frac >= 0.50`,
+    /// `median_read_len < 1200`, `mean_indel_rate >= 0.009`), which exhibit elevated 5'-truncation
+    /// and splice-artifact rates even when basecalling error is ~1.3% (e.g. ONT SQK-RNA004).
+    #[inline]
+    pub fn excess_noise_weight(&self) -> f32 {
+        let base = ((self.noise_severity() - 0.30) / 0.55).clamp(0.0, 1.0);
+        if self.is_direct_rna
+            && self.polya_frac >= 0.50
+            && self.mean_indel_rate >= 0.009
+            && self.median_read_len < 1200.0
+        {
+            base.max(0.50)
+        } else {
+            base
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -681,6 +700,10 @@ pub struct CohortCalibration {
     pub affinity: SampleAffinityMatrix,
     #[serde(default)]
     pub long_reads: Vec<LongReadCalibration>,
+    /// True when running standalone long-read mode (`--long` without `--rna`), even when
+    /// CLI attaches a synthetic pooled `rna[0]` entry for downstream NMF-Flow/quant compatibility.
+    #[serde(default)]
+    pub is_pure_long_read: bool,
 }
 
 impl CohortCalibration {
@@ -692,6 +715,34 @@ impl CohortCalibration {
     #[inline]
     pub fn num_nascent(&self) -> usize {
         self.nascent.len()
+    }
+
+    /// Returns `true` strictly in standalone long-read mode (`--long` without `--rna`),
+    /// and `false` for all short-read (`--rna`) and hybrid (`--rna --long`) cohorts.
+    #[inline]
+    pub fn is_pure_long_read(&self) -> bool {
+        self.is_pure_long_read || (self.rna.is_empty() && !self.long_reads.is_empty())
+    }
+
+    /// Read-count-weighted excess long-read noise severity in `[0.0, 1.0]` across Pass-1
+    /// calibrated long-read inputs (0.0 for clean HiFi, ~1.0 for noisy ONT).
+    #[inline]
+    pub fn pure_lr_pooled_noise_weight(&self) -> f32 {
+        if self.long_reads.is_empty() {
+            return 0.0;
+        }
+        let mut w_sum = 0.0_f64;
+        let mut n_sum = 0.0_f64;
+        for lc in &self.long_reads {
+            let wt = (lc.read_count.max(1)) as f64;
+            w_sum += wt;
+            n_sum += wt * (lc.excess_noise_weight() as f64);
+        }
+        if w_sum > 0.0 {
+            (n_sum / w_sum).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
     }
 
     #[inline]
@@ -1285,6 +1336,15 @@ pub struct CandidateTranscript {
     pub identifiability: IdentifiabilityCert,
     #[serde(default)]
     pub long_read_support: f32,
+    /// Per-long-read-sample full-length chain support (populated only in multi-sample
+    /// standalone `--long` cohorts where `n_long > 1` so locus-depth calibration preserves
+    /// 1-of-N cell-type-specific isoforms).
+    #[serde(default)]
+    pub lr_support_per_sample: Vec<f32>,
+    /// Per-long-read-sample total locus read support (including partial/5'-truncated chains
+    /// overlapping the locus; populated only when `n_rna == 0 && n_long > 1`).
+    #[serde(default)]
+    pub lr_locus_depth_per_sample: Vec<f32>,
 }
 
 impl Default for CandidateTranscript {
@@ -1323,6 +1383,8 @@ impl Default for CandidateTranscript {
             kinetics: None,
             identifiability: IdentifiabilityCert::default(),
             long_read_support: 0.0,
+            lr_support_per_sample: Vec::new(),
+            lr_locus_depth_per_sample: Vec::new(),
         }
     }
 }

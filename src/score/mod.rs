@@ -1975,4 +1975,455 @@ mod tests {
             "legacy low-depth projection must restore exact raw token_features after inference"
         );
     }
+
+    #[test]
+    fn pure_long_read_tpm_refresh_and_features_work_when_rna_empty() {
+        use crate::types::LongReadCalibration;
+
+        let calib = CohortCalibration {
+            rna: Vec::new(),
+            long_reads: vec![LongReadCalibration {
+                sample_name: "lr0".into(),
+                read_count: 50_000,
+                median_read_len: 1800.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(calib.is_pure_long_read());
+
+        let mut cands = vec![
+            make_base_candidate(
+                0,
+                1_000,
+                2_400,
+                Strand::Plus,
+                vec![(1_000, 1_300), (2_000, 2_400)],
+                vec![30.0],
+                vec![0.99],
+            ),
+            make_base_candidate(
+                0,
+                10_000,
+                11_400,
+                Strand::Plus,
+                vec![(10_000, 10_300), (11_000, 11_400)],
+                vec![10.0],
+                vec![0.95],
+            ),
+        ];
+
+        refresh_cohort_tpm_features(&mut cands, &calib);
+        assert!(
+            (cands[0].tpm_mean - 750_000.0).abs() < 1.0,
+            "expected 750k TPM for 30/40 reads when rna is empty, got {}",
+            cands[0].tpm_mean
+        );
+        assert!(
+            (cands[1].tpm_mean - 250_000.0).abs() < 1.0,
+            "expected 250k TPM for 10/40 reads when rna is empty, got {}",
+            cands[1].tpm_mean
+        );
+        assert!((cands[0].global_features[0] - 750_000.0_f32.ln_1p()).abs() < 1e-3);
+        assert!((cands[0].cov_mean - 30.0).abs() < 1e-4);
+
+        // Also check populate_path_features when calib.rna is empty in pure long-read mode
+        let graph = SpliceGraph {
+            chrom_id: 0,
+            start: 1_000,
+            end: 2_400,
+            strand: Strand::Plus,
+            exons: vec![
+                ExonNode {
+                    id: 0,
+                    start: 1_000,
+                    end: 1_300,
+                    is_tss_candidate: true,
+                    is_tes_candidate: false,
+                    p_tss: 0.9,
+                    p_tes: 0.1,
+                    cov_per_sample: vec![30.0],
+                    cov_cv_per_sample: vec![0.1],
+                    adj_intron_cov_per_sample: vec![0.05],
+                },
+                ExonNode {
+                    id: 1,
+                    start: 2_000,
+                    end: 2_400,
+                    is_tss_candidate: false,
+                    is_tes_candidate: true,
+                    p_tss: 0.1,
+                    p_tes: 0.9,
+                    cov_per_sample: vec![30.0],
+                    cov_cv_per_sample: vec![0.1],
+                    adj_intron_cov_per_sample: vec![0.05],
+                },
+            ],
+            edges: vec![GraphEdge {
+                id: 0,
+                from: 0,
+                to: 1,
+                kind: EdgeKind::Splice,
+                cov_per_sample: vec![30.0],
+                eff_len: 1.0,
+                overhang_entropy: 0.85,
+                junc_canonical_logodds: 2.5,
+                junc_active_sample_frac: 1.0,
+                junc_support: 30.0,
+                junc_phasing_ratio: 1.0,
+            }],
+            locus_bg_per_sample: vec![0.01],
+            ..Default::default()
+        };
+        let mut c_feat = cands[0].clone();
+        populate_path_features(&graph, &mut c_feat, &calib, None);
+        assert!(
+            c_feat.global_features[3] > 0.0 && c_feat.global_features[4] > 0.0,
+            "pure long-read populate_path_features must populate coverage features when rna is empty"
+        );
+        assert!(
+            c_feat.global_features[39] > 0.0,
+            "pure long-read depth-normalized SNR g[39] must be populated when rna is empty"
+        );
+    }
+
+    #[test]
+    fn pure_long_read_sparse_vs_deep_locus_and_guide_protection() {
+        use crate::types::LongReadCalibration;
+
+        let net = make_bias_scorer_net(1.0, 1.0);
+        let mut calib = make_base_calib(1);
+        calib.is_pure_long_read = true;
+        calib.long_reads = vec![LongReadCalibration {
+            sample_name: "hifi0".into(),
+            read_count: 200_000,
+            median_read_len: 2000.0,
+            mean_error_rate: 0.003,
+            mean_indel_rate: 0.002,
+            ..Default::default()
+        }];
+
+        // Locus 1 (sparse, D = 2 reads): 2-read isoform must incur ZERO locus-depth penalty.
+        let mut sparse_tx = make_base_candidate(
+            0,
+            1_000,
+            4_200,
+            Strand::Plus,
+            vec![(1_000, 1_200), (2_000, 2_200), (4_000, 4_200)],
+            vec![2.0],
+            vec![0.95],
+        );
+        sparse_tx.long_read_support = 2.0;
+
+        // Locus 2 (deep, D = 412 reads):
+        // - dominant full-length 4-exon isoform (cov=300, lrs=300) -> minimal penalty, passes
+        // - real 15%-share full-length alternative (cov=60, lrs=60) -> minimal penalty, passes
+        // - 1-read strict sub-chain truncation (cov=1, lrs=1) -> heavily penalized, pruned
+        // - unphased recombinant stealing flow (cov=50, lrs=0) -> heavily penalized, pruned
+        // - expressed -G guide candidate (cov=1, lrs=1) -> unpenalized & passes
+        let mut dom = make_base_candidate(
+            0,
+            50_000,
+            55_200,
+            Strand::Plus,
+            vec![
+                (50_000, 50_200),
+                (51_000, 51_200),
+                (53_000, 53_200),
+                (55_000, 55_200),
+            ],
+            vec![300.0],
+            vec![0.99],
+        );
+        dom.long_read_support = 300.0;
+
+        let mut alt = make_base_candidate(
+            0,
+            50_000,
+            55_200,
+            Strand::Plus,
+            vec![
+                (50_000, 50_200),
+                (51_000, 51_200),
+                (53_500, 53_700),
+                (55_000, 55_200),
+            ],
+            vec![60.0],
+            vec![0.99],
+        );
+        alt.long_read_support = 60.0;
+
+        let mut sub_frag = make_base_candidate(
+            0,
+            51_000,
+            55_200,
+            Strand::Plus,
+            vec![(51_000, 51_200), (53_000, 53_200), (55_000, 55_200)],
+            vec![1.0],
+            vec![0.80],
+        );
+        sub_frag.long_read_support = 1.0;
+
+        let mut unphased = make_base_candidate(
+            0,
+            50_000,
+            55_200,
+            Strand::Plus,
+            vec![
+                (50_000, 50_200),
+                (52_000, 52_200),
+                (53_000, 53_200),
+                (55_000, 55_200),
+            ],
+            vec![50.0],
+            vec![0.95],
+        );
+        unphased.long_read_support = 0.0;
+
+        let mut guide = make_base_candidate(
+            0,
+            50_000,
+            55_200,
+            Strand::Plus,
+            vec![(50_000, 50_200), (52_500, 52_700), (55_000, 55_200)],
+            vec![1.0],
+            vec![0.90],
+        );
+        guide.long_read_support = 1.0;
+        guide.is_guide_seeded = true;
+        guide.reference_id = Some("ENST_GUIDE_1".into());
+
+        let scored = score_candidates(
+            vec![sparse_tx, dom, alt, sub_frag, unphased, guide],
+            &net,
+            &calib,
+        );
+        let find_by_exons = |ex: &[(u32, u32)]| {
+            scored
+                .iter()
+                .find(|st| st.candidate.exons.as_slice() == ex)
+                .unwrap()
+        };
+
+        let s_sparse = find_by_exons(&[(1_000, 1_200), (2_000, 2_200), (4_000, 4_200)]);
+        let s_dom = find_by_exons(&[
+            (50_000, 50_200),
+            (51_000, 51_200),
+            (53_000, 53_200),
+            (55_000, 55_200),
+        ]);
+        let s_alt = find_by_exons(&[
+            (50_000, 50_200),
+            (51_000, 51_200),
+            (53_500, 53_700),
+            (55_000, 55_200),
+        ]);
+        let s_sub = find_by_exons(&[(51_000, 51_200), (53_000, 53_200), (55_000, 55_200)]);
+        let s_unph = find_by_exons(&[
+            (50_000, 50_200),
+            (52_000, 52_200),
+            (53_000, 53_200),
+            (55_000, 55_200),
+        ]);
+        let s_guide = find_by_exons(&[(50_000, 50_200), (52_500, 52_700), (55_000, 55_200)]);
+
+        assert!(
+            (s_sparse.adj_logit - 1.0).abs() < 1e-5 && s_sparse.passed_cutoff,
+            "sparse locus (D=2) must incur zero depth penalty; got adj_logit={}",
+            s_sparse.adj_logit
+        );
+        assert!(s_dom.passed_cutoff && s_dom.conf > 0.70);
+        assert!(s_alt.passed_cutoff && s_alt.conf > 0.65);
+        assert!(
+            !s_sub.passed_cutoff && s_sub.adj_logit < -3.0,
+            "deep-locus 1-read strict sub-chain must be strongly penalized & pruned; got adj={} conf={}",
+            s_sub.adj_logit,
+            s_sub.conf
+        );
+        assert!(
+            !s_unph.passed_cutoff && s_unph.adj_logit < -4.0,
+            "deep-locus unphased lrs==0 flow-stealing path must be strongly penalized & pruned; got adj={} conf={}",
+            s_unph.adj_logit,
+            s_unph.conf
+        );
+        assert!(
+            s_guide.passed_cutoff && (s_guide.adj_logit - 1.0).abs() < 1e-5,
+            "expressed -G guide must remain unpenalized and pass in pure --long mode"
+        );
+    }
+
+    #[test]
+    fn pure_long_read_multisample_1ofn_protection_and_ont_noise_gating() {
+        use crate::types::LongReadCalibration;
+
+        let net = make_bias_scorer_net(1.5, 1.0);
+        // Sample 0: noisy ONT (excess_noise_weight = 1.0); Sample 1: clean PacBio HiFi (0.0)
+        let ont_lc = LongReadCalibration {
+            sample_name: "ont0".into(),
+            read_count: 500_000,
+            median_read_len: 1100.0,
+            mean_error_rate: 0.035,
+            mean_indel_rate: 0.025,
+            ..Default::default()
+        };
+        let pb_lc = LongReadCalibration {
+            sample_name: "pb1".into(),
+            read_count: 100_000,
+            median_read_len: 2000.0,
+            mean_error_rate: 0.002,
+            mean_indel_rate: 0.002,
+            ..Default::default()
+        };
+        let drna_lc = LongReadCalibration {
+            sample_name: "drna_rna004".into(),
+            read_count: 500_000,
+            median_read_len: 970.0,
+            polya_frac: 0.89,
+            is_direct_rna: true,
+            mean_error_rate: 0.0133,
+            mean_indel_rate: 0.0107,
+            ..Default::default()
+        };
+        assert!((ont_lc.excess_noise_weight() - 1.0).abs() < 1e-6);
+        assert!(pb_lc.excess_noise_weight().abs() < 1e-6);
+        assert!((drna_lc.excess_noise_weight() - 0.50).abs() < 1e-6);
+
+        let mut calib = make_base_calib(1);
+        calib.is_pure_long_read = true;
+        calib.long_reads = vec![ont_lc, pb_lc];
+
+        // Same gene locus: Sample 0 (ONT) has 300 reads on dominant isoform + 2 noisy ONT artifact
+        // reads; Sample 1 (clean PacBio) expresses a distinct 1-of-N cell-type-specific isoform
+        // with 4 reads out of 6 total reads in Sample 1!
+        let mut dom = make_base_candidate(
+            0,
+            10_000,
+            15_200,
+            Strand::Plus,
+            vec![(10_000, 10_200), (12_000, 12_200), (15_000, 15_200)],
+            vec![302.0],
+            vec![0.99],
+        );
+        dom.long_read_support = 302.0;
+        dom.lr_support_per_sample = vec![300.0, 2.0];
+        dom.lr_locus_depth_per_sample = vec![302.0, 6.0];
+
+        let mut cell_specific = make_base_candidate(
+            0,
+            10_000,
+            15_200,
+            Strand::Plus,
+            vec![(10_000, 10_200), (13_000, 13_200), (15_000, 15_200)],
+            vec![4.0],
+            vec![0.95],
+        );
+        cell_specific.long_read_support = 4.0;
+        cell_specific.lr_support_per_sample = vec![0.0, 4.0];
+        cell_specific.lr_locus_depth_per_sample = vec![302.0, 6.0];
+
+        let mut ont_artifact = make_base_candidate(
+            0,
+            10_000,
+            15_200,
+            Strand::Plus,
+            vec![(10_000, 10_200), (12_500, 12_700), (15_000, 15_200)],
+            vec![2.0],
+            vec![0.90],
+        );
+        ont_artifact.long_read_support = 2.0;
+        ont_artifact.lr_support_per_sample = vec![2.0, 0.0];
+        ont_artifact.lr_locus_depth_per_sample = vec![302.0, 6.0];
+
+        let scored = score_candidates(vec![dom, cell_specific, ont_artifact], &net, &calib);
+        let s_spec = scored
+            .iter()
+            .find(|st| st.candidate.exons[1] == (13_000, 13_200))
+            .unwrap();
+        let s_art = scored
+            .iter()
+            .find(|st| st.candidate.exons[1] == (12_500, 12_700))
+            .unwrap();
+
+        assert!(
+            s_spec.passed_cutoff && s_spec.adj_logit > 1.2,
+            "1-of-N cell-type-specific isoform (4/6 reads in clean Sample 1) must be protected; got adj={} conf={}",
+            s_spec.adj_logit,
+            s_spec.conf
+        );
+        assert!(
+            !s_art.passed_cutoff && s_art.adj_logit < -2.0,
+            "2-read ONT-only artifact in 302-read noisy ONT Sample 0 must be pruned; got adj={} conf={}",
+            s_art.adj_logit,
+            s_art.conf
+        );
+    }
+
+    #[test]
+    fn short_read_and_hybrid_scoring_remain_bit_for_bit_invariant() {
+        use crate::types::LongReadCalibration;
+
+        let net = make_bias_scorer_net(1.0, 1.0);
+        let calib_sr = make_base_calib(1);
+        assert!(!calib_sr.is_pure_long_read());
+
+        // Hybrid cohort (`n_rna > 0` AND `!long_reads.is_empty()` with `is_pure_long_read == false`)
+        let mut calib_hybrid = calib_sr.clone();
+        calib_hybrid.long_reads = vec![LongReadCalibration {
+            sample_name: "ont_hyb".into(),
+            read_count: 300_000,
+            median_read_len: 1000.0,
+            mean_error_rate: 0.04,
+            mean_indel_rate: 0.03,
+            ..Default::default()
+        }];
+        assert!(!calib_hybrid.is_pure_long_read());
+
+        let mut dom = make_base_candidate(
+            0,
+            1_000,
+            5_200,
+            Strand::Plus,
+            vec![(1_000, 1_200), (3_000, 3_200), (5_000, 5_200)],
+            vec![300.0],
+            vec![0.99],
+        );
+        dom.long_read_support = 300.0;
+        let mut minor = make_base_candidate(
+            0,
+            3_000,
+            5_200,
+            Strand::Plus,
+            vec![(3_000, 3_200), (5_000, 5_200)],
+            vec![1.0],
+            vec![0.85],
+        );
+        minor.long_read_support = 1.0;
+
+        let batch = vec![dom, minor];
+        let out_sr = score_candidates(batch.clone(), &net, &calib_sr);
+        let out_hyb = score_candidates(batch, &net, &calib_hybrid);
+
+        assert_eq!(out_sr.len(), out_hyb.len());
+        for (a, b) in out_sr.iter().zip(out_hyb.iter()) {
+            assert_eq!(a.raw_logit.to_bits(), b.raw_logit.to_bits());
+            assert_eq!(a.adj_logit.to_bits(), b.adj_logit.to_bits());
+            assert_eq!(a.conf.to_bits(), b.conf.to_bits());
+            assert_eq!(a.passed_cutoff, b.passed_cutoff);
+            assert_eq!(a.gene_id, b.gene_id);
+            assert_eq!(a.transcript_id, b.transcript_id);
+            assert_eq!(
+                a.candidate.tpm_mean.to_bits(),
+                b.candidate.tpm_mean.to_bits()
+            );
+            assert_eq!(
+                a.candidate.cov_mean.to_bits(),
+                b.candidate.cov_mean.to_bits()
+            );
+        }
+        // Verify neither SR nor hybrid received pure-LR locus-depth penalty on `minor`
+        assert!(
+            (out_sr[1].adj_logit - 1.0).abs() < 1e-6,
+            "short-read/hybrid minor transcript must never receive pure-LR calibration penalty"
+        );
+    }
 }

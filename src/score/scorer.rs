@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use crate::nn::{sigmoid, PathScorerNet, LOCUS_MAX_KEYS, PATH_GLOBAL_DIM_FULL};
 use crate::score::features::{
-    compute_locus_pair_relations, compute_locus_pair_relations_subset, partition_candidates_loci,
+    compute_locus_pair_relations, compute_locus_pair_relations_subset,
+    is_contiguous_intron_subchain, partition_candidates_loci,
     populate_locus_relative_features_group,
 };
 use crate::types::{
@@ -26,11 +27,28 @@ pub const BAYES_EF1_ALPHA: f64 = 0.50;
 /// Genome-wide multi-exon prevalence scale for calibrated unified `PathScorerNet` probabilities
 /// under Lipton et al. (2014) Bayes Expected-F1 without post-hoc `residual_cal` offsets.
 pub const BAYES_EF1_ALPHA_UNIFIED: f64 = 0.19;
+/// Standalone `--long` multi-exon prevalence scale for Empirical-Bayes calibrated unified
+/// `PathScorerNet` probabilities.
+pub const BAYES_EF1_ALPHA_UNIFIED_PURE_LR: f64 = 0.20;
 /// Decoupled single-exon prevalence scale for the unified `PathScorerNet` SE head so SE
 /// calibration stays strictly independent of ME operating-point tuning.
 pub const BAYES_EF1_ALPHA_UNIFIED_SE: f64 = 0.13;
 const UNIFIED_MIN_TAU: f32 = 0.08;
+const UNIFIED_PURE_LR_MIN_TAU: f32 = 0.10;
 const UNIFIED_SE_CALC_MIN_TAU: f32 = 0.06;
+
+// Standalone `--long` Empirical Bayes locus-depth calibration constants (strictly gated on
+// `calib.is_pure_long_read()`; short-read and hybrid paths never touch these).
+const PURE_LR_SPARSE_LOCUS_DEPTH: f32 = 4.0;
+const PURE_LR_CLEAN_LOG_COEFF: f32 = 1.00;
+const PURE_LR_CLEAN_LOG_SCALE: f32 = 10.0;
+const PURE_LR_NOISY_SQRT_COEFF: f32 = 0.55;
+const PURE_LR_NOISY_LIN_COEFF: f32 = 0.065;
+const PURE_LR_BG_LAMBDA: f32 = 2.25;
+const PURE_LR_SUB_EPS: f32 = 0.38;
+const PURE_LR_SUB_LAMBDA: f32 = 2.00;
+const PURE_LR_SUB_DAMP_SCALE: f32 = 0.08;
+const PURE_LR_LRS_GAP_LAMBDA: f32 = 1.60;
 const TWO_EXON_STRATUM_MIN_TAU: f32 = 0.19;
 const TWO_EXON_SPLICED_MAX_TAU: f32 = 0.18;
 const DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
@@ -56,7 +74,19 @@ pub fn refresh_cohort_tpm_features(
     candidates: &mut [CandidateTranscript],
     calib: &CohortCalibration,
 ) {
-    let n_rna = calib.num_rna();
+    let n_rna = if calib.num_rna() > 0 {
+        calib.num_rna()
+    } else if calib.is_pure_long_read() {
+        candidates
+            .iter()
+            .map(|c| c.weights_per_sample.len().max(c.tpm_per_sample.len()))
+            .max()
+            .unwrap_or(0)
+            .max(calib.long_reads.len())
+            .max(1)
+    } else {
+        0
+    };
     if n_rna == 0 || candidates.is_empty() {
         return;
     }
@@ -358,6 +388,13 @@ pub fn score_candidates(
         crate::score::residual_cal::apply_residual_calibration_pre(&mut pre);
     }
 
+    // Standalone `--long` Empirical Bayes locus-depth calibration & sub-chain fragment guard
+    // (strictly gated on `calib.is_pure_long_read()`; short-read and hybrid are 100% untouched).
+    let is_pure_lr = calib.is_pure_long_read();
+    if is_pure_lr {
+        apply_pure_long_read_locus_calibration(&mut pre, &groups, calib);
+    }
+
     if !saved_raw_tokens.is_empty() {
         for ((c, _, _, _, _), raw_opt) in pre.iter_mut().zip(saved_raw_tokens) {
             if let Some(raw) = raw_opt {
@@ -386,7 +423,12 @@ pub fn score_candidates(
     }
     let calc_tau = |ps: &[f32]| -> f32 {
         if net.is_unified() {
-            bayes_expected_f1_threshold_clamped(ps, BAYES_EF1_ALPHA_UNIFIED, UNIFIED_MIN_TAU, 0.50)
+            let (alpha, min_tau) = if is_pure_lr {
+                (BAYES_EF1_ALPHA_UNIFIED_PURE_LR, UNIFIED_PURE_LR_MIN_TAU)
+            } else {
+                (BAYES_EF1_ALPHA_UNIFIED, UNIFIED_MIN_TAU)
+            };
+            bayes_expected_f1_threshold_clamped(ps, alpha, min_tau, 0.50)
         } else if net.global_dim() >= PATH_GLOBAL_DIM_FULL {
             bayes_expected_f1_threshold_with_alpha(ps, BAYES_EF1_ALPHA)
         } else {
@@ -740,6 +782,334 @@ pub fn score_nascent_tus(
     scored
 }
 
+#[derive(Copy, Clone)]
+struct PureLrPenaltyInput {
+    w_cov: f32,
+    w_ev: f32,
+    lrs: f32,
+    loc_sum: f32,
+    loc_max: f32,
+    sub_parent: f32,
+    sev: f32,
+    fl_locus: bool,
+}
+
+#[inline]
+fn compute_pure_lr_locus_penalty(inp: PureLrPenaltyInput) -> f32 {
+    let w_cov = inp.w_cov.max(0.25);
+    let w_ev = inp.w_ev.max(0.25);
+    let d_excess = (inp.loc_sum - PURE_LR_SPARSE_LOCUS_DEPTH).max(0.0);
+
+    // 1. Empirical Bayes locus-depth dispersion penalty:
+    //    - Clean HiFi (`sev == 0`): logarithmic locus dispersion protects minor 10-50 read
+    //      isoforms inside deep 10k-read loci while filtering 1-2 read artifacts.
+    //    - Noisy ONT (`sev > 0`): adds Pass-1 noise-gated sqrt + linear artifact floor.
+    let mu_clean = PURE_LR_CLEAN_LOG_COEFF * (d_excess / PURE_LR_CLEAN_LOG_SCALE).ln_1p();
+    let mu_noisy =
+        inp.sev * (PURE_LR_NOISY_SQRT_COEFF * d_excess.sqrt() + PURE_LR_NOISY_LIN_COEFF * d_excess);
+    let mu_loc = mu_clean + mu_noisy;
+    let rel_ev = (w_ev / inp.loc_max.max(1e-6)).clamp(0.0, 1.0);
+    let pen_bg = if mu_loc > 0.0 {
+        PURE_LR_BG_LAMBDA * ((mu_loc / w_ev) * (1.0 - rel_ev).max(0.0)).ln_1p()
+    } else {
+        0.0
+    };
+
+    // 2. Smooth strict contiguous intron sub-chain truncation penalty against dominant parent
+    let pen_sub = if inp.sub_parent > 1.5 * w_ev && inp.loc_sum > PURE_LR_SPARSE_LOCUS_DEPTH {
+        let rel_p = (w_ev / inp.sub_parent.max(1e-6)).clamp(0.0, 1.0);
+        let damp = (-rel_p / PURE_LR_SUB_DAMP_SCALE).exp();
+        PURE_LR_SUB_LAMBDA * ((PURE_LR_SUB_EPS * inp.sub_parent) / w_ev).ln_1p() * damp
+    } else {
+        0.0
+    };
+
+    // 3. Full-length locus flow-stealing / unphased recombinant penalty (`lrs << cov`)
+    let pen_lrs = if inp.fl_locus
+        && inp.loc_sum > PURE_LR_SPARSE_LOCUS_DEPTH
+        && inp.lrs < 0.25 * w_cov
+        && rel_ev < 0.25
+    {
+        let gap = w_cov / inp.lrs.max(0.25);
+        PURE_LR_LRS_GAP_LAMBDA * gap.ln_1p() * (1.0 - rel_ev)
+    } else {
+        0.0
+    };
+
+    pen_bg + pen_sub + pen_lrs
+}
+
+/// Apply Empirical Bayes locus-depth calibration and sub-chain truncation pruning strictly
+/// in standalone `--long` mode (`calib.is_pure_long_read()`).
+///
+/// - Sparse loci (`D <= 4` reads) incur zero penalty, preserving low-depth / 1% cohorts.
+/// - Deep loci penalize low-fraction truncation fragments, noisy ONT artifacts (gated by
+///   Pass-1 `LongReadCalibration::excess_noise_weight()`), and unphased `lrs << cov` paths.
+/// - Multi-sample `--long` cohorts evaluate per-sample `(w_s, D_s, loc_max_s, sev_s)` across
+///   active samples and take the minimum penalty across samples, protecting 1-of-N
+///   cell-type-specific isoforms while keeping technical-replicate precision high.
+/// - Expressed `-G` guide candidates and single-exon candidates are left unpenalized.
+fn apply_pure_long_read_locus_calibration(
+    pre: &mut [(CandidateTranscript, f32, f32, f32, bool)],
+    groups: &[Vec<usize>],
+    calib: &CohortCalibration,
+) {
+    let sev_pool = calib.pure_lr_pooled_noise_weight();
+
+    for grp in groups {
+        let m = grp.len();
+        if m == 0 {
+            continue;
+        }
+
+        let mut introns_list: Vec<Vec<(u32, u32)>> = Vec::with_capacity(m);
+        let mut w_cov: Vec<f32> = Vec::with_capacity(m);
+        let mut lrs: Vec<f32> = Vec::with_capacity(m);
+        let mut max_w_len: usize = 0;
+        let mut max_lrs_len: usize = 0;
+
+        for &ci in grp {
+            let c = &pre[ci].0;
+            let intr = if !c.introns.is_empty() || c.exons.len() < 2 {
+                c.introns.clone()
+            } else {
+                c.exons.windows(2).map(|w| (w[0].1, w[1].0)).collect()
+            };
+            introns_list.push(intr);
+
+            let w_sum = if !c.weights_per_sample.is_empty() {
+                c.weights_per_sample
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .sum::<f32>()
+            } else if c.cov_mean.is_finite() {
+                c.cov_mean.max(0.0)
+            } else {
+                0.0
+            };
+            w_cov.push(w_sum);
+
+            let lrs_v = if c.long_read_support.is_finite() {
+                c.long_read_support.max(0.0)
+            } else {
+                0.0
+            };
+            lrs.push(lrs_v);
+
+            max_w_len = max_w_len.max(c.weights_per_sample.len());
+            max_lrs_len = max_lrs_len.max(c.lr_support_per_sample.len());
+        }
+
+        let loc_sum_cov: f32 = w_cov.iter().sum();
+        let loc_max_cov: f32 = w_cov.iter().copied().fold(0.0_f32, f32::max);
+        let loc_max_lrs: f32 = lrs.iter().copied().fold(0.0_f32, f32::max);
+        let fl_locus = loc_max_lrs >= 5.0 && loc_max_lrs >= 0.35 * loc_max_cov.max(1.0);
+
+        let use_multi_weights = max_w_len > 1;
+        let use_multi_lr = !use_multi_weights && max_lrs_len > 1;
+        let has_multi_sample = use_multi_weights || use_multi_lr;
+        let n_samp = if use_multi_weights {
+            max_w_len
+        } else if use_multi_lr {
+            max_lrs_len
+        } else {
+            1
+        };
+
+        let mut samp_loc_sum = Vec::new();
+        let mut samp_loc_max = Vec::new();
+        let mut sev_locus = sev_pool;
+        if has_multi_sample {
+            samp_loc_sum.resize(n_samp, 0.0_f32);
+            samp_loc_max.resize(n_samp, 0.0_f32);
+            let mut samp_total_depth = vec![0.0_f32; n_samp];
+            for &ci in grp {
+                let c = &pre[ci].0;
+                let arr = if use_multi_weights {
+                    &c.weights_per_sample
+                } else {
+                    &c.lr_support_per_sample
+                };
+                for s in 0..n_samp {
+                    let v = arr.get(s).copied().unwrap_or(0.0);
+                    let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
+                    samp_loc_sum[s] += v;
+                    if v > samp_loc_max[s] {
+                        samp_loc_max[s] = v;
+                    }
+                    if use_multi_lr {
+                        let d = c.lr_locus_depth_per_sample.get(s).copied().unwrap_or(0.0);
+                        if d.is_finite() && d > samp_total_depth[s] {
+                            samp_total_depth[s] = d;
+                        }
+                    }
+                }
+            }
+            if use_multi_lr {
+                for s in 0..n_samp {
+                    if samp_total_depth[s] > samp_loc_sum[s] {
+                        samp_loc_sum[s] = samp_total_depth[s];
+                        samp_loc_max[s] = samp_loc_max[s].max(0.25 * samp_total_depth[s]);
+                    }
+                }
+            }
+            // Locus-specific noise weight based on which sample(s) actually contribute reads here
+            let mut loc_w_tot = 0.0_f64;
+            let mut loc_n_tot = 0.0_f64;
+            for (s, &ds) in samp_loc_sum.iter().enumerate() {
+                if ds > 0.0 {
+                    let sev_s = calib
+                        .long_reads
+                        .get(s)
+                        .map(|lc| lc.excess_noise_weight())
+                        .unwrap_or(sev_pool);
+                    loc_w_tot += ds as f64;
+                    loc_n_tot += (ds as f64) * (sev_s as f64);
+                }
+            }
+            if loc_w_tot > 0.0 {
+                sev_locus = (loc_n_tot / loc_w_tot).clamp(0.0, 1.0) as f32;
+            }
+        }
+
+        let mut penalties = vec![0.0_f32; m];
+        for i in 0..m {
+            let ci = grp[i];
+            let (ref c_i, _, _, _, is_guide) = pre[ci];
+            if is_guide || c_i.exons.len() < 2 || introns_list[i].is_empty() {
+                continue;
+            }
+
+            let mut sub_parent_cov = 0.0_f32;
+            for j in 0..m {
+                if i == j || introns_list[j].len() <= introns_list[i].len() {
+                    continue;
+                }
+                if is_contiguous_intron_subchain(&introns_list[i], &introns_list[j])
+                    && w_cov[j] > sub_parent_cov
+                {
+                    sub_parent_cov = w_cov[j];
+                }
+            }
+
+            let w_ev_pool = if fl_locus {
+                w_cov[i].max(0.25).min(lrs[i].max(0.25))
+            } else {
+                w_cov[i].max(0.25)
+            };
+
+            let best_pen = if has_multi_sample {
+                let arr_i = if use_multi_weights {
+                    &c_i.weights_per_sample
+                } else {
+                    &c_i.lr_support_per_sample
+                };
+                let mut per_samp_best = f32::INFINITY;
+                for s in 0..n_samp {
+                    let w_s_raw = arr_i.get(s).copied().unwrap_or(0.0);
+                    let w_s = if w_s_raw.is_finite() {
+                        w_s_raw.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    if w_s <= 0.0 {
+                        continue;
+                    }
+                    let sev_s = calib
+                        .long_reads
+                        .get(s)
+                        .map(|lc| lc.excess_noise_weight())
+                        .unwrap_or(sev_locus);
+                    let mut sub_p_s = 0.0_f32;
+                    for j in 0..m {
+                        if i == j || introns_list[j].len() <= introns_list[i].len() {
+                            continue;
+                        }
+                        if is_contiguous_intron_subchain(&introns_list[i], &introns_list[j]) {
+                            let arr_j = if use_multi_weights {
+                                &pre[grp[j]].0.weights_per_sample
+                            } else {
+                                &pre[grp[j]].0.lr_support_per_sample
+                            };
+                            let w_js = arr_j.get(s).copied().unwrap_or(0.0);
+                            if w_js.is_finite() && w_js > sub_p_s {
+                                sub_p_s = w_js;
+                            }
+                        }
+                    }
+                    // For a noisy-ONT singleton (`w_s < 2` & `sev_s >= 0.25`) inside a deep
+                    // cohort gene, floor sample depth at the mean per-sample cohort depth so a
+                    // lone noisy read in a shallow technical replicate cannot escape deep-locus
+                    // pruning; clean HiFi (`sev_s < 0.25`) and replicated (`w_s >= 2`) isoforms
+                    // are evaluated strictly against their own sample's depth & parent abundance.
+                    let (loc_sum_s, loc_max_s, sub_p_eff) =
+                        if w_s < 2.0 && sev_s >= 0.25 && loc_sum_cov > PURE_LR_SPARSE_LOCUS_DEPTH {
+                            let n_f = n_samp as f32;
+                            (
+                                samp_loc_sum[s].max(loc_sum_cov / n_f),
+                                samp_loc_max[s].max(loc_max_cov / n_f),
+                                sub_p_s.max(sub_parent_cov / n_f),
+                            )
+                        } else {
+                            (samp_loc_sum[s], samp_loc_max[s], sub_p_s)
+                        };
+                    let pen_s = compute_pure_lr_locus_penalty(PureLrPenaltyInput {
+                        w_cov: w_s,
+                        w_ev: w_s,
+                        lrs: w_s,
+                        loc_sum: loc_sum_s,
+                        loc_max: loc_max_s,
+                        sub_parent: sub_p_eff,
+                        sev: sev_s,
+                        fl_locus: false,
+                    });
+                    if pen_s < per_samp_best {
+                        per_samp_best = pen_s;
+                    }
+                }
+                if per_samp_best.is_finite() {
+                    per_samp_best
+                } else {
+                    // Unphased / zero-per-sample-chain candidate: evaluate against full locus depth
+                    compute_pure_lr_locus_penalty(PureLrPenaltyInput {
+                        w_cov: w_cov[i],
+                        w_ev: w_ev_pool,
+                        lrs: lrs[i],
+                        loc_sum: loc_sum_cov,
+                        loc_max: loc_max_cov,
+                        sub_parent: sub_parent_cov,
+                        sev: sev_locus,
+                        fl_locus,
+                    })
+                }
+            } else {
+                compute_pure_lr_locus_penalty(PureLrPenaltyInput {
+                    w_cov: w_cov[i],
+                    w_ev: w_ev_pool,
+                    lrs: lrs[i],
+                    loc_sum: loc_sum_cov,
+                    loc_max: loc_max_cov,
+                    sub_parent: sub_parent_cov,
+                    sev: sev_pool,
+                    fl_locus,
+                })
+            };
+
+            penalties[i] = best_pen;
+        }
+
+        for (i, &ci) in grp.iter().enumerate() {
+            let pen = penalties[i];
+            if pen > 0.0 && pen.is_finite() {
+                let adj = pre[ci].2 - pen;
+                pre[ci].2 = adj;
+                pre[ci].3 = sigmoid(adj);
+            }
+        }
+    }
+}
+
 #[inline]
 fn is_expressed_guide_candidate(candidate: &CandidateTranscript) -> bool {
     candidate.reference_id.is_some()
@@ -934,7 +1304,25 @@ fn dsu_union(parent: &mut [usize], a: usize, b: usize) {
 /// Re-normalize TPM across post-cutoff (`passed_cutoff == true`) transcripts so that
 /// for every sample `s` with positive flow, $\sum_t \text{TPM}_{t,s} = 10^6$.
 pub fn renormalize_passed_tpm(scored: &mut [ScoredTranscript], calib: &CohortCalibration) {
-    let n_rna = calib.num_rna();
+    let n_rna = if calib.num_rna() > 0 {
+        calib.num_rna()
+    } else if calib.is_pure_long_read() {
+        scored
+            .iter()
+            .filter(|st| st.passed_cutoff)
+            .map(|st| {
+                st.candidate
+                    .weights_per_sample
+                    .len()
+                    .max(st.candidate.tpm_per_sample.len())
+            })
+            .max()
+            .unwrap_or(0)
+            .max(calib.long_reads.len())
+            .max(1)
+    } else {
+        0
+    };
     if n_rna == 0 {
         return;
     }

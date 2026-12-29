@@ -798,6 +798,7 @@ mod tests {
             nascent: Vec::new(),
             affinity: SampleAffinityMatrix::new(n, 0),
             long_reads: Vec::new(),
+            ..Default::default()
         }
     }
 

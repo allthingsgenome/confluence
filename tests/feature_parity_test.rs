@@ -280,6 +280,7 @@ fn build_parity_tile_group_and_calib() -> (TileGroup, CohortCalibration) {
             },
         ],
         affinity,
+        ..Default::default()
     };
 
     (tg, calib)
