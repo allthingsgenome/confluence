@@ -123,9 +123,61 @@ pub(crate) fn path_pair_splits_weak_internal(
 }
 
 #[inline]
-fn is_protected_guide(path: &FlowPath, weights: &[f64], graph: &SpliceGraph) -> bool {
-    path.is_guide_seeded
-        && weights.iter().any(|&v| v >= 0.25)
+fn pure_lr_path_lrs(graph: &SpliceGraph, path: &FlowPath) -> f32 {
+    if path.is_guide_seeded {
+        if let Some(gi) = path.guide_idx {
+            if let Some(g) = graph.guide_transcripts.get(gi) {
+                return compute_long_read_support(graph, g.start, g.end, &g.introns);
+            }
+        }
+    }
+    let start = path
+        .nodes
+        .first()
+        .and_then(|&nid| graph.exons.get(nid))
+        .map(|e| e.start)
+        .unwrap_or(graph.start);
+    let end = path
+        .nodes
+        .last()
+        .and_then(|&nid| graph.exons.get(nid))
+        .map(|e| e.end)
+        .unwrap_or(graph.end);
+    compute_long_read_support(graph, start, end, &path.introns)
+}
+
+/// Returns `Some(g_lrs)` when pure-`--long` guide `paths[idx]` has direct full-length FSM read
+/// support (`>= 1.0`). Because `Tier 1` in `select_and_resolve_expressed_lr_guides` already
+/// filters 5'-truncated sub-chain decoys before graph construction, rescuing admitted guides
+/// with `g_lrs >= 1.0` prevents chimeric super-paths or longer siblings from zeroing out
+/// verified expressed guides during NNLS flow allocation.
+fn pure_lr_guide_needs_rescue(
+    graph: &SpliceGraph,
+    paths: &[FlowPath],
+    _w: &[Vec<f64>],
+    idx: usize,
+) -> Option<f32> {
+    if !graph.is_pure_long_read || !paths[idx].is_guide_seeded {
+        return None;
+    }
+    let g_lrs = pure_lr_path_lrs(graph, &paths[idx]);
+    if g_lrs >= 1.0 {
+        Some(g_lrs)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_protected_guide(paths: &[FlowPath], w: &[Vec<f64>], idx: usize, graph: &SpliceGraph) -> bool {
+    let path = &paths[idx];
+    if !path.is_guide_seeded {
+        return false;
+    }
+    if graph.is_pure_long_read && pure_lr_path_lrs(graph, path) >= 1.0 {
+        return true;
+    }
+    w[idx].iter().any(|&v| v >= 0.25)
         && path.edges.iter().all(|&eid| {
             let e = &graph.edges[eid];
             e.kind != EdgeKind::Splice || e.cov_per_sample.iter().sum::<f32>() >= 1.0
@@ -1250,6 +1302,7 @@ pub fn prune_and_collapse_with_certs_ws(
     for (i, row) in w.iter().enumerate() {
         if row.iter().any(|&v| v > min_keep_w)
             || paths[i].is_guide_seeded && row.iter().any(|&v| v > 1e-4)
+            || pure_lr_guide_needs_rescue(graph, &paths, &w, i).is_some()
         {
             keep_idx.push(i);
         }
@@ -1349,7 +1402,7 @@ pub fn prune_and_collapse_with_certs_ws(
         let shallow_alpha = calib.low_depth_alpha() as f64;
         let unique_splice_min_w = 0.25 * (1.0 - 0.8 * shallow_alpha);
         for i in 0..k {
-            let protect_guide = is_protected_guide(&paths[i], &w[i], graph);
+            let protect_guide = is_protected_guide(&paths, &w, i, graph);
             let max_w = w[i].iter().copied().fold(0.0f64, f64::max);
             let protect_unique_splice = !protect_guide
                 && max_w >= unique_splice_min_w
@@ -1658,9 +1711,34 @@ pub fn prune_and_collapse_with_certs_ws(
     let mut active_deltas: Vec<f64> = Vec::with_capacity(paths.len());
     let mut active_exons: Vec<Vec<(u32, u32)>> = Vec::with_capacity(paths.len());
 
+    // Precompute pure-LR expressed-guide rescue targets before consuming `paths`.
+    // Note: NNLS can leave a tiny numerical residual (`1e-4 < w < 0.05`) on a verified FSM guide
+    // when a longer sibling steals its flow; rescue whenever `max_s w < 0.05` so expressed guides
+    // with direct `g_lrs >= 1.0` never drop below the scorer's expression floor.
+    let guide_rescue_lrs: Vec<Option<f32>> = (0..paths.len())
+        .map(|i| {
+            if graph.is_pure_long_read && !w[i].iter().any(|&v| v >= 0.05) {
+                pure_lr_guide_needs_rescue(graph, &paths, &w, i)
+            } else {
+                None
+            }
+        })
+        .collect();
+
     for (i, path) in paths.into_iter().enumerate() {
-        let weights = w[i].clone();
-        if !weights.iter().any(|&v| v > 1e-4) {
+        let mut weights = w[i].clone();
+        if let Some(g_lrs) = guide_rescue_lrs[i] {
+            if !weights.is_empty() {
+                let per_s = (g_lrs as f64) / (weights.len() as f64);
+                for v in &mut weights {
+                    if *v < per_s {
+                        *v = per_s;
+                    }
+                }
+            } else {
+                continue;
+            }
+        } else if !weights.iter().any(|&v| v > 1e-4) {
             continue;
         }
         let exons = extract_exons(graph, &path);
@@ -2557,6 +2635,7 @@ fn finalize_candidate(
         tpm_per_sample: Vec::new(),
         identifiability,
         long_read_support,
+        overlaps_guide_locus: graph.has_guide_locus_overlap,
         ..Default::default()
     }
 }

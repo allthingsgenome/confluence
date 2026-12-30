@@ -2589,4 +2589,510 @@ mod tests {
             s_g.adj_logit
         );
     }
+
+    #[test]
+    fn pure_lr_relaxed_ont_depth_curve_and_rt_deletion_guard() {
+        use crate::types::LongReadCalibration;
+
+        let net = make_bias_scorer_net(2.0, 1.0);
+        let mut calib_ont = make_base_calib(1);
+        calib_ont.is_pure_long_read = true;
+        calib_ont.long_reads = vec![LongReadCalibration {
+            sample_name: "ont_r10".into(),
+            read_count: 500_000,
+            median_read_len: 1200.0,
+            mean_error_rate: 0.035,
+            mean_indel_rate: 0.025,
+            ..Default::default()
+        }];
+        assert!((calib_ont.pure_lr_pooled_noise_weight() - 1.0).abs() < 1e-6);
+
+        let mut calib_hifi = calib_ont.clone();
+        calib_hifi.long_reads[0].mean_error_rate = 0.002;
+        calib_hifi.long_reads[0].mean_indel_rate = 0.002;
+        assert!(calib_hifi.pure_lr_pooled_noise_weight().abs() < 1e-6);
+
+        // Locus 1 (moderate depth D = 20): 17-read major + 3-read real minor ONT isoform.
+        // Under smooth Michaelis-Menten onset (`d^2/(d+55)`), 3-read minor isoform MUST pass.
+        let mut mod_dom = make_base_candidate(
+            0,
+            1_000,
+            5_200,
+            Strand::Plus,
+            vec![(1_000, 1_200), (3_000, 3_200), (5_000, 5_200)],
+            vec![17.0],
+            vec![0.99],
+        );
+        mod_dom.long_read_support = 17.0;
+        let mut mod_minor = make_base_candidate(
+            0,
+            1_000,
+            5_200,
+            Strand::Plus,
+            vec![(1_000, 1_200), (3_500, 3_700), (5_000, 5_200)],
+            vec![3.0],
+            vec![0.95],
+        );
+        mod_minor.long_read_support = 3.0;
+
+        // Locus 2 (deep ONT locus D = 301): 300-read major + 1-read noisy artifact -> pruned.
+        let mut deep_dom = make_base_candidate(
+            0,
+            20_000,
+            25_200,
+            Strand::Plus,
+            vec![(20_000, 20_200), (22_000, 22_200), (25_000, 25_200)],
+            vec![300.0],
+            vec![0.99],
+        );
+        deep_dom.long_read_support = 300.0;
+        let mut deep_art = make_base_candidate(
+            0,
+            20_000,
+            25_200,
+            Strand::Plus,
+            vec![(20_000, 20_200), (23_000, 23_200), (25_000, 25_200)],
+            vec![1.0],
+            vec![0.85],
+        );
+        deep_art.long_read_support = 1.0;
+
+        // Locus 3 (RT template-switching deletion inside single 120-read exon [50_000, 52_000)):
+        // a 2-read cryptic 150 bp intron (50_600, 50_750) strictly interior to [50_000, 52_000)
+        // must be strongly pruned on noisy ONT (`sev == 1.0`), while preserved on clean HiFi
+        // (`sev == 0.0`) and unpenalized when annotated as an expressed `-G` guide.
+        let mut mono_dom = make_base_candidate(
+            0,
+            50_000,
+            52_000,
+            Strand::Plus,
+            vec![(50_000, 52_000)],
+            vec![120.0],
+            vec![0.99],
+        );
+        mono_dom.long_read_support = 120.0;
+        let mut rt_del_nov = make_base_candidate(
+            0,
+            50_000,
+            52_000,
+            Strand::Plus,
+            vec![(50_000, 50_600), (50_750, 52_000)],
+            vec![2.0],
+            vec![0.95],
+        );
+        rt_del_nov.long_read_support = 2.0;
+        let mut rt_del_guide = make_base_candidate(
+            0,
+            50_000,
+            52_000,
+            Strand::Plus,
+            vec![(50_000, 51_000), (51_150, 52_000)],
+            vec![2.0],
+            vec![0.95],
+        );
+        rt_del_guide.long_read_support = 2.0;
+        rt_del_guide.reference_id = Some("ENST_REAL_EXITRON".into());
+
+        let batch = vec![
+            mod_dom,
+            mod_minor,
+            deep_dom,
+            deep_art,
+            mono_dom,
+            rt_del_nov,
+            rt_del_guide,
+        ];
+        let out_ont = score_candidates(batch.clone(), &net, &calib_ont);
+        let out_hifi = score_candidates(batch, &net, &calib_hifi);
+
+        fn find_ex<'a>(out: &'a [ScoredTranscript], ex: &[(u32, u32)]) -> &'a ScoredTranscript {
+            out.iter()
+                .find(|st| st.candidate.exons.as_slice() == ex)
+                .unwrap()
+        }
+
+        let s_mod = find_ex(&out_ont, &[(1_000, 1_200), (3_500, 3_700), (5_000, 5_200)]);
+        let s_deep_art = find_ex(
+            &out_ont,
+            &[(20_000, 20_200), (23_000, 23_200), (25_000, 25_200)],
+        );
+        let s_rt_ont = find_ex(&out_ont, &[(50_000, 50_600), (50_750, 52_000)]);
+        let s_rt_hifi = find_ex(&out_hifi, &[(50_000, 50_600), (50_750, 52_000)]);
+        let s_rt_guide = find_ex(&out_ont, &[(50_000, 51_000), (51_150, 52_000)]);
+
+        assert!(
+            s_mod.passed_cutoff && s_mod.adj_logit > 0.5,
+            "moderate-depth (D=20) 3-read ONT isoform must be preserved; got adj={} conf={}",
+            s_mod.adj_logit,
+            s_mod.conf
+        );
+        assert!(
+            !s_deep_art.passed_cutoff && s_deep_art.adj_logit < -2.0,
+            "deep-locus (D=301) 1-read ONT artifact must be pruned; got adj={} conf={}",
+            s_deep_art.adj_logit,
+            s_deep_art.conf
+        );
+        assert!(
+            !s_rt_ont.passed_cutoff && s_rt_ont.adj_logit < -5.0,
+            "2-read ONT exon-internal RT-deletion artifact must be crushed; got adj={} conf={}",
+            s_rt_ont.adj_logit,
+            s_rt_ont.conf
+        );
+        assert!(
+            s_rt_hifi.adj_logit > s_rt_ont.adj_logit + 6.0,
+            "clean HiFi must incur zero RT-deletion penalty; hifi={} vs ont={}",
+            s_rt_hifi.adj_logit,
+            s_rt_ont.adj_logit
+        );
+        assert!(
+            s_rt_guide.passed_cutoff && (s_rt_guide.adj_logit - 2.0).abs() < 1e-4,
+            "expressed -G guide must incur zero RT-deletion penalty; got adj={}",
+            s_rt_guide.adj_logit
+        );
+    }
+
+    #[test]
+    fn pure_lr_locus_local_guided_prior_preserves_unannotated_novel_genes() {
+        use crate::types::LongReadCalibration;
+
+        let net = make_bias_scorer_net(2.5, 1.0);
+        let mut calib = make_base_calib(1);
+        calib.is_pure_long_read = true;
+        calib.long_reads = vec![LongReadCalibration {
+            sample_name: "hifi".into(),
+            read_count: 300_000,
+            median_read_len: 2000.0,
+            mean_error_rate: 0.002,
+            mean_indel_rate: 0.002,
+            ..Default::default()
+        }];
+
+        // Locus A: Wholly unannotated / masked novel gene (e.g. `tusco_novel`):
+        // `!locus_has_expressed_guide && !overlaps_guide_locus`.
+        // Must receive EXACTLY ZERO guided penalty (bit-identical `adj_logit` to de novo!).
+        let mut novel_gene_major = make_base_candidate(
+            0,
+            1_000,
+            5_200,
+            Strand::Plus,
+            vec![(1_000, 1_200), (3_000, 3_200), (5_000, 5_200)],
+            vec![20.0],
+            vec![0.99],
+        );
+        novel_gene_major.long_read_support = 20.0;
+        let mut novel_gene_minor = make_base_candidate(
+            0,
+            1_000,
+            5_200,
+            Strand::Plus,
+            vec![(1_000, 1_200), (3_400, 3_600), (5_000, 5_200)],
+            vec![2.0],
+            vec![0.90],
+        );
+        novel_gene_minor.long_read_support = 2.0;
+
+        // Score Locus A standalone (pure de novo reference)
+        let out_denovo_a = score_candidates(
+            vec![novel_gene_major.clone(), novel_gene_minor.clone()],
+            &net,
+            &calib,
+        );
+        let dn_minor_logit = out_denovo_a
+            .iter()
+            .find(|st| st.candidate.exons[1] == (3_400, 3_600))
+            .unwrap()
+            .adj_logit;
+
+        // Locus B: Annotated gene locus WITH an expressed `-G` guide (`cov = 100`).
+        let mut g_exp = make_base_candidate(
+            0,
+            50_000,
+            55_400,
+            Strand::Plus,
+            vec![
+                (50_000, 50_200),
+                (51_000, 51_200),
+                (53_000, 53_200),
+                (55_000, 55_400),
+            ],
+            vec![100.0],
+            vec![0.99],
+        );
+        g_exp.long_read_support = 100.0;
+        g_exp.reference_id = Some("ENST_LOCUS_B".into());
+        g_exp.overlaps_guide_locus = true;
+
+        // B1: Low-support 2-read unannotated splice artifact in expressed guide locus -> pruned
+        let mut b_low_art = make_base_candidate(
+            0,
+            50_000,
+            55_400,
+            Strand::Plus,
+            vec![
+                (50_000, 50_200),
+                (51_500, 51_700),
+                (53_000, 53_200),
+                (55_000, 55_400),
+            ],
+            vec![2.0],
+            vec![0.90],
+        );
+        b_low_art.long_read_support = 2.0;
+        b_low_art.overlaps_guide_locus = true;
+
+        // B2: Splice-boundary soft-clip subchain of expressed guide -> strongly pruned
+        let mut b_ss_clip = make_base_candidate(
+            0,
+            51_002,
+            55_400,
+            Strand::Plus,
+            vec![(51_002, 51_200), (53_000, 53_200), (55_000, 55_400)],
+            vec![15.0],
+            vec![0.95],
+        );
+        b_ss_clip.long_read_support = 15.0;
+        b_ss_clip.overlaps_guide_locus = true;
+
+        // B3: Genuine high-support withheld novel isoform (40 reads) -> passes cleanly!
+        let mut b_real_nov = make_base_candidate(
+            0,
+            50_000,
+            55_400,
+            Strand::Plus,
+            vec![
+                (50_000, 50_200),
+                (52_000, 52_200),
+                (53_000, 53_200),
+                (55_000, 55_400),
+            ],
+            vec![40.0],
+            vec![0.99],
+        );
+        b_real_nov.long_read_support = 40.0;
+        b_real_nov.overlaps_guide_locus = true;
+
+        // B4: Biological intronic-promoter subchain protruding 300 bp into guide's skipped
+        //     intron (50_200..51_000) -> NOT a truncation subchain, passes cleanly!
+        let mut b_intronic_prom = make_base_candidate(
+            0,
+            50_700,
+            55_400,
+            Strand::Plus,
+            vec![(50_700, 51_200), (53_000, 53_200), (55_000, 55_400)],
+            vec![40.0],
+            vec![0.99],
+        );
+        b_intronic_prom.long_read_support = 40.0;
+        b_intronic_prom.overlaps_guide_locus = true;
+
+        // Locus C: Annotated gene locus (`overlaps_guide_locus == true`) with NO exact admitted
+        // guide: 1-read artifact pruned while strong 20-read novel isoform passes!
+        let mut c_low = make_base_candidate(
+            0,
+            90_000,
+            93_200,
+            Strand::Plus,
+            vec![(90_000, 90_200), (93_000, 93_200)],
+            vec![1.0],
+            vec![0.85],
+        );
+        c_low.long_read_support = 1.0;
+        c_low.overlaps_guide_locus = true;
+        let mut c_strong = make_base_candidate(
+            0,
+            95_000,
+            98_200,
+            Strand::Plus,
+            vec![(95_000, 95_200), (98_000, 98_200)],
+            vec![20.0],
+            vec![0.99],
+        );
+        c_strong.long_read_support = 20.0;
+        c_strong.overlaps_guide_locus = true;
+
+        let scored = score_candidates(
+            vec![
+                novel_gene_major,
+                novel_gene_minor,
+                g_exp,
+                b_low_art,
+                b_ss_clip,
+                b_real_nov,
+                b_intronic_prom,
+                c_low,
+                c_strong,
+            ],
+            &net,
+            &calib,
+        );
+        let find_ex = |ex: &[(u32, u32)]| {
+            scored
+                .iter()
+                .find(|st| st.candidate.exons.as_slice() == ex)
+                .unwrap()
+        };
+
+        let s_a_minor = find_ex(&[(1_000, 1_200), (3_400, 3_600), (5_000, 5_200)]);
+        let s_b_guide = find_ex(&[
+            (50_000, 50_200),
+            (51_000, 51_200),
+            (53_000, 53_200),
+            (55_000, 55_400),
+        ]);
+        let s_b_low = find_ex(&[
+            (50_000, 50_200),
+            (51_500, 51_700),
+            (53_000, 53_200),
+            (55_000, 55_400),
+        ]);
+        let s_b_clip = find_ex(&[(51_002, 51_200), (53_000, 53_200), (55_000, 55_400)]);
+        let s_b_real = find_ex(&[
+            (50_000, 50_200),
+            (52_000, 52_200),
+            (53_000, 53_200),
+            (55_000, 55_400),
+        ]);
+        let s_b_prom = find_ex(&[(50_700, 51_200), (53_000, 53_200), (55_000, 55_400)]);
+        let s_c_low = find_ex(&[(90_000, 90_200), (93_000, 93_200)]);
+        let s_c_strong = find_ex(&[(95_000, 95_200), (98_000, 98_200)]);
+
+        assert_eq!(
+            s_a_minor.adj_logit.to_bits(),
+            dn_minor_logit.to_bits(),
+            "unannotated novel gene (!locus_has_expressed_guide && !overlaps_guide_locus) must incur EXACT ZERO guided penalty"
+        );
+        assert!(s_a_minor.passed_cutoff);
+        assert!(s_b_guide.passed_cutoff && (s_b_guide.adj_logit - 2.5).abs() < 1e-4);
+        assert!(
+            !s_b_low.passed_cutoff && s_b_low.conf < 0.50,
+            "low-support 2-read artifact in expressed guide locus must be pruned; got adj={} conf={}",
+            s_b_low.adj_logit,
+            s_b_low.conf
+        );
+        assert!(
+            !s_b_clip.passed_cutoff && s_b_clip.adj_logit < -2.0,
+            "guide splice-boundary soft-clip subchain must be crushed; got adj={}",
+            s_b_clip.adj_logit
+        );
+        assert!(
+            s_b_real.passed_cutoff && s_b_real.conf >= 0.50,
+            "well-supported 40-read withheld novel isoform must pass in guide locus; got adj={} conf={}",
+            s_b_real.adj_logit,
+            s_b_real.conf
+        );
+        assert!(
+            s_b_prom.passed_cutoff && s_b_prom.conf >= 0.50,
+            "intronic-promoter isoform protruding >50bp into guide intron must pass; got adj={} conf={}",
+            s_b_prom.adj_logit,
+            s_b_prom.conf
+        );
+        assert!(
+            !s_c_low.passed_cutoff,
+            "1-read artifact overlapping annotated guide locus must be pruned; got adj={} conf={}",
+            s_c_low.adj_logit, s_c_low.conf
+        );
+        assert!(
+            s_c_strong.passed_cutoff,
+            "20-read novel isoform overlapping annotated guide locus must pass; got adj={} conf={}",
+            s_c_strong.adj_logit, s_c_strong.conf
+        );
+    }
+
+    #[test]
+    fn pure_lr_opposite_strand_cdna_shadow_penalty() {
+        use crate::types::LongReadCalibration;
+
+        let net = make_bias_scorer_net(2.0, 1.0);
+        let mut calib_ont = make_base_calib(1);
+        calib_ont.is_pure_long_read = true;
+        calib_ont.long_reads = vec![LongReadCalibration {
+            sample_name: "ont_cdna".into(),
+            read_count: 500_000,
+            median_read_len: 1200.0,
+            mean_error_rate: 0.035,
+            mean_indel_rate: 0.025,
+            ..Default::default()
+        }];
+        let mut calib_hifi = calib_ont.clone();
+        calib_hifi.long_reads[0].mean_error_rate = 0.002;
+        calib_hifi.long_reads[0].mean_indel_rate = 0.002;
+
+        // Locus 1: Ultra-deep sense gene (500 reads) on Plus strand + trace (< 2% = 0.4%)
+        // opposite-strand cDNA shadow on Minus strand -> pruned on ONT, unpenalized on clean HiFi.
+        let mut sense_dom_1 = make_base_candidate(
+            0,
+            10_000,
+            15_200,
+            Strand::Plus,
+            vec![(10_000, 10_200), (12_000, 12_200), (15_000, 15_200)],
+            vec![500.0],
+            vec![0.99],
+        );
+        sense_dom_1.long_read_support = 500.0;
+
+        let mut opp_shadow = make_base_candidate(
+            0,
+            10_100,
+            15_100,
+            Strand::Minus,
+            vec![(10_100, 10_300), (14_900, 15_100)],
+            vec![2.0],
+            vec![0.90],
+        );
+        opp_shadow.long_read_support = 2.0;
+
+        // Locus 2: Separate ultra-deep sense gene (500 reads) on Plus strand + genuine
+        // antisense lncRNA (>= 2% = 4%) on Minus strand -> preserved on ONT with zero penalty!
+        let mut sense_dom_2 = make_base_candidate(
+            0,
+            50_000,
+            55_200,
+            Strand::Plus,
+            vec![(50_000, 50_200), (52_000, 52_200), (55_000, 55_200)],
+            vec![500.0],
+            vec![0.99],
+        );
+        sense_dom_2.long_read_support = 500.0;
+
+        let mut true_antisense = make_base_candidate(
+            0,
+            50_500,
+            54_800,
+            Strand::Minus,
+            vec![(50_500, 50_700), (54_600, 54_800)],
+            vec![20.0],
+            vec![0.98],
+        );
+        true_antisense.long_read_support = 20.0;
+
+        let batch = vec![sense_dom_1, opp_shadow, sense_dom_2, true_antisense];
+        let out_ont = score_candidates(batch.clone(), &net, &calib_ont);
+        let out_hifi = score_candidates(batch, &net, &calib_hifi);
+
+        fn find_ex<'a>(out: &'a [ScoredTranscript], ex: &[(u32, u32)]) -> &'a ScoredTranscript {
+            out.iter()
+                .find(|st| st.candidate.exons.as_slice() == ex)
+                .unwrap()
+        }
+        let s_shad_ont = find_ex(&out_ont, &[(10_100, 10_300), (14_900, 15_100)]);
+        let s_shad_hifi = find_ex(&out_hifi, &[(10_100, 10_300), (14_900, 15_100)]);
+        let s_lnc_ont = find_ex(&out_ont, &[(50_500, 50_700), (54_600, 54_800)]);
+
+        assert!(
+            !s_shad_ont.passed_cutoff && s_shad_ont.adj_logit < -2.0,
+            "trace (<2%) opposite-strand ONT cDNA shadow must be pruned; got adj={} conf={}",
+            s_shad_ont.adj_logit,
+            s_shad_ont.conf
+        );
+        assert!(
+            s_shad_hifi.passed_cutoff && (s_shad_hifi.adj_logit - 2.0).abs() < 1e-4,
+            "clean HiFi must incur zero opposite-strand shadow penalty; got adj={}",
+            s_shad_hifi.adj_logit
+        );
+        assert!(
+            s_lnc_ont.passed_cutoff && (s_lnc_ont.adj_logit - 2.0).abs() < 1e-4,
+            "genuine >=2% antisense lncRNA must incur zero shadow penalty; got adj={}",
+            s_lnc_ont.adj_logit
+        );
+    }
 }

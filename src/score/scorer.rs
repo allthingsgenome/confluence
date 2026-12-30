@@ -39,11 +39,11 @@ const UNIFIED_SE_CALC_MIN_TAU: f32 = 0.06;
 
 // Standalone `--long` Empirical Bayes locus-depth calibration constants (strictly gated on
 // `calib.is_pure_long_read()`; short-read and hybrid paths never touch these).
-const PURE_LR_SPARSE_LOCUS_DEPTH: f32 = 4.0;
-const PURE_LR_CLEAN_LOG_COEFF: f32 = 1.00;
+const PURE_LR_SPARSE_LOCUS_DEPTH: f32 = 6.0;
+const PURE_LR_CLEAN_LOG_COEFF: f32 = 0.65;
 const PURE_LR_CLEAN_LOG_SCALE: f32 = 10.0;
-const PURE_LR_NOISY_SQRT_COEFF: f32 = 0.55;
-const PURE_LR_NOISY_LIN_COEFF: f32 = 0.065;
+const PURE_LR_NOISY_LIN_COEFF: f32 = 0.044;
+const PURE_LR_NOISY_QUAD_KD: f32 = 55.0;
 const PURE_LR_BG_LAMBDA: f32 = 2.25;
 const PURE_LR_SUB_EPS: f32 = 0.38;
 const PURE_LR_SUB_LAMBDA: f32 = 2.00;
@@ -57,6 +57,49 @@ const PURE_LR_SHIFT_NON3N_MAX_REL: f32 = 0.06;
 const PURE_LR_SHIFT_NON3N_LAMBDA: f32 = 3.50;
 const PURE_LR_SHIFT_3N_MAX_REL: f32 = 0.025;
 const PURE_LR_SHIFT_3N_LAMBDA: f32 = 3.00;
+// Opposite-strand cDNA RT/alignment shadow penalty (gated on `sev > 0`, `opp_cov >= 100`,
+// and `< 2%` antisense-to-sense ratio so genuine human antisense lncRNAs stay 100% protected).
+const PURE_LR_OPP_SHADOW_MIN_COV: f32 = 100.0;
+const PURE_LR_OPP_SHADOW_MAX_REL: f32 = 0.02;
+const PURE_LR_OPP_SHADOW_COEFF: f32 = 0.020;
+const PURE_LR_OPP_SHADOW_LAMBDA: f32 = 3.20;
+// Exon-internal RT template-switching deletion ("cryptic exitron") penalty (gated strictly on
+// noisy ONT `sev > 0`, `!is_guide`, intron <= 1000 bp strictly interior (>= 10 bp margin) to an
+// exon of a >= 25-read sibling at < 10% relative abundance; clean HiFi & `-G` guides incur 0).
+const PURE_LR_RT_DEL_MIN_PARENT: f32 = 25.0;
+const PURE_LR_RT_DEL_MAX_REL: f32 = 0.10;
+const PURE_LR_RT_DEL_MAX_INTRON_BP: u32 = 1000;
+const PURE_LR_RT_DEL_EXON_MARGIN_BP: u32 = 10;
+const PURE_LR_RT_DEL_COEFF: f32 = 0.30;
+const PURE_LR_RT_DEL_LAMBDA: f32 = 3.80;
+// Locus-local Bayesian prior for unannotated candidates inside annotated `-G` gene loci
+// (strictly zero when `!locus_has_expressed_guide && !locus_overlaps_guide`, preserving 100%
+// exact de novo sensitivity on unannotated/masked novel genes such as `tusco_novel`).
+const PURE_LR_GUIDED_LOW_COV_LAMBDA_CLEAN: f32 = 1.45;
+const PURE_LR_GUIDED_LOW_COV_LAMBDA_NOISY_ADD: f32 = 1.05;
+const PURE_LR_GUIDED_REF_COV_CLEAN: f32 = 4.0;
+const PURE_LR_GUIDED_REF_COV_NOISY_ADD: f32 = 5.0;
+const PURE_LR_GUIDED_REL_LAMBDA_CLEAN: f32 = 1.25;
+const PURE_LR_GUIDED_REL_LAMBDA_NOISY_ADD: f32 = 0.95;
+const PURE_LR_GUIDED_REL_COEFF_CLEAN: f32 = 0.010;
+const PURE_LR_GUIDED_REL_COEFF_NOISY_ADD: f32 = 0.085;
+const PURE_LR_GUIDED_SUB_BASE: f32 = 2.50;
+const PURE_LR_GUIDED_SUB_LAMBDA: f32 = 3.00;
+const PURE_LR_GUIDED_SUB_DAMP_CLEAN: f32 = 0.30;
+const PURE_LR_GUIDED_SUB_DAMP_NOISY_ADD: f32 = 0.30;
+const PURE_LR_GUIDED_SS_CLIP_PENALTY: f32 = 6.00;
+const PURE_LR_GUIDED_UNPHASED_LAMBDA: f32 = 2.20;
+const PURE_LR_GUIDED_OV_LOW_COV_LAMBDA_CLEAN: f32 = 2.10;
+const PURE_LR_GUIDED_OV_LOW_COV_LAMBDA_NOISY_ADD: f32 = 0.60;
+const PURE_LR_GUIDED_OV_REF_COV_CLEAN: f32 = 4.5;
+const PURE_LR_GUIDED_OV_REF_COV_NOISY_ADD: f32 = 2.5;
+const PURE_LR_GUIDED_NOVEL_MAP_TAU: f32 = 0.50;
+const PURE_LR_IRREPLACEABLE_DMDL: f32 = -200.0;
+const PURE_LR_IRREPLACEABLE_MIN_INTRONS: usize = 7;
+const PURE_LR_IRREPLACEABLE_STRONG_DMDL: f32 = -800.0;
+const PURE_LR_IRREPLACEABLE_STRONG_MIN_COV: f32 = 25.0;
+const PURE_LR_IRREPLACEABLE_STRONG_MIN_INTRONS: usize = 5;
+const PURE_LR_TRUNC_EXON_PROTRUDE_TOL_BP: u32 = 50;
 const TWO_EXON_STRATUM_MIN_TAU: f32 = 0.19;
 const TWO_EXON_SPLICED_MAX_TAU: f32 = 0.18;
 const DUAL_HEAD_TWO_EXON_STRATUM_MIN_TAU: f32 = 0.28;
@@ -399,9 +442,11 @@ pub fn score_candidates(
 
     // Standalone `--long` Empirical Bayes locus-depth calibration & sub-chain fragment guard
     // (strictly gated on `calib.is_pure_long_read()`; short-read and hybrid are 100% untouched).
-    if is_pure_lr {
-        apply_pure_long_read_locus_calibration(&mut pre, &groups, calib);
-    }
+    let in_expressed_guide_locus: Vec<bool> = if is_pure_lr {
+        apply_pure_long_read_locus_calibration(&mut pre, &groups, calib)
+    } else {
+        Vec::new()
+    };
 
     if !saved_raw_tokens.is_empty() {
         for ((c, _, _, _, _), raw_opt) in pre.iter_mut().zip(saved_raw_tokens) {
@@ -534,9 +579,10 @@ pub fn score_candidates(
     let two_ex_guard_min_cov = TWO_EXON_GUARD_MIN_COV * (1.0 - 0.80 * shallow_alpha);
     let mut scored: Vec<ScoredTranscript> = pre
         .into_iter()
+        .enumerate()
         .map(
-            |(candidate, raw_logit, adj_logit, p_present, is_expressed_guide)| {
-                let tau_c = match candidate.exons.len() {
+            |(idx, (candidate, raw_logit, adj_logit, p_present, is_expressed_guide))| {
+                let mut tau_c = match candidate.exons.len() {
                     0 | 1 => tau_1ex,
                     2 => {
                         if candidate.delta_mdl_on_removal < TWO_EXON_MDL_GUARD
@@ -550,6 +596,16 @@ pub fn score_candidates(
                     }
                     _ => tau_multi,
                 };
+                // Strictly locus-local MAP threshold (`p >= 0.50`) for unannotated candidates
+                // sharing a locus with an already-expressed `-G` guide in standalone `--long`
+                // mode. Unannotated gene loci (`!in_expressed_guide_locus`, e.g. `tusco_novel`)
+                // and all de novo / short-read / hybrid runs keep exact `tau_c`.
+                if is_pure_lr
+                    && !is_expressed_guide
+                    && in_expressed_guide_locus.get(idx).copied().unwrap_or(false)
+                {
+                    tau_c = tau_c.max(PURE_LR_GUIDED_NOVEL_MAP_TAU);
+                }
                 let passed_cutoff =
                     (p_present.is_finite() && p_present >= tau_c) || is_expressed_guide;
                 let conf = if passed_cutoff && is_expressed_guide {
@@ -857,12 +913,19 @@ struct PureLrPenaltyInput {
     lrs: f32,
     loc_sum: f32,
     loc_max: f32,
+    opp_cov: f32,
+    rt_del_parent: f32,
     sub_parent: f32,
     ss_clip_parent: f32,
     shift_non3n_parent: f32,
     shift_3n_parent: f32,
     sev: f32,
     fl_locus: bool,
+    locus_has_expressed_guide: bool,
+    locus_overlaps_guide: bool,
+    guide_loc_sum: f32,
+    guide_sub_parent: f32,
+    guide_ss_clip: bool,
 }
 
 #[inline]
@@ -874,10 +937,13 @@ fn compute_pure_lr_locus_penalty(inp: PureLrPenaltyInput) -> f32 {
     // 1. Empirical Bayes locus-depth dispersion penalty:
     //    - Clean HiFi (`sev == 0`): logarithmic locus dispersion protects minor 10-50 read
     //      isoforms inside deep 10k-read loci while filtering 1-2 read artifacts.
-    //    - Noisy ONT (`sev > 0`): adds Pass-1 noise-gated sqrt + linear artifact floor.
+    //    - Noisy ONT (`sev > 0`): smooth rational Michaelis-Menten onset (`d^2 / (d + K_d)`)
+    //      stays gentle at shallow/moderate loci (`D = 6..35`, preserving genuine 2-6 read ONT
+    //      isoforms) while ramping asymptotically linearly at deep loci (`D >= 90`) to crisply
+    //      prune noisy ONT / deep spike-in debris.
     let mu_clean = PURE_LR_CLEAN_LOG_COEFF * (d_excess / PURE_LR_CLEAN_LOG_SCALE).ln_1p();
-    let mu_noisy =
-        inp.sev * (PURE_LR_NOISY_SQRT_COEFF * d_excess.sqrt() + PURE_LR_NOISY_LIN_COEFF * d_excess);
+    let d_eff_lin = (d_excess * d_excess) / (d_excess + PURE_LR_NOISY_QUAD_KD);
+    let mu_noisy = inp.sev * (PURE_LR_NOISY_LIN_COEFF * d_eff_lin);
     let mu_loc = mu_clean + mu_noisy;
     let rel_ev = (w_ev / inp.loc_max.max(1e-6)).clamp(0.0, 1.0);
     let pen_bg = if mu_loc > 0.0 {
@@ -942,7 +1008,155 @@ fn compute_pure_lr_locus_penalty(inp: PureLrPenaltyInput) -> f32 {
         0.0
     };
 
-    pen_bg + pen_sub.max(pen_ss_clip) + pen_shift + pen_lrs
+    // 3b. Opposite-strand cDNA RT/alignment shadow penalty (noisy ONT / unoriented cDNA only):
+    //     when an unannotated candidate sits opposite a deep (>= 100 read) sense locus at < 2%
+    //     of sense coverage, apply a smooth Empirical Bayes antisense-leakage penalty. Genuine
+    //     human antisense lncRNAs (>= 2% of sense or sense < 100 reads) and clean HiFi (`sev == 0`)
+    //     incur zero penalty.
+    let pen_opp = if inp.sev > 0.0
+        && inp.opp_cov >= PURE_LR_OPP_SHADOW_MIN_COV
+        && w_ev < PURE_LR_OPP_SHADOW_MAX_REL * inp.opp_cov
+    {
+        inp.sev
+            * PURE_LR_OPP_SHADOW_LAMBDA
+            * ((PURE_LR_OPP_SHADOW_COEFF * inp.opp_cov) / w_ev).ln_1p()
+    } else {
+        0.0
+    };
+
+    // 3c. Exon-internal RT template-switching deletion penalty (noisy ONT / cDNA only):
+    //     suppresses low-fraction (< 10%) cryptic introns (<= 1000 bp) carved strictly inside a
+    //     single exon of a >= 25-read sibling isoform (e.g. RT microhomology deletion inside a
+    //     mono-exonic or terminal exon). Clean HiFi (`sev == 0`), genuine >= 10% intron-retention
+    //     splicing, and expressed `-G` guides incur zero penalty.
+    let pen_rt_del = if inp.sev > 0.0
+        && inp.rt_del_parent >= PURE_LR_RT_DEL_MIN_PARENT
+        && w_ev < PURE_LR_RT_DEL_MAX_REL * inp.rt_del_parent
+    {
+        inp.sev
+            * PURE_LR_RT_DEL_LAMBDA
+            * ((PURE_LR_RT_DEL_COEFF * inp.rt_del_parent) / w_ev).ln_1p()
+    } else {
+        0.0
+    };
+
+    // 4. Locus-local guided novel-isoform Bayesian prior:
+    //    - Wholly unannotated gene loci (`!locus_has_expressed_guide && !locus_overlaps_guide`,
+    //      including ALL masked `tusco_novel` genes and intergenic novel genes): ZERO penalty!
+    //    - Expressed `-G` guide loci (`locus_has_expressed_guide`): noise-scaled low-support +
+    //      relative-abundance prior, undamped splice-boundary soft-clip suppression (`guide_ss_clip`),
+    //      damped exon-contained sub-chain penalty, and unphased recombinant guard.
+    //    - Annotated `-G` loci with no exact guide admitted (`locus_overlaps_guide`, or a sample
+    //      in a multi-sample cohort where guides are expressed in other samples): gentle
+    //      low-support prior suppressing 1-2 read truncated/jitter artifacts without harming
+    //      genuinely well-supported withheld novel isoforms (`cov >= 5+`).
+    let ov_pen = if inp.locus_overlaps_guide {
+        let ov_lam = PURE_LR_GUIDED_OV_LOW_COV_LAMBDA_CLEAN
+            + PURE_LR_GUIDED_OV_LOW_COV_LAMBDA_NOISY_ADD * inp.sev;
+        let ov_ref =
+            PURE_LR_GUIDED_OV_REF_COV_CLEAN + PURE_LR_GUIDED_OV_REF_COV_NOISY_ADD * inp.sev;
+        ov_lam * (ov_ref / w_ev).ln_1p()
+    } else {
+        0.0
+    };
+    let pen_guided = if inp.locus_has_expressed_guide && inp.guide_loc_sum > 0.0 {
+        let g_sum = inp.guide_loc_sum.max(0.0);
+        let g_share = g_sum / (g_sum + w_ev);
+        let low_lam =
+            PURE_LR_GUIDED_LOW_COV_LAMBDA_CLEAN + PURE_LR_GUIDED_LOW_COV_LAMBDA_NOISY_ADD * inp.sev;
+        let low_ref = PURE_LR_GUIDED_REF_COV_CLEAN + PURE_LR_GUIDED_REF_COV_NOISY_ADD * inp.sev;
+        let rel_lam =
+            PURE_LR_GUIDED_REL_LAMBDA_CLEAN + PURE_LR_GUIDED_REL_LAMBDA_NOISY_ADD * inp.sev;
+        let rel_coeff =
+            PURE_LR_GUIDED_REL_COEFF_CLEAN + PURE_LR_GUIDED_REL_COEFF_NOISY_ADD * inp.sev;
+        let g_nov = low_lam * (low_ref / w_ev).ln_1p() * g_share
+            + rel_lam * ((rel_coeff * g_sum) / w_ev).ln_1p();
+        let g_sub = if inp.guide_ss_clip {
+            PURE_LR_GUIDED_SS_CLIP_PENALTY
+        } else if inp.guide_sub_parent > 0.0 {
+            let rel_g = (w_ev / inp.guide_sub_parent.max(1e-6)).clamp(0.0, 4.0);
+            let damp_scale =
+                PURE_LR_GUIDED_SUB_DAMP_CLEAN + PURE_LR_GUIDED_SUB_DAMP_NOISY_ADD * inp.sev;
+            let damp = (-rel_g / damp_scale).exp();
+            damp * (PURE_LR_GUIDED_SUB_BASE
+                + PURE_LR_GUIDED_SUB_LAMBDA * ((1.5 * inp.guide_sub_parent) / w_ev).ln_1p())
+        } else {
+            0.0
+        };
+        let g_unphased = if inp.fl_locus && inp.lrs < 1.0 && w_cov >= 0.5 && g_share >= 0.15 {
+            PURE_LR_GUIDED_UNPHASED_LAMBDA * (w_cov / inp.lrs.max(0.25)).ln_1p() * g_share
+        } else {
+            0.0
+        };
+        (g_nov + g_sub + g_unphased).max(ov_pen)
+    } else {
+        ov_pen
+    };
+
+    pen_bg + pen_sub.max(pen_ss_clip) + pen_shift + pen_lrs + pen_opp + pen_rt_del + pen_guided
+}
+
+/// Returns `true` when `cand_introns` contains an intron `<= 1000 bp` strictly contained
+/// (`>= 10 bp` interior margin on both sides) inside any single exon of `sib_exons` — the
+/// geometric signature of an RT intramolecular template-switching deletion aligned as a cryptic
+/// intron inside an abundant unspliced or terminal exon.
+#[inline]
+fn has_exon_internal_rt_deletion_intron(
+    cand_introns: &[(u32, u32)],
+    sib_exons: &[(u32, u32)],
+) -> bool {
+    for &(d, a) in cand_introns {
+        if a <= d || a - d > PURE_LR_RT_DEL_MAX_INTRON_BP {
+            continue;
+        }
+        for &(es, ee) in sib_exons {
+            if es.saturating_add(PURE_LR_RT_DEL_EXON_MARGIN_BP) < d
+                && a.saturating_add(PURE_LR_RT_DEL_EXON_MARGIN_BP) < ee
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `sub_introns` is a strict contiguous sub-slice of `par_introns` AND
+/// `sub`'s outer 5'/3' coordinates lie inside `par`'s flanking exons (within `±50 bp`). A real
+/// biological alternative promoter or intronic polyadenylation isoform protruding `> 50 bp` into
+/// a skipped intron of `par` cannot arise from 5'/3'-truncation of `par` and returns `false`.
+#[inline]
+fn is_exon_contained_truncation_subchain(
+    sub_start: u32,
+    sub_end: u32,
+    sub_introns: &[(u32, u32)],
+    par_introns: &[(u32, u32)],
+    par_exons: &[(u32, u32)],
+) -> bool {
+    let m = sub_introns.len();
+    let n = par_introns.len();
+    if m == 0 || m >= n {
+        return false;
+    }
+    let has_exons = par_exons.len() == n + 1;
+    for k in 0..=(n - m) {
+        if par_introns[k..(k + m)] != sub_introns[..] {
+            continue;
+        }
+        if !has_exons {
+            return true;
+        }
+        let left_ok = k == 0
+            || sub_start.saturating_add(PURE_LR_TRUNC_EXON_PROTRUDE_TOL_BP) >= par_exons[k].0;
+        let right_ok = k + m == n
+            || sub_end
+                <= par_exons[k + m]
+                    .1
+                    .saturating_add(PURE_LR_TRUNC_EXON_PROTRUDE_TOL_BP);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// Apply Empirical Bayes locus-depth calibration and sub-chain truncation pruning strictly
@@ -955,12 +1169,89 @@ fn compute_pure_lr_locus_penalty(inp: PureLrPenaltyInput) -> f32 {
 ///   active samples and take the minimum penalty across samples, protecting 1-of-N
 ///   cell-type-specific isoforms while keeping technical-replicate precision high.
 /// - Expressed `-G` guide candidates and single-exon candidates are left unpenalized.
+/// - Returns a per-candidate boolean vector marking unannotated candidates that share a locus
+///   with at least one expressed `-G` guide (`locus_has_expressed_guide`).
 fn apply_pure_long_read_locus_calibration(
     pre: &mut [(CandidateTranscript, f32, f32, f32, bool)],
     groups: &[Vec<usize>],
     calib: &CohortCalibration,
-) {
+) -> Vec<bool> {
     let sev_pool = calib.pure_lr_pooled_noise_weight();
+    let mut in_expressed_guide_locus = vec![false; pre.len()];
+
+    // Precompute O(N log N) opposite-strand overlapping coverage index for noisy ONT / unoriented
+    // cDNA libraries (`sev_pool > 0` or any sample with `excess_noise_weight() > 0`) to suppress
+    // trace (< 2%) antisense cDNA shadows opposite ultra-deep (>= 100 read) sense genes.
+    let any_noisy_lr = sev_pool > 0.0
+        || calib
+            .long_reads
+            .iter()
+            .any(|lc| lc.excess_noise_weight() > 0.0);
+    let mut opp_cov_per_cand = vec![0.0_f32; pre.len()];
+    if any_noisy_lr {
+        // Store (start, end, w_cov, prefix_max_end) per (chrom_id, strand).
+        type OppStrandCovMap = HashMap<(usize, Strand), Vec<(u32, u32, f32, u32)>>;
+        let mut by_cs: OppStrandCovMap = HashMap::new();
+        for (ci, (c, _, _, _, _)) in pre.iter().enumerate() {
+            if c.strand == Strand::Unstranded {
+                continue;
+            }
+            let w_sum = if !c.weights_per_sample.is_empty() {
+                c.weights_per_sample
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .sum::<f32>()
+            } else if c.cov_mean.is_finite() {
+                c.cov_mean.max(0.0)
+            } else {
+                0.0
+            };
+            if w_sum <= 0.0 {
+                continue;
+            }
+            let cs = c.exons.first().map(|e| e.0).unwrap_or(c.start);
+            let ce = c.exons.last().map(|e| e.1).unwrap_or(c.end).max(cs + 1);
+            let _ = ci;
+            by_cs
+                .entry((c.chrom_id, c.strand))
+                .or_default()
+                .push((cs, ce, w_sum, 0));
+        }
+        for ivs in by_cs.values_mut() {
+            ivs.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
+            let mut max_e = 0u32;
+            for item in ivs.iter_mut() {
+                if item.1 > max_e {
+                    max_e = item.1;
+                }
+                item.3 = max_e;
+            }
+        }
+        for (ci, (c, _, _, _, _)) in pre.iter().enumerate() {
+            if c.strand == Strand::Unstranded {
+                continue;
+            }
+            let Some(opp_ivs) = by_cs.get(&(c.chrom_id, c.strand.flip())) else {
+                continue;
+            };
+            let cs = c.exons.first().map(|e| e.0).unwrap_or(c.start);
+            let ce = c.exons.last().map(|e| e.1).unwrap_or(c.end).max(cs + 1);
+            let hi = opp_ivs.partition_point(|&(s, _, _, _)| s < ce);
+            let mut idx = hi;
+            let mut tot = 0.0_f32;
+            while idx > 0 {
+                idx -= 1;
+                if opp_ivs[idx].3 <= cs {
+                    break;
+                }
+                if opp_ivs[idx].1 > cs {
+                    tot += opp_ivs[idx].2;
+                }
+            }
+            opp_cov_per_cand[ci] = tot;
+        }
+    }
 
     for grp in groups {
         let m = grp.len();
@@ -1009,8 +1300,37 @@ fn apply_pure_long_read_locus_calibration(
 
         let loc_sum_cov: f32 = w_cov.iter().sum();
         let loc_max_cov: f32 = w_cov.iter().copied().fold(0.0_f32, f32::max);
-        let loc_max_lrs: f32 = lrs.iter().copied().fold(0.0_f32, f32::max);
-        let fl_locus = loc_max_lrs >= 5.0 && loc_max_lrs >= 0.35 * loc_max_cov.max(1.0);
+        // Track the longest intron chain in this locus that achieved strong full-length spanning
+        // read support (`lrs >= 5` and `lrs >= 0.35 * cov`). A candidate is only expected to have
+        // full-length spanning reads when a sibling of comparable or greater length (`len + 1 >=
+        // n_int_i`) achieved full-length support — protecting genuinely long 5'-truncated isoforms
+        // (`n_int = 8..40`, `lrs == 0`) from being penalized solely because a short 2-intron
+        // sibling in the same locus had full-length reads.
+        let max_fl_introns: usize = (0..m)
+            .filter(|&j| lrs[j] >= 5.0 && lrs[j] >= 0.35 * w_cov[j].max(1.0))
+            .map(|j| introns_list[j].len())
+            .max()
+            .unwrap_or(0);
+
+        let mut locus_has_expressed_guide = false;
+        let mut locus_overlaps_guide = false;
+        let mut guide_loc_sum = 0.0_f32;
+        for (j, &cj) in grp.iter().enumerate() {
+            if pre[cj].0.overlaps_guide_locus {
+                locus_overlaps_guide = true;
+            }
+            if pre[cj].4 {
+                locus_has_expressed_guide = true;
+                guide_loc_sum += w_cov[j];
+            }
+        }
+        if locus_has_expressed_guide || locus_overlaps_guide {
+            for &cj in grp {
+                if !pre[cj].4 {
+                    in_expressed_guide_locus[cj] = true;
+                }
+            }
+        }
 
         let use_multi_weights = max_w_len > 1;
         let use_multi_lr = !use_multi_weights && max_lrs_len > 1;
@@ -1025,13 +1345,16 @@ fn apply_pure_long_read_locus_calibration(
 
         let mut samp_loc_sum = Vec::new();
         let mut samp_loc_max = Vec::new();
+        let mut samp_guide_sum = Vec::new();
         let mut sev_locus = sev_pool;
         if has_multi_sample {
             samp_loc_sum.resize(n_samp, 0.0_f32);
             samp_loc_max.resize(n_samp, 0.0_f32);
+            samp_guide_sum.resize(n_samp, 0.0_f32);
             let mut samp_total_depth = vec![0.0_f32; n_samp];
             for &ci in grp {
                 let c = &pre[ci].0;
+                let is_g_ci = pre[ci].4;
                 let arr = if use_multi_weights {
                     &c.weights_per_sample
                 } else {
@@ -1041,6 +1364,9 @@ fn apply_pure_long_read_locus_calibration(
                     let v = arr.get(s).copied().unwrap_or(0.0);
                     let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
                     samp_loc_sum[s] += v;
+                    if is_g_ci {
+                        samp_guide_sum[s] += v;
+                    }
                     if v > samp_loc_max[s] {
                         samp_loc_max[s] = v;
                     }
@@ -1092,30 +1418,64 @@ fn apply_pure_long_read_locus_calibration(
 
             let mut sub_parent_cov = 0.0_f32;
             let mut ss_clip_parent_cov = 0.0_f32;
+            let mut guide_sub_parent_cov = 0.0_f32;
+            let mut guide_ss_clip = false;
             let mut shift_non3n_parent_cov = 0.0_f32;
             let mut shift_3n_parent_cov = 0.0_f32;
-            let mut sub_rel: Vec<(usize, bool)> = Vec::new();
+            let mut rt_del_parent_cov = 0.0_f32;
+            let mut sub_rel: Vec<(usize, bool, bool)> = Vec::new();
             let mut shift_rel: Vec<(usize, bool)> = Vec::new();
+            let mut rt_del_rel: Vec<usize> = Vec::new();
             for j in 0..m {
                 if i == j {
                     continue;
                 }
+                if any_noisy_lr
+                    && w_cov[j] >= PURE_LR_RT_DEL_MIN_PARENT
+                    && has_exon_internal_rt_deletion_intron(&introns_list[i], &pre[grp[j]].0.exons)
+                {
+                    if has_multi_sample {
+                        rt_del_rel.push(j);
+                    }
+                    if w_cov[j] > rt_del_parent_cov {
+                        rt_del_parent_cov = w_cov[j];
+                    }
+                }
                 if introns_list[j].len() > introns_list[i].len() {
                     if is_contiguous_intron_subchain(&introns_list[i], &introns_list[j]) {
+                        let is_trunc_sub = is_exon_contained_truncation_subchain(
+                            ci_start,
+                            ci_end,
+                            &introns_list[i],
+                            &introns_list[j],
+                            &pre[grp[j]].0.exons,
+                        );
+                        if !is_trunc_sub {
+                            continue;
+                        }
                         let is_ss_clip = is_splice_boundary_clipped_subchain(
                             ci_start,
                             ci_end,
                             &introns_list[i],
                             &introns_list[j],
                         );
+                        let j_is_exp_guide = pre[grp[j]].4;
                         if has_multi_sample {
-                            sub_rel.push((j, is_ss_clip));
+                            sub_rel.push((j, is_ss_clip, j_is_exp_guide));
                         }
                         if w_cov[j] > sub_parent_cov {
                             sub_parent_cov = w_cov[j];
                         }
                         if is_ss_clip && w_cov[j] > ss_clip_parent_cov {
                             ss_clip_parent_cov = w_cov[j];
+                        }
+                        if j_is_exp_guide {
+                            if w_cov[j] > guide_sub_parent_cov {
+                                guide_sub_parent_cov = w_cov[j];
+                            }
+                            if is_ss_clip && w_cov[j] >= 0.50 {
+                                guide_ss_clip = true;
+                            }
                         }
                     }
                 } else if introns_list[j].len() == introns_list[i].len() {
@@ -1136,7 +1496,21 @@ fn apply_pure_long_read_locus_calibration(
                 }
             }
 
-            let w_ev_pool = if fl_locus {
+            // An irreplaceable multi-exon isoform (`delta_mdl <= -200` with `cov >= 5`, `>= 7`
+            // introns, OR overwhelming `delta_mdl <= -800` with `cov >= 25`, `>= 5` introns)
+            // carries unique splice/exon coverage that no sibling can absorb; it is NOT an
+            // unphased flow-recombined chimera even when 5'-truncation leaves `lrs == 0`.
+            let irreplaceable_long = c_i.delta_mdl_on_removal.is_finite()
+                && ((c_i.delta_mdl_on_removal <= PURE_LR_IRREPLACEABLE_DMDL
+                    && w_cov[i] >= 5.0
+                    && introns_list[i].len() >= PURE_LR_IRREPLACEABLE_MIN_INTRONS)
+                    || (c_i.delta_mdl_on_removal <= PURE_LR_IRREPLACEABLE_STRONG_DMDL
+                        && w_cov[i] >= PURE_LR_IRREPLACEABLE_STRONG_MIN_COV
+                        && introns_list[i].len() >= PURE_LR_IRREPLACEABLE_STRONG_MIN_INTRONS));
+            let fl_expected_i = !irreplaceable_long
+                && max_fl_introns > 0
+                && max_fl_introns.saturating_add(1) >= introns_list[i].len();
+            let w_ev_pool = if fl_expected_i {
                 w_cov[i].max(0.25).min(lrs[i].max(0.25))
             } else {
                 w_cov[i].max(0.25)
@@ -1166,7 +1540,9 @@ fn apply_pure_long_read_locus_calibration(
                         .unwrap_or(sev_locus);
                     let mut sub_p_s = 0.0_f32;
                     let mut ss_clip_p_s = 0.0_f32;
-                    for &(j, is_ss_clip) in &sub_rel {
+                    let mut guide_sub_p_s = 0.0_f32;
+                    let mut guide_ss_clip_s = false;
+                    for &(j, is_ss_clip, j_is_exp_guide) in &sub_rel {
                         let arr_j = if use_multi_weights {
                             &pre[grp[j]].0.weights_per_sample
                         } else {
@@ -1179,6 +1555,14 @@ fn apply_pure_long_read_locus_calibration(
                             }
                             if is_ss_clip && w_js > ss_clip_p_s {
                                 ss_clip_p_s = w_js;
+                            }
+                            if j_is_exp_guide && w_js > 0.0 {
+                                if w_js > guide_sub_p_s {
+                                    guide_sub_p_s = w_js;
+                                }
+                                if is_ss_clip && w_js >= 0.50 {
+                                    guide_ss_clip_s = true;
+                                }
                             }
                         }
                     }
@@ -1201,14 +1585,26 @@ fn apply_pure_long_read_locus_calibration(
                             }
                         }
                     }
+                    let mut rt_del_p_s = 0.0_f32;
+                    for &j in &rt_del_rel {
+                        let arr_j = if use_multi_weights {
+                            &pre[grp[j]].0.weights_per_sample
+                        } else {
+                            &pre[grp[j]].0.lr_support_per_sample
+                        };
+                        let w_js = arr_j.get(s).copied().unwrap_or(0.0);
+                        if w_js.is_finite() && w_js > rt_del_p_s {
+                            rt_del_p_s = w_js;
+                        }
+                    }
                     // For a noisy-ONT singleton (`w_s < 2` & `sev_s >= 0.25`) inside a deep
                     // cohort gene, floor sample depth at the mean per-sample cohort depth so a
                     // lone noisy read in a shallow technical replicate cannot escape deep-locus
                     // pruning; clean HiFi (`sev_s < 0.25`) and replicated (`w_s >= 2`) isoforms
                     // are evaluated strictly against their own sample's depth & parent abundance.
+                    let n_f = n_samp as f32;
                     let (loc_sum_s, loc_max_s, sub_p_eff) =
                         if w_s < 2.0 && sev_s >= 0.25 && loc_sum_cov > PURE_LR_SPARSE_LOCUS_DEPTH {
-                            let n_f = n_samp as f32;
                             (
                                 samp_loc_sum[s].max(loc_sum_cov / n_f),
                                 samp_loc_max[s].max(loc_max_cov / n_f),
@@ -1217,18 +1613,35 @@ fn apply_pure_long_read_locus_calibration(
                         } else {
                             (samp_loc_sum[s], samp_loc_max[s], sub_p_s)
                         };
+                    let guide_sum_s = if locus_has_expressed_guide && w_s < 3.0 {
+                        samp_guide_sum[s].max(guide_loc_sum / n_f)
+                    } else {
+                        samp_guide_sum[s]
+                    };
+                    let guide_sub_s = if locus_has_expressed_guide && w_s < 3.0 {
+                        guide_sub_p_s.max(guide_sub_parent_cov / n_f)
+                    } else {
+                        guide_sub_p_s
+                    };
                     let pen_s = compute_pure_lr_locus_penalty(PureLrPenaltyInput {
                         w_cov: w_s,
                         w_ev: w_s,
                         lrs: w_s,
                         loc_sum: loc_sum_s,
                         loc_max: loc_max_s,
+                        opp_cov: opp_cov_per_cand[ci] / n_f,
+                        rt_del_parent: rt_del_p_s,
                         sub_parent: sub_p_eff,
                         ss_clip_parent: ss_clip_p_s,
                         shift_non3n_parent: shift_non3n_p_s,
                         shift_3n_parent: shift_3n_p_s,
                         sev: sev_s,
                         fl_locus: false,
+                        locus_has_expressed_guide,
+                        locus_overlaps_guide,
+                        guide_loc_sum: guide_sum_s,
+                        guide_sub_parent: guide_sub_s,
+                        guide_ss_clip: guide_ss_clip_s,
                     });
                     if pen_s < per_samp_best {
                         per_samp_best = pen_s;
@@ -1244,12 +1657,19 @@ fn apply_pure_long_read_locus_calibration(
                         lrs: lrs[i],
                         loc_sum: loc_sum_cov,
                         loc_max: loc_max_cov,
+                        opp_cov: opp_cov_per_cand[ci],
+                        rt_del_parent: rt_del_parent_cov,
                         sub_parent: sub_parent_cov,
                         ss_clip_parent: ss_clip_parent_cov,
                         shift_non3n_parent: shift_non3n_parent_cov,
                         shift_3n_parent: shift_3n_parent_cov,
                         sev: sev_locus,
-                        fl_locus,
+                        fl_locus: fl_expected_i,
+                        locus_has_expressed_guide,
+                        locus_overlaps_guide,
+                        guide_loc_sum,
+                        guide_sub_parent: guide_sub_parent_cov,
+                        guide_ss_clip,
                     })
                 }
             } else {
@@ -1259,12 +1679,19 @@ fn apply_pure_long_read_locus_calibration(
                     lrs: lrs[i],
                     loc_sum: loc_sum_cov,
                     loc_max: loc_max_cov,
+                    opp_cov: opp_cov_per_cand[ci],
+                    rt_del_parent: rt_del_parent_cov,
                     sub_parent: sub_parent_cov,
                     ss_clip_parent: ss_clip_parent_cov,
                     shift_non3n_parent: shift_non3n_parent_cov,
                     shift_3n_parent: shift_3n_parent_cov,
                     sev: sev_pool,
-                    fl_locus,
+                    fl_locus: fl_expected_i,
+                    locus_has_expressed_guide,
+                    locus_overlaps_guide,
+                    guide_loc_sum,
+                    guide_sub_parent: guide_sub_parent_cov,
+                    guide_ss_clip,
                 })
             };
 
@@ -1280,14 +1707,31 @@ fn apply_pure_long_read_locus_calibration(
             }
         }
     }
+    in_expressed_guide_locus
 }
 
 #[inline]
 fn is_expressed_guide_candidate(candidate: &CandidateTranscript, is_pure_lr: bool) -> bool {
-    candidate.reference_id.is_some()
-        && candidate.cov_mean >= 0.25
-        && (candidate.tpm_mean > 0.0 || is_pure_lr)
-        && candidate.weights_per_sample.iter().any(|&w| w >= 0.25)
+    if candidate.reference_id.is_none() {
+        return false;
+    }
+    if is_pure_lr {
+        // In pure `--long` mode, `graph.guide_transcripts` contains ONLY pre-vetted long-read-
+        // expressed guides. Accept guides backed by direct FSM long-read support (`>= 1.0`) or
+        // positive NNLS flow (`cov_mean >= 0.05` and some sample `w >= 0.05`) so 1-of-N cohort
+        // guides and flow-shared guides are preserved while zero-flow ghosts stay blocked.
+        (candidate.long_read_support.is_finite() && candidate.long_read_support >= 1.0)
+            || (candidate.cov_mean >= 0.05
+                && (candidate.weights_per_sample.is_empty()
+                    || candidate
+                        .weights_per_sample
+                        .iter()
+                        .any(|&w| w.is_finite() && w >= 0.05)))
+    } else {
+        candidate.cov_mean >= 0.25
+            && candidate.tpm_mean > 0.0
+            && candidate.weights_per_sample.iter().any(|&w| w >= 0.25)
+    }
 }
 
 fn eval_locus_group(

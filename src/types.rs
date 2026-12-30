@@ -1240,6 +1240,11 @@ pub struct SpliceGraph {
     /// via `build_long_read_splice_graphs` (always `false` in short-read and hybrid modes).
     #[serde(default)]
     pub is_pure_long_read: bool,
+    /// True strictly in standalone `--long -G` mode when at least one same-strand `-G` reference
+    /// guide overlaps this locus (always `false` in de novo, unannotated novel genes such as
+    /// `tusco_novel`, short-read, and hybrid modes).
+    #[serde(default)]
+    pub has_guide_locus_overlap: bool,
 }
 
 /// Isoform-resolved coupled nascent-mature kinetic metrics (Track C Pillar 1).
@@ -1380,6 +1385,11 @@ pub struct CandidateTranscript {
     /// overlapping the locus; populated only when `n_rna == 0 && n_long > 1`).
     #[serde(default)]
     pub lr_locus_depth_per_sample: Vec<f32>,
+    /// True strictly in standalone `--long -G` mode when the source locus overlapped at least
+    /// one same-strand `-G` guide transcript (`false` for wholly unannotated novel genes such
+    /// as `tusco_novel`, all de novo runs, and all short-read/hybrid runs).
+    #[serde(default)]
+    pub overlaps_guide_locus: bool,
 }
 
 impl Default for CandidateTranscript {
@@ -1420,6 +1430,7 @@ impl Default for CandidateTranscript {
             long_read_support: 0.0,
             lr_support_per_sample: Vec::new(),
             lr_locus_depth_per_sample: Vec::new(),
+            overlaps_guide_locus: false,
         }
     }
 }
