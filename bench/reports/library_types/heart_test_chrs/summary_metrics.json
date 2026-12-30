@@ -116,8 +116,8 @@
     "lnc_ctx_antisense_sn": 5.65,
     "lnc_ctx_sense_sn": 2.57,
     "lnc_ctx_proximal_other_sn": 1.05,
-    "wall_sec": 62.8,
-    "max_rss_mb": 898.17
+    "wall_sec": 57.73,
+    "max_rss_mb": 938.21
   },
   {
     "method": "confluence_rna",

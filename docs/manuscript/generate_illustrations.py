@@ -533,7 +533,7 @@ def build_illus2_confluence_architecture(out_dir: Path) -> list[Path]:
 
     ax.text(
         50.0, 98.2,
-        "Confluence v2.0 Overview: Two-Pass Self-Calibrating Transcriptome Assembly",
+        "Confluence v2.1 Overview: Two-Pass Self-Calibrating Transcriptome Assembly",
         fontsize=12.8, fontweight="bold", color=TEXT_PRIMARY, ha="center", va="top",
     )
     ax.text(
@@ -1002,7 +1002,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
         ax_a.text(79.0, iy, itag, fontsize=6.7, fontweight="semibold", color=icol, ha="left", va="center", zorder=4)
     ax_a.text(
         50.0, 2.9,
-        "Exact FDSC (|V| ≤ 24) + bubble safety rank certify phasing; coupled nascent flow deconvolves synthesis & relative half-life",
+        "Exact FDSC (|V| ≤ 40) + bubble safety rank certify phasing; coupled nascent flow deconvolves synthesis & relative half-life",
         fontsize=6.5, color=TEXT_SECONDARY, ha="center", va="bottom", style="italic", zorder=4,
     )
 
@@ -1155,7 +1155,7 @@ def build_illus3_algorithmic_innovations(out_dir: Path) -> list[Path]:
     )
 
     fig.suptitle(
-        "Core Algorithmic Innovations in Confluence v2.0: SNV-Phased Safe-NMF-Flow, BoundaryNet & Unified PathScorerNet",
+        "Core Algorithmic Innovations in Confluence v2.1: SNV-Phased Safe-NMF-Flow, BoundaryNet & Unified PathScorerNet",
         fontsize=11.6,
         fontweight="bold",
         y=1.01,

@@ -314,15 +314,19 @@ def _render_typst_table(
         font_sz = "6.3pt"
         col_widths = "(1.00fr, 1.66fr, 0.68fr, 1.00fr, 0.68fr, 0.62fr, 1.04fr, 1.40fr, 1.04fr, 0.96fr)"
         inset = "(x: 2.4pt, y: 3.4pt)"
-    elif "**Table 4" in caption_md or ncols == 9:
+    elif "**Table 4" in caption_md:
+        font_sz = "6.4pt"
+        col_widths = "(1.66fr, 0.78fr, 0.98fr, 1.02fr, 0.94fr, 0.86fr, 0.82fr, 1.36fr)"
+        inset = "(x: 2.5pt, y: 3.4pt)"
+    elif "**Table 5" in caption_md or ncols == 9:
         font_sz = "6.3pt"
         col_widths = "(1.46fr, 1.10fr, 0.68fr, 1.14fr, 1.00fr, 1.04fr, 1.24fr, 1.14fr, 0.88fr)"
         inset = "(x: 2.4pt, y: 3.4pt)"
-    elif "**Table 6" in caption_md:
+    elif "**Table 7" in caption_md:
         font_sz = "5.95pt"
         col_widths = "(1.54fr, 0.64fr, 1.44fr, 0.94fr, 0.96fr, 1.56fr, 0.68fr, 0.88fr, 0.96fr, 0.92fr)"
         inset = "(x: 2.0pt, y: 3.3pt)"
-    elif "**Table 5" in caption_md or ncols == 10:
+    elif "**Table 6" in caption_md or ncols == 10:
         font_sz = "6.3pt"
         col_widths = "(1.32fr, 0.96fr, 1.16fr, 1.04fr, 0.88fr, 1.14fr, 0.88fr, 0.92fr, 0.94fr, 1.28fr)"
         inset = "(x: 2.4pt, y: 3.4pt)"
@@ -384,7 +388,7 @@ def _render_typst_figure(img_rel: str, caption_md: str) -> str:
     if "fig_summary_cross_cohort" in img_rel:
         max_h_in = 6.25
         max_w_frac = 1.00
-    elif "fig_lncrna_benchmark" in img_rel or "fig_denovo_novel_genes" in img_rel:
+    elif any(k in img_rel for k in ("fig_lncrna_benchmark", "fig_denovo_novel_genes", "fig_long_read_isobath")):
         max_h_in = 5.95
         max_w_frac = 1.00
     elif any(k in img_rel for k in ("fig_trimodal_benchmark", "fig_track_c_mechanistic", "fig_depth_downsampling", "fig_library_benchmark", "fig_new_datasets")):
@@ -541,7 +545,7 @@ def markdown_to_typst(md_text: str) -> str:
 )
 #v(10pt)
 #par(first-line-indent: 0pt, justify: false, spacing: 0.4em)[
-  #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 7.9pt, weight: "bold", tracking: 0.09em, fill: rgb("#169873"))[PREPRINT · COMPUTATIONAL TRANSCRIPTOMICS · CONFLUENCE v2.0]
+  #text(font: ("Nimbus Sans", "Liberation Sans", "DejaVu Sans"), size: 7.9pt, weight: "bold", tracking: 0.09em, fill: rgb("#169873"))[PREPRINT · COMPUTATIONAL TRANSCRIPTOMICS · CONFLUENCE v2.1]
 ]
 #v(3pt)
 #par(first-line-indent: 0pt, justify: false, leading: 0.50em, spacing: 0.6em)[

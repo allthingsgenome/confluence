@@ -149,7 +149,7 @@
       }
     },
     "confluence_long": {
-      "pred_total": 14484,
+      "pred_total": 14482,
       "se_n_ref": 4406,
       "se_n_pred": 1596,
       "se_sn": 5.02,
@@ -178,7 +178,7 @@
       "se_ref_matched": 221,
       "se_pred_matched": 222,
       "locus_pred_distribution": {
-        "protein_coding": 11641,
+        "protein_coding": 11639,
         "lncRNA": 1542,
         "other": 319,
         "intergenic_unannotated": 607,
@@ -215,7 +215,7 @@
           "ref_tx": 27518,
           "tp_ref_tx": 4390,
           "tx_recall_pct": 15.95,
-          "locus_pred_tx": 11641,
+          "locus_pred_tx": 11639,
           "locus_tp_pred": 4274,
           "locus_precision_pct": 36.72,
           "locus_f1_pct": 22.24,
