@@ -28,9 +28,9 @@
 
 Short-read transcriptome assemblers typically force an awkward trade-off. Single-sample tools miss shared splice junctions and transcript ends across replicates, while naive multi-sample pooling washes out cell-type-specific isoforms and merges adjacent genes through 3′ transcriptional readthrough. Worse, almost every assembler relies on hand-tuned coverage and intron thresholds calibrated to deep poly(A)-selected mRNA—degrading sharply on shallow sequencing, total RNA, long non-coding RNAs (lncRNAs), noisy Oxford Nanopore long reads, nascent transcription assays, or non-human genomes.
 
-**Confluence v2.1** resolves these tensions in a single self-calibrating pure-Rust binary with zero tuning knobs. Before assembling a single locus, Pass 1 streams the cohort to infer library strandedness, fragment geometry, active sequencing depth, intronic pre-mRNA background, per-sample heterozygous SNV phasing sites, long-read error/jitter/poly(A) characteristics, and resolution-matched nascent RNA polymerase II dynamics directly from the data. Pass 2 combines sparse light-cone `BoundaryNet` detection with fused AVX-512F/AVX2 kernels, coupled two-strand 5-state NDR nascent segmentation, pre-graph ONT consensus junction clustering and standalone `--long` calibration (jitter-resistant `-G` guidance with a locus-local Bayesian novel-isoform prior, `GC-AG`/`AT-AC` snap preservation, Pass-1 non-canonical/flanking-depth guards, 2D truncation-aware TSS/TES & poly(A)/PAS SE calling, molecule-proportional TPM, and deduplicated phasing-beam acceleration) alongside hybrid poly(A) 3′ TES priors, unspliced-domain lncRNA integrity guards, diploid heterozygous SNV haplotype phasing inside expanded `Safe-NMF-Flow` (`|V| <= 40`) with mathematical identifiability certificates and two-compartment kinetics, and a single end-to-end **unified 48-dim `PathScorerNet`** (`MultiViewPool` + 2-layer pairwise-biased Locus Set-Transformer + `LocusCompHead`, retiring post-hoc residual MLPs completely)—shipping all compact fp16 weights directly inside the executable:
+**Confluence** resolves these tensions in a single self-calibrating pure-Rust binary with zero tuning knobs. Before assembling a single locus, Pass 1 streams the cohort to infer library strandedness, fragment geometry, active sequencing depth, intronic pre-mRNA background, per-sample heterozygous SNV phasing sites, long-read error/jitter/poly(A) characteristics, and resolution-matched nascent RNA polymerase II dynamics directly from the data. Pass 2 combines sparse light-cone `BoundaryNet` detection with fused AVX-512F/AVX2 kernels, coupled two-strand 5-state NDR nascent segmentation, pre-graph ONT consensus junction clustering and standalone `--long` calibration (jitter-resistant `-G` guidance with empirical end-shift protection, PAS/poly(A)-anchored co-existing multi-UTR APA calling, and a locus-local Bayesian novel-isoform prior, `GC-AG`/`AT-AC` snap preservation, Pass-1 non-canonical/flanking-depth guards, 2D truncation-aware TSS/TES & poly(A)/PAS SE calling, molecule-proportional TPM, and deduplicated phasing-beam acceleration) alongside hybrid poly(A) 3′ TES priors, unspliced-domain lncRNA integrity guards, diploid heterozygous SNV haplotype phasing inside expanded `Safe-NMF-Flow` (`|V| <= 40`) with mathematical identifiability certificates and two-compartment kinetics, and a single end-to-end **unified 48-dim `PathScorerNet`** (`MultiViewPool` + 2-layer pairwise-biased Locus Set-Transformer + `LocusCompHead`, retiring post-hoc residual MLPs completely)—shipping all compact fp16 weights directly inside the executable:
 
-| Conventional Assemblers | Confluence v2.1 |
+| Conventional Assemblers | Confluence |
 | :--- | :--- |
 | Fixed coverage and junction thresholds tuned to deep poly(A) mRNA | Self-calibrating Pass-1 cohort profiling (strandedness, fragment geometry, adaptive active depth, intronic noise, het-SNV pileups, long-read error/polarity, nascent scales) |
 | Per-sample assembly or naive pooled merging | Expanded `Safe-NMF-Flow` (`|V| <= 40`) + diploid het-SNV haplotype phasing + bubble-identifiability certificates (`identifiability`, `safe_core_frac`) preserving rare 1-of-*N* isoforms |
@@ -43,10 +43,10 @@ Short-read transcriptome assemblers typically force an awkward trade-off. Single
 ## Architecture
 
 <p align="center">
-  <img src="docs/manuscript/figures/fig_illus2_confluence_architecture.png" alt="Confluence v2.1 End-to-End Architecture" width="100%" />
+  <img src="docs/manuscript/figures/fig_illus2_confluence_architecture.png" alt="Confluence End-to-End Architecture" width="100%" />
 </p>
 
-Confluence v2.1 integrates five deterministic pure-Rust subsystems with zero Python, C++, or ONNX runtime dependencies at inference:
+Confluence integrates five deterministic pure-Rust subsystems with zero Python, C++, or ONNX runtime dependencies at inference:
 
 - **Cohort Self-Calibration & Diploid SNV Sketching (`src/calibrate`, `src/io`, `src/sketch`)** — Streaming Pass-1 profiling over short-read RNA-seq (`--rna` `BAM`/`CRAM`), optional long reads (`--long` PacBio HiFi/Iso-Seq or ONT cDNA/Direct RNA), and nascent tracks (`--nascent` `BAM`/`CRAM` or `<plus>,<minus>` BigWig/bedGraph) automatically infers strandedness, fragment geometry, active sequencing depth (`mapped_bp / active_chrom_bp`), splice-junction noise floors, per-sample intronic pre-mRNA ratios, replicate similarity, long-read indel/jitter/polarity noise profiles, and resolution-matched nascent Pol II scales. When `-f` FASTA is supplied, Pass 1 simultaneously sketches per-sample heterozygous SNV pileups, SNV–junction links, and SNV–SNV read pairs into 2 Mb genomic tiles (256 MiB RAM budget with Zstd disk spill and eager post-locus tile release).
 
@@ -62,14 +62,14 @@ Confluence v2.1 integrates five deterministic pure-Rust subsystems with zero Pyt
 
 ## Benchmarks
 
-Evaluated across **12 core cohorts** (10 human cell lines/tissues including full-genome HepG2 and a 12-sample heterogeneous panel, plus zero-shot full-genome Mouse mESC and *Drosophila* S2), **5+2 tri-modal/hybrid cohorts**, **108 bidirectional standalone long-read runs** against `isobath v0.3.0` and `StringTie 3.0.3` across 8 ENCODE, LRGASP, UHRR-TUSCO, 180-gene, and SG-NEx suites, **140 sequencing-depth runs (`100% → 1%`)**, **14 diverse RNA-seq library chemistries**, **3 unseen primary tissues/stem cells** (Heart, Liver, H1-hESC), and a **4th zero-shot animal phylum (*C. elegans* N2)**—with **zero** per-cohort retraining or parameter tuning (and 100% bit-exact invariance across all non-long-read modes from v2.0.0 to v2.1.0)—Confluence v2.1 leads state-of-the-art baselines (`StringTie3 3.0.3`, `isobath 0.3.0`, `Scallop2 1.1.2`, `PsiCLASS 1.0.3`, `Aletsch 1.1.3`, `HOMER 5.1`, `groHMM 1.44.0`) across every benchmark axis:
+Evaluated across **12 core cohorts** (10 human cell lines/tissues including full-genome HepG2 and a 12-sample heterogeneous panel, plus zero-shot full-genome Mouse mESC and *Drosophila* S2), **5+2 tri-modal/hybrid cohorts**, **108 bidirectional standalone long-read runs** against `isobath v0.3.0` and `StringTie 3.0.3` across 8 ENCODE, LRGASP, UHRR-TUSCO, 180-gene, and SG-NEx suites, **140 sequencing-depth runs (`100% → 1%`)**, **14 diverse RNA-seq library chemistries**, **3 unseen primary tissues/stem cells** (Heart, Liver, H1-hESC), and a **4th zero-shot animal phylum (*C. elegans* N2)**—with **zero** per-cohort retraining or parameter tuning—Confluence leads state-of-the-art baselines (`StringTie3 3.0.3`, `isobath 0.3.0`, `Scallop2 1.1.2`, `PsiCLASS 1.0.3`, `Aletsch 1.1.3`, `HOMER 5.1`, `groHMM 1.44.0`) across every benchmark axis:
 
-| Benchmark Axis | Scope | Confluence v2.1 Result (Primary; Joint when paired) | Comparison vs. Baselines |
+| Benchmark Axis | Scope | Confluence Result (Primary; Joint when paired) | Comparison vs. Baselines |
 | :--- | :--- | :--- | :--- |
 | **De novo Intron-Chain F1 & AUC-PR** | **12 / 12** core cohorts won | `15.4%–22.4%` human, `20.5%` mouse (`20.8%` RNA), `2.2%` *Drosophila* | Beats all baselines on **12 / 12** cohorts; `1.51×–2.26×` higher AUC-PR than `StringTie3` across all 11 human & mouse cohorts (`3.80×` *Drosophila*) |
 | **PacBio Iso-Seq Validation** | **6 / 6** core cohorts won | `12.4%–20.7%` long-read IC-F1 | `+3.0` to `+8.1` pp over strongest baseline on every cohort |
 | **Standalone `--long` & Tri-Modal Hybrid** | **5 / 5** `--long` & **7 / 7** hybrid/tri-modal won | Brain ONT `--long`: **`14.73%`** (`40.6%` pr., `0.0672` AUC, `73.6%` TES, `0.65%` fus., `4.6 s`); Hybrid/Tri: `16.3%–19.4%` IC-F1 | Sweeps **5 / 5** standalone `--long` over `StringTie3 -L` & **7 / 7** hybrid/tri-modal over `StringTie3 --mix` (`+2.0` to `+5.2` pp GENCODE, **`+4.4` to `+8.1` pp** cross-rep PacBio) |
-| **Bidirectional `--long` vs. `isobath v0.3.0`** | **108 runs** (42 ENCODE + 66 `isobath` suites) | ENCODE DN **21/21** sweep (`11.7%` S1, `20.3%` N=9); LRGASP `jemp` **3/3** (`94.6%`/`92.0%`/`83.7%`); 180-Gene HQ DN **`88.6%`** (`#1`); SG-NEx 6-lib DN **`41.3%`** (`#1`); HEYA8 human TUSCO **6/6** | Beats `isobath` on **21/21** ENCODE DN, **4/4** UHRR guided/DN AUC-PR & **3/4** guided `gc IC-F1`, **105/106** runtimes (`1.4×–16.8×` faster) & **96/106** peak RSS (`isobath` keeps 2–6 pp edges on exact-end sims & ME TUSCO precision) |
+| **Bidirectional `--long` vs. `isobath v0.3.0`** | **108 runs** (42 ENCODE + 66 `isobath` suites) | ENCODE DN **21/21** sweep (`11.7%` S1, `20.3%` N=9); LRGASP `jemp` **3/3** (`94.1%`/`91.6%`/`83.4%`); 180-Gene HQ DN **`88.6%`** (`#1`); SG-NEx 6-lib DN **`41.3%`** (`#1`); HEYA8 human TUSCO **6/6**; UHRR APA **`95.2%`** PolyASite | Beats `isobath` on **21/21** ENCODE DN, **4/4** UHRR guided/DN AUC-PR & **3/4** guided `-D` `gc IC-F1`, **106/106** runtimes (`1.4×–24.7×` faster) & **96/106** peak RSS (`isobath` keeps 2–6 pp edges on exact-end sims & fixed-isoform TUSCO) |
 | **5′ TSS, 3′ TES & Chimeric Fusions** | CAGE/PRO-cap & PolyASite 2.0 | Up to `71.4%` TSS, `69.3%` TES; `0.50%–1.38%` human fusions | 7/8 TSS wins (`+8.9` to `+21.3` pp), 9/10 TES & 3′ drag wins (`+5.8` to `+24.7` pp; HepG2 `-1.1` pp vs. ST3), 9/12 lowest fusions (beats ST3 11/12) |
 | **Rare 1-of-5 Cell-Type Isoforms** | 12-sample heterogeneous panel (63,296 chains) | `2,560` Joint (`4.04%`) / `2,507` RNA (`3.96%`) recalled | `1.83×–1.87×` higher recall than `StringTie3` (`1,366–1,398`) at `20.4%` Tx-F1 |
 | **De novo lncRNA & Ultra-Long Landmarks** | **11 / 11** GENCODE cohorts won | `10.13%` mean human lncRNA F1; **`6.09%` SE F1** (`16.3%` pr.); *MALAT1* `8.2 kb`, *NORAD* `5.3 kb`, *NEAT1_2* `20.1 kb`, *XIST* `18.9 kb` | `1.75×` lncRNA F1 & `1.40×` SE precision vs. `StringTie3` (`5.79%`, `3.47%` SE F1); sweeps **9/9** tissue exon-stratified lncRNA bars; beats `StringTie3` on *MALAT1* (`8.2` vs. `6.9 kb`) |
@@ -80,7 +80,7 @@ Evaluated across **12 core cohorts** (10 human cell lines/tissues including full
 | **Runtime, Memory & Determinism** | 16 threads, sparse `BoundaryNet`, 256 MiB spill | `25.8–168.0 s` (chr/panel), `27.2–207.7 s` (full genome); **`≤ 1.86 GiB` max RSS** (`1.04 GiB` mean) | **`2.62×`** lower peak RSS than v1.0 (`4.88→1.86 GiB`); `4.89×` scaling (`-t 1` `159.7 s / 0.32 GB` vs. `-t 16` `32.7 s / 0.58 GB`) with **100% SHA-256 bit-identical** `.gtf` & `.quant.tsv` |
 
 <p align="center">
-  <img src="bench/reports/fig_summary_cross_cohort.png" alt="Confluence v2.1 Cross-Cohort Benchmark Summary" width="100%" />
+  <img src="bench/reports/fig_summary_cross_cohort.png" alt="Confluence Cross-Cohort Benchmark Summary" width="100%" />
 </p>
 
 <details>
@@ -88,10 +88,10 @@ Evaluated across **12 core cohorts** (10 human cell lines/tissues including full
 
 <br />
 
-Confluence v2.1 `--long` sweeps **5 of 5** standalone long-read benchmarks over `StringTie 3.0.3 -L` (lifting HCT116 to `15.10%`, HepG2 to `12.42%`, K562 to `11.91%`, and Brain Cortex ONT PromethION to `14.73%` at `40.6%` precision, `0.0672` AUC-PR, `73.6%` TES, and `0.65%` fusions in `4.6 s`) and **7 of 7** hybrid/tri-modal benchmarks (5 core + unseen Heart & H1-hESC) over `StringTie 3.0.3 --mix` with zero circularity (`+2.00` to `+5.20 pp` GENCODE IC-F1, **`+4.43` to `+8.10 pp`** cross-replicate PacBio F1, `1.31×–1.70×` AUC-PR, `1.3×–2.9×` lower fusions):
+Confluence `--long` sweeps **5 of 5** standalone long-read benchmarks over `StringTie 3.0.3 -L` (lifting HCT116 to `15.10%`, HepG2 to `12.42%`, K562 to `11.91%`, and Brain Cortex ONT PromethION to `14.73%` at `40.6%` precision, `0.0672` AUC-PR, `73.6%` TES, and `0.65%` fusions in `4.6 s`) and **7 of 7** hybrid/tri-modal benchmarks (5 core + unseen Heart & H1-hESC) over `StringTie 3.0.3 --mix` with zero circularity (`+2.00` to `+5.20 pp` GENCODE IC-F1, **`+4.43` to `+8.10 pp`** cross-replicate PacBio F1, `1.31×–1.70×` AUC-PR, `1.3×–2.9×` lower fusions):
 
 <p align="center">
-  <img src="bench/reports/fig_trimodal_benchmark.png" alt="Confluence v2.1 Tri-Modal and Hybrid Long-Read Benchmark" width="100%" />
+  <img src="bench/reports/fig_trimodal_benchmark.png" alt="Confluence Tri-Modal and Hybrid Long-Read Benchmark" width="100%" />
 </p>
 
 </details>
@@ -101,10 +101,10 @@ Confluence v2.1 `--long` sweeps **5 of 5** standalone long-read benchmarks over 
 
 <br />
 
-Head-to-head standalone `--long` evaluation across both Confluence's 4 ENCODE suites (42 runs: 9 single-sample held-out PacBio/ONT cohorts, N=2/N=9 cohorts, full-genome HepG2 PacBio & Brain ONT, and 100%→1% depth ladders; ENCODE `ts:Z` tags losslessly normalized to `ts:A` for `isobath`) and `isobath`'s 4 own benchmark suites (66 runs: LRGASP `chr10+X` PacBio/TruncONT, full-genome 3-platform human UHRR + TUSCO, 180-gene simulations, and SG-NEx 6-library spike-ins + 3 whole-library HEYA8 BAMs). Confluence v2.1 sweeps **21/21** ENCODE de novo cohorts, **3/3** LRGASP empirical-jitter (`jemp`) regimes, **#1** 180-Gene HQ de novo (`88.6%`), **#1** SG-NEx 6-library de novo (`41.3%`), **6/6** whole-library HEYA8 human TUSCO & AUC-PR (slashing corrupted `HEYA8_PacBio` runtime `54×` from `1,317 s` to `24.2 s` at `97.2%` vs. `37.9%` splice canonicality), **4/4** UHRR guided & de novo AUC-PR (`3/4` guided `gc IC-F1`), **105/106** wall-clock runtimes (`1.4×–16.8×` faster), and **96/106** peak RSS—while `isobath v0.3.0` retains 2–6 pp leads on exact-boundary simulations (`w00_j0`, `TruncONT` de novo) and multi-exon TUSCO precision, and `StringTie3 -L -G` leads single-sample guided GENCODE F1 at lower TES/TSS precision:
+Head-to-head standalone `--long` evaluation across both Confluence's 4 ENCODE suites (42 runs: 9 single-sample held-out PacBio/ONT cohorts, N=2/N=9 cohorts, full-genome HepG2 PacBio & Brain ONT, and 100%→1% depth ladders; ENCODE `ts:Z` tags losslessly normalized to `ts:A` for `isobath`) and `isobath`'s 4 own benchmark suites (66 runs: LRGASP `chr10+X` PacBio/TruncONT, full-genome 3-platform human UHRR + TUSCO, 180-gene simulations, and SG-NEx 6-library spike-ins + 3 whole-library HEYA8 BAMs). Confluence sweeps **21/21** ENCODE de novo cohorts, **3/3** LRGASP empirical-jitter (`jemp`) regimes (`94.1%` / `91.6%` / `83.4%`), **#1** 180-Gene HQ de novo (`88.6%`), **#1** SG-NEx 6-library de novo (`41.3%`), **6/6** whole-library HEYA8 human TUSCO & AUC-PR (slashing corrupted `HEYA8_PacBio` runtime `54×` from `1,317 s` to `24.2 s` at `97.2%` vs. `37.9%` splice canonicality), **4/4** UHRR guided & de novo AUC-PR (`3/4` guided `-D` `gc IC-F1` and `95.2%` PolyASite 2.0 validation across `1,586` novel-TES multi-UTR APA siblings on UHRR ONT R10 cDNA, plus `84.1%` ENCODE guided TES ±50 bp and `76.2%` K562 APA reproducibility), **106/106** wall-clock runtimes (`1.4×–24.7×` faster end-to-end), and **96/106** peak RSS—while `isobath v0.3.0` retains 2–6 pp leads on exact-boundary simulations (`w00_j0`, `TruncONT` de novo) and fixed-isoform TUSCO precision, and `StringTie3 -L -G` leads single-sample guided GENCODE F1 at lower TES/TSS precision:
 
 <p align="center">
-  <img src="bench/reports/fig_long_read_isobath.png" alt="Confluence v2.1 Bidirectional Standalone Long-Read Benchmark vs isobath v0.3.0" width="100%" />
+  <img src="bench/reports/fig_long_read_isobath.png" alt="Confluence Bidirectional Standalone Long-Read Benchmark vs isobath v0.3.0" width="100%" />
 </p>
 
 </details>
@@ -117,7 +117,7 @@ Head-to-head standalone `--long` evaluation across both Confluence's 4 ENCODE su
 Empirical validation of expanded `Safe-NMF-Flow` + SNV haplotype phasing identifiability certificates (`2.7×–7.1×` candidate precision enrichment; `+3.9` to `+13.6 pp` PacBio precision gain across 9/9 emitted exon-count strata), two-compartment mRNA half-life (`3.63×–6.12×` longer in protein-coding vs. lncRNAs), 5-state NDR widths & E–P co-variation (`r = +0.77–0.79`, `96%–98% > 0`), and SHA-256 thread-count bit-determinism (`4.89×` speedup at `0.58 GiB` RSS):
 
 <p align="center">
-  <img src="bench/reports/fig_track_c_mechanistic.png" alt="Confluence v2.1 Mechanistic and Engineering Validation" width="100%" />
+  <img src="bench/reports/fig_track_c_mechanistic.png" alt="Confluence Mechanistic and Engineering Validation" width="100%" />
 </p>
 
 </details>
@@ -127,10 +127,10 @@ Empirical validation of expanded `Safe-NMF-Flow` + SNV haplotype phasing identif
 
 <br />
 
-Adaptive depth calibration eliminates the ultra-low-depth sensitivity crossover completely: Confluence v2.1 sweeps **21/21** `(cohort, depth)` cells over `StringTie3` on GENCODE IC-F1, PacBio F1, and AUC-PR all the way down to `1%` depth (`2.3M–4.0M` genome-equivalent reads), delivers **4× effective read efficiency** (`25%` Confluence `14.04%` > `100%` StringTie3 `12.84%`), and uses fixed GRO-cap anchoring to rescue multi-exon 5′ TSS precision by `+3.7` to `+7.7 pp` across all 7 depths:
+Adaptive depth calibration eliminates the ultra-low-depth sensitivity crossover completely: Confluence sweeps **21/21** `(cohort, depth)` cells over `StringTie3` on GENCODE IC-F1, PacBio F1, and AUC-PR all the way down to `1%` depth (`2.3M–4.0M` genome-equivalent reads), delivers **4× effective read efficiency** (`25%` Confluence `14.04%` > `100%` StringTie3 `12.84%`), and uses fixed GRO-cap anchoring to rescue multi-exon 5′ TSS precision by `+3.7` to `+7.7 pp` across all 7 depths:
 
 <p align="center">
-  <img src="bench/reports/fig_depth_downsampling.png" alt="Confluence v2.1 Sequencing Depth Downsampling Benchmark" width="100%" />
+  <img src="bench/reports/fig_depth_downsampling.png" alt="Confluence Sequencing Depth Downsampling Benchmark" width="100%" />
 </p>
 
 </details>
@@ -143,11 +143,11 @@ Adaptive depth calibration eliminates the ultra-low-depth sensitivity crossover 
 Zero-flag Pass-1 calibration achieves **100% (21/21)** exact layout/strand detection across PolyA+/Total, RF/FR/Unstranded, PE/SE (36–101 bp), Nuclear/Cytosolic, and 10 pg SMART-seq libraries—winning **14/14** AUC-PR, **13/13** vs. `StringTie3`, and **12/14** overall IC-F1 (flipping HepG2 Nuclear Total & Dendritic Cell PE FR to #1)—sweeps unseen human Heart, Liver, and H1-hESC (`+1.5` to `+5.6 pp`), and transfers zero-shot to *C. elegans* (`#1` AUC-PR `0.1849`, lowest fusions `1.12%`, `2.6×–20.6×` faster and lower RAM than every baseline):
 
 <p align="center">
-  <img src="bench/reports/fig_library_benchmark.png" alt="Confluence v2.1 Diverse Library Chemistry Benchmark" width="100%" />
+  <img src="bench/reports/fig_library_benchmark.png" alt="Confluence Diverse Library Chemistry Benchmark" width="100%" />
 </p>
 
 <p align="center">
-  <img src="bench/reports/fig_new_datasets.png" alt="Confluence v2.1 Unseen Tissues and C. elegans Zero-Shot Benchmark" width="100%" />
+  <img src="bench/reports/fig_new_datasets.png" alt="Confluence Unseen Tissues and C. elegans Zero-Shot Benchmark" width="100%" />
 </p>
 
 </details>
@@ -157,10 +157,10 @@ Zero-flag Pass-1 calibration achieves **100% (21/21)** exact layout/strand detec
 
 <br />
 
-Confluence v2.1 leads de novo lncRNA F1 on **11 of 11** annotated human and mouse cohorts (`10.13%` human mean, `1.75×` StringTie3), lifts mean human single-exon F1 to **`6.09%`** (`16.3%` precision, `1.40×` StringTie3), sweeps **9/9** exon-stratified tissue bars, and reconstructs full-length unspliced & spliced landmarks: *MALAT1* (`8.2 kb`, beating StringTie3 `6.9 kb`), *NORAD* (`5.3 kb`, `98.6%`), *NEAT1_2* (`20.1 kb`, `88.3%`), and *XIST* (`18.9 kb`, `98.4%`):
+Confluence leads de novo lncRNA F1 on **11 of 11** annotated human and mouse cohorts (`10.13%` human mean, `1.75×` StringTie3), lifts mean human single-exon F1 to **`6.09%`** (`16.3%` precision, `1.40×` StringTie3), sweeps **9/9** exon-stratified tissue bars, and reconstructs full-length unspliced & spliced landmarks: *MALAT1* (`8.2 kb`, beating StringTie3 `6.9 kb`), *NORAD* (`5.3 kb`, `98.6%`), *NEAT1_2* (`20.1 kb`, `88.3%`), and *XIST* (`18.9 kb`, `98.4%`):
 
 <p align="center">
-  <img src="bench/reports/fig_lncrna_benchmark.png" alt="Confluence v2.1 lncRNA Assembly Benchmark" width="100%" />
+  <img src="bench/reports/fig_lncrna_benchmark.png" alt="Confluence lncRNA Assembly Benchmark" width="100%" />
 </p>
 
 </details>
@@ -170,10 +170,10 @@ Confluence v2.1 leads de novo lncRNA F1 on **11 of 11** annotated human and mous
 
 <br />
 
-Across 12 human cohorts (6 full 3-modality cohorts with PacBio Iso-Seq, CAGE/PRO-cap, and PolyASite 2.0), Confluence v2.1's GENCODE-unannotated multi-exon de novo genes achieve **`0.00%`** reverse-complement `CT-AC` strand-flip artifacts across all `3,965` Joint/RNA loci (`99.76%–99.90%` canonical; vs. `42.5%` Scallop2 and `58.3%` Aletsch), **`56.7%`** `≥1`-modality validation (`741` validated loci, **`43`** 3-of-3 confirmed loci, **`235`** exact PacBio chains—all #1), **`35.1%–37.4%`** NCBI RefSeq overlap, **`63.2%–73.8%`** ENCODE cCRE V4 promoter/enhancer enrichment (`12.1%` `PLS`), **`6.02×`** faster mRNA turnover explaining GENCODE omission, and **`36.6%`** validation among strictly Confluence-unique ME loci missed by all four competing assemblers—while single-exon de novo recovery simultaneously jumped `+48%` in volume (`3,338` loci) and `+3.4 pp` in validation (`45.0%` `≥1` ev, `11.6%` `≥2` ev, `11.3%` `PLS`):
+Across 12 human cohorts (6 full 3-modality cohorts with PacBio Iso-Seq, CAGE/PRO-cap, and PolyASite 2.0), Confluence's GENCODE-unannotated multi-exon de novo genes achieve **`0.00%`** reverse-complement `CT-AC` strand-flip artifacts across all `3,965` Joint/RNA loci (`99.76%–99.90%` canonical; vs. `42.5%` Scallop2 and `58.3%` Aletsch), **`56.7%`** `≥1`-modality validation (`741` validated loci, **`43`** 3-of-3 confirmed loci, **`235`** exact PacBio chains—all #1), **`35.1%–37.4%`** NCBI RefSeq overlap, **`63.2%–73.8%`** ENCODE cCRE V4 promoter/enhancer enrichment (`12.1%` `PLS`), **`6.02×`** faster mRNA turnover explaining GENCODE omission, and **`36.6%`** validation among strictly Confluence-unique ME loci missed by all four competing assemblers—while single-exon de novo recovery simultaneously jumped `+48%` in volume (`3,338` loci) and `+3.4 pp` in validation (`45.0%` `≥1` ev, `11.6%` `≥2` ev, `11.3%` `PLS`):
 
 <p align="center">
-  <img src="bench/reports/fig_denovo_novel_genes.png" alt="Confluence v2.1 Orthogonal Validation of Novel De Novo Genes" width="100%" />
+  <img src="bench/reports/fig_denovo_novel_genes.png" alt="Confluence Orthogonal Validation of Novel De Novo Genes" width="100%" />
 </p>
 
 </details>

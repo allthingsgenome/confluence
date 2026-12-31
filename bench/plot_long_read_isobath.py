@@ -532,12 +532,14 @@ def build_figure(enc_csv: Path, iso_csv: Path, out_stem: Path) -> list[Path]:
         columnspacing=1.6,
         handlelength=1.3,
     )
+    u3_v21_wall = _val_iso(df_iso, "UHRR_TUSCO", "cohort_3plat", "pure_denovo", "confluence_v21_cohort_fa", "wall_sec") or 30.24
+    u3_e2e_speedup = 747.3 / u3_v21_wall
     fig.text(
         0.51,
         -0.010,
         "Panels a–c bold blue parentheticals report Δ (percentage points) for Confluence v2.1.0 vs. isobath v0.3.0; Panel d reports speedup vs. isobath and Confluence v2.1 peak RSS.\n"
         "ENCODE BAMs (Panel a) were losslessly ts:Z→ts:A normalized for isobath v0.3.0 (raw ENCODE ts:Z tags yield 0 calls on ONT); Confluence & StringTie3 ran on raw BAMs. "
-        "*UHRR 3-Plat isobath bar shows solve-cohort only (420 s; 747 s end-to-end incl. 3 build-loci runs = 16.8× Confluence v2.1).",
+        f"*UHRR 3-Plat isobath bar shows solve-cohort only (420 s; 747 s end-to-end incl. 3 build-loci runs = {u3_e2e_speedup:.1f}× Confluence v2.1).",
         ha="center",
         va="top",
         fontsize=7.5,
