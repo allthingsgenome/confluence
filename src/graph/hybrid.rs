@@ -679,6 +679,7 @@ fn finalize_fused_graph(
         if !locus_guides.is_empty() {
             graph.has_guide_locus_overlap = true;
         }
+        let mut ev_buf_opt: Option<Vec<LongReadChain>> = None;
         let expressed_guides = if !locus_guides.is_empty() && target_strand != Strand::Unstranded {
             let eg = if let Some(raw_ev) = guide_evidence_chains {
                 #[derive(Copy, Clone)]
@@ -724,7 +725,7 @@ fn finalize_fused_graph(
                     ev_buf.push(rc_copy);
                     ev_5p_trunc.push(trunc_flag);
                 }
-                select_and_resolve_expressed_lr_guides(
+                let out = select_and_resolve_expressed_lr_guides(
                     locus_guides,
                     &ev_buf,
                     &ev_5p_trunc,
@@ -733,7 +734,9 @@ fn finalize_fused_graph(
                     tile_group,
                     fasta,
                     chrom_id,
-                )
+                );
+                ev_buf_opt = Some(ev_buf);
+                out
             } else {
                 select_and_resolve_expressed_lr_guides(
                     locus_guides,
@@ -757,7 +760,7 @@ fn finalize_fused_graph(
                 &mut snapped_chains,
                 &mut is_5p_truncated_flags,
                 peak_end_supps,
-                guide_evidence_chains,
+                ev_buf_opt.as_deref().or(guide_evidence_chains),
                 &expressed_guides,
                 target_strand,
             );
@@ -5432,10 +5435,10 @@ fn select_and_resolve_expressed_lr_guides(
 
         // Map each kept empirical cluster (in descending support order) to an annotated guide in
         // `grp`. On multi-guide GENCODE ICs (`grp.len() >= 2`), assign distinct well-supported
-        // clusters to distinct matching annotated guides (within ±150 bp on TSS or TES) instead of
-        // collapsing them onto one guide; otherwise pool into the closest guide so
-        // `resolve_guide_endpoints_jitter_resistant` and `promote_coexisting_utr_variants` see the
-        // complete cluster distribution.
+        // clusters to distinct matching annotated guides ONLY when BOTH TSS and TES match within
+        // `±150 bp` (preventing a secondary APA cluster from resurrecting a 0-read decoy guide
+        // sharing only one end); non-matching clusters pool onto `best_idx` and flow cleanly into
+        // `promote_coexisting_utr_variants` with `reference_id = ""`.
         let mut by_guide: BTreeMap<usize, (f32, Vec<usize>)> = BTreeMap::new();
         for cl in kept_clusters {
             let mut best_idx = grp
@@ -5455,8 +5458,8 @@ fn select_and_resolve_expressed_lr_guides(
                     .enumerate()
                     .filter(|(gi, g)| {
                         !by_guide.contains_key(gi)
-                            && (g.start.abs_diff(cl.rep_start) <= 150
-                                || g.end.abs_diff(cl.rep_end) <= 150)
+                            && g.start.abs_diff(cl.rep_start) <= 150
+                            && g.end.abs_diff(cl.rep_end) <= 150
                     })
                     .min_by(|(_, a), (_, b)| {
                         let da = a.start.abs_diff(cl.rep_start) + a.end.abs_diff(cl.rep_end);
@@ -5958,17 +5961,25 @@ fn select_and_resolve_expressed_lr_guides(
         }
     }
 
-    // Deduplicate by exact resolved exon list so map_guide_to_edges never seeds duplicate paths.
+    // Deduplicate by exact resolved exon list so map_guide_to_edges never seeds duplicate paths,
+    // prioritizing non-empty annotated `reference_id` ahead of promoted `""` siblings.
+    dedup_admitted_guides_by_exons(&mut admitted);
+    admitted
+}
+
+/// Deterministically sorts and deduplicates admitted guides by exact `exons`, ensuring an
+/// annotated non-empty `reference_id` always takes precedence over a promoted `""` sibling.
+fn dedup_admitted_guides_by_exons(admitted: &mut Vec<GuideTranscript>) {
     admitted.sort_by(|a, b| {
         a.start
             .cmp(&b.start)
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.introns.cmp(&b.introns))
+            .then_with(|| a.reference_id.is_empty().cmp(&b.reference_id.is_empty()))
             .then_with(|| a.reference_id.cmp(&b.reference_id))
     });
     let mut seen_exons: BTreeSet<Vec<(u32, u32)>> = BTreeSet::new();
     admitted.retain(|g| seen_exons.insert(g.exons.clone()));
-    admitted
 }
 
 /// Promotes genuine co-existing 3' APA and 5' Alt-TSS UTR variants for a Tier-1 FSM multi-exon
@@ -6018,7 +6029,6 @@ fn promote_coexisting_utr_variants(
     }
 
     let pri = variants[0].clone();
-    let orig_pri = orig_guides[0];
     let (fd, la) = (
         pri.introns.first().unwrap().0,
         pri.introns.last().unwrap().1,
@@ -6026,10 +6036,6 @@ fn promote_coexisting_utr_variants(
     let (pri_tss, pri_tes) = match strand {
         Strand::Minus => (pri.end, pri.start),
         Strand::Plus | Strand::Unstranded => (pri.start, pri.end),
-    };
-    let orig_pri_g_tes = match strand {
-        Strand::Minus => orig_pri.start,
-        Strand::Plus | Strand::Unstranded => orig_pri.end,
     };
 
     let valid_tes = |pos: u32| -> bool {
@@ -6274,8 +6280,8 @@ fn promote_coexisting_utr_variants(
                     && (cl_pa >= 1.0 || pas_lo > 0.0 || cl_sup >= min_strong)
             } else {
                 let is_inward = match strand {
-                    Strand::Minus => sec_tes > orig_pri_g_tes,
-                    Strand::Plus | Strand::Unstranded => sec_tes < orig_pri_g_tes,
+                    Strand::Minus => sec_tes > pri_tes,
+                    Strand::Plus | Strand::Unstranded => sec_tes < pri_tes,
                 };
                 let tight_win: u32 = if is_noisy_lr { 35 } else { 25 };
                 let obs_tight: f32 = raw_tes_obs
@@ -12352,5 +12358,108 @@ mod tests {
             "hybrid mode must never promote extra multi-UTR guides"
         );
         assert_eq!(hyb_graph.guide_transcripts[0].reference_id, "G_HYB");
+    }
+
+    #[test]
+    fn pure_lr_fix1_multiguide_no_decoy_resurrection_and_ref_id_dedup_priority() {
+        let mut seq = vec![b'C'; 3000];
+        seq[1174..1180].copy_from_slice(b"AATAAA");
+        seq[1574..1580].copy_from_slice(b"AATAAA");
+        let (_td, fa) = make_fasta_store(&seq);
+
+        let mk_guide = |id: &str, exons: Vec<(u32, u32)>| {
+            let introns: Vec<(u32, u32)> = exons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+            GuideTranscript {
+                chrom_id: 0,
+                start: exons.first().unwrap().0,
+                end: exons.last().unwrap().1,
+                strand: Strand::Plus,
+                reference_id: id.into(),
+                ref_gene_name: "GENE_MG".into(),
+                exons,
+                introns,
+            }
+        };
+        let mk_c = |end: u32, sup: f32, pa: f32| LongReadChain {
+            start: 100,
+            end,
+            strand: Strand::Plus,
+            introns: SmallVec::from_vec(vec![(200, 400)]),
+            support: sup,
+            polya_support: pa,
+            five_prime_complete: 1.0,
+            is_internal_priming_suspect: false,
+        };
+
+        // Bug #1 regression: Multi-guide IC with G_A=(100,1200) and unexpressed 0-read decoy
+        // G_B_DECOY=(100,2500) sharing ONLY start=100, plus a novel APA cluster at (100,1600):
+        // - G_B_DECOY must NEVER be resurrected (neither at 2500 nor stealing its reference_id for 1600)!
+        // - (100,1600) must be emitted cleanly via Fix 1 with `reference_id == ""`.
+        let g_a = mk_guide("G_A", vec![(100, 200), (400, 1200)]);
+        let g_b_decoy = mk_guide("G_B_DECOY", vec![(100, 200), (400, 2500)]);
+        let chains = vec![mk_c(1200, 15.0, 10.0), mk_c(1600, 8.0, 5.0)];
+        let tg = TileGroup {
+            chrom_id: 0,
+            start: 0,
+            end: 3000,
+            tile_indices: vec![0],
+            long_read_samples: vec![LongReadTileSketch {
+                tss_ends: vec![(100, Strand::Plus, 23.0)],
+                tes_ends: vec![(1199, Strand::Plus, 15.0), (1599, Strand::Plus, 8.0)],
+                polya_tes_ends: vec![(1199, Strand::Plus, 10.0), (1599, Strand::Plus, 5.0)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for is_noisy in [false, true] {
+            let res = select_and_resolve_expressed_lr_guides(
+                &[&g_a, &g_b_decoy],
+                &chains,
+                &[false, false],
+                Strand::Plus,
+                is_noisy,
+                &tg,
+                Some(&fa),
+                0,
+            );
+            assert!(
+                !res.iter().any(|g| g.reference_id == "G_B_DECOY"),
+                "0-read multi-guide decoy sharing only TSS must NEVER be resurrected (is_noisy={is_noisy}), got {:?}",
+                res.iter().map(|g| (&g.reference_id, g.end)).collect::<Vec<_>>()
+            );
+            assert_eq!(res.len(), 2);
+            assert!(res.iter().any(|g| g.end == 1200 && g.reference_id == "G_A"));
+            assert!(res.iter().any(|g| g.end == 1600 && g.reference_id.is_empty()));
+        }
+
+        // Genuinely matching 2nd guide G_C=(100,1620) (within ±150 bp on BOTH start and end)
+        // DOES match the secondary cluster and preserves `reference_id == "G_C"`!
+        let g_c = mk_guide("G_C", vec![(100, 200), (400, 1620)]);
+        let res_match = select_and_resolve_expressed_lr_guides(
+            &[&g_a, &g_c],
+            &chains,
+            &[false, false],
+            Strand::Plus,
+            false,
+            &tg,
+            Some(&fa),
+            0,
+        );
+        assert_eq!(res_match.len(), 2);
+        assert!(res_match.iter().any(|g| g.reference_id == "G_A" && g.end == 1200));
+        assert!(res_match.iter().any(|g| g.reference_id == "G_C" && g.end == 1620));
+
+        // Bug #2 regression: exact-exon dedup must always keep non-empty annotated `reference_id`
+        // over an empty `""` promoted sibling regardless of input order!
+        let mut dup_list = vec![
+            mk_guide("", vec![(100, 200), (400, 1200)]),
+            mk_guide("ENST_ANNOT_1", vec![(100, 200), (400, 1200)]),
+        ];
+        dedup_admitted_guides_by_exons(&mut dup_list);
+        assert_eq!(dup_list.len(), 1);
+        assert_eq!(
+            dup_list[0].reference_id, "ENST_ANNOT_1",
+            "annotated reference_id must win over empty promoted reference_id on exact-exon dedup"
+        );
     }
 }

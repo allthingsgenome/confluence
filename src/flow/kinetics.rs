@@ -484,6 +484,67 @@ pub fn refit_post_cutoff_quantification(
         }
     }
 
+    // 2b. Pure-LR post-refit prune of dead (`cov < 0.05`) promoted novel-UTR multi-UTR siblings:
+    //     if NNLS/EM leaves `< 0.05` coverage on a promoted `is_guide_seeded && reference_id.is_none()`
+    //     multi-UTR sibling while another surviving transcript on the same intron chain carries
+    //     `cov >= 0.05`, mark the dead sibling `passed_cutoff = false` BEFORE final TPM
+    //     normalization so `.gtf` and `.quant.tsv` stay in exact sync and sum(TPM) == 1e6.
+    if is_pure_lr {
+        let post_cov_for = |c: &CandidateTranscript| -> f32 {
+            if c.weights_per_sample.is_empty() {
+                return c.cov_mean;
+            }
+            let n_f = n_rna as f64;
+            let mut cov_active_total = 0.0_f64;
+            let mut cov_active_cnt = 0usize;
+            let mut cov_all_total = 0.0_f64;
+            for s in 0..n_rna {
+                let w = c
+                    .weights_per_sample
+                    .get(s)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .max(0.0) as f64;
+                let w = if w.is_finite() { w } else { 0.0 };
+                let p = c.present_prob_per_sample.get(s).copied().unwrap_or(0.0);
+                cov_all_total += w;
+                if p >= 0.5 {
+                    cov_active_total += w;
+                    cov_active_cnt += 1;
+                }
+            }
+            if cov_active_cnt > 0 {
+                (cov_active_total / cov_active_cnt as f64) as f32
+            } else {
+                (cov_all_total / n_f) as f32
+            }
+        };
+        let mut ic_has_live_sibling: std::collections::BTreeSet<(
+            usize,
+            Strand,
+            Vec<(u32, u32)>,
+        )> = std::collections::BTreeSet::new();
+        for st in transcripts.iter() {
+            let c = &st.candidate;
+            if st.passed_cutoff && !c.introns.is_empty() && post_cov_for(c) >= 0.05 {
+                ic_has_live_sibling.insert((c.chrom_id, c.strand, c.introns.clone()));
+            }
+        }
+        for st in transcripts.iter_mut() {
+            let c = &st.candidate;
+            if st.passed_cutoff
+                && c.is_guide_seeded
+                && c.reference_id.is_none()
+                && !c.introns.is_empty()
+                && post_cov_for(c) < 0.05
+                && ic_has_live_sibling.contains(&(c.chrom_id, c.strand, c.introns.clone()))
+            {
+                st.passed_cutoff = false;
+                st.candidate.cov_mean = 0.0;
+            }
+        }
+    }
+
     // 3. Effective-length-normalized cohort TPM / FPKM across surviving transcripts
     //    (computed in canonical sorted order for bit-determinism across thread counts)
     let mut passed_order: Vec<usize> = transcripts
@@ -2498,6 +2559,102 @@ mod tests {
             "short-read refit must preserve effective-length normalization; got ({}, {})",
             sr_scored[0].candidate.tpm_mean,
             sr_scored[1].candidate.tpm_mean
+        );
+    }
+
+    #[test]
+    fn pure_lr_post_refit_prunes_zero_cov_promoted_sibling_preserving_tpm_sum() {
+        use crate::types::LongReadCalibration;
+
+        let mk_tx = |start: u32,
+                     end: u32,
+                     introns: Vec<(u32, u32)>,
+                     w: f32,
+                     guide_seeded: bool,
+                     rid: Option<&str>| {
+            let exons = if introns.is_empty() {
+                vec![(start, end)]
+            } else {
+                vec![(start, introns[0].0), (introns[0].1, end)]
+            };
+            ScoredTranscript {
+                candidate: CandidateTranscript {
+                    chrom_id: 0,
+                    start,
+                    end,
+                    strand: Strand::Plus,
+                    exons,
+                    introns,
+                    weights_per_sample: vec![w],
+                    present_prob_per_sample: vec![0.99],
+                    samples_active: 1,
+                    cov_mean: w,
+                    is_guide_seeded: guide_seeded,
+                    reference_id: rid.map(String::from),
+                    ref_gene_name: Some("GENE1".into()),
+                    ..Default::default()
+                },
+                raw_logit: 4.0,
+                adj_logit: 4.0,
+                conf: 0.99,
+                passed_cutoff: true,
+                gene_id: "G1".into(),
+                transcript_id: format!("T_{start}_{end}"),
+            }
+        };
+
+        let calib_lr = CohortCalibration {
+            long_reads: vec![LongReadCalibration {
+                sample_name: "lr0".into(),
+                read_count: 10_000,
+                ..Default::default()
+            }],
+            is_pure_long_read: true,
+            ..Default::default()
+        };
+
+        // Anchor (70), Primary APA guide (30), Dead promoted sibling (0.01 < 0.05) on same IC,
+        // plus an annotated guide with low cov (0.01, reference_id = Some) which must NOT be dropped.
+        let mut lr_scored = vec![
+            mk_tx(5000, 5800, vec![(5200, 5400)], 70.0, true, Some("G_ANCHOR")),
+            mk_tx(100, 1800, vec![(200, 400)], 30.0, true, Some("G_MAIN")),
+            mk_tx(100, 1100, vec![(200, 400)], 0.01, true, None),
+            mk_tx(100, 1400, vec![(200, 400)], 0.01, true, Some("G_ANNOT_LOW")),
+        ];
+        refit_post_cutoff_quantification(&mut lr_scored, &calib_lr);
+        assert!(lr_scored[0].passed_cutoff);
+        assert!(lr_scored[1].passed_cutoff);
+        assert!(
+            !lr_scored[2].passed_cutoff
+                && lr_scored[2].candidate.cov_mean == 0.0
+                && lr_scored[2].candidate.tpm_mean == 0.0,
+            "dead (<0.05 cov) promoted ref_id=None sibling must be pruned before TPM norm"
+        );
+        assert!(
+            lr_scored[3].passed_cutoff,
+            "annotated reference_id=Some guide must never be dropped by promoted-sibling prune"
+        );
+        let sum_tpm: f32 = lr_scored
+            .iter()
+            .filter(|st| st.passed_cutoff)
+            .map(|st| st.candidate.tpm_mean)
+            .sum();
+        assert!(
+            (sum_tpm - 1_000_000.0).abs() < 1.0,
+            "surviving TPM must sum cleanly to 1e6 after dead-sibling prune, got {sum_tpm}"
+        );
+
+        // Short-read / hybrid (`is_pure_long_read == false`) stays 100% invariant!
+        let mut calib_sr = CohortCalibration::default();
+        calib_sr.rna.push(RnaCalibration::default());
+        let mut sr_scored = vec![
+            mk_tx(100, 1800, vec![(200, 400)], 30.0, true, Some("G_MAIN")),
+            mk_tx(100, 1100, vec![(200, 400)], 0.01, true, None),
+        ];
+        refit_post_cutoff_quantification(&mut sr_scored, &calib_sr);
+        assert!(
+            sr_scored[1].passed_cutoff,
+            "short-read/hybrid must remain 100% invariant"
         );
     }
 }
