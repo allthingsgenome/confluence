@@ -1712,14 +1712,16 @@ fn apply_pure_long_read_locus_calibration(
 
 #[inline]
 fn is_expressed_guide_candidate(candidate: &CandidateTranscript, is_pure_lr: bool) -> bool {
-    if candidate.reference_id.is_none() {
-        return false;
-    }
     if is_pure_lr {
+        if !candidate.is_guide_seeded && candidate.reference_id.is_none() {
+            return false;
+        }
         // In pure `--long` mode, `graph.guide_transcripts` contains ONLY pre-vetted long-read-
-        // expressed guides. Accept guides backed by direct FSM long-read support (`>= 1.0`) or
-        // positive NNLS flow (`cov_mean >= 0.05` and some sample `w >= 0.05`) so 1-of-N cohort
-        // guides and flow-shared guides are preserved while zero-flow ghosts stay blocked.
+        // expressed guides (including promoted co-existing APA / Alt-TSS siblings whose
+        // `reference_id` is `None` to prevent duplicate `reference_id` collisions). Accept guides
+        // backed by direct FSM long-read support (`>= 1.0`) or positive NNLS flow (`cov_mean >=
+        // 0.05` and some sample `w >= 0.05`) so 1-of-N cohort guides, flow-shared guides, and
+        // co-existing UTR variants are preserved while zero-flow ghosts stay blocked.
         (candidate.long_read_support.is_finite() && candidate.long_read_support >= 1.0)
             || (candidate.cov_mean >= 0.05
                 && (candidate.weights_per_sample.is_empty()
@@ -1728,10 +1730,21 @@ fn is_expressed_guide_candidate(candidate: &CandidateTranscript, is_pure_lr: boo
                         .iter()
                         .any(|&w| w.is_finite() && w >= 0.05)))
     } else {
+        if candidate.reference_id.is_none() {
+            return false;
+        }
         candidate.cov_mean >= 0.25
             && candidate.tpm_mean > 0.0
             && candidate.weights_per_sample.iter().any(|&w| w >= 0.25)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn is_expressed_guide_candidate_for_test(
+    candidate: &CandidateTranscript,
+    is_pure_lr: bool,
+) -> bool {
+    is_expressed_guide_candidate(candidate, is_pure_lr)
 }
 
 fn eval_locus_group(

@@ -1978,6 +1978,21 @@ fn collapse_multi_exon_group(
         // Absorb any de-novo duplicate sharing the intron chain into the closest guide transcript.
         let mut alt_tss_per_guide: Vec<Vec<u32>> = vec![Vec::new(); guide_paths.len()];
         let mut alt_tes_per_guide: Vec<Vec<u32>> = vec![Vec::new(); guide_paths.len()];
+        let (emitted_tss, emitted_tes): (Vec<u32>, Vec<u32>) =
+            if graph.is_pure_long_read && guide_paths.len() >= 2 {
+                guide_paths
+                    .iter()
+                    .map(|gp| {
+                        tss_tes_coords(
+                            graph.strand,
+                            gp.exons.first().unwrap().0,
+                            gp.exons.last().unwrap().1,
+                        )
+                    })
+                    .unzip()
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
         for dn in denovo_paths {
             let dn_start = dn.exons.first().unwrap().0;
@@ -2007,10 +2022,22 @@ fn collapse_multi_exon_group(
                 guide_paths[best_g_idx].exons.first().unwrap().0,
                 guide_paths[best_g_idx].exons.last().unwrap().1,
             );
-            if dn_tss != g_tss && dn.p_tss >= 0.5 && dn.weights.iter().any(|&v| v > 0.1) {
+            let tss_already_emitted = graph.is_pure_long_read
+                && emitted_tss.iter().any(|&et| et.abs_diff(dn_tss) <= 25);
+            let tes_already_emitted = graph.is_pure_long_read
+                && emitted_tes.iter().any(|&et| et.abs_diff(dn_tes) <= 25);
+            if !tss_already_emitted
+                && dn_tss != g_tss
+                && dn.p_tss >= 0.5
+                && dn.weights.iter().any(|&v| v > 0.1)
+            {
                 alt_tss_per_guide[best_g_idx].push(dn_tss);
             }
-            if dn_tes != g_tes && dn.p_tes >= 0.5 && dn.weights.iter().any(|&v| v > 0.1) {
+            if !tes_already_emitted
+                && dn_tes != g_tes
+                && dn.p_tes >= 0.5
+                && dn.weights.iter().any(|&v| v > 0.1)
+            {
                 alt_tes_per_guide[best_g_idx].push(dn_tes);
             }
         }
@@ -2040,7 +2067,8 @@ fn collapse_multi_exon_group(
                 alt_tss,
                 alt_tes,
                 true,
-                guide_meta.map(|g| g.reference_id.clone()),
+                guide_meta
+                    .and_then(|g| (!g.reference_id.is_empty()).then(|| g.reference_id.clone())),
                 guide_meta.map(|g| g.ref_gene_name.clone()),
                 gp.identifiability,
             ));

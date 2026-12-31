@@ -3095,4 +3095,83 @@ mod tests {
             s_lnc_ont.adj_logit
         );
     }
+
+    #[test]
+    fn pure_lr_promoted_multi_utr_guide_sibling_bypasses_novel_penalty_while_sr_stays_invariant() {
+        use crate::types::LongReadCalibration;
+
+        let net = make_bias_scorer_net(0.0, 1.0);
+        let mut calib_lr = make_base_calib(1);
+        calib_lr.is_pure_long_read = true;
+        calib_lr.long_reads = vec![LongReadCalibration {
+            sample_name: "pb".into(),
+            read_count: 1_000_000,
+            ..Default::default()
+        }];
+
+        let mut pri = make_base_candidate(
+            0,
+            100,
+            1800,
+            Strand::Plus,
+            vec![(100, 200), (400, 1800)],
+            vec![10.0],
+            vec![0.99],
+        );
+        pri.is_guide_seeded = true;
+        pri.reference_id = Some("ENST_APA_1".into());
+        pri.ref_gene_name = Some("GENE_APA".into());
+        pri.long_read_support = 10.0;
+        pri.overlaps_guide_locus = true;
+
+        // Promoted co-existing APA sibling: `is_guide_seeded = true`, `reference_id = None`!
+        let mut promoted = make_base_candidate(
+            0,
+            100,
+            1100,
+            Strand::Plus,
+            vec![(100, 200), (400, 1100)],
+            vec![20.0],
+            vec![0.99],
+        );
+        promoted.is_guide_seeded = true;
+        promoted.reference_id = None;
+        promoted.ref_gene_name = Some("GENE_APA".into());
+        promoted.long_read_support = 20.0;
+        promoted.overlaps_guide_locus = true;
+
+        // Under pure `--long`, promoted sibling is recognized as an expressed guide (bypasses
+        // guided novel penalty and survives cutoff with shared gene_id & distinct transcript_id).
+        let out_lr = score_candidates(vec![pri, promoted.clone()], &net, &calib_lr);
+        let p_lr = out_lr
+            .iter()
+            .find(|s| s.candidate.end == 1100)
+            .expect("promoted APA sibling");
+        let d_lr = out_lr
+            .iter()
+            .find(|s| s.candidate.end == 1800)
+            .expect("distal primary guide");
+        assert!(
+            p_lr.passed_cutoff && d_lr.passed_cutoff,
+            "both primary and promoted APA sibling must pass in pure --long"
+        );
+        assert_eq!(p_lr.gene_id, d_lr.gene_id, "same-gene multi-UTR siblings share gene_id");
+        assert_ne!(
+            p_lr.transcript_id, d_lr.transcript_id,
+            "multi-UTR siblings must receive unique transcript_ids"
+        );
+        assert_eq!(d_lr.candidate.reference_id.as_deref(), Some("ENST_APA_1"));
+        assert_eq!(p_lr.candidate.reference_id, None);
+
+        // Under short-read (`!is_pure_lr`), `is_guide_seeded && reference_id.is_none()` MUST NOT
+        // be treated as an expressed guide (bit-exact short-read invariance).
+        assert!(
+            !scorer::is_expressed_guide_candidate_for_test(&promoted, false),
+            "short-read/hybrid must keep reference_id.is_some() requirement unchanged"
+        );
+        assert!(
+            scorer::is_expressed_guide_candidate_for_test(&promoted, true),
+            "pure-LR must admit is_guide_seeded promoted siblings with lrs >= 1.0"
+        );
+    }
 }
