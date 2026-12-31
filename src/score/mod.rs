@@ -3155,7 +3155,10 @@ mod tests {
             p_lr.passed_cutoff && d_lr.passed_cutoff,
             "both primary and promoted APA sibling must pass in pure --long"
         );
-        assert_eq!(p_lr.gene_id, d_lr.gene_id, "same-gene multi-UTR siblings share gene_id");
+        assert_eq!(
+            p_lr.gene_id, d_lr.gene_id,
+            "same-gene multi-UTR siblings share gene_id"
+        );
         assert_ne!(
             p_lr.transcript_id, d_lr.transcript_id,
             "multi-UTR siblings must receive unique transcript_ids"

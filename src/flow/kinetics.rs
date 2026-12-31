@@ -499,12 +499,7 @@ pub fn refit_post_cutoff_quantification(
             let mut cov_active_cnt = 0usize;
             let mut cov_all_total = 0.0_f64;
             for s in 0..n_rna {
-                let w = c
-                    .weights_per_sample
-                    .get(s)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .max(0.0) as f64;
+                let w = c.weights_per_sample.get(s).copied().unwrap_or(0.0).max(0.0) as f64;
                 let w = if w.is_finite() { w } else { 0.0 };
                 let p = c.present_prob_per_sample.get(s).copied().unwrap_or(0.0);
                 cov_all_total += w;
@@ -519,11 +514,9 @@ pub fn refit_post_cutoff_quantification(
                 (cov_all_total / n_f) as f32
             }
         };
-        let mut ic_has_live_sibling: std::collections::BTreeSet<(
-            usize,
-            Strand,
-            Vec<(u32, u32)>,
-        )> = std::collections::BTreeSet::new();
+        type IntronChainKey = (usize, Strand, Vec<(u32, u32)>);
+        let mut ic_has_live_sibling: std::collections::BTreeSet<IntronChainKey> =
+            std::collections::BTreeSet::new();
         for st in transcripts.iter() {
             let c = &st.candidate;
             if st.passed_cutoff && !c.introns.is_empty() && post_cov_for(c) >= 0.05 {

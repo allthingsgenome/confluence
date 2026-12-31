@@ -4947,7 +4947,8 @@ fn resolve_guide_endpoints_jitter_resistant(
                         reach_guide_sup <= 0.15 * tot_sup
                     } else {
                         reach_guide_sup < 0.08 * tot_sup
-                    }) && (reach_guide_sup < 2.0 || emp_sup >= 5.0 * reach_guide_sup);
+                    }) && (reach_guide_sup < 2.0
+                        || emp_sup >= 5.0 * reach_guide_sup);
                     let has_cleavage_anchor = if !is_noisy_lr {
                         emp_pas_lo > 0.0 || emp_pa >= 1.0
                     } else {
@@ -6018,7 +6019,9 @@ fn promote_coexisting_utr_variants(
             variants.push(g.clone());
         }
     }
-    if variants.is_empty() || variants[0].introns.is_empty() || variants.len() >= MAX_UTR_VARIANTS_PER_IC
+    if variants.is_empty()
+        || variants[0].introns.is_empty()
+        || variants.len() >= MAX_UTR_VARIANTS_PER_IC
     {
         assign_single_owner_reference_ids(&mut variants, &orig_guides);
         return variants;
@@ -6109,57 +6112,55 @@ fn promote_coexisting_utr_variants(
         }
     };
 
-    let passes_alt_tss_gate = |obs_for_sharpness: &[(u32, f32, f32)],
-                               sec_tss: u32,
-                               cl_sup: f32|
-     -> bool {
-        if !valid_tss(sec_tss) || tot_tss_sup <= 0.0 || cl_sup < 3.0 {
-            return false;
-        }
-        let dist = sec_tss.abs_diff(pri_tss);
-        if dist < min_alt_tss_sep {
-            return false;
-        }
-        let frac = cl_sup / tot_tss_sup;
-        let is_outward = match strand {
-            Strand::Minus => sec_tss > pri_tss,
-            Strand::Plus | Strand::Unstranded => sec_tss < pri_tss,
-        };
-        let tight_15 = tight_tss_for(obs_for_sharpness, sec_tss, cl_sup, 15);
-        let tight_25 = tight_tss_for(obs_for_sharpness, sec_tss, cl_sup, 25);
-
-        if is_outward {
-            if !is_noisy_lr {
-                let min_sup = 8.0 * sample_scale;
-                cl_sup >= min_sup
-                    && frac >= 0.25
-                    && tight_15 >= (5.0 * sample_scale).min(cl_sup)
-                    && tight_25 >= 0.65 * cl_sup
-                    && dist <= 2000
-            } else {
-                let min_sup = 15.0 * sample_scale;
-                cl_sup >= min_sup
-                    && frac >= 0.30
-                    && tight_25 >= (10.0 * sample_scale).min(cl_sup)
-                    && tight_25 >= 0.60 * cl_sup
-                    && dist <= 2000
+    let passes_alt_tss_gate =
+        |obs_for_sharpness: &[(u32, f32, f32)], sec_tss: u32, cl_sup: f32| -> bool {
+            if !valid_tss(sec_tss) || tot_tss_sup <= 0.0 || cl_sup < 3.0 {
+                return false;
             }
-        } else {
-            // Inward Alt-TSS promotion is disabled unless anchored to an original annotated
-            // guide TSS (empirical UHRR/ENCODE audit showed >50% of unanchored inward Alt-TSS
-            // siblings on both ONT dRNA and PB Kinnex were 5'-truncation artifacts with <10%
-            // CAGE support).
-            let anchored_orig = orig_guides.iter().any(|og| {
-                let og_tss = match strand {
-                    Strand::Minus => og.end,
-                    Strand::Plus | Strand::Unstranded => og.start,
-                };
-                sec_tss.abs_diff(og_tss) <= 35
-            });
-            let min_sup = (if is_noisy_lr { 10.0 } else { 6.0 }) * sample_scale;
-            anchored_orig && cl_sup >= min_sup && frac >= 0.20 && tight_25 >= 0.60 * cl_sup
-        }
-    };
+            let dist = sec_tss.abs_diff(pri_tss);
+            if dist < min_alt_tss_sep {
+                return false;
+            }
+            let frac = cl_sup / tot_tss_sup;
+            let is_outward = match strand {
+                Strand::Minus => sec_tss > pri_tss,
+                Strand::Plus | Strand::Unstranded => sec_tss < pri_tss,
+            };
+            let tight_15 = tight_tss_for(obs_for_sharpness, sec_tss, cl_sup, 15);
+            let tight_25 = tight_tss_for(obs_for_sharpness, sec_tss, cl_sup, 25);
+
+            if is_outward {
+                if !is_noisy_lr {
+                    let min_sup = 8.0 * sample_scale;
+                    cl_sup >= min_sup
+                        && frac >= 0.25
+                        && tight_15 >= (5.0 * sample_scale).min(cl_sup)
+                        && tight_25 >= 0.65 * cl_sup
+                        && dist <= 2000
+                } else {
+                    let min_sup = 15.0 * sample_scale;
+                    cl_sup >= min_sup
+                        && frac >= 0.30
+                        && tight_25 >= (10.0 * sample_scale).min(cl_sup)
+                        && tight_25 >= 0.60 * cl_sup
+                        && dist <= 2000
+                }
+            } else {
+                // Inward Alt-TSS promotion is disabled unless anchored to an original annotated
+                // guide TSS (empirical UHRR/ENCODE audit showed >50% of unanchored inward Alt-TSS
+                // siblings on both ONT dRNA and PB Kinnex were 5'-truncation artifacts with <10%
+                // CAGE support).
+                let anchored_orig = orig_guides.iter().any(|og| {
+                    let og_tss = match strand {
+                        Strand::Minus => og.end,
+                        Strand::Plus | Strand::Unstranded => og.start,
+                    };
+                    sec_tss.abs_diff(og_tss) <= 35
+                });
+                let min_sup = (if is_noisy_lr { 10.0 } else { 6.0 }) * sample_scale;
+                anchored_orig && cl_sup >= min_sup && frac >= 0.20 && tight_25 >= 0.60 * cl_sup
+            }
+        };
 
     struct PromotedCand {
         guide: GuideTranscript,
@@ -6221,7 +6222,13 @@ fn promote_coexisting_utr_variants(
 
         let existing_tess: Vec<u32> = variants
             .iter()
-            .map(|v| if strand == Strand::Minus { v.start } else { v.end })
+            .map(|v| {
+                if strand == Strand::Minus {
+                    v.start
+                } else {
+                    v.end
+                }
+            })
             .collect();
 
         for (cl_idx, &(raw_sec_tes, cl_sup, cl_pa)) in tes_clusters.iter().enumerate() {
@@ -6231,7 +6238,13 @@ fn promote_coexisting_utr_variants(
             // Check whether this cluster anchors an original annotated guide TES (±35 bp).
             let anchored_og_tes = orig_guides
                 .iter()
-                .map(|og| if strand == Strand::Minus { og.start } else { og.end })
+                .map(|og| {
+                    if strand == Strand::Minus {
+                        og.start
+                    } else {
+                        og.end
+                    }
+                })
                 .filter(|&og_tes| raw_sec_tes.abs_diff(og_tes) <= 35 && valid_tes(og_tes))
                 .min_by_key(|&og_tes| raw_sec_tes.abs_diff(og_tes));
             let sec_tes = anchored_og_tes.unwrap_or(raw_sec_tes);
@@ -6298,8 +6311,7 @@ fn promote_coexisting_utr_variants(
                         || (cl_sup >= 6.0 * sample_scale && frac >= 0.50);
                     let tight_ok = tight_tes >= (0.50 * cl_sup).max(3.0);
                     let cleavage_ok = if fasta.is_some() {
-                        pas_lo > 0.0
-                            || (cl_pa >= 4.0 * sample_scale && cl_pa >= 0.40 * cl_sup)
+                        pas_lo > 0.0 || (cl_pa >= 4.0 * sample_scale && cl_pa >= 0.40 * cl_sup)
                     } else {
                         cl_pa >= 4.0 * sample_scale || cl_sup >= 10.0 * sample_scale
                     };
@@ -6404,14 +6416,26 @@ fn promote_coexisting_utr_variants(
     // Admitted TES coordinates available for 2D pairing with Alt-TSS candidates.
     let mut candidate_admitted_tess: Vec<u32> = variants
         .iter()
-        .map(|v| if strand == Strand::Minus { v.start } else { v.end })
+        .map(|v| {
+            if strand == Strand::Minus {
+                v.start
+            } else {
+                v.end
+            }
+        })
         .collect();
     for k in &kept_apa {
         candidate_admitted_tess.push(k.tes);
     }
     let mut existing_tsss: Vec<u32> = variants
         .iter()
-        .map(|v| if strand == Strand::Minus { v.end } else { v.start })
+        .map(|v| {
+            if strand == Strand::Minus {
+                v.end
+            } else {
+                v.start
+            }
+        })
         .collect();
     for k in &kept_apa {
         existing_tsss.push(k.tss);
@@ -11059,19 +11083,18 @@ mod tests {
                 introns,
             }
         };
-        let mk_chain =
-            |s: u32, e: u32, st: Strand, introns: Vec<(u32, u32)>, sup: f32, pa: f32| {
-                LongReadChain {
-                    start: s,
-                    end: e,
-                    strand: st,
-                    introns: SmallVec::from_vec(introns),
-                    support: sup,
-                    polya_support: pa,
-                    five_prime_complete: 1.0,
-                    is_internal_priming_suspect: false,
-                }
-            };
+        let mk_chain = |s: u32, e: u32, st: Strand, introns: Vec<(u32, u32)>, sup: f32, pa: f32| {
+            LongReadChain {
+                start: s,
+                end: e,
+                strand: st,
+                introns: SmallVec::from_vec(introns),
+                support: sup,
+                polya_support: pa,
+                five_prime_complete: 1.0,
+                is_internal_priming_suspect: false,
+            }
+        };
 
         // Case A (VIL1/PGP pattern): 45 prox AATAAA (1100) + 30 mid ATTAAA (1400) + 0 @ GENCODE (1800)
         // must override to dominant AATAAA (1100) on both PB and trimmed ONT!
@@ -11106,7 +11129,10 @@ mod tests {
             Some(&fa_a),
             0,
         );
-        assert_eq!(res_pb.end, 1100, "PB multi-APA must override to dominant AATAAA");
+        assert_eq!(
+            res_pb.end, 1100,
+            "PB multi-APA must override to dominant AATAAA"
+        );
 
         let c_prox_ont = mk_chain(100, 1100, Strand::Plus, vec![(200, 400)], 45.0, 0.0);
         let c_mid_ont = mk_chain(100, 1400, Strand::Plus, vec![(200, 400)], 30.0, 0.0);
@@ -11548,8 +11574,12 @@ mod tests {
                 2,
                 "co-existing Fix 1 must emit both expressed g_tes (1800) and dominant proximal APA (1100) (is_noisy={is_noisy})"
             );
-            assert!(multi.iter().any(|x| x.end == 1800 && x.reference_id == "G_BOUND"));
-            assert!(multi.iter().any(|x| x.end == 1100 && x.reference_id.is_empty()));
+            assert!(multi
+                .iter()
+                .any(|x| x.end == 1800 && x.reference_id == "G_BOUND"));
+            assert!(multi
+                .iter()
+                .any(|x| x.end == 1100 && x.reference_id.is_empty()));
         }
     }
 
@@ -11767,8 +11797,14 @@ mod tests {
         );
         let ga2 = res_diff.iter().find(|g| g.reference_id == "G_A2").unwrap();
         let gb2 = res_diff.iter().find(|g| g.reference_id == "G_B2").unwrap();
-        assert_eq!(ga2.end, 1500, "ambiguous shared-intron TES must not pool 3'-suffix reads");
-        assert_eq!(gb2.end, 1800, "ambiguous shared-intron TES must not pool 3'-suffix reads");
+        assert_eq!(
+            ga2.end, 1500,
+            "ambiguous shared-intron TES must not pool 3'-suffix reads"
+        );
+        assert_eq!(
+            gb2.end, 1800,
+            "ambiguous shared-intron TES must not pool 3'-suffix reads"
+        );
     }
 
     #[test]
@@ -11818,24 +11854,38 @@ mod tests {
                 introns,
             }
         };
-        let mk_chain =
-            |s: u32, e: u32, st: Strand, introns: Vec<(u32, u32)>, sup: f32, pa: f32| {
-                LongReadChain {
-                    start: s,
-                    end: e,
-                    strand: st,
-                    introns: SmallVec::from_vec(introns),
-                    support: sup,
-                    polya_support: pa,
-                    five_prime_complete: 1.0,
-                    is_internal_priming_suspect: false,
-                }
-            };
+        let mk_chain = |s: u32, e: u32, st: Strand, introns: Vec<(u32, u32)>, sup: f32, pa: f32| {
+            LongReadChain {
+                start: s,
+                end: e,
+                strand: st,
+                introns: SmallVec::from_vec(introns),
+                support: sup,
+                polya_support: pa,
+                five_prime_complete: 1.0,
+                is_internal_priming_suspect: false,
+            }
+        };
 
         let guides = vec![
-            mk_guide("G_APA_P", "GENE_P", Strand::Plus, vec![(100, 200), (400, 1800)]),
-            mk_guide("G_APA_M", "GENE_M", Strand::Minus, vec![(2200, 3600), (3800, 3900)]),
-            mk_guide("G_ANCHOR", "ANCHOR", Strand::Plus, vec![(5000, 5200), (5400, 5800)]),
+            mk_guide(
+                "G_APA_P",
+                "GENE_P",
+                Strand::Plus,
+                vec![(100, 200), (400, 1800)],
+            ),
+            mk_guide(
+                "G_APA_M",
+                "GENE_M",
+                Strand::Minus,
+                vec![(2200, 3600), (3800, 3900)],
+            ),
+            mk_guide(
+                "G_ANCHOR",
+                "ANCHOR",
+                Strand::Plus,
+                vec![(5000, 5200), (5400, 5800)],
+            ),
         ];
 
         for (is_ont, pa_prox, pa_dist) in [(false, 12.0f32, 6.0f32), (true, 0.0f32, 0.0f32)] {
@@ -11914,7 +11964,10 @@ mod tests {
             let p_prox = p_cands.iter().find(|c| c.end == 1100).expect("plus prox");
             let p_dist = p_cands.iter().find(|c| c.end == 1800).expect("plus dist");
             assert_eq!(p_dist.reference_id.as_deref(), Some("G_APA_P"));
-            assert_eq!(p_prox.reference_id, None, "promoted sibling must not duplicate reference_id");
+            assert_eq!(
+                p_prox.reference_id, None,
+                "promoted sibling must not duplicate reference_id"
+            );
             assert_eq!(p_dist.ref_gene_name.as_deref(), Some("GENE_P"));
             assert_eq!(p_prox.ref_gene_name.as_deref(), Some("GENE_P"));
             assert!((p_prox.long_read_support - 20.0).abs() < 1e-3);
@@ -11941,8 +11994,14 @@ mod tests {
                 2,
                 "Minus strand must emit 2 co-existing APA isoforms (is_ont={is_ont})"
             );
-            let m_prox = m_cands.iter().find(|c| c.start == 2900).expect("minus prox");
-            let m_dist = m_cands.iter().find(|c| c.start == 2200).expect("minus dist");
+            let m_prox = m_cands
+                .iter()
+                .find(|c| c.start == 2900)
+                .expect("minus prox");
+            let m_dist = m_cands
+                .iter()
+                .find(|c| c.start == 2200)
+                .expect("minus dist");
             assert_eq!(m_dist.reference_id.as_deref(), Some("G_APA_M"));
             assert_eq!(m_prox.reference_id, None);
             assert_eq!(m_dist.ref_gene_name.as_deref(), Some("GENE_M"));
@@ -12116,8 +12175,12 @@ mod tests {
             2,
             "ONT PAS-backed outward APA must be emitted as co-existing isoform"
         );
-        assert!(res_pas.iter().any(|x| x.end == 1200 && x.reference_id == "G_ONT_OUT"));
-        assert!(res_pas.iter().any(|x| x.end == 1600 && x.reference_id.is_empty()));
+        assert!(res_pas
+            .iter()
+            .any(|x| x.end == 1200 && x.reference_id == "G_ONT_OUT"));
+        assert!(res_pas
+            .iter()
+            .any(|x| x.end == 1600 && x.reference_id.is_empty()));
     }
 
     #[test]
@@ -12167,9 +12230,17 @@ mod tests {
             None,
             0,
         );
-        assert_eq!(res_out.len(), 2, "clean PB outward sharp alt-TSS must emit 2 isoforms");
-        assert!(res_out.iter().any(|x| x.start == 300 && x.reference_id == "G_TSS_OUT"));
-        assert!(res_out.iter().any(|x| x.start == 100 && x.reference_id.is_empty()));
+        assert_eq!(
+            res_out.len(),
+            2,
+            "clean PB outward sharp alt-TSS must emit 2 isoforms"
+        );
+        assert!(res_out
+            .iter()
+            .any(|x| x.start == 300 && x.reference_id == "G_TSS_OUT"));
+        assert!(res_out
+            .iter()
+            .any(|x| x.start == 100 && x.reference_id.is_empty()));
 
         // 2) Unanchored inward novel 5' clusters are strictly rejected on both PB and ONT
         //    (preventing 5' RT/dRNA truncation siblings while preserving outward sharp Alt-TSS).
@@ -12431,7 +12502,9 @@ mod tests {
             );
             assert_eq!(res.len(), 2);
             assert!(res.iter().any(|g| g.end == 1200 && g.reference_id == "G_A"));
-            assert!(res.iter().any(|g| g.end == 1600 && g.reference_id.is_empty()));
+            assert!(res
+                .iter()
+                .any(|g| g.end == 1600 && g.reference_id.is_empty()));
         }
 
         // Genuinely matching 2nd guide G_C=(100,1620) (within ±150 bp on BOTH start and end)
@@ -12448,8 +12521,12 @@ mod tests {
             0,
         );
         assert_eq!(res_match.len(), 2);
-        assert!(res_match.iter().any(|g| g.reference_id == "G_A" && g.end == 1200));
-        assert!(res_match.iter().any(|g| g.reference_id == "G_C" && g.end == 1620));
+        assert!(res_match
+            .iter()
+            .any(|g| g.reference_id == "G_A" && g.end == 1200));
+        assert!(res_match
+            .iter()
+            .any(|g| g.reference_id == "G_C" && g.end == 1620));
 
         // Bug #2 regression: exact-exon dedup must always keep non-empty annotated `reference_id`
         // over an empty `""` promoted sibling regardless of input order!

@@ -1506,8 +1506,8 @@ fn populate_pure_lr_support_per_sample(
                     total_diff += (dd as u64) + (da as u64);
                 }
                 if ok {
-                    let end_dist = (cand.start.abs_diff(ch.start) as u64)
-                        + (cand.end.abs_diff(ch.end) as u64);
+                    let end_dist =
+                        (cand.start.abs_diff(ch.start) as u64) + (cand.end.abs_diff(ch.end) as u64);
                     if best.is_none_or(|(bd, be, bi)| (total_diff, end_dist, ci) < (bd, be, bi)) {
                         best = Some((total_diff, end_dist, ci));
                     }

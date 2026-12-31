@@ -1796,7 +1796,10 @@ pub fn prune_and_collapse_with_certs_ws(
             if total_ic_lrs <= 0.0 {
                 continue;
             }
-            let sum_w_total: f64 = idxs.iter().map(|&ai| active_w[ai].iter().sum::<f64>()).sum();
+            let sum_w_total: f64 = idxs
+                .iter()
+                .map(|&ai| active_w[ai].iter().sum::<f64>())
+                .sum();
             let excess = sum_w_total - total_ic_lrs;
             if excess <= 1e-6 {
                 continue;
@@ -2022,10 +2025,10 @@ fn collapse_multi_exon_group(
                 guide_paths[best_g_idx].exons.first().unwrap().0,
                 guide_paths[best_g_idx].exons.last().unwrap().1,
             );
-            let tss_already_emitted = graph.is_pure_long_read
-                && emitted_tss.iter().any(|&et| et.abs_diff(dn_tss) <= 25);
-            let tes_already_emitted = graph.is_pure_long_read
-                && emitted_tes.iter().any(|&et| et.abs_diff(dn_tes) <= 25);
+            let tss_already_emitted =
+                graph.is_pure_long_read && emitted_tss.iter().any(|&et| et.abs_diff(dn_tss) <= 25);
+            let tes_already_emitted =
+                graph.is_pure_long_read && emitted_tes.iter().any(|&et| et.abs_diff(dn_tes) <= 25);
             if !tss_already_emitted
                 && dn_tss != g_tss
                 && dn.p_tss >= 0.5
@@ -2563,10 +2566,7 @@ fn compute_long_read_support(
                         .iter()
                         .enumerate()
                         .min_by_key(|&(i, &(gs, ge))| {
-                            (
-                                (gs.abs_diff(start) as u64) + (ge.abs_diff(end) as u64),
-                                i,
-                            )
+                            ((gs.abs_diff(start) as u64) + (ge.abs_diff(end) as u64), i)
                         })
                         .map(|(i, _)| i)
                         .unwrap_or(0);
@@ -3174,7 +3174,10 @@ mod tests {
         // 2) Non-pure-LR (hybrid/RNA) remains 100% invariant (sums all matching-IC chains).
         graph.is_pure_long_read = false;
         let lrs_hybrid = compute_long_read_support(&graph, 100, 600, &[(200, 400)]);
-        assert!((lrs_hybrid - 30.0).abs() < 1e-4, "non-pure-LR must stay invariant");
+        assert!(
+            (lrs_hybrid - 30.0).abs() < 1e-4,
+            "non-pure-LR must stay invariant"
+        );
         graph.is_pure_long_read = true;
 
         // 3) Rescue rebalance: NNLS assigns 30.0 to G_DIST and 0.0 to G_PROX -> rescuing G_PROX
