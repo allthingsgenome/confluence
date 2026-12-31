@@ -1710,6 +1710,7 @@ pub fn prune_and_collapse_with_certs_ws(
     let mut active_w: Vec<Vec<f64>> = Vec::with_capacity(paths.len());
     let mut active_deltas: Vec<f64> = Vec::with_capacity(paths.len());
     let mut active_exons: Vec<Vec<(u32, u32)>> = Vec::with_capacity(paths.len());
+    let mut active_rescued_added: Vec<f64> = Vec::with_capacity(paths.len());
 
     // Precompute pure-LR expressed-guide rescue targets before consuming `paths`.
     // Note: NNLS can leave a tiny numerical residual (`1e-4 < w < 0.05`) on a verified FSM guide
@@ -1725,16 +1726,22 @@ pub fn prune_and_collapse_with_certs_ws(
         })
         .collect();
 
+    let mut any_guide_rescued = false;
     for (i, path) in paths.into_iter().enumerate() {
         let mut weights = w[i].clone();
+        let mut rescued_added = 0.0f64;
         if let Some(g_lrs) = guide_rescue_lrs[i] {
             if !weights.is_empty() {
+                let before_sum: f64 = weights.iter().sum();
                 let per_s = (g_lrs as f64) / (weights.len() as f64);
                 for v in &mut weights {
                     if *v < per_s {
                         *v = per_s;
                     }
                 }
+                let after_sum: f64 = weights.iter().sum();
+                rescued_added = (after_sum - before_sum).max(0.0);
+                any_guide_rescued = true;
             } else {
                 continue;
             }
@@ -1749,6 +1756,80 @@ pub fn prune_and_collapse_with_certs_ws(
         active_w.push(weights);
         active_deltas.push(last_deltas[i]);
         active_exons.push(exons);
+        active_rescued_added.push(rescued_added);
+    }
+
+    // Mass-conserving rebalance for pure-LR rescued multi-UTR siblings: when rescuing an expressed
+    // guide pushes total same-IC weight above total IC long-read support, subtract the rescued
+    // excess proportionally from over-allocated un-rescued siblings sharing the same intron chain.
+    if graph.is_pure_long_read && any_guide_rescued {
+        let mut ic_active_groups: BTreeMap<Vec<(u32, u32)>, Vec<usize>> = BTreeMap::new();
+        for (ai, p) in active_paths.iter().enumerate() {
+            if !p.introns.is_empty() {
+                ic_active_groups
+                    .entry(p.introns.clone())
+                    .or_default()
+                    .push(ai);
+            }
+        }
+        for (ic_introns, idxs) in ic_active_groups {
+            if idxs.len() < 2 {
+                continue;
+            }
+            let rescued_added_total: f64 = idxs.iter().map(|&ai| active_rescued_added[ai]).sum();
+            if rescued_added_total <= 1e-6 {
+                continue;
+            }
+            let total_ic_lrs: f64 = graph
+                .long_read_chains
+                .iter()
+                .filter(|c| {
+                    !c.is_internal_priming_suspect
+                        && c.support > 0.0
+                        && (graph.strand == Strand::Unstranded
+                            || c.strand == Strand::Unstranded
+                            || c.strand == graph.strand)
+                        && c.introns.as_slice() == ic_introns.as_slice()
+                })
+                .map(|c| c.support as f64)
+                .sum();
+            if total_ic_lrs <= 0.0 {
+                continue;
+            }
+            let sum_w_total: f64 = idxs.iter().map(|&ai| active_w[ai].iter().sum::<f64>()).sum();
+            let excess = sum_w_total - total_ic_lrs;
+            if excess <= 1e-6 {
+                continue;
+            }
+            let mut over_alloc: Vec<(usize, f64, f64)> = Vec::new();
+            let mut sum_over = 0.0f64;
+            for &ai in &idxs {
+                if active_rescued_added[ai] > 0.0 {
+                    continue;
+                }
+                let w_ai: f64 = active_w[ai].iter().sum();
+                let target_ai: f64 = if active_paths[ai].is_guide_seeded {
+                    pure_lr_path_lrs(graph, &active_paths[ai]) as f64
+                } else {
+                    0.0
+                };
+                let over = (w_ai - target_ai).max(0.0);
+                if over > 1e-9 && w_ai > 1e-9 {
+                    over_alloc.push((ai, w_ai, over));
+                    sum_over += over;
+                }
+            }
+            if sum_over > 1e-9 {
+                let to_rebalance = excess.min(rescued_added_total).min(sum_over);
+                for (ai, w_ai, over) in over_alloc {
+                    let take = to_rebalance * (over / sum_over);
+                    let scale = ((w_ai - take) / w_ai).clamp(0.0, 1.0);
+                    for v in &mut active_w[ai] {
+                        *v *= scale;
+                    }
+                }
+            }
+        }
     }
 
     if active_paths.is_empty() {
@@ -2435,6 +2516,43 @@ fn compute_long_read_support(
     if graph.long_read_chains.is_empty() {
         return 0.0;
     }
+    // In pure `--long` mode with >=2 multi-UTR guides sharing the same intron chain, partition
+    // each matching long-read chain strictly to its nearest guide `(g.start, g.end)` so same-IC
+    // UTR siblings never double-count each other's read support.
+    let same_ic_partition: Option<(Vec<(u32, u32)>, usize)> =
+        if graph.is_pure_long_read && !introns.is_empty() {
+            let mut guides: Vec<(u32, u32)> = graph
+                .guide_transcripts
+                .iter()
+                .filter(|g| g.introns.as_slice() == introns)
+                .map(|g| (g.start, g.end))
+                .collect();
+            if guides.len() >= 2 {
+                guides.sort_unstable();
+                guides.dedup();
+                if guides.len() >= 2 {
+                    let target_gi = guides
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(i, &(gs, ge))| {
+                            (
+                                (gs.abs_diff(start) as u64) + (ge.abs_diff(end) as u64),
+                                i,
+                            )
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    Some((guides, target_gi))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
     let tx_len = end.saturating_sub(start).max(1) as f32;
     let mut sup = 0.0f32;
     for c in &graph.long_read_chains {
@@ -2449,7 +2567,24 @@ fn compute_long_read_support(
         }
         if !introns.is_empty() {
             if c.introns.as_slice() == introns {
-                sup += c.support;
+                if let Some((ref guides, target_gi)) = same_ic_partition {
+                    let best_gi = guides
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(i, &(gs, ge))| {
+                            (
+                                (gs.abs_diff(c.start) as u64) + (ge.abs_diff(c.end) as u64),
+                                i,
+                            )
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    if best_gi == target_gi {
+                        sup += c.support;
+                    }
+                } else {
+                    sup += c.support;
+                }
             }
         } else if c.introns.is_empty() {
             let ov = end.min(c.end).saturating_sub(start.max(c.start)) as f32;
@@ -2894,6 +3029,167 @@ mod tests {
         assert!(
             !strong_paths.iter().any(|p| p.edges == vec![0, 2, 3, 4, 6]),
             "overlapping transcripts with strong TSS/TES boundaries must NOT fuse"
+        );
+    }
+
+    #[test]
+    fn pure_lr_multi_utr_lrs_partition_and_rescue_mass_conservation() {
+        use crate::types::{GuideTranscript, LongReadCalibration, LongReadChain};
+        use smallvec::SmallVec;
+
+        let mk_exon = |id: usize, s: u32, e: u32, cov: f32, p_tss: f32, p_tes: f32| ExonNode {
+            id,
+            start: s,
+            end: e,
+            is_tss_candidate: p_tss >= 0.5,
+            is_tes_candidate: p_tes >= 0.5,
+            p_tss,
+            p_tes,
+            cov_per_sample: vec![cov],
+            cov_cv_per_sample: vec![0.1],
+            adj_intron_cov_per_sample: vec![0.0],
+        };
+        let mk_edge = |id: usize, from: usize, to: usize, kind: EdgeKind, cov: f32| GraphEdge {
+            id,
+            from,
+            to,
+            kind,
+            cov_per_sample: vec![cov],
+            eff_len: 100.0,
+            overhang_entropy: 2.0,
+            junc_canonical_logodds: 4.0,
+            junc_active_sample_frac: 1.0,
+            junc_support: cov,
+            junc_phasing_ratio: 0.0,
+        };
+
+        // Two multi-UTR guides sharing intron (200, 400):
+        //   G_PROX: [(100, 200), (400, 600)]  (20 reads)
+        //   G_DIST: [(100, 200), (400, 900)]  (10 reads)
+        // Topology mimics un-split distal flow where NNLS puts all 30.0 onto G_DIST and 0.0 onto
+        // G_PROX so `guide_rescue_lrs` must rescue G_PROX and rebalance G_DIST down to 10.0!
+        // Nodes: 0=[100,200], 1=[400,600], 2=[600,900], Source=3, Sink=4.
+        let mut graph = SpliceGraph {
+            chrom_id: 0,
+            start: 100,
+            end: 900,
+            strand: Strand::Plus,
+            source_node: 3,
+            sink_node: 4,
+            exons: vec![
+                mk_exon(0, 100, 200, 30.0, 0.95, 0.02),
+                mk_exon(1, 400, 600, 30.0, 0.02, 0.90),
+                mk_exon(2, 600, 900, 30.0, 0.02, 0.95),
+            ],
+            edges: vec![
+                mk_edge(0, 3, 0, EdgeKind::SourceToExon, 30.0),
+                mk_edge(1, 0, 1, EdgeKind::Splice, 30.0),
+                mk_edge(2, 1, 4, EdgeKind::ExonToSink, 0.0),
+                mk_edge(3, 1, 2, EdgeKind::Contiguous, 30.0),
+                mk_edge(4, 2, 4, EdgeKind::ExonToSink, 30.0),
+            ],
+            locus_bg_per_sample: vec![0.01],
+            is_pure_long_read: true,
+            guide_transcripts: vec![
+                GuideTranscript {
+                    chrom_id: 0,
+                    start: 100,
+                    end: 600,
+                    strand: Strand::Plus,
+                    reference_id: "G_PROX".into(),
+                    ref_gene_name: "GENE1".into(),
+                    exons: vec![(100, 200), (400, 600)],
+                    introns: vec![(200, 400)],
+                },
+                GuideTranscript {
+                    chrom_id: 0,
+                    start: 100,
+                    end: 900,
+                    strand: Strand::Plus,
+                    reference_id: "G_DIST".into(),
+                    ref_gene_name: "GENE1".into(),
+                    exons: vec![(100, 200), (400, 900)],
+                    introns: vec![(200, 400)],
+                },
+            ],
+            long_read_chains: vec![
+                LongReadChain {
+                    start: 100,
+                    end: 600,
+                    strand: Strand::Plus,
+                    introns: SmallVec::from_vec(vec![(200, 400)]),
+                    support: 20.0,
+                    polya_support: 15.0,
+                    five_prime_complete: 1.0,
+                    is_internal_priming_suspect: false,
+                },
+                LongReadChain {
+                    start: 100,
+                    end: 900,
+                    strand: Strand::Plus,
+                    introns: SmallVec::from_vec(vec![(200, 400)]),
+                    support: 10.0,
+                    polya_support: 8.0,
+                    five_prime_complete: 1.0,
+                    is_internal_priming_suspect: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1) Pure-LR partitioned LRS: zero double-counting!
+        let lrs_prox = compute_long_read_support(&graph, 100, 600, &[(200, 400)]);
+        let lrs_dist = compute_long_read_support(&graph, 100, 900, &[(200, 400)]);
+        assert!((lrs_prox - 20.0).abs() < 1e-4, "G_PROX lrs={lrs_prox}");
+        assert!((lrs_dist - 10.0).abs() < 1e-4, "G_DIST lrs={lrs_dist}");
+
+        // 2) Non-pure-LR (hybrid/RNA) remains 100% invariant (sums all matching-IC chains).
+        graph.is_pure_long_read = false;
+        let lrs_hybrid = compute_long_read_support(&graph, 100, 600, &[(200, 400)]);
+        assert!((lrs_hybrid - 30.0).abs() < 1e-4, "non-pure-LR must stay invariant");
+        graph.is_pure_long_read = true;
+
+        // 3) Rescue rebalance: NNLS assigns 30.0 to G_DIST and 0.0 to G_PROX -> rescuing G_PROX
+        // (20.0) must subtract excess 20.0 from over-allocated G_DIST -> 10.0!
+        let mut calib = CohortCalibration {
+            is_pure_long_read: true,
+            ..Default::default()
+        };
+        calib.long_reads.push(LongReadCalibration::default());
+        let problem = FlowProblem::from_graph(&graph, &calib);
+        let p_prox = problem
+            .build_flow_path(&graph, vec![0, 1, 2], true, Some(0))
+            .unwrap();
+        let p_dist = problem
+            .build_flow_path(&graph, vec![0, 1, 3, 4], true, Some(1))
+            .unwrap();
+        let cands = prune_and_collapse(
+            &problem,
+            &graph,
+            vec![p_prox, p_dist],
+            vec![vec![0.0], vec![30.0]],
+            &calib,
+        );
+        let c_prox = cands
+            .iter()
+            .find(|c| c.reference_id.as_deref() == Some("G_PROX"))
+            .expect("G_PROX must survive");
+        let c_dist = cands
+            .iter()
+            .find(|c| c.reference_id.as_deref() == Some("G_DIST"))
+            .expect("G_DIST must survive");
+        assert!((c_prox.long_read_support - 20.0).abs() < 1e-4);
+        assert!((c_dist.long_read_support - 10.0).abs() < 1e-4);
+        let sum_cov = c_prox.cov_mean + c_dist.cov_mean;
+        assert!(
+            (c_prox.cov_mean - 20.0).abs() < 1.0 && (c_dist.cov_mean - 10.0).abs() < 1.0,
+            "mass-conserving rebalance expected ~20 and ~10, got prox={} dist={}",
+            c_prox.cov_mean,
+            c_dist.cov_mean
+        );
+        assert!(
+            (sum_cov - 30.0).abs() < 1.0,
+            "total same-IC coverage must conserve mass (=30.0), got {sum_cov}"
         );
     }
 }

@@ -1481,7 +1481,7 @@ fn populate_pure_lr_support_per_sample(
             continue;
         }
         if !ch.introns.is_empty() {
-            let mut best: Option<(u64, usize)> = None;
+            let mut best: Option<(u64, u64, usize)> = None;
             for (ci, cand) in locus_cands.iter().enumerate() {
                 if cand.introns.len() != ch.introns.len() {
                     continue;
@@ -1505,11 +1505,15 @@ fn populate_pure_lr_support_per_sample(
                     }
                     total_diff += (dd as u64) + (da as u64);
                 }
-                if ok && best.is_none_or(|(bd, bi)| (total_diff, ci) < (bd, bi)) {
-                    best = Some((total_diff, ci));
+                if ok {
+                    let end_dist = (cand.start.abs_diff(ch.start) as u64)
+                        + (cand.end.abs_diff(ch.end) as u64);
+                    if best.is_none_or(|(bd, be, bi)| (total_diff, end_dist, ci) < (bd, be, bi)) {
+                        best = Some((total_diff, end_dist, ci));
+                    }
                 }
             }
-            if let Some((_, ci)) = best {
+            if let Some((_, _, ci)) = best {
                 locus_cands[ci].lr_support_per_sample[ch.sample_idx] += ch.support;
             }
         } else {
@@ -2758,4 +2762,69 @@ fn cohort_calibration_to_pretty_json(calib: &CohortCalibration) -> Result<String
     }
     writeln!(out, "}}")?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod pure_lr_support_tests {
+    use super::*;
+
+    #[test]
+    fn pure_lr_support_per_sample_tiebreaks_same_ic_by_endpoint_distance() {
+        let mk_cand = |start: u32, end: u32, rid: &str| CandidateTranscript {
+            chrom_id: 0,
+            start,
+            end,
+            strand: Strand::Plus,
+            exons: vec![(start, 200), (400, end)],
+            introns: vec![(200, 400)],
+            weights_per_sample: vec![10.0, 10.0],
+            cov_mean: 10.0,
+            tpm_per_sample: vec![10.0, 10.0],
+            tpm_mean: 10.0,
+            is_guide_seeded: true,
+            reference_id: Some(rid.into()),
+            ref_gene_name: Some("GENE1".into()),
+            long_read_support: 10.0,
+            ..Default::default()
+        };
+        let mut cands = vec![mk_cand(100, 600, "G_PROX"), mk_cand(100, 900, "G_DIST")];
+        let sample_chains = vec![
+            PureLrSampleChain {
+                sample_idx: 0,
+                start: 100,
+                end: 605,
+                strand: Strand::Plus,
+                introns: smallvec::smallvec![(200, 400)],
+                support: 15.0,
+            },
+            PureLrSampleChain {
+                sample_idx: 0,
+                start: 100,
+                end: 895,
+                strand: Strand::Plus,
+                introns: smallvec::smallvec![(200, 400)],
+                support: 5.0,
+            },
+            PureLrSampleChain {
+                sample_idx: 1,
+                start: 100,
+                end: 598,
+                strand: Strand::Plus,
+                introns: smallvec::smallvec![(200, 400)],
+                support: 4.0,
+            },
+            PureLrSampleChain {
+                sample_idx: 1,
+                start: 100,
+                end: 902,
+                strand: Strand::Plus,
+                introns: smallvec::smallvec![(200, 400)],
+                support: 12.0,
+            },
+        ];
+
+        populate_pure_lr_support_per_sample(&mut cands, &sample_chains, 2);
+        assert_eq!(cands[0].lr_support_per_sample, vec![15.0, 4.0]);
+        assert_eq!(cands[1].lr_support_per_sample, vec![5.0, 12.0]);
+    }
 }
