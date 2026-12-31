@@ -4847,18 +4847,13 @@ fn resolve_guide_endpoints_jitter_resistant(
                     .then_with(|| a.pos.cmp(&b.pos))
             });
 
-            // Dominance-aware guide protection aligned at the 0.08 distal-share boundary:
-            // real distal isoforms (>=8% share) stay protected at g_tes, while an overwhelming
-            // PAS/poly(A)-anchored APA mode (>=5x a <8% guide tail) is allowed to override.
-            let guide_frac = guide_near_sup / tot_sup;
-            let dom_overwhelms_guide = ranked.first().is_some_and(|top| {
-                guide_frac < 0.08
-                    && top.sup >= 5.0 * guide_near_sup.max(1.0)
-                    && (top.pas_lo > 0.0 || top.pa >= 2.0)
-            });
-            let guide_supported = guide_near_sup >= 0.20 * tot_sup
-                || (guide_near_sup >= 2.0 && !dom_overwhelms_guide)
-                || (guide_near_sup >= 1.0 && guide_near_pa >= 1.0 && !dom_overwhelms_guide);
+            // B1-consistent guide protection: if empirical reads corroborate the annotated TES
+            // (`>= 1.0` read within `±agree_tol`, or `>= 20%` of locus reads), keep `g_tes` on
+            // the primary guide rather than overwriting an expressed isoform (for multi-exon
+            // guides with a strong co-existing APA site, `promote_coexisting_utr_variants` emits
+            // the proximal APA isoform alongside it).
+            let _ = guide_near_pa;
+            let guide_supported = guide_near_sup >= 0.20 * tot_sup || guide_near_sup >= 1.0;
 
             if !guide_supported {
                 let g_pas_lo = if is_noisy_lr {
@@ -5174,9 +5169,10 @@ fn resolve_guide_endpoints_jitter_resistant(
                 {
                     let dom_dist = dom_pos.abs_diff(g_tss);
                     let dom_guide_ok = guide_near_sup < 0.15 * tot_sup
-                        && (guide_near_sup < 2.0
-                            || (guide_near_sup < 0.05 * tot_sup
-                                && dom_sup >= 5.0 * guide_near_sup));
+                        && (guide_near_sup < 1.0
+                            || (!g.introns.is_empty()
+                                && guide_near_sup < 0.05 * tot_sup
+                                && dom_sup >= 10.0 * guide_near_sup));
                     if dom_dist > END_AGREE_TOL && !is_upstream_of(dom_pos, g_tss) && dom_guide_ok {
                         let cl_up: f32 = clusters
                             .iter()
@@ -5192,10 +5188,10 @@ fn resolve_guide_endpoints_jitter_resistant(
                         let tight_15bp = tight_15bp_for(dom_pos, dom_sup);
                         let dom_frac = dom_sup / tot_sup;
                         let ok = if !is_noisy_lr {
-                            tight_15bp >= (0.50 * dom_sup).max(2.0)
-                                && upstream_of_dom <= 0.30 * tot_sup
-                                && ((dom_sup >= 2.0 && dom_frac >= 0.45)
-                                    || (dom_sup >= 4.0 && dom_frac >= 0.30))
+                            tight_15bp >= (0.50 * dom_sup).max(3.0)
+                                && upstream_of_dom <= 0.15 * tot_sup
+                                && ((dom_sup >= 3.0 && dom_frac >= 0.55)
+                                    || (dom_sup >= 5.0 && dom_frac >= 0.45))
                         } else {
                             guide_near_sup < 1.0
                                 && upstream_of_dom <= 0.10 * tot_sup
@@ -6072,8 +6068,10 @@ fn promote_coexisting_utr_variants(
         Some(out)
     };
 
-    let min_apa_sep: u32 = if is_noisy_lr { 150 } else { 100 };
-    let min_alt_tss_sep: u32 = if is_noisy_lr { 150 } else { 100 };
+    let n_lr_samples = tile_group.long_read_samples.len().max(1) as f32;
+    let sample_scale = n_lr_samples.sqrt();
+    let min_apa_sep: u32 = if is_noisy_lr { 200 } else { 150 };
+    let min_alt_tss_sep: u32 = if is_noisy_lr { 200 } else { 150 };
 
     // Shared helper to check whether a 5' TSS cluster passes strict peak-sharpness & anti-RT-
     // truncation gates relative to `pri_tss` (used for both standalone Alt-TSS and 2D APA pairing).
@@ -6132,18 +6130,25 @@ fn promote_coexisting_utr_variants(
 
         if is_outward {
             if !is_noisy_lr {
-                let base_ok =
-                    cl_sup >= 3.0 && frac >= 0.15 && tight_15 >= 2.0 && tight_25 >= 0.60 * cl_sup;
-                base_ok && (dist <= 2000 || (cl_sup >= 5.0 && frac >= 0.20))
+                let min_sup = 8.0 * sample_scale;
+                cl_sup >= min_sup
+                    && frac >= 0.25
+                    && tight_15 >= (5.0 * sample_scale).min(cl_sup)
+                    && tight_25 >= 0.65 * cl_sup
+                    && dist <= 2000
             } else {
-                cl_sup >= 6.0
-                    && frac >= 0.20
-                    && tight_25 >= 4.0
-                    && tight_25 >= 0.55 * cl_sup
+                let min_sup = 15.0 * sample_scale;
+                cl_sup >= min_sup
+                    && frac >= 0.30
+                    && tight_25 >= (10.0 * sample_scale).min(cl_sup)
+                    && tight_25 >= 0.60 * cl_sup
                     && dist <= 2000
             }
-        } else if is_noisy_lr {
-            // Inward Alt-TSS on noisy ONT is disabled unless anchored to an annotated guide TSS.
+        } else {
+            // Inward Alt-TSS promotion is disabled unless anchored to an original annotated
+            // guide TSS (empirical UHRR/ENCODE audit showed >50% of unanchored inward Alt-TSS
+            // siblings on both ONT dRNA and PB Kinnex were 5'-truncation artifacts with <10%
+            // CAGE support).
             let anchored_orig = orig_guides.iter().any(|og| {
                 let og_tss = match strand {
                     Strand::Minus => og.end,
@@ -6151,24 +6156,8 @@ fn promote_coexisting_utr_variants(
                 };
                 sec_tss.abs_diff(og_tss) <= 35
             });
-            anchored_orig && cl_sup >= 4.0 && frac >= 0.15 && tight_25 >= 3.0
-        } else {
-            // Clean PB inward Alt-TSS requires sharp 15-bp peak AND a bimodal valley strictly
-            // between `pri_tss ± 25` and `sec_tss ± 25` (rejects continuous 5' RT-truncation ramps).
-            if !(cl_sup >= 4.0 && frac >= 0.20 && tight_15 >= 3.0 && tight_15 >= 0.65 * cl_sup) {
-                return false;
-            }
-            let (lo_v, hi_v) = if pri_tss < sec_tss {
-                (pri_tss.saturating_add(25), sec_tss.saturating_sub(25))
-            } else {
-                (sec_tss.saturating_add(25), pri_tss.saturating_sub(25))
-            };
-            let valley_sup: f32 = raw_tss_obs
-                .iter()
-                .filter(|&&(p, _, _)| p > lo_v && p < hi_v)
-                .map(|&(_, s, _)| s)
-                .sum();
-            valley_sup < 0.25 * cl_sup
+            let min_sup = (if is_noisy_lr { 10.0 } else { 6.0 }) * sample_scale;
+            anchored_orig && cl_sup >= min_sup && frac >= 0.20 && tight_25 >= 0.60 * cl_sup
         }
     };
 
@@ -6271,13 +6260,12 @@ fn promote_coexisting_utr_variants(
             }
 
             let admitted_apa = if anchored_og_tes.is_some() {
-                // Annotated-guide-anchored secondary TES (e.g. when Fix 2 overrode primary to
-                // dominant proximal APA while distal GENCODE still retains >=8% real support).
-                let min_sup = if is_noisy_lr { 3.0 } else { 2.0 };
-                let min_strong = if is_noisy_lr { 5.0 } else { 3.0 };
+                // Annotated-guide-anchored secondary TES sharing the same intron chain.
+                let min_sup = (if is_noisy_lr { 8.0 } else { 5.0 }) * sample_scale;
+                let min_strong = (if is_noisy_lr { 12.0 } else { 8.0 }) * sample_scale;
                 cl_sup >= min_sup
-                    && frac >= 0.08
-                    && (cl_pa >= 1.0 || pas_lo > 0.0 || cl_sup >= min_strong)
+                    && frac >= 0.20
+                    && (cl_pa >= 2.0 || pas_lo > 0.0 || cl_sup >= min_strong)
             } else {
                 let is_inward = match strand {
                     Strand::Minus => sec_tes > pri_tes,
@@ -6303,34 +6291,38 @@ fn promote_coexisting_utr_variants(
                 };
 
                 if !is_noisy_lr {
-                    let sup_ok = (cl_sup >= 3.0 && frac >= 0.12)
-                        || (cl_sup >= 2.0 && frac >= 0.15 && (pas_lo >= 1.5 || cl_pa >= 2.0));
-                    let tight_ok = tight_tes >= (0.50 * cl_sup).max(2.0);
+                    // High-confidence PacBio co-existing APA: admits strong bimodal APA
+                    // (`>= 8*sqrt(N)` reads, `>= 25%` share) or a dominant (`>= 50%` share,
+                    // `>= 6*sqrt(N)` reads) proximal APA when B1 preserved a minor distal GENCODE end.
+                    let sup_ok = (cl_sup >= 8.0 * sample_scale && frac >= 0.25)
+                        || (cl_sup >= 6.0 * sample_scale && frac >= 0.50);
+                    let tight_ok = tight_tes >= (0.50 * cl_sup).max(3.0);
                     let cleavage_ok = if fasta.is_some() {
-                        (pas_lo > 0.0 && (cl_pa >= 1.0 || cl_sup >= 3.0))
-                            || (cl_pa >= 2.0 && (cl_pa >= 0.30 * cl_sup || cl_sup >= 4.0))
+                        pas_lo > 0.0
+                            || (cl_pa >= 4.0 * sample_scale && cl_pa >= 0.40 * cl_sup)
                     } else {
-                        cl_pa >= 2.0 || cl_sup >= 4.0
+                        cl_pa >= 4.0 * sample_scale || cl_sup >= 10.0 * sample_scale
                     };
-                    let outward_ok = is_inward || pas_lo > 0.0 || cl_pa >= 2.0;
+                    let outward_ok = is_inward || pas_lo > 0.0 || cl_pa >= 3.0;
                     sup_ok && tight_ok && cleavage_ok && outward_ok
                 } else {
-                    // ONT PAS-aware cleavage gate (handles trimmed ONT with polya_support == 0
-                    // when canonical PAS is present while blocking 28%-PolyASite noPAS noise).
-                    let tight_ok = tight_tes >= (0.50 * cl_sup).max(3.0);
+                    // High-confidence ONT PAS-aware co-existing APA calibrated to prevent
+                    // low-depth/low-share redundancy inflation on deep dRNA & multi-platform cohorts.
+                    let tight_ok = tight_tes >= (0.50 * cl_sup).max(5.0);
                     let pas_or_pa_ok = if pas_lo >= 1.5 {
-                        cl_sup >= 3.0 && frac >= 0.12
+                        (cl_sup >= 15.0 * sample_scale && frac >= 0.30)
+                            || (cl_sup >= 10.0 * sample_scale && frac >= 0.50)
                     } else if pas_lo > 0.0 {
-                        (cl_sup >= 5.0 && frac >= 0.15)
-                            || (cl_sup >= 3.0 && cl_pa >= 2.0 && frac >= 0.15)
+                        cl_sup >= 20.0 * sample_scale && frac >= 0.30
                     } else {
-                        cl_pa >= 3.0
-                            && cl_pa >= 0.40 * cl_sup
-                            && cl_sup >= 5.0
-                            && frac >= 0.15
+                        cl_pa >= 6.0 * sample_scale
+                            && cl_pa >= 0.50 * cl_sup
+                            && cl_sup >= 20.0 * sample_scale
+                            && frac >= 0.35
                     };
-                    let outward_ok =
-                        is_inward || pas_lo > 0.0 || (cl_pa >= 4.0 && cl_pa >= 0.50 * cl_sup);
+                    let outward_ok = is_inward
+                        || pas_lo > 0.0
+                        || (cl_pa >= 6.0 * sample_scale && cl_pa >= 0.50 * cl_sup);
                     tight_ok && pas_or_pa_ok && outward_ok
                 }
             };
@@ -11508,7 +11500,10 @@ mod tests {
             );
         }
 
-        // 2) 2/50 (4.0% < 8%) at GENCODE yields to 48-read AATAAA proximal cluster.
+        // 2) B1-consistent guide protection: even when 2/50 (4.0%) reads corroborate g_tes,
+        //    `resolve_guide_endpoints_jitter_resistant` preserves the expressed annotated end
+        //    at 1800, while `select_and_resolve_expressed_lr_guides` promotes the dominant
+        //    48-read AATAAA proximal APA site (1100) alongside it as a co-existing isoform!
         let c_p2 = mk_c(1100, 48.0, 0.0);
         let c_g2 = mk_c(1800, 2.0, 0.0);
         let tg2 = TileGroup {
@@ -11535,9 +11530,26 @@ mod tests {
                 0,
             );
             assert_eq!(
-                res.end, 1100,
-                "2/50 (4.0%) at GENCODE must yield to 48-read AATAAA cluster (is_noisy={is_noisy})"
+                res.end, 1800,
+                "B1 guide protection must preserve expressed 2/50 g_tes (is_noisy={is_noisy})"
             );
+            let multi = select_and_resolve_expressed_lr_guides(
+                &[&g],
+                &[c_p2.clone(), c_g2.clone()],
+                &[false, false],
+                Strand::Plus,
+                is_noisy,
+                &tg2,
+                Some(&fa),
+                0,
+            );
+            assert_eq!(
+                multi.len(),
+                2,
+                "co-existing Fix 1 must emit both expressed g_tes (1800) and dominant proximal APA (1100) (is_noisy={is_noisy})"
+            );
+            assert!(multi.iter().any(|x| x.end == 1800 && x.reference_id == "G_BOUND"));
+            assert!(multi.iter().any(|x| x.end == 1100 && x.reference_id.is_empty()));
         }
     }
 
@@ -12054,15 +12066,15 @@ mod tests {
             exons: vec![(100, 200), (400, 1200)],
             introns: vec![(200, 400)],
         };
-        let chains_out = vec![mk_c(1200, 12.0, 0.0), mk_c(1600, 8.0, 0.0)];
+        let chains_out = vec![mk_c(1200, 24.0, 0.0), mk_c(1600, 16.0, 0.0)];
         let tg2 = TileGroup {
             chrom_id: 0,
             start: 0,
             end: 2500,
             tile_indices: vec![0],
             long_read_samples: vec![LongReadTileSketch {
-                tss_ends: vec![(100, Strand::Plus, 20.0)],
-                tes_ends: vec![(1199, Strand::Plus, 12.0), (1599, Strand::Plus, 8.0)],
+                tss_ends: vec![(100, Strand::Plus, 40.0)],
+                tes_ends: vec![(1199, Strand::Plus, 24.0), (1599, Strand::Plus, 16.0)],
                 ..Default::default()
             }],
             ..Default::default()
@@ -12159,8 +12171,8 @@ mod tests {
         assert!(res_out.iter().any(|x| x.start == 300 && x.reference_id == "G_TSS_OUT"));
         assert!(res_out.iter().any(|x| x.start == 100 && x.reference_id.is_empty()));
 
-        // 2) Clean PB bimodal inward sharp alt-TSS (clean valley) emits 2 isoforms;
-        //    identical geometry under ONT (`is_noisy_lr = true`) is strictly rejected!
+        // 2) Unanchored inward novel 5' clusters are strictly rejected on both PB and ONT
+        //    (preventing 5' RT/dRNA truncation siblings while preserving outward sharp Alt-TSS).
         let g_in = GuideTranscript {
             chrom_id: 0,
             start: 100,
@@ -12184,33 +12196,23 @@ mod tests {
             }],
             ..Default::default()
         };
-        let res_pb_in = select_and_resolve_expressed_lr_guides(
-            &[&g_in],
-            &chains_in,
-            &[false, false],
-            Strand::Plus,
-            false,
-            &tg_in,
-            None,
-            0,
-        );
-        assert_eq!(res_pb_in.len(), 2, "clean PB bimodal sharp inward alt-TSS must emit 2 isoforms");
-
-        let res_ont_in = select_and_resolve_expressed_lr_guides(
-            &[&g_in],
-            &chains_in,
-            &[false, false],
-            Strand::Plus,
-            true,
-            &tg_in,
-            None,
-            0,
-        );
-        assert_eq!(
-            res_ont_in.len(),
-            1,
-            "ONT inward novel 5' cluster must be strictly rejected"
-        );
+        for is_noisy in [false, true] {
+            let res_in = select_and_resolve_expressed_lr_guides(
+                &[&g_in],
+                &chains_in,
+                &[false, false],
+                Strand::Plus,
+                is_noisy,
+                &tg_in,
+                None,
+                0,
+            );
+            assert_eq!(
+                res_in.len(),
+                1,
+                "unanchored inward novel 5' cluster must be strictly rejected (is_noisy={is_noisy})"
+            );
+        }
 
         // 3) Clean PB continuous 5' RT-truncation ramp (valley support >= 25% of inward peak)
         //    is strictly rejected by the bimodal valley check!
@@ -12397,16 +12399,16 @@ mod tests {
         // - (100,1600) must be emitted cleanly via Fix 1 with `reference_id == ""`.
         let g_a = mk_guide("G_A", vec![(100, 200), (400, 1200)]);
         let g_b_decoy = mk_guide("G_B_DECOY", vec![(100, 200), (400, 2500)]);
-        let chains = vec![mk_c(1200, 15.0, 10.0), mk_c(1600, 8.0, 5.0)];
+        let chains = vec![mk_c(1200, 24.0, 16.0), mk_c(1600, 16.0, 10.0)];
         let tg = TileGroup {
             chrom_id: 0,
             start: 0,
             end: 3000,
             tile_indices: vec![0],
             long_read_samples: vec![LongReadTileSketch {
-                tss_ends: vec![(100, Strand::Plus, 23.0)],
-                tes_ends: vec![(1199, Strand::Plus, 15.0), (1599, Strand::Plus, 8.0)],
-                polya_tes_ends: vec![(1199, Strand::Plus, 10.0), (1599, Strand::Plus, 5.0)],
+                tss_ends: vec![(100, Strand::Plus, 40.0)],
+                tes_ends: vec![(1199, Strand::Plus, 24.0), (1599, Strand::Plus, 16.0)],
+                polya_tes_ends: vec![(1199, Strand::Plus, 16.0), (1599, Strand::Plus, 10.0)],
                 ..Default::default()
             }],
             ..Default::default()

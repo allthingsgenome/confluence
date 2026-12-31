@@ -3171,7 +3171,25 @@ mod tests {
         );
         assert!(
             scorer::is_expressed_guide_candidate_for_test(&promoted, true),
-            "pure-LR must admit is_guide_seeded promoted siblings with lrs >= 1.0"
+            "pure-LR must admit is_guide_seeded promoted siblings with post-NNLS flow >= 1.0"
+        );
+
+        // Sub-1.0 post-NNLS residual on a promoted sibling (`reference_id == None`) must be
+        // rejected even if raw `long_read_support >= 1.0`, whereas an annotated primary guide
+        // (`reference_id.is_some()`) with `long_read_support >= 1.0` stays protected.
+        let mut promoted_low_flow = promoted.clone();
+        promoted_low_flow.weights_per_sample = vec![0.45];
+        promoted_low_flow.cov_mean = 0.45;
+        promoted_low_flow.long_read_support = 3.0;
+        assert!(
+            !scorer::is_expressed_guide_candidate_for_test(&promoted_low_flow, true),
+            "promoted sibling with post-NNLS flow < 1.0 must not bypass guided prior"
+        );
+        let mut annotated_low_flow = promoted_low_flow.clone();
+        annotated_low_flow.reference_id = Some("ENST_APA_1".into());
+        assert!(
+            scorer::is_expressed_guide_candidate_for_test(&annotated_low_flow, true),
+            "annotated primary guide with direct lrs >= 1.0 stays protected"
         );
     }
 }

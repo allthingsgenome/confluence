@@ -1716,12 +1716,24 @@ fn is_expressed_guide_candidate(candidate: &CandidateTranscript, is_pure_lr: boo
         if !candidate.is_guide_seeded && candidate.reference_id.is_none() {
             return false;
         }
+        // Promoted co-existing APA / Alt-TSS siblings (`is_guide_seeded && reference_id.is_none()`)
+        // must carry at least 1.0 read of post-NNLS flow in at least one sample so sub-1-read NNLS
+        // residual ghosts never bypass the locus-local guided novel-isoform prior.
+        if candidate.reference_id.is_none() {
+            return if candidate.weights_per_sample.is_empty() {
+                candidate.cov_mean.is_finite() && candidate.cov_mean >= 1.0
+            } else {
+                candidate
+                    .weights_per_sample
+                    .iter()
+                    .any(|&w| w.is_finite() && w >= 1.0)
+            };
+        }
         // In pure `--long` mode, `graph.guide_transcripts` contains ONLY pre-vetted long-read-
-        // expressed guides (including promoted co-existing APA / Alt-TSS siblings whose
-        // `reference_id` is `None` to prevent duplicate `reference_id` collisions). Accept guides
-        // backed by direct FSM long-read support (`>= 1.0`) or positive NNLS flow (`cov_mean >=
-        // 0.05` and some sample `w >= 0.05`) so 1-of-N cohort guides, flow-shared guides, and
-        // co-existing UTR variants are preserved while zero-flow ghosts stay blocked.
+        // expressed guides. Accept annotated guides backed by direct FSM long-read support
+        // (`>= 1.0`) or positive NNLS flow (`cov_mean >= 0.05` and some sample `w >= 0.05`)
+        // so 1-of-N cohort guides and flow-shared guides are preserved while zero-flow ghosts
+        // stay blocked.
         (candidate.long_read_support.is_finite() && candidate.long_read_support >= 1.0)
             || (candidate.cov_mean >= 0.05
                 && (candidate.weights_per_sample.is_empty()
